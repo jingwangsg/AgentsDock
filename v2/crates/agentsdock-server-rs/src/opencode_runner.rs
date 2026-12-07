@@ -297,9 +297,9 @@ pub fn normalize_opencode_stream_event(session_id: &str, run_id: &str, raw_line:
         }
         "reasoning" => {
             let text = part.get("text").and_then(|x| x.as_str()).ok_or_else(|| OpenCodeParseError("OpenCode reasoning must be a string".into()))?;
-            let mut ev = base("reasoning_delta");
+            let mut ev = base("reasoning_summary");
             ev.text = Some(text.into());
-            ev.phase = Some("reasoning".into());
+            ev.phase = Some("summary".into());
             Ok(Some(OpenCodeParsedLine { provider_session_id: psid, event: Some(ev), step_finish_reason: None, step_usage: None }))
         }
         "tool_use" => {
@@ -411,6 +411,9 @@ mod tests {
     fn strict_event_parser_usage_merge_and_missing_session_quarantine() {
         let t = normalize_opencode_stream_event("s1", "r1", r#"{"type":"text","sessionID":"oc1","part":{"type":"text","text":"Hello"}}"#).unwrap().unwrap();
         assert_eq!(t.event.unwrap().event_type, "assistant_text");
+
+        let rs = normalize_opencode_stream_event("s1", "r1", r#"{"type":"reasoning","sessionID":"oc1","part":{"type":"reasoning","text":"Thinking"}}"#).unwrap().unwrap().event.unwrap();
+        assert_eq!((rs.event_type.as_str(), rs.phase.as_deref()), ("reasoning_summary", Some("summary")));
 
         let ts = normalize_opencode_stream_event("s1", "r1", r#"{"type":"tool_use","sessionID":"oc1","part":{"type":"tool","tool":"bash","callID":"c1","state":{"status":"running","input":{"cmd":"ls"}}}}"#).unwrap().unwrap().event.unwrap();
         assert_eq!((ts.event_type.as_str(), ts.tool_id.as_deref()), ("tool_started", Some("c1")));

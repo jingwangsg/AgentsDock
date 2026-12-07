@@ -11,11 +11,11 @@ use parking_lot::{Mutex, RwLock};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc};
@@ -57,6 +57,10 @@ fn default_true() -> bool {
 struct PersistedProfilesFile {
     active_profile_id: String,
     profiles: Vec<StoredProfile>,
+    #[serde(default)]
+    mirror_hub_url: Option<String>,
+    #[serde(default)]
+    mirror_origin_profile_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -78,6 +82,7 @@ pub struct ProfileRuntime {
 
 #[derive(Debug, Clone)]
 pub struct ActiveTerminal {
+    pub conn_id: u64,
     pub tx: mpsc::UnboundedSender<TerminalCmd>,
     pub abort: tokio::task::AbortHandle,
 }
@@ -96,12 +101,18 @@ pub struct ForwardedPortRecord {
     pub remote_port: u16,
     #[serde(rename = "localPort")]
     pub local_port: u16,
+    #[serde(rename = "localUrl")]
+    pub local_url: String,
     pub url: String,
+    pub state: String,
+    pub error: Option<String>,
 }
 
 pub struct ActivePortTunnel {
+    pub profile_id: String,
     pub record: ForwardedPortRecord,
     pub abort: tokio::task::AbortHandle,
+    pub conn_aborts: Arc<Mutex<HashMap<u64, tokio::task::AbortHandle>>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,6 +137,7 @@ pub struct DesktopHostState {
 
     profiles: RwLock<Vec<StoredProfile>>,
     active_profile_id: RwLock<String>,
+    mirror_hub_url: RwLock<Option<String>>,
     mirror_origin_profile_id: RwLock<Option<String>>,
     profile_generation: AtomicU64,
     runtimes: RwLock<HashMap<String, ProfileRuntime>>,
@@ -134,7 +146,14 @@ pub struct DesktopHostState {
     language_pref: RwLock<String>,
     selected_session_id: RwLock<Option<String>>,
     canvas_runtime_cache: RwLock<HashMap<String, (String, String)>>,
+    timeline_cache: RwLock<HashMap<(String, String), Value>>,
+    canvas_cache: RwLock<HashMap<(String, String, String), Value>>,
     staged_files: RwLock<HashMap<String, PathBuf>>,
+    admitted_upload_paths: RwLock<HashSet<PathBuf>>,
+    ephemeral_secrets: Mutex<HashMap<String, (String, String, Instant)>>,
+    active_hub_deploy_job_id: Mutex<Option<String>>,
+    hub_deploy_cancel: Arc<AtomicBool>,
+    next_conn_id: AtomicU64,
     terminals: Mutex<HashMap<String, ActiveTerminal>>,
     ports: Mutex<HashMap<String, ActivePortTunnel>>,
     hub_ws_abort: Mutex<Option<tokio::task::AbortHandle>>,
@@ -151,6 +170,50 @@ impl DesktopHostState {
         initial_hub_url: Option<String>,
         initial_token: Option<String>,
     ) -> Result<Arc<Self>> {
+        let http = reqwest::Client::builder()
+            // load-bearing: never follow redirects so X-AgentsDock-Token cannot leak cross-origin
+            // and browser proxy HTTP requests cannot redirect onto local Mac / IMDS endpoints.
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(30))
+            .pool_idle_timeout(Duration::from_secs(60))
+            .build()?;
+        Self::new_inner(
+            user_data_dir,
+            renderer_dir,
+            bridge_token,
+            initial_hub_url,
+            initial_token,
+            http,
+        )
+    }
+
+    #[cfg(test)]
+    pub fn new_with_http(
+        user_data_dir: PathBuf,
+        renderer_dir: PathBuf,
+        bridge_token: String,
+        initial_hub_url: Option<String>,
+        initial_token: Option<String>,
+        http: reqwest::Client,
+    ) -> Result<Arc<Self>> {
+        Self::new_inner(
+            user_data_dir,
+            renderer_dir,
+            bridge_token,
+            initial_hub_url,
+            initial_token,
+            http,
+        )
+    }
+
+    fn new_inner(
+        user_data_dir: PathBuf,
+        renderer_dir: PathBuf,
+        bridge_token: String,
+        initial_hub_url: Option<String>,
+        initial_token: Option<String>,
+        http: reqwest::Client,
+    ) -> Result<Arc<Self>> {
         std::fs::create_dir_all(&user_data_dir)
             .with_context(|| format!("creating desktop user_data_dir {:?}", user_data_dir))?;
         #[cfg(unix)]
@@ -161,12 +224,8 @@ impl DesktopHostState {
 
         let db_path = user_data_dir.join("desktop_cache.sqlite3");
         let local_store = LocalStore::open(db_path.to_str().ok_or_else(|| anyhow!("Invalid UTF-8 db path"))?)?;
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .pool_idle_timeout(Duration::from_secs(60))
-            .build()?;
 
-        let (profiles, active_id) = load_or_discover_profiles(
+        let (profiles, active_id, mirror_hub_url, mirror_origin_profile_id) = load_or_discover_profiles(
             &user_data_dir,
             initial_hub_url.as_deref(),
             initial_token.as_deref(),
@@ -208,7 +267,8 @@ impl DesktopHostState {
             team_hub,
             profiles: RwLock::new(profiles),
             active_profile_id: RwLock::new(active_id),
-            mirror_origin_profile_id: RwLock::new(None),
+            mirror_hub_url: RwLock::new(mirror_hub_url),
+            mirror_origin_profile_id: RwLock::new(mirror_origin_profile_id),
             profile_generation: AtomicU64::new(1),
             runtimes: RwLock::new(runtimes),
             preferences: RwLock::new(preferences),
@@ -216,7 +276,14 @@ impl DesktopHostState {
             language_pref: RwLock::new(language_pref),
             selected_session_id: RwLock::new(None),
             canvas_runtime_cache: RwLock::new(HashMap::new()),
+            timeline_cache: RwLock::new(HashMap::new()),
+            canvas_cache: RwLock::new(HashMap::new()),
             staged_files: RwLock::new(HashMap::new()),
+            admitted_upload_paths: RwLock::new(HashSet::new()),
+            ephemeral_secrets: Mutex::new(HashMap::new()),
+            active_hub_deploy_job_id: Mutex::new(None),
+            hub_deploy_cancel: Arc::new(AtomicBool::new(false)),
+            next_conn_id: AtomicU64::new(1),
             terminals: Mutex::new(HashMap::new()),
             ports: Mutex::new(HashMap::new()),
             hub_ws_abort: Mutex::new(None),
@@ -257,6 +324,191 @@ impl DesktopHostState {
         self.profiles.read().iter().find(|p| p.id == id).cloned()
     }
 
+    pub fn all_profiles(&self) -> Vec<StoredProfile> {
+        self.profiles.read().clone()
+    }
+
+    pub fn mirror_hub_url(&self) -> Option<String> {
+        self.mirror_hub_url.read().clone()
+    }
+
+    /// Returns the hub server profile (matching `mirror_hub_url` or local `:7850`, falling back to active).
+    pub fn hub_profile(&self) -> Option<StoredProfile> {
+        let list = self.profiles.read();
+        if let Some(mirror_url) = self.mirror_hub_url.read().as_deref() {
+            let norm = normalize_url(mirror_url);
+            if let Some(p) = list.iter().find(|p| normalize_url(&p.server_url) == norm) {
+                return Some(p.clone());
+            }
+        }
+        if let Some(p) = list.iter().find(|p| {
+            let u = normalize_url(&p.server_url);
+            u == "http://127.0.0.1:7850" || u == "http://localhost:7850"
+        }) {
+            return Some(p.clone());
+        }
+        drop(list);
+        self.active_profile().ok()
+    }
+
+    pub fn hub_profile_id(&self) -> Result<String> {
+        self.hub_profile()
+            .map(|p| p.id)
+            .ok_or_else(|| anyhow!("No hub server profile configured"))
+    }
+
+    /// Extracts `<remoteId>` from a profile whose URL is `<hubUrl>/api/remote/<remoteId>`,
+    /// falling back to `profile_id_or_remote_id` if already a raw remote ID or non-remote profile.
+    pub fn extract_hub_remote_id(&self, profile_id_or_remote_id: &str) -> String {
+        if let Some(profile) = self.profile_by_id(profile_id_or_remote_id) {
+            let url = normalize_url(&profile.server_url);
+            if let Some(hub) = self.hub_profile() {
+                let prefix = format!("{}/api/remote/", normalize_url(&hub.server_url));
+                if let Some(rest) = url.strip_prefix(&prefix) {
+                    let id = rest.trim_matches('/');
+                    if !id.is_empty() {
+                        return id.to_string();
+                    }
+                }
+            }
+            if let Some((_, rest)) = url.split_once("/api/remote/") {
+                let id = rest.trim_matches('/');
+                if !id.is_empty() {
+                    return id.to_string();
+                }
+            }
+        }
+        profile_id_or_remote_id.to_string()
+    }
+
+    /// Reconciles hub remote server entries (`GET /api/admin/remote-servers`) into local profiles.
+    pub async fn reconcile_hub_remotes(&self) -> Result<Vec<Value>> {
+        let hub = self
+            .hub_profile()
+            .ok_or_else(|| anyhow!("No hub server profile configured"))?;
+        let hub_base = normalize_url(&hub.server_url);
+        let listing = self
+            .hub_json(
+                Some(&hub.id),
+                reqwest::Method::GET,
+                "/api/admin/remote-servers",
+                None,
+                HubAuthMode::NativeAdmin,
+            )
+            .await?;
+        let servers = listing
+            .get("servers")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let active_id = self.active_profile_id();
+        let prefix = format!("{hub_base}/api/remote/");
+
+        let mut wanted: HashMap<String, Value> = HashMap::new();
+        let mut order_urls: Vec<String> = Vec::new();
+        for s in &servers {
+            let proxy_path = s
+                .get("proxy_path")
+                .and_then(|v| v.as_str())
+                .map(String::from)
+                .or_else(|| {
+                    s.get("id")
+                        .and_then(|v| v.as_str())
+                        .filter(|id| !id.is_empty())
+                        .map(|id| format!("/api/remote/{id}"))
+                });
+            let Some(pp) = proxy_path else { continue };
+            let full_url = normalize_url(&format!("{hub_base}{pp}"));
+            if !wanted.contains_key(&full_url) {
+                order_urls.push(full_url.clone());
+                wanted.insert(full_url, s.clone());
+            }
+        }
+
+        {
+            let mut profiles = self.profiles.write();
+            let mut kept_urls = std::collections::HashSet::new();
+            profiles.retain_mut(|p| {
+                let u = normalize_url(&p.server_url);
+                if !u.starts_with(&prefix) {
+                    return true;
+                }
+                if let Some(remote) = wanted.get(&u) {
+                    if let Some(name) = remote.get("name").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                        p.name = name.to_string();
+                    }
+                    if let Some(ssh) = remote.get("ssh_host").and_then(|v| v.as_str()) {
+                        p.ssh_host = (!ssh.trim().is_empty()).then(|| ssh.trim().to_string());
+                    }
+                    if let Some(hidden) = remote.get("hidden").and_then(|v| v.as_bool()) {
+                        p.hidden = hidden;
+                    }
+                    kept_urls.insert(u);
+                    true
+                } else {
+                    p.id == active_id
+                }
+            });
+
+            for url in &order_urls {
+                if kept_urls.contains(url) {
+                    continue;
+                }
+                let Some(remote) = wanted.get(url) else { continue };
+                let remote_id = remote
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|id| format!("remote-{id}"))
+                    .unwrap_or_else(|| format!("profile-{}", uuid::Uuid::new_v4().simple()));
+                let name = remote
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Remote Server")
+                    .to_string();
+                let ssh_host = remote
+                    .get("ssh_host")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                let hidden = remote.get("hidden").and_then(|v| v.as_bool()).unwrap_or(false);
+                profiles.push(StoredProfile {
+                    id: remote_id,
+                    name,
+                    server_url: url.clone(),
+                    access_token: hub.access_token.clone(),
+                    server_identity: None,
+                    server_setup_complete: true,
+                    ssh_host,
+                    ssh_forward: false,
+                    hidden,
+                });
+            }
+        }
+        self.persist_profiles();
+        self.emit_profiles_snapshot();
+        Ok(self.public_profiles())
+    }
+
+    pub fn copy_hub_token_to_remotes(&self, hub_url: &str, token: &str) {
+        let prefix = format!("{}/api/remote/", normalize_url(hub_url));
+        let mut changed = false;
+        {
+            let mut profiles = self.profiles.write();
+            for p in profiles.iter_mut() {
+                if normalize_url(&p.server_url).starts_with(&prefix) && p.access_token != token {
+                    p.access_token = token.to_string();
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.persist_profiles();
+        }
+    }
+
     pub fn public_profile(&self, p: &StoredProfile) -> Value {
         let rt = self.runtimes.read();
         let r = rt.get(&p.id);
@@ -283,12 +535,14 @@ impl DesktopHostState {
     }
 
     pub fn public_settings(&self) -> Value {
+        let mirror_hub_url = self.mirror_hub_url.read().clone();
         if let Ok(p) = self.active_profile() {
             json!({
                 "serverUrl": p.server_url,
                 "hasAccessToken": !p.access_token.trim().is_empty(),
                 "serverIdentity": p.server_identity,
                 "serverSetupComplete": p.server_setup_complete,
+                "mirrorHubUrl": mirror_hub_url,
             })
         } else {
             json!({
@@ -296,6 +550,7 @@ impl DesktopHostState {
                 "hasAccessToken": false,
                 "serverIdentity": Value::Null,
                 "serverSetupComplete": false,
+                "mirrorHubUrl": mirror_hub_url,
             })
         }
     }
@@ -318,11 +573,18 @@ impl DesktopHostState {
                 apply_profile_patch(existing, patch);
                 existing.id.clone()
             } else {
+                let initial_tok = patch
+                    .get("accessToken")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| s.trim() != "__KEEP__")
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
                 let mut created = StoredProfile {
                     id: id.to_string(),
                     name: patch.get("name").and_then(|v| v.as_str()).unwrap_or("AgentsDock Server").to_string(),
                     server_url: normalize_url(patch.get("serverUrl").and_then(|v| v.as_str()).unwrap_or("http://127.0.0.1:7850")),
-                    access_token: patch.get("accessToken").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    access_token: initial_tok,
                     server_identity: patch.get("serverIdentity").and_then(|v| v.as_str()).map(String::from),
                     server_setup_complete: patch.get("serverSetupComplete").and_then(|v| v.as_bool()).unwrap_or(true),
                     ssh_host: patch.get("sshHost").and_then(|v| v.as_str()).map(String::from),
@@ -336,11 +598,18 @@ impl DesktopHostState {
             }
         } else {
             let cid = format!("profile-{}", uuid::Uuid::new_v4().simple());
+            let initial_tok = patch
+                .get("accessToken")
+                .and_then(|v| v.as_str())
+                .filter(|s| s.trim() != "__KEEP__")
+                .unwrap_or("")
+                .trim()
+                .to_string();
             let mut created = StoredProfile {
                 id: cid.clone(),
                 name: patch.get("name").and_then(|v| v.as_str()).unwrap_or("AgentsDock Server").to_string(),
                 server_url: normalize_url(patch.get("serverUrl").and_then(|v| v.as_str()).unwrap_or("http://127.0.0.1:7850")),
-                access_token: patch.get("accessToken").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                access_token: initial_tok,
                 server_identity: patch.get("serverIdentity").and_then(|v| v.as_str()).map(String::from),
                 server_setup_complete: patch.get("serverSetupComplete").and_then(|v| v.as_bool()).unwrap_or(true),
                 ssh_host: patch.get("sshHost").and_then(|v| v.as_str()).map(String::from),
@@ -353,8 +622,13 @@ impl DesktopHostState {
         };
         drop(profiles);
 
+        let token_changed = match patch.get("accessToken") {
+            Some(Value::String(s)) => s.trim() != "__KEEP__",
+            Some(_) => true,
+            None => false,
+        };
         let connection_changed = patch.get("serverUrl").is_some()
-            || patch.get("accessToken").is_some()
+            || token_changed
             || patch.get("resetServerIdentity").and_then(|v| v.as_bool()) == Some(true);
         {
             let mut rts = self.runtimes.write();
@@ -370,11 +644,28 @@ impl DesktopHostState {
         if switch_to {
             *self.active_profile_id.write() = target_id.clone();
             self.profile_generation.fetch_add(1, Ordering::SeqCst);
+            self.abort_profile_scoped_streams();
+            self.team_hub.reset_runtime_for_profile_switch();
         }
         self.persist_profiles();
         self.emit_profiles_snapshot();
         let prof = self.profile_by_id(&target_id).ok_or_else(|| anyhow!("Profile disappeared"))?;
         Ok(self.public_profile(&prof))
+    }
+
+    fn abort_profile_scoped_streams(&self) {
+        if let Some(old) = self.runtime_retry_abort.lock().take() {
+            old.abort();
+        }
+        if let Some(old) = self.hub_ws_abort.lock().take() {
+            old.abort();
+        }
+        for (_, h) in self.session_ws_aborts.lock().drain() {
+            h.abort();
+        }
+        for (_, h) in self.group_ws_aborts.lock().drain() {
+            h.abort();
+        }
     }
 
     pub fn switch_profile(self: &Arc<Self>, profile_id: &str) -> Result<Value> {
@@ -383,9 +674,8 @@ impl DesktopHostState {
         }
         *self.active_profile_id.write() = profile_id.to_string();
         self.profile_generation.fetch_add(1, Ordering::SeqCst);
-        if let Some(old) = self.runtime_retry_abort.lock().take() {
-            old.abort();
-        }
+        self.abort_profile_scoped_streams();
+        self.team_hub.reset_runtime_for_profile_switch();
         self.persist_profiles();
         self.emit_profiles_snapshot();
         self.spawn_hub_event_stream();
@@ -397,20 +687,25 @@ impl DesktopHostState {
     }
 
     pub fn remove_profile(&self, profile_id: &str) -> Result<bool> {
+        let active_id = self.active_profile_id();
+        if profile_id == active_id {
+            return Err(anyhow!(
+                "Cannot remove the active server profile. Switch to another server first."
+            ));
+        }
         let mut profiles = self.profiles.write();
+        if profiles.len() <= 1 {
+            return Err(anyhow!("Cannot remove the last remaining server profile."));
+        }
         let before = profiles.len();
         profiles.retain(|p| p.id != profile_id);
         let removed = profiles.len() != before;
-        if removed && *self.active_profile_id.read() == profile_id {
-            if let Some(first) = profiles.first() {
-                *self.active_profile_id.write() = first.id.clone();
-                self.profile_generation.fetch_add(1, Ordering::SeqCst);
-            }
-        }
         drop(profiles);
-        self.runtimes.write().remove(profile_id);
-        self.persist_profiles();
-        self.emit_profiles_snapshot();
+        if removed {
+            self.runtimes.write().remove(profile_id);
+            self.persist_profiles();
+            self.emit_profiles_snapshot();
+        }
         Ok(removed)
     }
 
@@ -434,6 +729,8 @@ impl DesktopHostState {
         let file = PersistedProfilesFile {
             active_profile_id: self.active_profile_id(),
             profiles: self.profiles.read().clone(),
+            mirror_hub_url: self.mirror_hub_url.read().clone(),
+            mirror_origin_profile_id: self.mirror_origin_profile_id.read().clone(),
         };
         let path = self.user_data_dir.join("profiles.json");
         if let Ok(bytes) = serde_json::to_vec_pretty(&file) {
@@ -453,6 +750,66 @@ impl DesktopHostState {
     pub fn set_preference(&self, key: &str, value: Value) {
         self.preferences.write().insert(key.to_string(), value);
         save_json_map(&self.user_data_dir.join("preferences.json"), &self.preferences.read());
+    }
+
+    pub fn get_scoped_preference(&self, profile_id: &str, key: &str, fallback: Value) -> Value {
+        let map = self.preferences.read();
+        let scoped_key = format!("{profile_id}:{key}");
+        if let Some(v) = map.get(&scoped_key) {
+            return v.clone();
+        }
+        // Legacy fallback for keys written as `<key>:<pid>` (e.g. `collapsedFolders:<pid>`) or unscoped `<key>`.
+        let legacy_rev = format!("{key}:{profile_id}");
+        if let Some(v) = map.get(&legacy_rev) {
+            return v.clone();
+        }
+        if let Some(v) = map.get(key) {
+            return v.clone();
+        }
+        fallback
+    }
+
+    pub fn set_scoped_preference(&self, profile_id: &str, key: &str, value: Value) {
+        self.set_preference(&format!("{profile_id}:{key}"), value);
+    }
+
+    pub fn get_runtime_health(&self, profile_id: &str) -> Option<Value> {
+        self.runtimes.read().get(profile_id).and_then(|r| r.health.clone())
+    }
+
+    pub fn set_runtime_health(&self, profile_id: &str, health: Value) {
+        let mut rts = self.runtimes.write();
+        let rt = rts.entry(profile_id.to_string()).or_default();
+        rt.health = Some(health);
+    }
+
+    pub fn get_runtime_sessions(&self, profile_id: &str) -> Vec<Value> {
+        self.runtimes
+            .read()
+            .get(profile_id)
+            .map(|r| r.sessions.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_runtime_jobs(&self, profile_id: &str, jobs: Vec<Value>) {
+        let mut rts = self.runtimes.write();
+        let rt = rts.entry(profile_id.to_string()).or_default();
+        rt.jobs = jobs;
+    }
+
+    pub fn get_runtime_folder_order(&self, profile_id: &str) -> (Vec<String>, bool) {
+        self.runtimes
+            .read()
+            .get(profile_id)
+            .map(|r| (r.folder_order.clone(), r.shared_folder_order))
+            .unwrap_or_default()
+    }
+
+    pub fn set_runtime_folder_order(&self, profile_id: &str, order: Vec<String>, shared: bool) {
+        let mut rts = self.runtimes.write();
+        let rt = rts.entry(profile_id.to_string()).or_default();
+        rt.folder_order = order;
+        rt.shared_folder_order = shared;
     }
 
     pub fn get_view_state(&self, key: &str) -> Value {
@@ -505,6 +862,15 @@ impl DesktopHostState {
     }
 
     pub fn stage_bytes(&self, bytes: &[u8], name: &str) -> Result<Value> {
+        self.stage_bytes_with_type(bytes, name, None)
+    }
+
+    pub fn stage_bytes_with_type(
+        &self,
+        bytes: &[u8],
+        name: &str,
+        content_type: Option<&str>,
+    ) -> Result<Value> {
         let dir = self.user_data_dir.join("staged");
         std::fs::create_dir_all(&dir)?;
         let safe_name: String = name
@@ -513,24 +879,199 @@ impl DesktopHostState {
             .collect();
         let path = dir.join(format!("{}_{}", uuid::Uuid::new_v4().simple(), safe_name));
         std::fs::write(&path, bytes)?;
-        Ok(self.stage_file_path(path))
-    }
-
-    pub fn resolve_staged_path(&self, path_or_id: &str) -> PathBuf {
-        if let Some(p) = self.staged_files.read().get(path_or_id) {
-            return p.clone();
+        self.admit_upload_path(path.clone());
+        let mut val = self.stage_file_path(path);
+        if let (Some(ct), Some(obj)) = (content_type.filter(|s| !s.trim().is_empty()), val.as_object_mut()) {
+            obj.insert("type".to_string(), Value::String(ct.trim().to_string()));
         }
-        PathBuf::from(path_or_id)
+        Ok(val)
     }
 
-    /// Perform an authenticated JSON HTTP request against the active (or specified) Hub profile.
-    pub async fn hub_json_with_status(
+    pub fn admit_upload_path(&self, path: std::path::PathBuf) {
+        let canonical = std::fs::canonicalize(&path).unwrap_or(path);
+        self.admitted_upload_paths.write().insert(canonical);
+    }
+
+    pub fn resolve_admitted_upload_path(&self, path_or_id: &str) -> Result<std::path::PathBuf, String> {
+        let trimmed = path_or_id.trim();
+        if trimmed.is_empty() {
+            return Err("Upload path is empty".to_string());
+        }
+        if let Some(p) = self.staged_files.read().get(trimmed) {
+            return Ok(p.clone());
+        }
+        let canon = std::fs::canonicalize(trimmed)
+            .map_err(|_| format!("Upload path is not admitted or does not exist: {trimmed}"))?;
+        if self.admitted_upload_paths.read().contains(&canon) {
+            Ok(canon)
+        } else {
+            Err(format!("Upload path is not admitted: {trimmed}"))
+        }
+    }
+
+    pub fn store_ephemeral_secret(&self, purpose: &str, secret: &str) -> String {
+        let mut map = self.ephemeral_secrets.lock();
+        let ttl = Duration::from_secs(120);
+        map.retain(|_, (_, _, created)| created.elapsed() <= ttl);
+        let handle = uuid::Uuid::new_v4().to_string();
+        map.insert(handle.clone(), (purpose.to_string(), secret.to_string(), Instant::now()));
+        handle
+    }
+
+    pub fn take_ephemeral_secret(&self, purpose: &str, handle: &str) -> Option<String> {
+        let mut map = self.ephemeral_secrets.lock();
+        let ttl = Duration::from_secs(120);
+        map.retain(|_, (_, _, created)| created.elapsed() <= ttl);
+        let matches = map
+            .get(handle)
+            .is_some_and(|(p, _, created)| p == purpose && created.elapsed() <= ttl);
+        if matches {
+            map.remove(handle).map(|(_, secret, _)| secret)
+        } else {
+            None
+        }
+    }
+
+    pub fn get_cached_timeline(&self, profile_id: &str, session_id: &str) -> Option<Value> {
+        self.timeline_cache
+            .read()
+            .get(&(profile_id.to_string(), session_id.to_string()))
+            .cloned()
+    }
+
+    pub fn set_cached_timeline(&self, profile_id: &str, session_id: &str, mut snap: Value) {
+        if let Some(obj) = snap.as_object_mut() {
+            // load-bearing: cached copy is unverified so renderer still calls timeline:open to revalidate & subscribe WS.
+            obj.insert("historyVerified".to_string(), Value::Bool(false));
+        }
+        self.timeline_cache
+            .write()
+            .insert((profile_id.to_string(), session_id.to_string()), snap);
+    }
+
+    pub fn invalidate_cached_timeline(&self, profile_id: &str, session_id: &str) {
+        self.timeline_cache
+            .write()
+            .remove(&(profile_id.to_string(), session_id.to_string()));
+    }
+
+    pub fn get_cached_canvas(&self, profile_id: &str, session_id: &str, name: &str) -> Option<Value> {
+        self.canvas_cache
+            .read()
+            .get(&(profile_id.to_string(), session_id.to_string(), name.to_string()))
+            .cloned()
+    }
+
+    pub fn set_cached_canvas(&self, profile_id: &str, session_id: &str, name: &str, val: Value) {
+        self.canvas_cache
+            .write()
+            .insert((profile_id.to_string(), session_id.to_string(), name.to_string()), val);
+    }
+
+    pub fn invalidate_cached_canvas(&self, profile_id: &str, session_id: &str, name: &str) {
+        self.canvas_cache
+            .write()
+            .remove(&(profile_id.to_string(), session_id.to_string(), name.to_string()));
+    }
+
+    pub fn set_active_hub_deploy_job(&self, job_id: String) {
+        self.hub_deploy_cancel.store(false, Ordering::SeqCst);
+        *self.active_hub_deploy_job_id.lock() = Some(job_id);
+    }
+
+    pub fn clear_active_hub_deploy_job(&self, job_id: &str) {
+        let mut guard = self.active_hub_deploy_job_id.lock();
+        if guard.as_deref() == Some(job_id) {
+            *guard = None;
+        }
+    }
+
+    pub fn active_hub_deploy_job_id(&self) -> Option<String> {
+        self.active_hub_deploy_job_id.lock().clone()
+    }
+
+    pub fn request_hub_deploy_cancel(&self) {
+        self.hub_deploy_cancel.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_hub_deploy_cancelled(&self) -> bool {
+        self.hub_deploy_cancel.load(Ordering::SeqCst)
+    }
+
+    /// Resolves the hub root URL & token for cross-server / group-chat operations,
+    /// stripping `/api/remote/<id>` from remote profile URLs per `electron/src/main/service.ts:5243-5355`.
+    pub fn resolve_cross_server_endpoint(
+        &self,
+        profile_override: Option<&str>,
+    ) -> Result<(String, String, StoredProfile)> {
+        let profile = match profile_override {
+            Some(pid) if !pid.is_empty() => self
+                .profile_by_id(pid)
+                .ok_or_else(|| anyhow!("Unknown profile {pid}"))?,
+            _ => self.active_profile()?,
+        };
+        let norm = normalize_url(&profile.server_url);
+        let stripped = strip_remote_proxy_suffix(&norm);
+        if stripped != norm {
+            let hub_token = self
+                .profiles
+                .read()
+                .iter()
+                .find(|p| normalize_url(&p.server_url) == stripped && !p.access_token.trim().is_empty())
+                .map(|p| p.access_token.clone())
+                .or_else(|| {
+                    self.hub_profile()
+                        .filter(|h| normalize_url(&h.server_url) == stripped && !h.access_token.trim().is_empty())
+                        .map(|h| h.access_token)
+                })
+                .unwrap_or_else(|| profile.access_token.clone());
+            Ok((stripped, hub_token, profile))
+        } else {
+            Ok((norm, profile.access_token.clone(), profile))
+        }
+    }
+
+    pub async fn cross_server_json(
+        &self,
+        profile_override: Option<&str>,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Value> {
+        let (base_url, token, _) = self.resolve_cross_server_endpoint(profile_override)?;
+        let url = format!("{}{}", base_url.trim_end_matches('/'), path);
+        let mut req = self.http.request(method, &url);
+        if !token.trim().is_empty() {
+            req = req.header("Authorization", format!("Bearer {}", token.trim()));
+        }
+        if let Some(b) = body {
+            req = req.json(&b);
+        }
+        let resp = req.send().await.with_context(|| format!("HTTP request failed: {url}"))?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        let parsed = if text.trim().is_empty() || status == reqwest::StatusCode::NO_CONTENT {
+            Value::Null
+        } else {
+            serde_json::from_str::<Value>(&text).unwrap_or_else(|_| Value::String(text))
+        };
+        if !status.is_success() {
+            return Err(anyhow!("{}", Self::format_hub_error(status.as_u16(), &parsed)));
+        }
+        Ok(parsed)
+    }
+
+    /// Perform an authenticated JSON HTTP request against the active (or specified) Hub profile
+    /// with optional extra headers and per-request timeout.
+    pub async fn hub_json_with_options(
         &self,
         profile_override: Option<&str>,
         method: reqwest::Method,
         path: &str,
         body: Option<Value>,
         auth_mode: HubAuthMode,
+        extra_headers: Option<&[(&str, &str)]>,
+        timeout: Option<Duration>,
     ) -> Result<(u16, Value)> {
         let profile = match profile_override {
             Some(pid) => self
@@ -540,6 +1081,9 @@ impl DesktopHostState {
         };
         let url = format!("{}{}", profile.server_url.trim_end_matches('/'), path);
         let mut req = self.http.request(method, &url);
+        if let Some(dur) = timeout {
+            req = req.timeout(dur);
+        }
         if !profile.access_token.trim().is_empty() {
             match auth_mode {
                 HubAuthMode::Bearer => {
@@ -548,6 +1092,11 @@ impl DesktopHostState {
                 HubAuthMode::NativeAdmin => {
                     req = req.header("X-AgentsDock-Token", profile.access_token.trim());
                 }
+            }
+        }
+        if let Some(headers) = extra_headers {
+            for (k, v) in headers {
+                req = req.header(*k, *v);
             }
         }
         if let Some(b) = body {
@@ -562,6 +1111,91 @@ impl DesktopHostState {
             serde_json::from_str::<Value>(&text).unwrap_or_else(|_| Value::String(text))
         };
         Ok((status.as_u16(), parsed))
+    }
+
+    /// Perform an authenticated JSON HTTP request against the active (or specified) Hub profile.
+    pub async fn hub_json_with_status(
+        &self,
+        profile_override: Option<&str>,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+        auth_mode: HubAuthMode,
+    ) -> Result<(u16, Value)> {
+        self.hub_json_with_options(profile_override, method, path, body, auth_mode, None, None)
+            .await
+    }
+
+    pub async fn hub_json_with_timeout(
+        &self,
+        profile_override: Option<&str>,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+        auth_mode: HubAuthMode,
+        timeout: Duration,
+    ) -> Result<Value> {
+        let (status, parsed) = self
+            .hub_json_with_options(profile_override, method, path, body, auth_mode, None, Some(timeout))
+            .await?;
+        if !(200..300).contains(&status) {
+            return Err(anyhow!("{}", Self::format_hub_error(status, &parsed)));
+        }
+        Ok(parsed)
+    }
+
+    pub async fn hub_head_status(
+        &self,
+        profile_override: Option<&str>,
+        path: &str,
+        auth_mode: HubAuthMode,
+    ) -> Result<u16> {
+        let profile = match profile_override {
+            Some(pid) => self
+                .profile_by_id(pid)
+                .ok_or_else(|| anyhow!("Unknown profile {pid}"))?,
+            None => self.active_profile()?,
+        };
+        let url = format!("{}{}", profile.server_url.trim_end_matches('/'), path);
+        let mut req = self.http.head(&url);
+        if !profile.access_token.trim().is_empty() {
+            match auth_mode {
+                HubAuthMode::Bearer => {
+                    req = req.header("Authorization", format!("Bearer {}", profile.access_token.trim()));
+                }
+                HubAuthMode::NativeAdmin => {
+                    req = req.header("X-AgentsDock-Token", profile.access_token.trim());
+                }
+            }
+        }
+        let resp = req.send().await.with_context(|| format!("HEAD request failed: {url}"))?;
+        Ok(resp.status().as_u16())
+    }
+
+    pub async fn probe_health_with_token(&self, server_url: &str, token: &str) -> bool {
+        let tok = token.trim();
+        if tok.is_empty() {
+            return false;
+        }
+        let url = format!("{}/api/health", server_url.trim_end_matches('/'));
+        let Ok(resp) = self
+            .http
+            .get(&url)
+            .timeout(Duration::from_secs(5))
+            .header("Authorization", format!("Bearer {tok}"))
+            .header("X-AgentsDock-Token", tok)
+            .send()
+            .await
+        else {
+            return false;
+        };
+        if !resp.status().is_success() {
+            return false;
+        }
+        match resp.json::<Value>().await {
+            Ok(v) => v.get("ok").and_then(|b| b.as_bool()) == Some(true),
+            Err(_) => false,
+        }
     }
 
     pub fn format_hub_error(status: u16, parsed: &Value) -> String {
@@ -636,12 +1270,24 @@ impl DesktopHostState {
         path: &str,
         range_header: Option<&str>,
     ) -> Result<(u16, HeaderMap, Bytes)> {
+        self.hub_raw_media_request(profile_id, reqwest::Method::GET, path, range_header)
+            .await
+    }
+
+    pub async fn hub_raw_media_request(
+        &self,
+        profile_id: &str,
+        method: reqwest::Method,
+        path: &str,
+        range_header: Option<&str>,
+    ) -> Result<(u16, HeaderMap, Bytes)> {
         let profile = self
             .profile_by_id(profile_id)
             .or_else(|| self.active_profile().ok())
             .ok_or_else(|| anyhow!("No profile for media request"))?;
         let url = format!("{}{}", profile.server_url.trim_end_matches('/'), path);
-        let mut req = self.http.get(&url);
+        let is_head = method == reqwest::Method::HEAD;
+        let mut req = self.http.request(method, &url);
         if !profile.access_token.trim().is_empty() {
             req = req.header("Authorization", format!("Bearer {}", profile.access_token.trim()));
         }
@@ -666,7 +1312,7 @@ impl DesktopHostState {
                 }
             }
         }
-        let bytes = resp.bytes().await?;
+        let bytes = if is_head { Bytes::new() } else { resp.bytes().await? };
         Ok((status, out_headers, bytes))
     }
 
@@ -720,55 +1366,71 @@ impl DesktopHostState {
             .and_then(|v| v.as_str())
             .unwrap_or("");
         let state = canvas.get("state").cloned().unwrap_or_else(|| json!({}));
-        let theme_obj = json!({ "appearance": if theme == "light" { "light" } else { "dark" } });
-        let mount = format!(
-            "if (globalThis.__zedCanvasHost && __zedCanvasHost.mount) {{ __zedCanvasHost.mount({}, {}); }}",
-            serde_json::to_string(&state).unwrap_or_else(|_| "{}".to_string()),
-            serde_json::to_string(&theme_obj).unwrap_or_else(|_| "{}".to_string()),
-        );
-        let bridge_shim = r#"(function(){
-  const post = (msg) => { try { window.parent.postMessage(Object.assign({ __zedCanvas: true }, msg), '*'); } catch(_) {} };
-  globalThis.__zedCanvasBridge = {
-    postState: (s) => post({ kind: 'state', state: s }),
-    postError: (e) => post({ kind: 'error', error: String(e) }),
-    postReady: (info) => post({ kind: 'ready', info: info || {} }),
-    postOpenLink: (url) => post({ kind: 'open-link', url: String(url) }),
-  };
-  window.addEventListener('message', (ev) => {
-    const d = ev.data;
-    if (!d || !d.__zedCanvasHostCall) return;
-    const h = globalThis.__zedCanvasHost;
-    if (!h || typeof h[d.call] !== 'function') return;
-    try { h[d.call](...(Array.isArray(d.args) ? d.args : [])); } catch (err) { post({ kind: 'error', error: String(err) }); }
-  });
-})();"#;
-        let scripts: String = [bridge_shim, vendor.as_str(), javascript, mount.as_str()]
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .map(|src| format!("<script src=\"data:application/javascript;base64,{}\"></script>", base64_encode(src.as_bytes())))
-            .collect();
-        if shell.contains("<!--CANVAS_SCRIPTS-->") {
-            Ok(shell.replace("<!--CANVAS_SCRIPTS-->", &scripts))
-        } else {
-            Ok(format!("{shell}{scripts}"))
-        }
+        Ok(assemble_canvas_page(&shell, &vendor, javascript, &state, theme))
     }
 
     /// Sync the active profile via ADK2 QUIC (falling back to HTTP `/api/sessions?summary=true`)
     /// and populate `ProfileBootstrapPayload` matching `electron/src/shared/types.ts`.
     pub async fn bootstrap_active(self: &Arc<Self>) -> Result<Value> {
-        let profile = self.active_profile()?;
+        let mut profile = self.active_profile()?;
         let pid = profile.id.clone();
         let gen = self.profile_generation();
 
         // 1. Fetch live /api/health (preserving HTTP 401/403 vs unreachable errors for UI status).
-        let (health, health_err) = match self
+        // For a local loopback Hub (non-mirror, non-remote proxy), if the saved token is rejected
+        // with 401/403 (e.g. after switching local port 7851->7850 or local Hub reinstall),
+        // automatically probe local Hub env/token files and adopt a working token (Electron parity).
+        let (mut health, mut health_err) = match self
             .hub_json(Some(&pid), reqwest::Method::GET, "/api/health", None, HubAuthMode::Bearer)
             .await
         {
             Ok(h) => (Some(h), None),
             Err(e) => (None, Some(e.to_string())),
         };
+        if health.is_none() && self.mirror_hub_url().is_none() {
+            let err_lower = health_err.as_deref().unwrap_or("").to_ascii_lowercase();
+            let auth_failed = err_lower.contains("401")
+                || err_lower.contains("403")
+                || err_lower.contains("unauthorized");
+            let host = extract_host(&profile.server_url).to_ascii_lowercase();
+            let is_local_loopback = matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]")
+                && !profile.server_url.contains("/api/remote/");
+            if auth_failed && is_local_loopback {
+                let mut seen = std::collections::HashSet::new();
+                seen.insert(profile.access_token.trim().to_string());
+                for path_str in self.hub_local_token_files() {
+                    if let Some(candidate) = read_token_file(&PathBuf::from(&path_str)) {
+                        if !seen.insert(candidate.clone()) {
+                            continue;
+                        }
+                        if self.probe_health_with_token(&profile.server_url, &candidate).await {
+                            let _ = self.upsert_profile(
+                                Some(&pid),
+                                &json!({ "accessToken": candidate, "serverSetupComplete": true }),
+                                false,
+                            );
+                            self.copy_hub_token_to_remotes(&profile.server_url, &candidate);
+                            if let Ok(refreshed) = self.active_profile() {
+                                profile = refreshed;
+                            }
+                            match self
+                                .hub_json(Some(&pid), reqwest::Method::GET, "/api/health", None, HubAuthMode::Bearer)
+                                .await
+                            {
+                                Ok(h) => {
+                                    health = Some(h);
+                                    health_err = None;
+                                }
+                                Err(e) => {
+                                    health_err = Some(e.to_string());
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
 
         let mut quic_addr: Option<String> = None;
         let mut cert_fp: Option<String> = None;
@@ -776,7 +1438,11 @@ impl DesktopHostState {
         let mut server_identity = profile.server_identity.clone();
 
         if let Some(ref h) = health {
-            server_version = h.get("version").and_then(|v| v.as_str()).map(String::from);
+            server_version = h
+                .get("server_version")
+                .or_else(|| h.get("version"))
+                .and_then(|v| v.as_str())
+                .map(String::from);
             if let Some(id) = h.get("server_identity").and_then(|v| v.as_str()) {
                 server_identity = Some(id.to_string());
                 let mut list = self.profiles.write();
@@ -872,7 +1538,7 @@ impl DesktopHostState {
                 response.get("shared").and_then(Value::as_bool).unwrap_or(true),
             ),
             None => {
-                let saved = self.get_preference(&format!("{pid}:folderOrder"), json!([]));
+                let saved = self.get_scoped_preference(&pid, "folderOrder", json!([]));
                 (serde_json::from_value::<Vec<String>>(saved).unwrap_or_default(), false)
             }
         };
@@ -883,15 +1549,16 @@ impl DesktopHostState {
             .count();
 
         let conn_state = if health.is_some() { "online" } else { "cached" }.to_string();
+        let last_conn_error = if health.is_some() {
+            None
+        } else {
+            Some(health_err.unwrap_or_else(|| "Server unreachable".to_string()))
+        };
         {
             let mut rts = self.runtimes.write();
             let rt = rts.entry(pid.clone()).or_default();
             rt.connection_state = conn_state.clone();
-            rt.last_connection_error = if health.is_some() {
-                None
-            } else {
-                Some(health_err.unwrap_or_else(|| "Server unreachable".to_string()))
-            };
+            rt.last_connection_error = last_conn_error.clone();
             rt.server_version = server_version;
             rt.health = health.clone();
             rt.quic_addr = quic_addr;
@@ -907,22 +1574,23 @@ impl DesktopHostState {
         self.persist_profiles();
 
         // Emit connection & profiles events so the renderer flips straight to live online state.
-        self.emit(
-            "server:connection",
-            json!({
-                "profileId": pid,
-                "profileGeneration": gen,
-                "serverIdentity": server_identity,
-                "connected": health.is_some(),
-                "connectionState": conn_state,
-                "health": health,
-            }),
-        );
+        let mut conn_payload = json!({
+            "profileId": pid,
+            "profileGeneration": gen,
+            "serverIdentity": server_identity,
+            "connected": health.is_some(),
+            "connectionState": conn_state,
+            "health": health,
+        });
+        if let Some(ref err) = last_conn_error {
+            conn_payload["error"] = Value::String(err.clone());
+        }
+        self.emit("server:connection", conn_payload);
         self.emit_profiles_snapshot();
         self.spawn_hub_event_stream();
         self.schedule_single_degraded_runtime_recheck(&pid, gen, server_identity.clone(), health.is_some(), runtime_catalog.as_ref());
 
-        let collapsed = self.get_preference(&format!("collapsedFolders:{pid}"), json!([]));
+        let collapsed = self.get_scoped_preference(&pid, "collapsedFolders", json!([]));
         let selected = self.selected_session_id.read().clone();
         Ok(json!({
             "storageFull": false,
@@ -943,26 +1611,29 @@ impl DesktopHostState {
         }))
     }
 
-    /// Connect a live real-time event stream to the active Hub (ADK2 QUIC push primary over the
-    /// pooled connection; `/api/events` WebSocket fallback for legacy Python Hubs) and fan updates
-    /// out to `WKWebView` subscribers.
+    /// Connect live real-time event streams to the active Hub: runs `/api/session-summaries/events`
+    /// WebSocket (for folder_order, jobs_changed, group_chat_summary/deleted, session summaries)
+    /// alongside ADK2 QUIC push when available so QUIC never starves WS-only control events.
     pub fn spawn_hub_event_stream(self: &Arc<Self>) {
         if let Some(old) = self.hub_ws_abort.lock().take() {
             old.abort();
         }
         let state = Arc::clone(self);
         let handle = tokio::spawn(async move {
-            loop {
-                let Ok(profile) = state.active_profile() else {
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                    continue;
-                };
-                let pid = profile.id.clone();
-                let gen = state.profile_generation();
-
-                // 1. Primary transport: ADK2 QUIC server-push multiplexed on the pooled QUIC connection.
-                let (qaddr_opt, cert_fp_opt) = state.profile_quic_target(&pid);
-                if let Some(qaddr) = qaddr_opt.filter(|s| !s.trim().is_empty()) {
+            let state_quic = Arc::clone(&state);
+            let quic_loop = async move {
+                loop {
+                    let Ok(profile) = state_quic.active_profile() else {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        continue;
+                    };
+                    let pid = profile.id.clone();
+                    let gen = state_quic.profile_generation();
+                    let (qaddr_opt, cert_fp_opt) = state_quic.profile_quic_target(&pid);
+                    let Some(qaddr) = qaddr_opt.filter(|s| !s.trim().is_empty()) else {
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                        continue;
+                    };
                     let core_profile = ServerProfile {
                         id: pid.clone(),
                         name: profile.name.clone(),
@@ -976,21 +1647,34 @@ impl DesktopHostState {
                         preferred_transport: TransportKind::Adk2Quic,
                         bandwidth_mode: BandwidthMode::Auto,
                     };
-                    if let Ok((_addr, mut push_stream)) = state
+                    if let Ok((_addr, mut push_stream)) = state_quic
                         .quic_client
                         .open_quic_push_stream_any_addr(&core_profile, &qaddr, Vec::new(), true, 0)
                         .await
                     {
                         while let Ok(Some(ev)) = push_stream.recv().await {
-                            let ident = state.profile_by_id(&pid).and_then(|p| p.server_identity);
+                            if state_quic.profile_generation() != gen || state_quic.active_profile_id() != pid {
+                                break;
+                            }
+                            let ident = state_quic.profile_by_id(&pid).and_then(|p| p.server_identity);
                             match ev.kind.as_str() {
                                 "session_summary" | "global_lsn" => {
-                                    if let Ok(resp) = state
+                                    if let Ok(resp) = state_quic
                                         .hub_json(Some(&pid), reqwest::Method::GET, "/api/sessions?summary=true", None, HubAuthMode::Bearer)
                                         .await
                                     {
                                         if let Some(arr) = resp.get("sessions").and_then(|v| v.as_array()) {
-                                            state.emit(
+                                            let unread = arr
+                                                .iter()
+                                                .filter(|s| s.get("unread_count").and_then(|u| u.as_u64()).unwrap_or(0) > 0)
+                                                .count();
+                                            {
+                                                let mut rts = state_quic.runtimes.write();
+                                                let rt = rts.entry(pid.clone()).or_default();
+                                                rt.sessions = arr.clone();
+                                                rt.cached_unread_count = unread;
+                                            }
+                                            state_quic.emit(
                                                 "server:sessions",
                                                 json!({
                                                     "profileId": pid,
@@ -1002,113 +1686,233 @@ impl DesktopHostState {
                                         }
                                     }
                                 }
-                                "timeline_event" => {
-                                    if let Ok(parsed) = serde_json::from_slice::<Value>(&ev.payload_json) {
-                                        state.emit(
-                                            "server:event",
-                                            json!({
-                                                "profileId": pid,
-                                                "profileGeneration": gen,
-                                                "serverIdentity": ident,
-                                                "event": parsed,
-                                            }),
-                                        );
-                                    }
-                                }
+                                // load-bearing: session-scoped timeline events flow through `subscribe_session_ws`
+                                // with `activeSession` & `activeRunId`; never emit unscoped `timeline_event` frames here.
                                 _ => {}
                             }
                         }
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                        continue;
                     }
+                    tokio::time::sleep(Duration::from_secs(2)).await;
                 }
+            };
 
-                // 2. Fallback transport: `/api/events` WebSocket for legacy Python Hubs or UDP-blocked networks.
-                let ws_url = http_to_ws_url(&profile.server_url, "/api/events", &profile.access_token);
-                if let Ok(mut req) = ws_url.into_client_request() {
-                    if !profile.access_token.trim().is_empty() {
-                        if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {}", profile.access_token.trim())) {
-                            req.headers_mut().insert("Authorization", hv);
+            let state_ws = Arc::clone(&state);
+            let ws_loop = async move {
+                loop {
+                    let Ok(profile) = state_ws.active_profile() else {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        continue;
+                    };
+                    let pid = profile.id.clone();
+                    let gen = state_ws.profile_generation();
+                    let ws_url = http_to_ws_url(&profile.server_url, "/api/session-summaries/events", &profile.access_token);
+                    if let Ok(mut req) = ws_url.into_client_request() {
+                        let proto_header = ws_protocol_header(
+                            &[
+                                "agentsdock-session-summaries-v3",
+                                "agentsdock-session-summaries-v2",
+                                "agentsdock-session-summaries-v1",
+                            ],
+                            &profile.access_token,
+                        );
+                        if let Ok(hv) = HeaderValue::from_str(&proto_header) {
+                            req.headers_mut().insert("Sec-WebSocket-Protocol", hv);
                         }
-                    }
-                    if let Ok((mut ws, _)) = tokio_tungstenite::connect_async(req).await {
-                        while let Some(Ok(msg)) = ws.next().await {
-                            let WsMessage::Text(txt) = msg else { continue };
-                            let Ok(val) = serde_json::from_str::<Value>(&txt) else { continue };
-                            let kind = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                            let ident = state.profile_by_id(&pid).and_then(|p| p.server_identity);
-                            match kind {
-                                "session_updated" | "session_created" | "session_deleted" | "sessions_changed" => {
-                                    // Refresh sessions via fast ADK2 QUIC or HTTP summary
-                                    if let Ok(resp) = state
-                                        .hub_json(Some(&pid), reqwest::Method::GET, "/api/sessions?summary=true", None, HubAuthMode::Bearer)
-                                        .await
-                                    {
-                                        if let Some(arr) = resp.get("sessions").and_then(|v| v.as_array()) {
-                                            state.emit(
+                        if !profile.access_token.trim().is_empty() {
+                            if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {}", profile.access_token.trim())) {
+                                req.headers_mut().insert("Authorization", hv);
+                            }
+                        }
+                        if let Ok((mut ws, _)) = tokio_tungstenite::connect_async(req).await {
+                            while let Some(msg_res) = ws.next().await {
+                                if state_ws.profile_generation() != gen || state_ws.active_profile_id() != pid {
+                                    break;
+                                }
+                                let txt = match msg_res {
+                                    Ok(WsMessage::Ping(payload)) => {
+                                        let _ = ws.send(WsMessage::Pong(payload)).await;
+                                        continue;
+                                    }
+                                    Ok(WsMessage::Pong(_)) | Ok(WsMessage::Binary(_)) => continue,
+                                    Ok(WsMessage::Close(_)) | Err(_) => break,
+                                    Ok(WsMessage::Text(t)) => t,
+                                    _ => continue,
+                                };
+                                let Ok(val) = serde_json::from_str::<Value>(&txt) else { continue };
+                                let kind = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                                let ident = state_ws.profile_by_id(&pid).and_then(|p| p.server_identity);
+                                match kind {
+                                    "session_summary" => {
+                                        if let Some(sess) = val.get("session").cloned() {
+                                            let sid = sess.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                            let updated_sessions = {
+                                                let mut rts = state_ws.runtimes.write();
+                                                let rt = rts.entry(pid.clone()).or_default();
+                                                if !sid.is_empty() {
+                                                    if let Some(slot) = rt.sessions.iter_mut().find(|s| s.get("id").and_then(|v| v.as_str()) == Some(sid.as_str())) {
+                                                        *slot = sess.clone();
+                                                    } else {
+                                                        rt.sessions.insert(0, sess.clone());
+                                                    }
+                                                }
+                                                rt.cached_unread_count = rt
+                                                    .sessions
+                                                    .iter()
+                                                    .filter(|s| s.get("unread_count").and_then(|u| u.as_u64()).unwrap_or(0) > 0)
+                                                    .count();
+                                                rt.sessions.clone()
+                                            };
+                                            state_ws.emit(
                                                 "server:sessions",
                                                 json!({
                                                     "profileId": pid,
                                                     "profileGeneration": gen,
                                                     "serverIdentity": ident,
-                                                    "sessions": arr,
+                                                    "sessions": updated_sessions,
                                                 }),
                                             );
                                         }
                                     }
-                                }
-                                "event" | "agent_event" => {
-                                    let ev = val.get("event").cloned().unwrap_or(val);
-                                    state.emit(
-                                        "server:event",
-                                        json!({
-                                            "profileId": pid,
-                                            "profileGeneration": gen,
-                                            "serverIdentity": ident,
-                                            "event": ev,
-                                        }),
-                                    );
-                                }
-                                "jobs_changed" => {
-                                    if let Ok(resp) = state
-                                        .hub_json(Some(&pid), reqwest::Method::GET, "/api/jobs", None, HubAuthMode::Bearer)
-                                        .await
-                                    {
-                                        if let Some(arr) = resp.get("jobs").and_then(|v| v.as_array()) {
-                                            state.emit(
-                                                "server:jobs",
+                                    "session_deleted" => {
+                                        let del_id = val.get("session_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                        if !del_id.is_empty() {
+                                            let updated_sessions = {
+                                                let mut rts = state_ws.runtimes.write();
+                                                let rt = rts.entry(pid.clone()).or_default();
+                                                rt.sessions.retain(|s| s.get("id").and_then(|v| v.as_str()) != Some(del_id.as_str()));
+                                                rt.cached_unread_count = rt
+                                                    .sessions
+                                                    .iter()
+                                                    .filter(|s| s.get("unread_count").and_then(|u| u.as_u64()).unwrap_or(0) > 0)
+                                                    .count();
+                                                rt.sessions.clone()
+                                            };
+                                            state_ws.emit(
+                                                "server:sessions",
                                                 json!({
                                                     "profileId": pid,
                                                     "profileGeneration": gen,
                                                     "serverIdentity": ident,
-                                                    "jobs": arr,
+                                                    "sessions": updated_sessions,
+                                                }),
+                                            );
+                                        } else if let Ok(resp) = state_ws
+                                            .hub_json(Some(&pid), reqwest::Method::GET, "/api/sessions?summary=true", None, HubAuthMode::Bearer)
+                                            .await
+                                        {
+                                            if let Some(arr) = resp.get("sessions").and_then(|v| v.as_array()) {
+                                                {
+                                                    let mut rts = state_ws.runtimes.write();
+                                                    let rt = rts.entry(pid.clone()).or_default();
+                                                    rt.sessions = arr.clone();
+                                                }
+                                                state_ws.emit(
+                                                    "server:sessions",
+                                                    json!({
+                                                        "profileId": pid,
+                                                        "profileGeneration": gen,
+                                                        "serverIdentity": ident,
+                                                        "sessions": arr,
+                                                    }),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    "session_updated" | "session_created" | "sessions_changed" => {
+                                        if let Ok(resp) = state_ws
+                                            .hub_json(Some(&pid), reqwest::Method::GET, "/api/sessions?summary=true", None, HubAuthMode::Bearer)
+                                            .await
+                                        {
+                                            if let Some(arr) = resp.get("sessions").and_then(|v| v.as_array()) {
+                                                {
+                                                    let mut rts = state_ws.runtimes.write();
+                                                    let rt = rts.entry(pid.clone()).or_default();
+                                                    rt.sessions = arr.clone();
+                                                }
+                                                state_ws.emit(
+                                                    "server:sessions",
+                                                    json!({
+                                                        "profileId": pid,
+                                                        "profileGeneration": gen,
+                                                        "serverIdentity": ident,
+                                                        "sessions": arr,
+                                                    }),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    "group_chat_summary" => {
+                                        if let Some(group) = val.get("group").cloned() {
+                                            state_ws.emit(
+                                                "group-chats:summary",
+                                                json!({
+                                                    "profileId": pid,
+                                                    "profileGeneration": gen,
+                                                    "serverIdentity": ident,
+                                                    "group": group,
                                                 }),
                                             );
                                         }
                                     }
-                                }
-                                "folder_order" | "folder_order_changed" => {
-                                    // An unset shared order is null; keep the sidebar's local order.
-                                    if let Some(order) = val.get("order").and_then(Value::as_array) {
-                                        state.emit(
-                                            "server:folder-order",
-                                            json!({
-                                                "profileId": pid,
-                                                "profileGeneration": gen,
-                                                "serverIdentity": ident,
-                                                "folderOrder": order,
-                                                "sharedFolderOrder": true,
-                                            }),
-                                        );
+                                    "group_chat_deleted" => {
+                                        if let Some(gid) = val.get("group_id").and_then(|v| v.as_str()) {
+                                            state_ws.emit(
+                                                "group-chats:deleted",
+                                                json!({
+                                                    "profileId": pid,
+                                                    "profileGeneration": gen,
+                                                    "serverIdentity": ident,
+                                                    "groupId": gid,
+                                                }),
+                                            );
+                                        }
                                     }
+                                    "jobs_changed" => {
+                                        if let Ok(resp) = state_ws
+                                            .hub_json(Some(&pid), reqwest::Method::GET, "/api/jobs", None, HubAuthMode::Bearer)
+                                            .await
+                                        {
+                                            if let Some(arr) = resp.get("jobs").and_then(|v| v.as_array()) {
+                                                state_ws.set_runtime_jobs(&pid, arr.clone());
+                                                state_ws.emit(
+                                                    "server:jobs",
+                                                    json!({
+                                                        "profileId": pid,
+                                                        "profileGeneration": gen,
+                                                        "serverIdentity": ident,
+                                                        "jobs": arr,
+                                                    }),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    "folder_order" | "folder_order_changed" => {
+                                        // An unset shared order is null; keep the sidebar's local order.
+                                        if let Some(order) = val.get("order").and_then(Value::as_array) {
+                                            let names: Vec<String> = order.iter().filter_map(|x| x.as_str().map(String::from)).collect();
+                                            state_ws.set_runtime_folder_order(&pid, names.clone(), true);
+                                            state_ws.emit(
+                                                "server:folder-order",
+                                                json!({
+                                                    "profileId": pid,
+                                                    "profileGeneration": gen,
+                                                    "serverIdentity": ident,
+                                                    "folderOrder": names,
+                                                    "sharedFolderOrder": true,
+                                                }),
+                                            );
+                                        }
+                                    }
+                                    _ => {}
                                 }
-                                _ => {}
                             }
                         }
                     }
+                    tokio::time::sleep(Duration::from_secs(2)).await;
                 }
-                tokio::time::sleep(Duration::from_secs(2)).await;
-            }
+            };
+
+            tokio::join!(ws_loop, quic_loop);
         });
         *self.hub_ws_abort.lock() = Some(handle.abort_handle());
     }
@@ -1206,41 +2010,218 @@ impl DesktopHostState {
         let state = Arc::clone(self);
         let sid = session_id.clone();
         let handle = tokio::spawn(async move {
-            let Ok(profile) = state.active_profile() else { return };
-            let pid = profile.id.clone();
+            let Ok(initial_profile) = state.active_profile() else { return };
+            let pid = initial_profile.id.clone();
             let gen = state.profile_generation();
-            let ident = profile.server_identity.clone();
-            let qs = after.map(|a| format!("?after={a}")).unwrap_or_default();
-            let path = format!("/api/sessions/{}/events{qs}", pct_encode(&sid));
-            let ws_url = http_to_ws_url(&profile.server_url, &path, &profile.access_token);
-            let Ok(mut req) = ws_url.into_client_request() else { return };
-            req.headers_mut().insert(
-                "Sec-WebSocket-Protocol",
-                HeaderValue::from_static("agentsdock-events-v1"),
-            );
-            if !profile.access_token.trim().is_empty() {
-                if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {}", profile.access_token.trim())) {
-                    req.headers_mut().insert("Authorization", hv);
+            let mut last_seq = after.unwrap_or(0);
+            let mut active_session = state
+                .get_runtime_health(&pid)
+                .and_then(|h| {
+                    h.get("active")
+                        .or_else(|| h.get("active_sessions"))
+                        .and_then(|v| v.as_array())
+                        .map(|arr| arr.iter().any(|x| x.as_str() == Some(sid.as_str())))
+                })
+                .unwrap_or(false);
+            let mut backoff_ms = 250u64;
+
+            loop {
+                if state.profile_generation() != gen || state.active_profile_id() != pid {
+                    break;
                 }
-            }
-            if let Ok((mut ws, _)) = tokio_tungstenite::connect_async(req).await {
-                state.emit("server:sync", json!({ "profileId": pid, "profileGeneration": gen, "serverIdentity": ident, "sessionId": sid, "state": "live" }));
-                while let Some(Ok(msg)) = ws.next().await {
-                    let WsMessage::Text(txt) = msg else { continue };
-                    let Ok(val) = serde_json::from_str::<Value>(&txt) else { continue };
-                    if val.get("seq").is_some() || val.get("type").and_then(|t| t.as_str()) == Some("event") {
-                        let ev = val.get("event").cloned().unwrap_or(val);
+                let Some(profile) = state.profile_by_id(&pid) else { break };
+                let ident = profile.server_identity.clone();
+                let path = format!(
+                    "/api/sessions/{}/events?after={last_seq}&visible=true&reasoning_stream=true&reasoning_text=true",
+                    pct_encode(&sid)
+                );
+                let ws_url = http_to_ws_url(&profile.server_url, &path, &profile.access_token);
+                let Ok(mut req) = ws_url.into_client_request() else { break };
+                let proto_header = ws_protocol_header(&["agentsdock-events-v1"], &profile.access_token);
+                if let Ok(hv) = HeaderValue::from_str(&proto_header) {
+                    req.headers_mut().insert("Sec-WebSocket-Protocol", hv);
+                }
+                if !profile.access_token.trim().is_empty() {
+                    if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {}", profile.access_token.trim())) {
+                        req.headers_mut().insert("Authorization", hv);
+                    }
+                }
+
+                match tokio_tungstenite::connect_async(req).await {
+                    Ok((mut ws, _)) => {
+                        backoff_ms = 250;
                         state.emit(
-                            "server:event",
+                            "server:sync",
                             json!({
                                 "profileId": pid,
                                 "profileGeneration": gen,
                                 "serverIdentity": ident,
-                                "event": ev,
+                                "sessionId": sid,
+                                "state": "live",
+                            }),
+                        );
+                        while let Some(Ok(msg)) = ws.next().await {
+                            let WsMessage::Text(txt) = msg else { continue };
+                            let Ok(val) = serde_json::from_str::<Value>(&txt) else { continue };
+                            let pkt_type = val.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                            match pkt_type {
+                                "reasoning_summary_stream" => {
+                                    state.emit(
+                                        "server:reasoning-stream",
+                                        json!({
+                                            "profileId": pid,
+                                            "profileGeneration": gen,
+                                            "serverIdentity": ident,
+                                            "sessionId": sid,
+                                            "snapshot": val,
+                                        }),
+                                    );
+                                }
+                                "provider_runtime_changed" => {
+                                    state.emit(
+                                        "server:provider-runtime",
+                                        json!({
+                                            "profileId": pid,
+                                            "profileGeneration": gen,
+                                            "serverIdentity": ident,
+                                            "event": val,
+                                        }),
+                                    );
+                                }
+                                "side_chat_updated" => {
+                                    state.emit(
+                                        "side-chat:changed",
+                                        json!({
+                                            "profileId": pid,
+                                            "profileGeneration": gen,
+                                            "serverIdentity": ident,
+                                            "sessionId": sid,
+                                            "revision": val.get("revision").cloned().unwrap_or(json!(0)),
+                                        }),
+                                    );
+                                }
+                                "provider_usage_changed" => {
+                                    state.emit(
+                                        "provider-usage:changed",
+                                        json!({
+                                            "profileId": pid,
+                                            "profileGeneration": gen,
+                                            "serverIdentity": ident,
+                                            "sessionId": sid,
+                                            "backend": val.get("backend").cloned().unwrap_or(Value::Null),
+                                        }),
+                                    );
+                                }
+                                "canvas_comments_updated" => {
+                                    state.emit(
+                                        "canvas-comments:changed",
+                                        json!({
+                                            "profileId": pid,
+                                            "profileGeneration": gen,
+                                            "serverIdentity": ident,
+                                            "sessionId": sid,
+                                        }),
+                                    );
+                                }
+                                "timeline_pins_changed" => {
+                                    let pins_resp = state
+                                        .hub_json(
+                                            Some(&pid),
+                                            reqwest::Method::GET,
+                                            &format!("/api/sessions/{}/pins", pct_encode(&sid)),
+                                            None,
+                                            HubAuthMode::Bearer,
+                                        )
+                                        .await
+                                        .ok();
+                                    let pins = pins_resp
+                                        .as_ref()
+                                        .and_then(|r| r.get("pins"))
+                                        .or_else(|| val.get("pins"))
+                                        .cloned()
+                                        .unwrap_or_else(|| json!([]));
+                                    let rev = pins_resp
+                                        .as_ref()
+                                        .and_then(|r| r.get("revision"))
+                                        .or_else(|| val.get("revision"))
+                                        .cloned()
+                                        .unwrap_or(json!(0));
+                                    state.emit(
+                                        "server:pins",
+                                        json!({
+                                            "profileId": pid,
+                                            "profileGeneration": gen,
+                                            "serverIdentity": ident,
+                                            "sessionId": sid,
+                                            "pins": pins,
+                                            "revision": rev,
+                                        }),
+                                    );
+                                }
+                                _ if val.get("seq").is_some() || pkt_type == "event" => {
+                                    let ev = val.get("event").cloned().unwrap_or(val);
+                                    if let Some(seq) = ev.get("seq").and_then(|s| s.as_u64()) {
+                                        if seq > last_seq {
+                                            last_seq = seq;
+                                        }
+                                    }
+                                    match ev.get("type").and_then(|t| t.as_str()).unwrap_or("") {
+                                        "turn_started" => active_session = true,
+                                        "turn_finished" | "turn_stopped" | "error" => active_session = false,
+                                        _ => {}
+                                    }
+                                    let active_run_id = if active_session {
+                                        ev.get("run_id").and_then(|v| v.as_str()).map(String::from)
+                                    } else {
+                                        None
+                                    };
+                                    state.emit(
+                                        "server:event",
+                                        json!({
+                                            "profileId": pid,
+                                            "profileGeneration": gen,
+                                            "serverIdentity": ident,
+                                            "activeSession": active_session,
+                                            "activeRunId": active_run_id,
+                                            "event": ev,
+                                        }),
+                                    );
+                                }
+                                _ => {}
+                            }
+                        }
+                        if state.profile_generation() != gen || state.active_profile_id() != pid {
+                            break;
+                        }
+                        state.emit(
+                            "server:sync",
+                            json!({
+                                "profileId": pid,
+                                "profileGeneration": gen,
+                                "serverIdentity": ident,
+                                "sessionId": sid,
+                                "state": "reconnecting",
+                            }),
+                        );
+                    }
+                    Err(_) => {
+                        if state.profile_generation() != gen || state.active_profile_id() != pid {
+                            break;
+                        }
+                        state.emit(
+                            "server:sync",
+                            json!({
+                                "profileId": pid,
+                                "profileGeneration": gen,
+                                "serverIdentity": ident,
+                                "sessionId": sid,
+                                "state": "reconnecting",
                             }),
                         );
                     }
                 }
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                backoff_ms = (backoff_ms * 2).min(2000);
             }
         });
         self.session_ws_aborts
@@ -1254,43 +2235,94 @@ impl DesktopHostState {
         }
     }
 
-    pub fn subscribe_group_ws(self: &Arc<Self>, group_id: String, after_seq: Option<u64>) {
+    pub fn subscribe_group_ws(
+        self: &Arc<Self>,
+        profile_override: Option<String>,
+        group_id: String,
+        after_seq: Option<u64>,
+    ) {
         self.unsubscribe_group_ws(&group_id);
         let state = Arc::clone(self);
         let gid = group_id.clone();
         let handle = tokio::spawn(async move {
-            let Ok(profile) = state.active_profile() else { return };
-            let pid = profile.id.clone();
             let gen = state.profile_generation();
-            let ident = profile.server_identity.clone();
-            let qs = after_seq.map(|a| format!("?after_seq={a}")).unwrap_or_default();
-            let path = format!("/api/group-chats/{}/events{qs}", pct_encode(&gid));
-            let ws_url = http_to_ws_url(&profile.server_url, &path, &profile.access_token);
-            let Ok(mut req) = ws_url.into_client_request() else { return };
-            req.headers_mut().insert(
-                "Sec-WebSocket-Protocol",
-                HeaderValue::from_static("agentsdock-events-v1"),
-            );
-            if !profile.access_token.trim().is_empty() {
-                if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {}", profile.access_token.trim())) {
-                    req.headers_mut().insert("Authorization", hv);
+            let mut last_seq = after_seq.unwrap_or(0);
+            let mut has_after = after_seq.is_some();
+            let mut backoff_ms = 250u64;
+
+            loop {
+                if state.profile_generation() != gen {
+                    break;
                 }
-            }
-            if let Ok((mut ws, _)) = tokio_tungstenite::connect_async(req).await {
-                while let Some(Ok(WsMessage::Text(txt))) = ws.next().await {
-                    if let Ok(val) = serde_json::from_str::<Value>(&txt) {
-                        state.emit(
-                            "group-chats:event",
-                            json!({
-                                "profileId": pid,
-                                "profileGeneration": gen,
-                                "serverIdentity": ident,
-                                "groupId": gid,
-                                "event": val,
-                            }),
-                        );
+                let Ok((hub_url, token, profile)) =
+                    state.resolve_cross_server_endpoint(profile_override.as_deref())
+                else {
+                    break;
+                };
+                let pid = profile.id.clone();
+                let ident = profile.server_identity.clone();
+                let qs = if has_after || last_seq > 0 {
+                    format!("?after={last_seq}")
+                } else {
+                    String::new()
+                };
+                let path = format!("/api/group-chats/{}/events{qs}", pct_encode(&gid));
+                let ws_url = http_to_ws_url(&hub_url, &path, &token);
+                let Ok(mut req) = ws_url.into_client_request() else { break };
+                let proto_header = ws_protocol_header(&["agentsdock-events-v1"], &token);
+                if let Ok(hv) = HeaderValue::from_str(&proto_header) {
+                    req.headers_mut().insert("Sec-WebSocket-Protocol", hv);
+                }
+                if !token.trim().is_empty() {
+                    if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {}", token.trim())) {
+                        req.headers_mut().insert("Authorization", hv);
                     }
                 }
+
+                if let Ok((mut ws, _)) = tokio_tungstenite::connect_async(req).await {
+                    backoff_ms = 250;
+                    while let Some(msg_res) = ws.next().await {
+                        if state.profile_generation() != gen {
+                            break;
+                        }
+                        match msg_res {
+                            Ok(WsMessage::Ping(payload)) => {
+                                let _ = ws.send(WsMessage::Pong(payload)).await;
+                            }
+                            Ok(WsMessage::Pong(_)) | Ok(WsMessage::Binary(_)) => {}
+                            Ok(WsMessage::Close(_)) | Err(_) => break,
+                            Ok(WsMessage::Text(txt)) => {
+                                if let Ok(val) = serde_json::from_str::<Value>(&txt) {
+                                    let pkt_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                                    let has_group_obj = val.get("group").is_some_and(|v| v.is_object());
+                                    if (pkt_type == "group_event" || pkt_type == "group_state") && has_group_obj {
+                                        if let Some(seq) = val.pointer("/event/seq").and_then(|v| v.as_u64()) {
+                                            if seq > last_seq {
+                                                last_seq = seq;
+                                                has_after = true;
+                                            }
+                                        }
+                                        state.emit(
+                                            "group-chats:event",
+                                            json!({
+                                                "profileId": pid,
+                                                "profileGeneration": gen,
+                                                "serverIdentity": ident,
+                                                "packet": val,
+                                            }),
+                                        );
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if state.profile_generation() != gen {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                backoff_ms = (backoff_ms * 2).min(2000);
             }
         });
         self.group_ws_aborts
@@ -1299,7 +2331,11 @@ impl DesktopHostState {
     }
 
     pub fn unsubscribe_group_ws(&self, group_id: &str) {
-        if let Some(h) = self.group_ws_aborts.lock().remove(group_id) {
+        if group_id.trim().is_empty() {
+            for (_, h) in self.group_ws_aborts.lock().drain() {
+                h.abort();
+            }
+        } else if let Some(h) = self.group_ws_aborts.lock().remove(group_id) {
             h.abort();
         }
     }
@@ -1319,21 +2355,35 @@ impl DesktopHostState {
             .ok_or_else(|| anyhow!("No profile for terminal"))?;
         let cols = options
             .as_ref()
-            .and_then(|o| o.get("cols").or_else(|| o.get("columns")).and_then(|v| v.as_u64()))
+            .and_then(|o| o.get("columns").or_else(|| o.get("cols")).and_then(|v| v.as_u64()))
             .unwrap_or(120);
         let rows = options
             .as_ref()
             .and_then(|o| o.get("rows").and_then(|v| v.as_u64()))
             .unwrap_or(32);
+        let cwd = options
+            .as_ref()
+            .and_then(|o| o.get("cwd").and_then(|v| v.as_str()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let standalone = session_id.starts_with("term_");
+        let mut qs = format!("columns={cols}&rows={rows}");
+        if let Some(c) = cwd {
+            qs.push_str(&format!("&cwd={}", pct_encode(c)));
+        }
+        if standalone {
+            qs.push_str("&flow_control=true&passive=true");
+        }
         let path = format!(
-            "/api/sessions/{}/terminal/ws?columns={cols}&rows={rows}",
+            "/api/sessions/{}/terminal/ws?{qs}",
             pct_encode(&session_id)
         );
         let ws_url = http_to_ws_url(&profile.server_url, &path, &profile.access_token);
         let mut req = ws_url.into_client_request()?;
+        let proto_header = ws_protocol_header(&["agentsdock-terminal-v1"], &profile.access_token);
         req.headers_mut().insert(
             "Sec-WebSocket-Protocol",
-            HeaderValue::from_static("agentsdock-terminal-v1"),
+            HeaderValue::from_str(&proto_header)?,
         );
         if !profile.access_token.trim().is_empty() {
             req.headers_mut().insert(
@@ -1344,29 +2394,44 @@ impl DesktopHostState {
         let (ws, _) = tokio_tungstenite::connect_async(req).await?;
         let (mut sink, mut stream) = ws.split();
         let (tx, mut rx) = mpsc::unbounded_channel::<TerminalCmd>();
+        let conn_id = self.next_conn_id.fetch_add(1, Ordering::SeqCst);
         let state = Arc::clone(self);
         let pid = profile_id.clone();
         let sid = session_id.clone();
         let ident = profile.server_identity.clone();
+        let cleanup_key = key.clone();
+
+        struct TerminalCleanupGuard {
+            state: Arc<DesktopHostState>,
+            key: String,
+            conn_id: u64,
+        }
+        impl Drop for TerminalCleanupGuard {
+            fn drop(&mut self) {
+                let mut map = self.state.terminals.lock();
+                if map.get(&self.key).is_some_and(|t| t.conn_id == self.conn_id) {
+                    map.remove(&self.key);
+                }
+            }
+        }
 
         let task = tokio::spawn(async move {
-            state.emit(
-                "terminal:state",
-                json!({
-                    "profileId": pid,
-                    "profileGeneration": profile_gen,
-                    "serverIdentity": ident,
-                    "sessionId": sid,
-                    "state": "connected",
-                }),
-            );
+            let _guard = TerminalCleanupGuard {
+                state: Arc::clone(&state),
+                key: cleanup_key,
+                conn_id,
+            };
+            let mut utf8 = Utf8StreamDecoder::default();
+            let mut term_name: Option<String> = None;
+            let mut replay_pending = false;
+            let mut terminal_error = false;
             loop {
                 tokio::select! {
                     Some(cmd) = rx.recv() => {
                         let res = match cmd {
                             TerminalCmd::Write(data) => sink.send(WsMessage::Binary(data.into_bytes())).await,
                             TerminalCmd::Resize(c, r) => {
-                                let msg = json!({ "type": "resize", "cols": c, "rows": r }).to_string();
+                                let msg = json!({ "type": "resize", "columns": c, "rows": r }).to_string();
                                 sink.send(WsMessage::Text(msg)).await
                             }
                         };
@@ -1374,28 +2439,110 @@ impl DesktopHostState {
                     }
                     msg = stream.next() => {
                         match msg {
+                            Some(Ok(WsMessage::Ping(payload))) => {
+                                let _ = sink.send(WsMessage::Pong(payload)).await;
+                            }
                             Some(Ok(WsMessage::Binary(bin))) => {
-                                let text = String::from_utf8_lossy(&bin).into_owned();
-                                state.emit("terminal:data", json!({
-                                    "profileId": pid,
-                                    "profileGeneration": profile_gen,
-                                    "serverIdentity": ident,
-                                    "sessionId": sid,
-                                    "data": text,
-                                }));
+                                let byte_len = bin.len();
+                                let text = utf8.push(&bin);
+                                if !text.is_empty() {
+                                    let is_replay = replay_pending;
+                                    replay_pending = false;
+                                    let mut payload = json!({
+                                        "profileId": pid,
+                                        "profileGeneration": profile_gen,
+                                        "serverIdentity": ident,
+                                        "sessionId": sid,
+                                        "data": text,
+                                    });
+                                    if is_replay {
+                                        payload["replay"] = Value::Bool(true);
+                                    }
+                                    state.emit("terminal:data", payload);
+                                }
+                                if standalone {
+                                    let ack = json!({ "type": "ack", "bytes": byte_len }).to_string();
+                                    let _ = sink.send(WsMessage::Text(ack)).await;
+                                }
                             }
                             Some(Ok(WsMessage::Text(txt))) => {
                                 if let Ok(v) = serde_json::from_str::<Value>(&txt) {
-                                    if v.get("type").and_then(|t| t.as_str()) == Some("data") {
-                                        if let Some(d) = v.get("data").and_then(|s| s.as_str()) {
-                                            state.emit("terminal:data", json!({
-                                                "profileId": pid,
-                                                "profileGeneration": profile_gen,
-                                                "serverIdentity": ident,
-                                                "sessionId": sid,
-                                                "data": d,
-                                            }));
+                                    match v.get("type").and_then(|t| t.as_str()).unwrap_or("") {
+                                        "ready" => {
+                                            term_name = v.get("name").and_then(|n| n.as_str()).map(String::from);
+                                            let raw_replay = v.get("replay_bytes").and_then(|n| n.as_u64());
+                                            let replay_bytes = raw_replay.unwrap_or(0);
+                                            replay_pending = match raw_replay {
+                                                Some(0) => false,
+                                                _ => true,
+                                            };
+                                            state.emit(
+                                                "terminal:state",
+                                                json!({
+                                                    "profileId": pid,
+                                                    "profileGeneration": profile_gen,
+                                                    "serverIdentity": ident,
+                                                    "sessionId": sid,
+                                                    "state": "connected",
+                                                    "name": term_name,
+                                                    "replayBytes": replay_bytes,
+                                                }),
+                                            );
                                         }
+                                        "resync" => {
+                                            let replay_bytes = v.get("replay_bytes").and_then(|n| n.as_u64()).unwrap_or(0);
+                                            replay_pending = replay_bytes > 0;
+                                            state.emit(
+                                                "terminal:state",
+                                                json!({
+                                                    "profileId": pid,
+                                                    "profileGeneration": profile_gen,
+                                                    "serverIdentity": ident,
+                                                    "sessionId": sid,
+                                                    "state": "connected",
+                                                    "name": term_name,
+                                                    "replayBytes": replay_bytes,
+                                                    "resync": true,
+                                                }),
+                                            );
+                                        }
+                                        "error" => {
+                                            let err_msg = v
+                                                .get("message")
+                                                .and_then(|m| m.as_str())
+                                                .unwrap_or("Terminal connection failed");
+                                            terminal_error = true;
+                                            state.emit(
+                                                "terminal:state",
+                                                json!({
+                                                    "profileId": pid,
+                                                    "profileGeneration": profile_gen,
+                                                    "serverIdentity": ident,
+                                                    "sessionId": sid,
+                                                    "state": "error",
+                                                    "error": err_msg,
+                                                }),
+                                            );
+                                            break;
+                                        }
+                                        "data" => {
+                                            if let Some(d) = v.get("data").and_then(|s| s.as_str()) {
+                                                let is_replay = replay_pending;
+                                                replay_pending = false;
+                                                let mut payload = json!({
+                                                    "profileId": pid,
+                                                    "profileGeneration": profile_gen,
+                                                    "serverIdentity": ident,
+                                                    "sessionId": sid,
+                                                    "data": d,
+                                                });
+                                                if is_replay {
+                                                    payload["replay"] = Value::Bool(true);
+                                                }
+                                                state.emit("terminal:data", payload);
+                                            }
+                                        }
+                                        _ => {}
                                     }
                                 }
                             }
@@ -1406,21 +2553,37 @@ impl DesktopHostState {
                     }
                 }
             }
-            state.emit(
-                "terminal:state",
-                json!({
-                    "profileId": pid,
-                    "profileGeneration": profile_gen,
-                    "serverIdentity": ident,
-                    "sessionId": sid,
-                    "state": "disconnected",
-                }),
-            );
+            let tail = utf8.flush();
+            if !tail.is_empty() {
+                state.emit(
+                    "terminal:data",
+                    json!({
+                        "profileId": pid,
+                        "profileGeneration": profile_gen,
+                        "serverIdentity": ident,
+                        "sessionId": sid,
+                        "data": tail,
+                    }),
+                );
+            }
+            if !terminal_error {
+                state.emit(
+                    "terminal:state",
+                    json!({
+                        "profileId": pid,
+                        "profileGeneration": profile_gen,
+                        "serverIdentity": ident,
+                        "sessionId": sid,
+                        "state": "disconnected",
+                    }),
+                );
+            }
         });
 
         self.terminals.lock().insert(
             key,
             ActiveTerminal {
+                conn_id,
                 tx,
                 abort: task.abort_handle(),
             },
@@ -1457,6 +2620,15 @@ impl DesktopHostState {
             .collect()
     }
 
+    pub fn list_ports_for_profile(&self, profile_id: &str) -> Vec<ForwardedPortRecord> {
+        self.ports
+            .lock()
+            .values()
+            .filter(|p| p.profile_id == profile_id)
+            .map(|p| p.record.clone())
+            .collect()
+    }
+
     pub async fn start_port_forward(
         self: &Arc<Self>,
         profile_id: String,
@@ -1479,15 +2651,34 @@ impl DesktopHostState {
             Err(_) => TcpListener::bind(("127.0.0.1", 0)).await?,
         };
         let local_port = listener.local_addr()?.port();
+        let local_url = format!("http://127.0.0.1:{local_port}");
         let record = ForwardedPortRecord {
             session_id: session_id.clone(),
             remote_port,
             local_port,
-            url: format!("http://127.0.0.1:{local_port}"),
+            local_url: local_url.clone(),
+            url: local_url,
+            state: "open".to_string(),
+            error: None,
         };
         let server_url = profile.server_url.clone();
         let token = profile.access_token.clone();
+        let ident = profile.server_identity.clone();
         let sid = session_id.clone();
+        let conn_aborts: Arc<Mutex<HashMap<u64, tokio::task::AbortHandle>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let conn_aborts_loop = Arc::clone(&conn_aborts);
+        let conn_seq = Arc::new(AtomicU64::new(1));
+
+        struct PortConnCleanup {
+            aborts: Arc<Mutex<HashMap<u64, tokio::task::AbortHandle>>>,
+            cid: u64,
+        }
+        impl Drop for PortConnCleanup {
+            fn drop(&mut self) {
+                self.aborts.lock().remove(&self.cid);
+            }
+        }
 
         let task = tokio::spawn(async move {
             loop {
@@ -1495,8 +2686,14 @@ impl DesktopHostState {
                 let s_url = server_url.clone();
                 let tok = token.clone();
                 let sid_c = sid.clone();
-                tokio::spawn(async move {
-                    let path = format!("/api/sessions/{}/port-tunnel?port={remote_port}", pct_encode(&sid_c));
+                let aborts_c = Arc::clone(&conn_aborts_loop);
+                let cid = conn_seq.fetch_add(1, Ordering::SeqCst);
+                let conn_task = tokio::spawn(async move {
+                    let _cleanup = PortConnCleanup {
+                        aborts: aborts_c,
+                        cid,
+                    };
+                    let path = format!("/api/sessions/{}/ports/{remote_port}/tunnel/ws", pct_encode(&sid_c));
                     let ws_url = http_to_ws_url(&s_url, &path, &tok);
                     let Ok(mut req) = ws_url.into_client_request() else { return };
                     if !tok.trim().is_empty() {
@@ -1504,10 +2701,10 @@ impl DesktopHostState {
                             req.headers_mut().insert("Authorization", hv);
                         }
                     }
-                    let _ = req.headers_mut().insert(
-                        "Sec-WebSocket-Protocol",
-                        HeaderValue::from_static("agentsdock-port-tunnel-v1"),
-                    );
+                    let proto_header = ws_protocol_header(&["agentsdock-port-tunnel-v1"], &tok);
+                    if let Ok(hv) = HeaderValue::from_str(&proto_header) {
+                        req.headers_mut().insert("Sec-WebSocket-Protocol", hv);
+                    }
                     let Ok((ws, _)) = tokio_tungstenite::connect_async(req).await else { return };
                     let (mut ws_tx, mut ws_rx) = ws.split();
                     let (mut tcp_r, mut tcp_w) = tcp.split();
@@ -1538,14 +2735,17 @@ impl DesktopHostState {
                         }
                     }
                 });
+                conn_aborts_loop.lock().insert(cid, conn_task.abort_handle());
             }
         });
 
         self.ports.lock().insert(
             key,
             ActivePortTunnel {
+                profile_id: profile_id.clone(),
                 record: record.clone(),
                 abort: task.abort_handle(),
+                conn_aborts,
             },
         );
         self.emit(
@@ -1553,23 +2753,34 @@ impl DesktopHostState {
             json!({
                 "profileId": profile_id,
                 "profileGeneration": profile_gen,
-                "ports": self.list_ports(),
+                "serverIdentity": ident,
+                "ports": self.list_ports_for_profile(&profile_id),
             }),
         );
         Ok(record)
     }
 
     pub fn stop_port_forward(&self, profile_id: &str, profile_gen: u64, session_id: &str, remote_port: u16) {
-        let key = format!("{profile_id}:{session_id}:{remote_port}");
+        let eff_pid = if profile_id.is_empty() {
+            self.active_profile_id()
+        } else {
+            profile_id.to_string()
+        };
+        let key = format!("{eff_pid}:{session_id}:{remote_port}");
         if let Some(p) = self.ports.lock().remove(&key) {
             p.abort.abort();
+            for (_, h) in p.conn_aborts.lock().drain() {
+                h.abort();
+            }
         }
+        let ident = self.profile_by_id(&eff_pid).and_then(|p| p.server_identity);
         self.emit(
             "ports:changed",
             json!({
-                "profileId": profile_id,
+                "profileId": eff_pid,
                 "profileGeneration": profile_gen,
-                "ports": self.list_ports(),
+                "serverIdentity": ident,
+                "ports": self.list_ports_for_profile(&eff_pid),
             }),
         );
     }
@@ -1580,7 +2791,10 @@ impl DesktopHostState {
             .and_then(|r| r.health.as_ref())
             .and_then(|h| h.get("capabilities"))
             .and_then(|c| c.get("browser_tunnel_hosts_v1"))
-            .and_then(|v| v.as_bool())
+            .and_then(|v| {
+                v.as_bool()
+                    .or_else(|| v.get("available").and_then(|a| a.as_bool()))
+            })
             .unwrap_or(false)
     }
 
@@ -1592,87 +2806,316 @@ impl DesktopHostState {
     }
 
     pub fn hub_local_token_files(&self) -> Vec<String> {
-        let mut out = Vec::new();
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Ok(cfg_dir) = std::env::var("AGENTS_SERVER_CONFIG_DIR") {
+            if !cfg_dir.trim().is_empty() {
+                candidates.push(PathBuf::from(cfg_dir.trim()).join("env"));
+            }
+        }
         if let Ok(home) = std::env::var("HOME") {
             let hp = PathBuf::from(home);
-            for rel in [".agentsdock/env", ".agentsdock/token", "Library/Application Support/AgentsDock/env"] {
-                let p = hp.join(rel);
-                if p.exists() {
-                    out.push(p.to_string_lossy().into_owned());
+            candidates.push(hp.join(".config/agents-server/env"));
+            let instances_dir = hp.join(".config/agents-server-instances");
+            if let Ok(entries) = std::fs::read_dir(&instances_dir) {
+                let mut names: Vec<String> = entries
+                    .flatten()
+                    .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+                    .filter_map(|e| e.file_name().into_string().ok())
+                    .collect();
+                names.sort();
+                for name in names {
+                    candidates.push(instances_dir.join(name).join("env"));
+                }
+            }
+            for rel in [
+                ".agentsdock-server/env",
+                ".config/agentsdock-local/env",
+                ".agentsdock/env",
+                ".agentsdock/token",
+                ".agentsdock/auth.json",
+                "Library/Application Support/AgentsDock/env",
+            ] {
+                candidates.push(hp.join(rel));
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for p in candidates {
+            if p.exists() {
+                let s = p.to_string_lossy().into_owned();
+                if seen.insert(s.clone()) {
+                    out.push(s);
                 }
             }
         }
         out
     }
 
-    pub fn zed_workspace_folders(&self, _input: &Value) -> Vec<String> {
-        let mut folders = Vec::new();
-        let active_sid = self.selected_session_id.read().clone();
-        let pid = self.active_profile_id();
-        if let Some(rt) = self.runtimes.read().get(&pid) {
-            if let Some(sid) = active_sid {
-                if let Some(sess) = rt.sessions.iter().find(|s| s.get("id").and_then(|v| v.as_str()) == Some(sid.as_str())) {
-                    if let Some(cwd) = sess.get("cwd").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                        folders.push(cwd.to_string());
-                    }
-                }
-            }
-            for sess in rt.sessions.iter().take(20) {
-                if let Some(cwd) = sess.get("cwd").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                    if !folders.iter().any(|f| f == cwd) {
-                        folders.push(cwd.to_string());
-                    }
-                }
-            }
+    pub fn zed_workspace_folders(&self, input: &Value) -> Vec<String> {
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = input;
+            Vec::new()
         }
-        folders
+        #[cfg(target_os = "macos")]
+        {
+            use std::process::Command;
+            let zed_running = Command::new("pgrep")
+                .args(["-f", "/Zed\\.app/Contents/MacOS/zed"])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+                || Command::new("pgrep")
+                    .args(["-x", "zed"])
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false)
+                || Command::new("pgrep")
+                    .args(["-x", "Zed"])
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false);
+            if !zed_running {
+                return Vec::new();
+            }
+            let Ok(home) = std::env::var("HOME") else {
+                return Vec::new();
+            };
+            let db_path = PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("Zed")
+                .join("db")
+                .join("0-stable")
+                .join("db.sqlite");
+            if !db_path.exists() {
+                return Vec::new();
+            }
+            let ssh_host = input
+                .get("sshHost")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let host_alias = input
+                .get("hostAlias")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let destination: Option<String> = ssh_host.map(|h| {
+                host_alias
+                    .unwrap_or_else(|| h.strip_prefix("ssh://").unwrap_or(h))
+                    .to_string()
+            });
+            let sql = "select w.paths, r.kind, r.host, r.user, r.port from workspaces w left join remote_connections r on r.id = w.remote_connection_id where w.session_id = (select value from kv_store where key = 'session_id')";
+            let Ok(output) = Command::new("/usr/bin/sqlite3")
+                .args(["-readonly", "-json"])
+                .arg(&db_path)
+                .arg(sql)
+                .output()
+            else {
+                return Vec::new();
+            };
+            if !output.status.success() {
+                return Vec::new();
+            }
+            let Ok(rows) = serde_json::from_slice::<Vec<Value>>(&output.stdout) else {
+                return Vec::new();
+            };
+            let mut folders = Vec::new();
+            for row in rows {
+                let kind = row.get("kind").and_then(|v| v.as_str());
+                let machine: Option<Option<String>> = match kind {
+                    None => Some(None),
+                    Some("ssh") => {
+                        let host = row.get("host").and_then(|v| v.as_str()).unwrap_or("");
+                        let user = row.get("user").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+                        let port = row.get("port").and_then(|v| v.as_u64());
+                        let mut m = String::new();
+                        if let Some(u) = user {
+                            m.push_str(u);
+                            m.push('@');
+                        }
+                        m.push_str(host);
+                        if let Some(p) = port {
+                            m.push(':');
+                            m.push_str(&p.to_string());
+                        }
+                        Some(Some(m))
+                    }
+                    Some(_) => None,
+                };
+                if machine != Some(destination.clone()) {
+                    continue;
+                }
+                if let Some(paths) = row.get("paths").and_then(|v| v.as_str()) {
+                    for line in paths.lines().map(str::trim).filter(|s| !s.is_empty()) {
+                        if !folders.iter().any(|f| f == line) {
+                            folders.push(line.to_string());
+                        }
+                    }
+                }
+            }
+            folders
+        }
     }
 
-    pub fn start_mirror(&self, input: &Value) -> Result<Value> {
-        let url = input
-            .get("serverUrl")
+    pub async fn start_mirror(&self, input: &Value) -> Result<Value> {
+        let raw_url = input
+            .get("hubUrl")
+            .or_else(|| input.get("serverUrl"))
             .or_else(|| input.get("url"))
             .and_then(|v| v.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| anyhow!("Mirror hub URL is required"))?;
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow!("Mirror hub URL is required."))?;
+        let norm_url = normalize_url(raw_url);
+        let parsed = reqwest::Url::parse(&norm_url)
+            .map_err(|_| anyhow!("Enter a valid http:// or https:// mirror hub URL."))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(anyhow!("Mirror hub URL must use http:// or https://."));
+        }
+        let host = parsed
+            .host_str()
+            .filter(|h| !h.trim().is_empty())
+            .ok_or_else(|| anyhow!("Mirror hub URL must include a hostname."))?
+            .to_string();
+        let display_host = match parsed.port() {
+            Some(p) => format!("{host}:{p}"),
+            None => host.clone(),
+        };
+        if crate::browser_proxy::is_loopback_hostname(&host) {
+            return Err(anyhow!("That address is this Mac's own server."));
+        }
+        if let Some(local_hub) = self.hub_profile() {
+            if normalize_url(&local_hub.server_url) == norm_url {
+                return Err(anyhow!("That address is this Mac's own server."));
+            }
+        }
         let token = input
             .get("accessToken")
             .or_else(|| input.get("token"))
             .and_then(|v| v.as_str())
+            .map(str::trim)
             .unwrap_or("");
+        if token.is_empty() {
+            return Err(anyhow!("Enter that Mac's access token."));
+        }
+
+        // Probe `/api/health` with the supplied token BEFORE persisting any mirror state.
+        let health_url = format!("{}/api/health", norm_url.trim_end_matches('/'));
+        let resp = self
+            .http
+            .get(&health_url)
+            .timeout(Duration::from_secs(8))
+            .header("Authorization", format!("Bearer {token}"))
+            .header("X-AgentsDock-Token", token)
+            .send()
+            .await
+            .map_err(|e| anyhow!("Could not reach {display_host}: {e}"))?;
+        let status = resp.status().as_u16();
+        if status == 401 || status == 403 {
+            return Err(anyhow!("{display_host} did not accept that access token."));
+        }
+        if !(200..300).contains(&status) {
+            return Err(anyhow!("{display_host} returned HTTP {status}."));
+        }
+        let health: Value = resp
+            .json()
+            .await
+            .map_err(|_| anyhow!("{display_host} is not an AgentsDock server."))?;
+        if health.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            return Err(anyhow!("{display_host} is not an AgentsDock server."));
+        }
+        let remote_identity = health
+            .get("server_identity")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        if let (Some(rem_id), Some(local_id)) = (
+            remote_identity.as_deref(),
+            self.hub_profile().and_then(|h| h.server_identity),
+        ) {
+            if rem_id == local_id.trim() {
+                return Err(anyhow!("That address is this Mac's own server."));
+            }
+        }
+
         let name = input
             .get("name")
             .and_then(|v| v.as_str())
-            .filter(|s| !s.trim().is_empty())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .unwrap_or("Mirrored Hub");
         let prev = self.active_profile_id();
-        *self.mirror_origin_profile_id.write() = Some(prev);
-        self.upsert_profile(
+        {
+            let mut origin = self.mirror_origin_profile_id.write();
+            if origin.is_none() && prev != "mirror-hub" {
+                *origin = Some(prev);
+            }
+        }
+        *self.mirror_hub_url.write() = Some(norm_url.clone());
+        let profile = self.upsert_profile(
             Some("mirror-hub"),
-            &json!({ "name": name, "serverUrl": url, "accessToken": token }),
+            &json!({
+                "name": name,
+                "serverUrl": norm_url,
+                "accessToken": token,
+                "serverIdentity": remote_identity,
+                "sshHost": host,
+            }),
             true,
-        )
+        )?;
+        self.emit(
+            "app:relaunch-requested",
+            json!({ "reason": "mirror-start", "mirrorHubUrl": norm_url }),
+        );
+        Ok(profile)
     }
 
     pub fn stop_mirror(self: &Arc<Self>) -> Result<Value> {
+        *self.mirror_hub_url.write() = None;
         let origin = self.mirror_origin_profile_id.write().take();
-        let _ = self.remove_profile("mirror-hub");
-        if let Some(orig) = origin {
-            if self.profile_by_id(&orig).is_some() {
-                return self.switch_profile(&orig);
-            }
+        let target = origin
+            .filter(|id| id != "mirror-hub" && self.profile_by_id(id).is_some())
+            .or_else(|| {
+                self.profiles
+                    .read()
+                    .iter()
+                    .find(|p| p.id != "mirror-hub")
+                    .map(|p| p.id.clone())
+            });
+        let switched = if let Some(ref target_id) = target {
+            Some(self.switch_profile(target_id)?)
+        } else {
+            None
+        };
+        if self.profile_by_id("mirror-hub").is_some() && self.active_profile_id() != "mirror-hub" {
+            let _ = self.remove_profile("mirror-hub");
         }
-        Ok(json!({ "ok": true }))
+        self.persist_profiles();
+        self.emit_profiles_snapshot();
+        self.emit("app:relaunch-requested", json!({ "reason": "mirror-stop" }));
+        Ok(switched.unwrap_or_else(|| json!({ "ok": true })))
     }
 
-    /// Downloads a session attachment or workspace file from the active Hub into `dest_path`
-    /// (or a safe temporary file under `temp_dir()/AgentsDockFiles/` if `dest_path` is None).
+    /// Downloads a session attachment or workspace file from the active Hub into a host-managed
+    /// temporary file under `<temp_dir>/AgentsDockFiles/<uuid>/<sanitized_basename>`.
+    /// Never overwrites arbitrary caller-supplied destination paths.
     pub async fn download_session_file_to_path(
         &self,
         session_id: &str,
         file_obj: &Value,
         dest_path: Option<&str>,
     ) -> Result<String> {
+        let managed_root = std::env::temp_dir().join("AgentsDockFiles");
+        if let Some(d) = dest_path.map(str::trim).filter(|s| !s.is_empty()) {
+            if !is_path_inside_managed_dir(Path::new(d), &managed_root) {
+                return Err(anyhow!(
+                    "Arbitrary download destination outside host-managed temp directory is not allowed"
+                ));
+            }
+        }
         let pid = self.active_profile_id();
         let (hub_path, default_name) = if let Some(fid) = file_obj.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
             let fname = file_obj
@@ -1703,29 +3146,70 @@ impl DesktopHostState {
         if status >= 400 {
             return Err(anyhow!("Hub file download failed (HTTP {status})"));
         }
-        let target = if let Some(d) = dest_path.filter(|s| !s.trim().is_empty()) {
-            let p = PathBuf::from(d);
-            if let Some(parent) = p.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            p
-        } else {
-            let safe_name: String = default_name
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
-                .collect();
-            let dir = std::env::temp_dir()
-                .join("AgentsDockFiles")
-                .join(uuid::Uuid::new_v4().simple().to_string());
-            std::fs::create_dir_all(&dir)?;
-            dir.join(if safe_name.is_empty() { "file.bin".to_string() } else { safe_name })
-        };
+        let safe_name = sanitize_download_filename(&default_name);
+        let dir = managed_root.join(uuid::Uuid::new_v4().simple().to_string());
+        std::fs::create_dir_all(&dir)?;
+        let target = dir.join(safe_name);
         std::fs::write(&target, &bytes)?;
         Ok(target.to_string_lossy().into_owned())
     }
 
+    /// Downloads a session-linked file via `GET /api/sessions/{sid}/links/file?target=<encoded>`
+    /// into `<temp_dir>/AgentsDockFiles/<uuid>/<sanitized_filename>`.
+    pub async fn download_linked_file(&self, session_id: &str, target: &str) -> Result<Value> {
+        let clean_target = target.trim();
+        if session_id.trim().is_empty() || clean_target.is_empty() {
+            return Err(anyhow!("sessionId and target are required"));
+        }
+        let pid = self.active_profile_id();
+        let hub_path = format!(
+            "/api/sessions/{}/links/file?target={}",
+            pct_encode(session_id),
+            pct_encode(clean_target)
+        );
+        let (status, headers, bytes) = self.hub_raw_media(&pid, &hub_path, None).await?;
+        if status == 404 {
+            return Err(anyhow!("Linked file failed: 404"));
+        }
+        if status >= 400 {
+            return Err(anyhow!("Linked file failed: {status}"));
+        }
+        let raw_filename = headers
+            .get("content-disposition")
+            .and_then(|v| v.to_str().ok())
+            .and_then(extract_content_disposition_filename)
+            .or_else(|| {
+                Path::new(clean_target)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(String::from)
+            })
+            .unwrap_or_else(|| "file.bin".to_string());
+        let safe_name = sanitize_download_filename(&raw_filename);
+        let content_type = headers
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.split(';').next().unwrap_or(s).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "application/octet-stream".to_string());
+        let dir = std::env::temp_dir()
+            .join("AgentsDockFiles")
+            .join(uuid::Uuid::new_v4().simple().to_string());
+        std::fs::create_dir_all(&dir)?;
+        let out_path = dir.join(&safe_name);
+        std::fs::write(&out_path, &bytes)?;
+        Ok(json!({
+            "path": out_path.to_string_lossy(),
+            "filename": safe_name,
+            "content_type": content_type,
+        }))
+    }
+
     pub fn shutdown(&self) {
         self.browser_proxy.dispose_all();
+        if let Some(h) = self.runtime_retry_abort.lock().take() {
+            h.abort();
+        }
         if let Some(h) = self.hub_ws_abort.lock().take() {
             h.abort();
         }
@@ -1740,6 +3224,9 @@ impl DesktopHostState {
         }
         for (_, p) in self.ports.lock().drain() {
             p.abort.abort();
+            for (_, ch) in p.conn_aborts.lock().drain() {
+                ch.abort();
+            }
         }
     }
 }
@@ -1764,7 +3251,9 @@ fn apply_profile_patch(target: &mut StoredProfile, patch: &Value) {
         if tok.is_null() {
             target.access_token.clear();
         } else if let Some(s) = tok.as_str() {
-            target.access_token = s.trim().to_string();
+            if s.trim() != "__KEEP__" {
+                target.access_token = s.trim().to_string();
+            }
         }
     }
     if patch.get("resetServerIdentity").and_then(|v| v.as_bool()) == Some(true) {
@@ -1788,13 +3277,15 @@ fn load_or_discover_profiles(
     user_data_dir: &Path,
     initial_hub_url: Option<&str>,
     initial_token: Option<&str>,
-) -> (Vec<StoredProfile>, String) {
+) -> (Vec<StoredProfile>, String, Option<String>, Option<String>) {
     let profiles_path = user_data_dir.join("profiles.json");
     if let Ok(raw) = std::fs::read_to_string(&profiles_path) {
         if let Ok(file) = serde_json::from_str::<PersistedProfilesFile>(&raw) {
             if !file.profiles.is_empty() {
                 let mut profiles = file.profiles;
                 let mut active = file.active_profile_id;
+                let mirror_hub_url = file.mirror_hub_url;
+                let mirror_origin_profile_id = file.mirror_origin_profile_id;
                 if let Some(url) = initial_hub_url.filter(|s| !s.trim().is_empty()) {
                     let norm = normalize_url(url);
                     if let Some(p) = profiles.iter_mut().find(|p| p.server_url == norm) {
@@ -1821,7 +3312,7 @@ fn load_or_discover_profiles(
                         active = id;
                     }
                 }
-                return (profiles, active);
+                return (profiles, active, mirror_hub_url, mirror_origin_profile_id);
             }
         }
     }
@@ -1840,13 +3331,20 @@ fn load_or_discover_profiles(
             hidden: false,
         });
         let active = discovered[0].id.clone();
-        return (discovered, active);
+        return (discovered, active, None, None);
     }
 
     if let Ok(home) = std::env::var("HOME") {
         let home_path = PathBuf::from(home);
         // Auto-discover the standard local Hub on 7850 if a local token/env file exists.
-        let tok_7850 = read_token_file(&home_path.join(".agentsdock").join("token"))
+        let tok_7850 = std::env::var("AGENTS_SERVER_CONFIG_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|d| read_token_file(&PathBuf::from(d.trim()).join("env")))
+            .or_else(|| read_token_file(&home_path.join(".config").join("agents-server").join("env")))
+            .or_else(|| read_token_file(&home_path.join(".agentsdock-server").join("env")))
+            .or_else(|| read_token_file(&home_path.join(".config").join("agentsdock-local").join("env")))
+            .or_else(|| read_token_file(&home_path.join(".agentsdock").join("token")))
             .or_else(|| read_token_file(&home_path.join(".agentsdock").join("auth.json")))
             .or_else(|| read_token_file(&home_path.join(".agentsdock").join("env")))
             .or_else(|| {
@@ -1889,10 +3387,10 @@ fn load_or_discover_profiles(
         });
     }
     let active = discovered[0].id.clone();
-    (discovered, active)
+    (discovered, active, None, None)
 }
 
-fn read_token_file(path: &Path) -> Option<String> {
+pub fn read_token_file(path: &Path) -> Option<String> {
     let raw = std::fs::read_to_string(path).ok()?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1915,7 +3413,14 @@ fn read_token_file(path: &Path) -> Option<String> {
             }
             if let Some((k, v)) = line.split_once('=') {
                 let key = k.trim();
-                if matches!(key, "AGENT_TOKEN" | "AGENTSDOCK_TOKEN" | "AGENT_ACCESS_TOKEN" | "ACCESS_TOKEN") {
+                if matches!(
+                    key,
+                    "AGENTSDOCK_AGENT_TOKEN"
+                        | "AGENT_TOKEN"
+                        | "AGENTSDOCK_TOKEN"
+                        | "AGENT_ACCESS_TOKEN"
+                        | "ACCESS_TOKEN"
+                ) {
                     let val = v.trim().trim_matches('"').trim_matches('\'').trim();
                     if !val.is_empty() {
                         return Some(val.to_string());
@@ -2008,4 +3513,536 @@ pub fn base64_encode(input: &[u8]) -> String {
         out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
     }
     out
+}
+
+pub fn base64url_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 63) as usize] as char);
+        }
+    }
+    out
+}
+
+pub fn ws_protocol_header(protocols: &[&str], token: &str) -> String {
+    let mut parts: Vec<String> = protocols.iter().map(|s| (*s).to_string()).collect();
+    let tok = token.trim();
+    if !tok.is_empty() {
+        parts.push(format!("agentsdock-token.{}", base64url_encode(tok.as_bytes())));
+    }
+    parts.join(", ")
+}
+
+/// Stateful streaming UTF-8 decoder that carries trailing incomplete multi-byte sequences
+/// across WebSocket binary frames instead of corrupting split CJK / emoji codepoints.
+#[derive(Debug, Default)]
+pub struct Utf8StreamDecoder {
+    pending: Vec<u8>,
+}
+
+impl Utf8StreamDecoder {
+    pub fn push(&mut self, bytes: &[u8]) -> String {
+        if bytes.is_empty() {
+            return String::new();
+        }
+        let mut owned: Vec<u8>;
+        let buf: &[u8] = if self.pending.is_empty() {
+            bytes
+        } else {
+            owned = std::mem::take(&mut self.pending);
+            owned.extend_from_slice(bytes);
+            &owned
+        };
+        let mut out = String::with_capacity(buf.len());
+        let mut pos = 0;
+        while pos < buf.len() {
+            match std::str::from_utf8(&buf[pos..]) {
+                Ok(valid) => {
+                    out.push_str(valid);
+                    break;
+                }
+                Err(err) => {
+                    let valid_len = err.valid_up_to();
+                    if valid_len > 0 {
+                        if let Ok(valid) = std::str::from_utf8(&buf[pos..pos + valid_len]) {
+                            out.push_str(valid);
+                        }
+                        pos += valid_len;
+                    }
+                    match err.error_len() {
+                        Some(invalid_len) => {
+                            out.push('\u{FFFD}');
+                            pos += invalid_len;
+                        }
+                        None => {
+                            self.pending.extend_from_slice(&buf[pos..]);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn flush(&mut self) -> String {
+        if self.pending.is_empty() {
+            return String::new();
+        }
+        let leftover = std::mem::take(&mut self.pending);
+        String::from_utf8_lossy(&leftover).into_owned()
+    }
+}
+
+/// Strips `/api/remote/<id>` from a hub remote proxy URL, returning the hub root URL.
+pub fn strip_remote_proxy_suffix(server_url: &str) -> String {
+    let norm = normalize_url(server_url);
+    if let Some(idx) = norm.rfind("/api/remote/") {
+        let rest = &norm[idx + "/api/remote/".len()..];
+        if !rest.is_empty() && !rest.contains('/') {
+            return norm[..idx].to_string();
+        }
+    }
+    norm
+}
+
+fn is_safe_canvas_color(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'#' | b'(' | b')' | b',' | b'.' | b'%' | b' ' | b'-')
+        })
+}
+
+/// Parses a `CanvasHostTheme` JSON string (or `"light"` / `"dark"` fallback) matching
+/// `electron/src/main/canvas-protocol.ts:42-59`.
+pub fn parse_canvas_theme(raw: &str) -> Value {
+    let dark_default = json!({
+        "background": "#282c33",
+        "foreground": "#dce0e5",
+        "muted": "#a9afbc",
+        "border": "#464b57",
+        "accent": "#74ade8",
+        "kind": "dark"
+    });
+    let light_default = json!({
+        "background": "#ffffff",
+        "foreground": "#1f2328",
+        "muted": "#656d76",
+        "border": "#d0d7de",
+        "accent": "#0969da",
+        "kind": "light"
+    });
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return dark_default;
+    }
+    if trimmed.eq_ignore_ascii_case("light") {
+        return light_default;
+    }
+    if trimmed.eq_ignore_ascii_case("dark") {
+        return dark_default;
+    }
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) {
+        let is_light = map.get("kind").and_then(|v| v.as_str()) == Some("light");
+        let base = if is_light { &light_default } else { &dark_default };
+        let color = |key: &str| -> String {
+            let fallback = base.get(key).and_then(|v| v.as_str()).unwrap_or("#282c33");
+            map.get(key)
+                .and_then(|v| v.as_str())
+                .filter(|s| is_safe_canvas_color(s))
+                .unwrap_or(fallback)
+                .to_string()
+        };
+        return json!({
+            "background": color("background"),
+            "foreground": color("foreground"),
+            "muted": color("muted"),
+            "border": color("border"),
+            "accent": color("accent"),
+            "kind": if is_light { "light" } else { "dark" },
+        });
+    }
+    dark_default
+}
+
+/// Exact bridge shim matching `electron/src/main/canvas-protocol.ts:69-338`.
+const CANVAS_BRIDGE_SHIM: &str = r#"(() => {
+  const PAGE = "agentsdock-canvas";
+  const HOST = "agentsdock-canvas-host";
+  const post = message => window.parent.postMessage({ source: PAGE, message }, '*');
+  window.webkit = { messageHandlers: { zedCanvas: { postMessage(raw) {
+    let message = raw;
+    if (typeof raw === 'string') { try { message = JSON.parse(raw); } catch {} }
+    post(message);
+  } } } };
+
+  window.__agentsdockOpensCodeReferences = true;
+  document.addEventListener('click', event => {
+    if (document.body.classList.contains('zed-selecting')) return;
+    const link = event.target instanceof Element ? event.target.closest('a[href]') : null;
+    const href = link && link.getAttribute('href');
+    if (href && !/^(?:https?:|mailto:|#)/i.test(href)) post({ kind: 'workspace-link', href });
+  }, true);
+
+  let ranges = [], at = -1;
+  const ready = () => window.CSS && CSS.highlights && document.body;
+  const ensureStyle = () => {
+    if (!ready() || ensureStyle.done) return;
+    try {
+      const sheet = new CSSStyleSheet();
+      sheet.replaceSync('::highlight(canvas-find){background:rgba(250,204,21,.45);color:inherit}::highlight(canvas-find-active){background:#f97316;color:#14181f}');
+      document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+      ensureStyle.done = true;
+    } catch (error) {}
+  };
+  const clearFind = () => {
+    ranges = []; at = -1;
+    if (window.CSS && CSS.highlights) { CSS.highlights.delete('canvas-find'); CSS.highlights.delete('canvas-find-active'); }
+  };
+  const reportFind = () => post({ type: 'find-result', total: ranges.length, active: ranges.length ? at + 1 : 0 });
+  const collect = (query, matchCase) => {
+    const found = [], needle = matchCase ? query : query.toLowerCase();
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, node =>
+      node.nodeValue && node.nodeValue.trim() && !(node.parentElement && node.parentElement.closest('script,style,noscript'))
+        ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT);
+    for (let node; (node = walker.nextNode());) {
+      const hay = matchCase ? node.nodeValue : node.nodeValue.toLowerCase();
+      for (let i = hay.indexOf(needle); i !== -1; i = hay.indexOf(needle, i + needle.length)) {
+        const range = document.createRange();
+        range.setStart(node, i); range.setEnd(node, i + query.length);
+        found.push(range);
+      }
+    }
+    return found;
+  };
+  const paintActive = () => {
+    if (!ready()) return;
+    if (at < 0) { CSS.highlights.delete('canvas-find-active'); return; }
+    CSS.highlights.set('canvas-find-active', new Highlight(ranges[at]));
+    const anchor = ranges[at].startContainer.parentElement;
+    if (anchor && anchor.scrollIntoView) anchor.scrollIntoView({ block: 'center', inline: 'nearest' });
+  };
+  const runFind = (query, options) => {
+    options = options || {};
+    if (!query || !ready()) { clearFind(); reportFind(); return; }
+    if (options.findNext && ranges.length) {
+      at = (at + (options.forward === false ? -1 : 1) + ranges.length) % ranges.length;
+    } else {
+      ensureStyle();
+      ranges = collect(query, !!options.matchCase);
+      at = ranges.length ? 0 : -1;
+      CSS.highlights.set('canvas-find', new Highlight(...ranges));
+    }
+    paintActive();
+    reportFind();
+  };
+
+  window.__agentsdockComments = (() => {
+    const norm = value => String(value || '').replace(/\s+/g, ' ').trim();
+    let pins = [], active = null, layer = null, frame = 0, reported = '';
+    const locate = pin => {
+      const scope = pin.canvasId ? document.querySelector('[data-canvas-id="' + CSS.escape(pin.canvasId) + '"]') : null;
+      const want = norm(pin.text).slice(0, 120);
+      if (scope && scope.tagName.toLowerCase() === pin.tag && (!want || norm(scope.textContent).startsWith(want))) return scope;
+      const root = scope || document.getElementById('root');
+      if (root && want) for (const element of root.querySelectorAll(pin.tag)) if (norm(element.textContent).startsWith(want)) return element;
+      return scope;
+    };
+    const place = () => {
+      frame = 0;
+      if (!layer) {
+        const style = document.createElement('style');
+        style.textContent = '#agentsdock-comment-pins{position:absolute;left:0;top:0;z-index:2147483646}'
+          + '#agentsdock-comment-pins button{position:absolute;min-width:22px;height:22px;margin:0;padding:0 6px;border:2px solid var(--canvas-background);border-radius:11px 11px 11px 2px;background:var(--canvas-accent);color:var(--canvas-background);font:700 11px/16px -apple-system,sans-serif;cursor:pointer;box-shadow:0 1px 4px rgba(0,0,0,.35)}'
+          + '#agentsdock-comment-pins button.active{transform:scale(1.25)}'
+          + '[data-agentsdock-comment]{outline:2px dashed var(--canvas-accent)!important;outline-offset:3px}';
+        document.head.appendChild(style);
+        layer = document.createElement('div');
+        layer.id = 'agentsdock-comment-pins';
+        document.body.appendChild(layer);
+        const root = document.getElementById('root') || document.body;
+        new ResizeObserver(schedule).observe(document.body);
+        new MutationObserver(schedule).observe(root, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['class', 'style'] });
+        window.addEventListener('resize', schedule);
+      }
+      for (const element of document.querySelectorAll('[data-agentsdock-comment]')) element.removeAttribute('data-agentsdock-comment');
+      layer.replaceChildren();
+      const located = [];
+      for (const pin of pins) {
+        const element = locate(pin);
+        if (!element) continue;
+        located.push(pin.id);
+        const rect = element.getBoundingClientRect();
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.textContent = String(pin.number);
+        button.title = pin.label || '';
+        if (pin.id === active) { button.className = 'active'; element.setAttribute('data-agentsdock-comment', 'active'); }
+        button.style.left = Math.max(0, rect.right + window.scrollX - 12) + 'px';
+        button.style.top = Math.max(0, rect.top + window.scrollY - 12) + 'px';
+        button.addEventListener('click', event => { event.preventDefault(); event.stopPropagation(); post({ kind: 'comment-open', id: pin.id }); });
+        layer.appendChild(button);
+      }
+      const summary = located.join(',');
+      if (summary !== reported) { reported = summary; post({ kind: 'comment-anchors', located }); }
+    };
+    const schedule = () => { if (!frame) frame = requestAnimationFrame(place); };
+    return {
+      set(next, nextActive) { pins = Array.isArray(next) ? next : []; active = nextActive || null; reported = null; schedule(); },
+      focus(id) {
+        active = id;
+        const pin = pins.find(candidate => candidate.id === id);
+        const element = pin && locate(pin);
+        if (element && element.scrollIntoView) element.scrollIntoView({ block: 'center', inline: 'nearest' });
+        schedule();
+      },
+    };
+  })();
+
+  window.__agentsdockToc = (() => {
+    const norm = value => String(value || '').replace(/\s+/g, ' ').trim();
+    const root = document.getElementById('root') || document.body;
+    const container = document.createElement('agentsdock-toc');
+    const shadow = container.attachShadow({ mode: 'open' });
+    shadow.innerHTML = '<style>'
+      + 'nav{box-sizing:border-box;position:fixed;z-index:2147483645;top:50%;right:12px;transform:translateY(-50%);max-width:min(240px,45vw);max-height:70vh;overflow:auto;overscroll-behavior:contain;padding:6px 0;border:1px solid var(--canvas-border);border-radius:8px;background:var(--canvas-background);box-shadow:0 4px 16px rgba(0,0,0,.25);font:12px/1.4 -apple-system,BlinkMacSystemFont,sans-serif}'
+      + 'button{display:block;width:100%;margin:0;padding:3px 12px;border:0;border-left:2px solid transparent;background:none;color:var(--canvas-muted);font:inherit;text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer}'
+      + 'button:hover{color:var(--canvas-foreground)}'
+      + 'button.active{color:var(--canvas-accent);border-left-color:var(--canvas-accent)}'
+      + '@supports (background:color-mix(in srgb,red,red)){nav{background:color-mix(in srgb,var(--canvas-background) 55%,transparent);-webkit-backdrop-filter:blur(3px);backdrop-filter:blur(3px)}}'
+      + '@media (hover:hover) and (pointer:fine){nav{transform:translate(calc(100% + 6px),-50%);transition:transform .18s ease}nav.open,nav:has(:focus-visible){transform:translateY(-50%)}}'
+      + '@media (pointer:coarse){button{padding-top:8px;padding-bottom:8px}}</style><nav hidden></nav>';
+    const nav = shadow.querySelector('nav');
+    const selectingStyle = document.createElement('style');
+    selectingStyle.textContent = 'body.zed-selecting>agentsdock-toc{display:none}';
+    document.head.appendChild(selectingStyle);
+    document.body.appendChild(container);
+    let visible = false, headings = [], buttons = [], signature = null, active = -1, frame = 0;
+    const spy = () => {
+      let next = 0;
+      const atEnd = window.scrollY > 0 && window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 2;
+      headings.forEach((heading, index) => {
+        const { top, height } = heading.getBoundingClientRect();
+        if (height && (atEnd || top <= 48)) next = index;
+      });
+      if (next === active) return;
+      if (buttons[active]) buttons[active].classList.remove('active');
+      active = next;
+      const button = buttons[active];
+      if (!button) return;
+      button.classList.add('active');
+      if (button.offsetTop < nav.scrollTop || button.offsetTop + button.offsetHeight > nav.scrollTop + nav.clientHeight) nav.scrollTop = button.offsetTop - nav.clientHeight / 2;
+    };
+    const collect = () => {
+      frame = 0;
+      headings = [...root.querySelectorAll('h1,h2,h3')].filter(heading => norm(heading.textContent));
+      const available = headings.length >= 2;
+      const next = headings.map(heading => heading.tagName + norm(heading.textContent)).join('\n');
+      if (next !== signature) {
+        signature = next;
+        const topLevel = Math.min(...headings.map(heading => Number(heading.tagName[1])));
+        buttons = headings.map((heading, index) => {
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.textContent = button.title = norm(heading.textContent);
+          button.style.paddingLeft = (12 + (Number(heading.tagName[1]) - topLevel) * 12) + 'px';
+          button.addEventListener('click', event => {
+            if (event.detail) button.blur();
+            headings[index].scrollIntoView({ block: 'start', behavior: 'smooth' });
+          });
+          return button;
+        });
+        nav.replaceChildren(...buttons);
+        active = -1;
+        post({ kind: 'toc', available });
+      }
+      nav.hidden = !visible || !available;
+      if (!nav.hidden) spy();
+    };
+    const schedule = () => { if (!frame) frame = requestAnimationFrame(collect); };
+    new MutationObserver(schedule).observe(root, { subtree: true, childList: true, characterData: true });
+    window.addEventListener('scroll', () => { if (!nav.hidden) schedule(); }, { passive: true });
+    schedule();
+    let closing = 0;
+    const slideBack = () => {
+      if (!closing && nav.classList.contains('open')) closing = setTimeout(() => { closing = 0; nav.classList.remove('open'); }, 300);
+    };
+    document.addEventListener('mousemove', event => {
+      const { left, top, bottom, height } = nav.getBoundingClientRect();
+      const start = nav.classList.contains('open') ? nav.offsetLeft : left;
+      if (height && event.clientX >= start - 10 && event.clientY >= top && event.clientY <= bottom) { clearTimeout(closing); closing = 0; nav.classList.add('open'); }
+      else slideBack();
+    }, true);
+    document.addEventListener('mouseout', event => { if (!event.relatedTarget) slideBack(); }, true);
+    return { show(next) { visible = !!next; schedule(); } };
+  })();
+
+  window.addEventListener('message', event => {
+    const data = event.data;
+    if (!data || data.source !== HOST || typeof data.call !== 'string') return;
+    if (data.call === 'find') { runFind(data.args && data.args[0], data.args && data.args[1]); return; }
+    if (data.call === 'clear-find') { clearFind(); reportFind(); return; }
+    if (data.call === 'set-comments') { window.__agentsdockComments.set(data.args && data.args[0], data.args && data.args[1]); return; }
+    if (data.call === 'focus-comment') { window.__agentsdockComments.focus(data.args && data.args[0]); return; }
+    if (data.call === 'set-toc') { window.__agentsdockToc.show(data.args && data.args[0]); return; }
+    const host = globalThis.__zedCanvasHost;
+    if (!host || typeof host[data.call] !== 'function') return;
+    try { host[data.call](...(Array.isArray(data.args) ? data.args : [])); }
+    catch (error) { post({ kind: 'error', error: String(error) }); }
+  });
+})();"#;
+
+pub fn assemble_canvas_page(
+    shell: &str,
+    vendor: &str,
+    javascript: &str,
+    state: &Value,
+    theme: &str,
+) -> String {
+    let theme_obj = parse_canvas_theme(theme);
+    let mount = format!(
+        "if (globalThis.__zedCanvasHost && typeof __zedCanvasHost.mount === 'function') {{ __zedCanvasHost.mount({}, {}); }}",
+        serde_json::to_string(state).unwrap_or_else(|_| "{}".to_string()),
+        serde_json::to_string(&theme_obj).unwrap_or_else(|_| "{}".to_string()),
+    );
+    let scripts: String = [CANVAS_BRIDGE_SHIM, vendor, javascript, mount.as_str()]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .map(|src| {
+            format!(
+                "<script src=\"data:application/javascript;base64,{}\"></script>",
+                base64_encode(src.as_bytes())
+            )
+        })
+        .collect();
+    if shell.contains("<!--CANVAS_SCRIPTS-->") {
+        shell.replace("<!--CANVAS_SCRIPTS-->", &scripts)
+    } else {
+        format!("{shell}{scripts}")
+    }
+}
+
+pub fn base64_decode(input: &str) -> Result<Vec<u8>> {
+    let body = input
+        .trim()
+        .split_once(";base64,")
+        .map(|(_, rest)| rest)
+        .unwrap_or_else(|| input.trim());
+    let mut out = Vec::with_capacity(body.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in body.bytes() {
+        if b.is_ascii_whitespace() || b == b'=' {
+            continue;
+        }
+        let val: u32 = match b {
+            b'A'..=b'Z' => (b - b'A') as u32,
+            b'a'..=b'z' => (b - b'a' + 26) as u32,
+            b'0'..=b'9' => (b - b'0' + 52) as u32,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return Err(anyhow!("Invalid base64 byte")),
+        };
+        buf = (buf << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Ok(out)
+}
+
+fn sanitize_download_filename(raw: &str) -> String {
+    let base = Path::new(raw)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file.bin");
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('.');
+    if trimmed.is_empty() {
+        "file.bin".to_string()
+    } else {
+        trimmed.chars().take(180).collect()
+    }
+}
+
+fn is_path_inside_managed_dir(candidate: &Path, managed_root: &Path) -> bool {
+    if candidate.components().any(|c| matches!(c, Component::ParentDir)) {
+        return false;
+    }
+    if candidate.starts_with(managed_root) {
+        return true;
+    }
+    if let Ok(canon_root) = std::fs::canonicalize(managed_root) {
+        if candidate.starts_with(&canon_root) {
+            return true;
+        }
+    }
+    false
+}
+
+fn extract_content_disposition_filename(header_val: &str) -> Option<String> {
+    for part in header_val.split(';') {
+        let trimmed = part.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("filename*=") {
+            let val = trimmed["filename*=".len()..].trim().trim_matches('"');
+            let body = val
+                .strip_prefix("UTF-8''")
+                .or_else(|| val.strip_prefix("utf-8''"))
+                .unwrap_or(val);
+            let mut bytes = Vec::with_capacity(body.len());
+            let raw = body.as_bytes();
+            let mut i = 0;
+            while i < raw.len() {
+                if raw[i] == b'%' && i + 2 < raw.len() {
+                    if let Ok(v) = u8::from_str_radix(std::str::from_utf8(&raw[i + 1..i + 3]).unwrap_or(""), 16) {
+                        bytes.push(v);
+                        i += 3;
+                        continue;
+                    }
+                }
+                bytes.push(raw[i]);
+                i += 1;
+            }
+            let decoded = String::from_utf8_lossy(&bytes).trim().to_string();
+            if !decoded.is_empty() {
+                return Some(decoded);
+            }
+        }
+    }
+    for part in header_val.split(';') {
+        let trimmed = part.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("filename=") {
+            let val = trimmed["filename=".len()..].trim().trim_matches('"').trim();
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
 }

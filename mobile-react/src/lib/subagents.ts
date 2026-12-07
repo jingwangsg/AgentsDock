@@ -300,16 +300,36 @@ export function subagentsFromEvents(events: readonly Event[], ownerBackend?: Sub
 
     if (event.type === 'tool_finished' && isGeminiSubagentTool) {
       const agent = agents.get(toolKeys.get(toolAlias(backend, runId, String(event.tool_id || tool?.id || ''))) || '')
-      if (agent && ACTIVE_STATUSES.has(agent.status)) {
+      if (agent && ACTIVE_STATUSES.has(agent.status) && !authoritativeKeys.has(agent.key)) {
         const stopped = event.stopped === true || event.output === GEMINI_TOOL_STOPPED_OUTPUT
         const failed = !stopped && (event.is_error === true || (event.exit_code != null && event.exit_code !== 0))
-        agent.status = stopped ? 'stopped' : failed ? 'failed' : 'completed'
-        const detail = compactText(event.output)
-        note(agent, event.ts, stopped
-          ? 'Parent turn stopped'
-          : failed
-            ? detail || 'Subagent failed'
-            : detail || 'Subagent completed')
+        const rawOutput = String(event.output || '').trim()
+        // Antigravity's invoke_subagent returns immediately with a launch receipt (or empty
+        // output when structured rawOutput was omitted) while the child runs asynchronously.
+        const isAsyncLaunchReceipt = !stopped && !failed && toolName === 'invoke_subagent' && (
+          rawOutput === ''
+          || /^Created the following subagent\b/i.test(rawOutput)
+          || /"conversationId"\s*:/.test(rawOutput)
+          || /The subagent will send you a message when it has completed/i.test(rawOutput)
+        )
+        if (isAsyncLaunchReceipt) {
+          agent.background = true
+          agent.status = 'running'
+          const convMatch = rawOutput.match(/"conversationId"\s*:\s*"([^"]+)"/)
+          if (convMatch?.[1]) {
+            if (!agent.providerRef) agent.providerRef = convMatch[1]
+            taskKeys.set(taskAlias(backend, convMatch[1], runId), agent.key)
+          }
+          note(agent, event.ts, 'Running in the background')
+        } else {
+          agent.status = stopped ? 'stopped' : failed ? 'failed' : 'completed'
+          const detail = compactText(event.output)
+          note(agent, event.ts, stopped
+            ? 'Parent turn stopped'
+            : failed
+              ? detail || 'Subagent failed'
+              : detail || 'Subagent completed')
+        }
       }
     }
 

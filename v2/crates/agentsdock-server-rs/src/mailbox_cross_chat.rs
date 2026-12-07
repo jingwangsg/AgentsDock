@@ -22,6 +22,7 @@ use parking_lot::{Mutex, RwLock};
 use rusqlite::{params, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -201,6 +202,34 @@ impl CrossChatMailbox {
         route_flag || self.store.get_session(target_sid).ok().flatten().is_some_and(|s| s.handover_and_archive)
     }
 
+    fn route_target_projection(&self, target_sid: &str) -> Value {
+        match self.store.get_session(target_sid).ok().flatten() {
+            Some(sess) => {
+                let archived = sess.archived;
+                let available = !archived;
+                let unavailable_reason = if archived { Some("target_archived") } else { None };
+                json!({
+                    "session_id": target_sid,
+                    "title": sess.title,
+                    "folder": sess.folder,
+                    "backend": format!("{:?}", sess.backend).to_ascii_lowercase(),
+                    "archived": archived,
+                    "available": available,
+                    "unavailable_reason": unavailable_reason,
+                })
+            }
+            None => json!({
+                "session_id": target_sid,
+                "title": Value::Null,
+                "folder": Value::Null,
+                "backend": Value::Null,
+                "archived": false,
+                "available": false,
+                "unavailable_reason": "target_missing",
+            }),
+        }
+    }
+
     pub fn list_routes(&self, source_sid: &str) -> Result<Vec<Value>, ApiError> {
         if self.store.get_session(source_sid).map_err(db_err)?.is_none() { return Err(ApiError::detail(StatusCode::NOT_FOUND, "session not found")); }
         let rows: Vec<(String, String, String, String, String, u64, i64, String, String)> = self.db.read(|conn| {
@@ -211,8 +240,24 @@ impl CrossChatMailbox {
         Ok(rows.into_iter().map(|(rid, target, pair, alias, actions_j, rev, ha, ca, ua)| {
             let actions: Vec<String> = serde_json::from_str(&actions_j).unwrap_or_else(|_| vec!["instruction".into()]);
             let effective_ha = self.effective_handover_and_archive(&target, ha != 0);
-            let title = self.store.get_session(&target).ok().flatten().map(|s| s.title).unwrap_or_else(|| target.clone());
-            json!({ "route_id": rid, "source_session_id": source_sid, "target_session_id": target, "pair_id": pair, "alias": alias, "title": title, "actions": actions, "revision": rev, "handover_and_archive": effective_ha, "available": true, "created_at": ca, "updated_at": ua })
+            let target_obj = self.route_target_projection(&target);
+            let title = target_obj["title"].as_str().map(ToString::to_string).unwrap_or_else(|| target.clone());
+            let available = target_obj["available"].as_bool().unwrap_or(false);
+            json!({
+                "route_id": rid,
+                "source_session_id": source_sid,
+                "target_session_id": target,
+                "pair_id": pair,
+                "alias": alias,
+                "title": title,
+                "actions": actions,
+                "revision": rev.to_string(),
+                "handover_and_archive": effective_ha,
+                "available": available,
+                "target": target_obj,
+                "created_at": ca,
+                "updated_at": ua,
+            })
         }).collect())
     }
 
@@ -235,7 +280,20 @@ impl CrossChatMailbox {
             Ok(())
         })?;
         let effective_ha = self.effective_handover_and_archive(target_sid, handover_and_archive);
-        Ok(json!({ "route_id": rid, "source_session_id": source_sid, "target_session_id": target_sid, "pair_id": pair_id, "alias": clean_alias, "actions": acts, "revision": 1u64, "handover_and_archive": effective_ha, "created_at": now, "updated_at": now }))
+        let target_obj = self.route_target_projection(target_sid);
+        Ok(json!({
+            "route_id": rid,
+            "source_session_id": source_sid,
+            "target_session_id": target_sid,
+            "pair_id": pair_id,
+            "alias": clean_alias,
+            "actions": acts,
+            "revision": "1",
+            "handover_and_archive": effective_ha,
+            "target": target_obj,
+            "created_at": now,
+            "updated_at": now,
+        }))
     }
 
     pub fn patch_route(&self, source_sid: &str, route_id: &str, expected_rev: u64, alias: Option<String>, actions: Option<Vec<String>>, handover_and_archive: Option<bool>) -> Result<Value, ApiError> {
@@ -250,13 +308,52 @@ impl CrossChatMailbox {
             conn.execute("UPDATE agent_handoff_routes SET alias=?1, actions_json=?2, revision_num=?3, handover_and_archive=?4, updated_at=?5 WHERE route_id=?6", params![next_alias, serde_json::to_string(&next_acts).unwrap_or_default(), next_rev, i64::from(next_ha), now, route_id]).map_err(db_err)?;
             Ok((target, pair_id, next_alias, next_acts, next_rev, next_ha, created_at, now))
         })?;
-        Ok(json!({ "route_id": route_id, "source_session_id": source_sid, "target_session_id": target, "pair_id": pair_id, "alias": next_alias, "actions": next_acts, "revision": next_rev, "handover_and_archive": self.effective_handover_and_archive(&target, next_ha), "created_at": created_at, "updated_at": now }))
+        let target_obj = self.route_target_projection(&target);
+        Ok(json!({
+            "route_id": route_id,
+            "source_session_id": source_sid,
+            "target_session_id": target,
+            "pair_id": pair_id,
+            "alias": next_alias,
+            "actions": next_acts,
+            "revision": next_rev.to_string(),
+            "handover_and_archive": self.effective_handover_and_archive(&target, next_ha),
+            "target": target_obj,
+            "created_at": created_at,
+            "updated_at": now,
+        }))
     }
 
     pub fn revoke_route(&self, source_sid: &str, route_id: &str) -> Result<Value, ApiError> {
-        let changed = self.db.write(|conn| conn.execute("UPDATE agent_handoff_routes SET revoked_at=?1, updated_at=?1 WHERE route_id=?2 AND source_session_id=?3 AND revoked_at IS NULL", params![Utc::now().to_rfc3339(), route_id, source_sid])).map_err(db_err)?;
-        if changed == 0 { return Err(ApiError::detail(StatusCode::NOT_FOUND, "agent handoff route was not found")); }
-        Ok(json!({ "ok": true, "route_id": route_id, "revoked": true }))
+        self.revoke_route_with_revision(source_sid, route_id, None)
+    }
+
+    pub fn revoke_route_with_revision(&self, source_sid: &str, route_id: &str, expected_rev: Option<u64>) -> Result<Value, ApiError> {
+        self.db.write(|conn| {
+            let cur_rev: Option<u64> = conn
+                .query_row(
+                    "SELECT revision_num FROM agent_handoff_routes WHERE route_id=?1 AND source_session_id=?2 AND revoked_at IS NULL",
+                    params![route_id, source_sid],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(db_err)?;
+            let Some(cur_rev) = cur_rev else {
+                return Err(ApiError::detail(StatusCode::NOT_FOUND, "agent handoff route was not found"));
+            };
+            if let Some(exp) = expected_rev {
+                if cur_rev != exp {
+                    return Err(ApiError::route_revision_conflict(exp, cur_rev));
+                }
+            }
+            conn.execute(
+                "UPDATE agent_handoff_routes SET revoked_at=?1, updated_at=?1 WHERE route_id=?2 AND source_session_id=?3 AND revoked_at IS NULL",
+                params![Utc::now().to_rfc3339(), route_id, source_sid],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        })?;
+        Ok(json!({ "ok": true, "deleted": true, "route_id": route_id }))
     }
 
     pub fn store_mailbox_envelope(&self, source_sid: &str, target_sid: &str, pair_id: &str, run_id: &str, body: &str, reply_to: Option<&str>) -> Result<Value, ApiError> {
@@ -445,21 +542,84 @@ impl CrossChatMailbox {
     pub fn list_inbox(&self, session_id: &str, cursor: i64, limit: i64, unread_only: bool) -> Result<Value, ApiError> {
         if self.store.get_session(session_id).map_err(db_err)?.is_none() { return Err(ApiError::detail(StatusCode::NOT_FOUND, "chat was not found")); }
         let cap = limit.clamp(1, MAX_PAGE_ITEMS);
-        self.db.read(|conn| {
+        let (raw_msgs, raw_senders) = self.db.read(|conn| {
             let sql = if unread_only {
-                "SELECT m.mailbox_seq,m.message_id,m.source_session_id,m.pair_id,e.body,m.stored_at,m.read_at,m.in_reply_to_message_id FROM chat_mailbox_messages m JOIN cross_chat_envelopes e ON e.id=m.message_id WHERE m.target_session_id=?1 AND m.excluded_at IS NULL AND m.read_at IS NULL AND m.mailbox_seq>?2 ORDER BY m.mailbox_seq ASC LIMIT ?3"
+                "SELECT m.mailbox_seq,m.message_id,m.source_session_id,m.pair_id,e.body,e.message_revision,e.created_at,m.stored_at,m.read_at,m.in_reply_to_message_id FROM chat_mailbox_messages m JOIN cross_chat_envelopes e ON e.id=m.message_id WHERE m.target_session_id=?1 AND m.excluded_at IS NULL AND m.read_at IS NULL AND m.mailbox_seq>?2 ORDER BY m.mailbox_seq ASC LIMIT ?3"
             } else {
-                "SELECT m.mailbox_seq,m.message_id,m.source_session_id,m.pair_id,e.body,m.stored_at,m.read_at,m.in_reply_to_message_id FROM chat_mailbox_messages m JOIN cross_chat_envelopes e ON e.id=m.message_id WHERE m.target_session_id=?1 AND m.excluded_at IS NULL AND m.mailbox_seq>?2 ORDER BY m.mailbox_seq ASC LIMIT ?3"
+                "SELECT m.mailbox_seq,m.message_id,m.source_session_id,m.pair_id,e.body,e.message_revision,e.created_at,m.stored_at,m.read_at,m.in_reply_to_message_id FROM chat_mailbox_messages m JOIN cross_chat_envelopes e ON e.id=m.message_id WHERE m.target_session_id=?1 AND m.excluded_at IS NULL AND m.mailbox_seq>?2 ORDER BY m.mailbox_seq ASC LIMIT ?3"
             };
             let mut stmt = conn.prepare(sql).map_err(db_err)?;
-            let mut msgs: Vec<Value> = stmt.query_map(params![session_id, cursor, cap + 1], |r| Ok(json!({ "mailbox_seq": r.get::<_, i64>(0)?, "message_id": r.get::<_, String>(1)?, "source_session_id": r.get::<_, String>(2)?, "target_session_id": session_id, "conversation_id": r.get::<_, String>(3)?, "body": r.get::<_, String>(4)?, "stored_at": r.get::<_, String>(5)?, "read_at": r.get::<_, Option<String>>(6)?, "in_reply_to_message_id": r.get::<_, Option<String>>(7)? }))).map_err(db_err)?.filter_map(Result::ok).collect();
-            let has_more = msgs.len() as i64 > cap;
-            msgs.truncate(cap as usize);
-            let next_cursor = if has_more { msgs.last().and_then(|m| m["mailbox_seq"].as_i64()).map(|s| s.to_string()) } else { None };
+            let msgs: Vec<(i64, String, String, String, String, i64, String, String, Option<String>, Option<String>)> = stmt
+                .query_map(params![session_id, cursor, cap + 1], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?))
+                })
+                .map_err(db_err)?
+                .filter_map(Result::ok)
+                .collect();
             let mut sstmt = conn.prepare("SELECT source_session_id, COUNT(*), SUM(CASE WHEN read_at IS NULL THEN 1 ELSE 0 END), MAX(mailbox_seq) FROM chat_mailbox_messages WHERE target_session_id=?1 AND excluded_at IS NULL GROUP BY source_session_id ORDER BY source_session_id ASC").map_err(db_err)?;
-            let senders: Vec<Value> = sstmt.query_map([session_id], |r| Ok(json!({ "source_session_id": r.get::<_, String>(0)?, "message_count": r.get::<_, i64>(1)?, "unread_count": r.get::<_, i64>(2)?, "latest_seq": r.get::<_, i64>(3)? }))).map_err(db_err)?.filter_map(Result::ok).collect();
-            Ok(json!({ "session_id": session_id, "messages": msgs, "has_more": has_more, "next_cursor": next_cursor, "senders": senders }))
-        })
+            let senders: Vec<(String, i64, i64, i64)> = sstmt
+                .query_map([session_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .map_err(db_err)?
+                .filter_map(Result::ok)
+                .collect();
+            Ok::<_, ApiError>((msgs, senders))
+        })?;
+        let mut title_cache: HashMap<String, String> = HashMap::new();
+        let mut resolve_title = |sid: &str| -> String {
+            if let Some(t) = title_cache.get(sid) {
+                return t.clone();
+            }
+            let title = self.store.get_session(sid).ok().flatten().map(|s| s.title).unwrap_or_default();
+            title_cache.insert(sid.to_string(), title.clone());
+            title
+        };
+        let has_more = raw_msgs.len() as i64 > cap;
+        let selected: Vec<_> = raw_msgs.into_iter().take(cap as usize).collect();
+        let next_cursor = if has_more { selected.last().map(|m| m.0.to_string()) } else { None };
+        let msgs: Vec<Value> = selected
+            .into_iter()
+            .map(|(seq, mid, src_sid, pair_id, body, msg_rev, created_at, stored_at, read_at, reply_to)| {
+                let source_title = resolve_title(&src_sid);
+                let state = if read_at.is_some() { "read" } else { "unread" };
+                let body_chars = body.chars().count();
+                let body_sha256 = hex::encode(Sha256::digest(body.as_bytes()));
+                json!({
+                    "mailbox_seq": seq,
+                    "message_id": mid,
+                    "source_session_id": src_sid,
+                    "source_title": source_title,
+                    "target_session_id": session_id,
+                    "conversation_id": pair_id,
+                    "conversation_mode": "async_route_v1",
+                    "delivery_mode": "mailbox",
+                    "state": state,
+                    "body": body,
+                    "body_chars": body_chars,
+                    "message_revision": msg_rev.max(0),
+                    "body_sha256": body_sha256,
+                    "created_at": created_at,
+                    "received_at": stored_at,
+                    "stored_at": stored_at,
+                    "read_at": read_at,
+                    "reply_to_message_id": reply_to,
+                    "in_reply_to_message_id": reply_to,
+                })
+            })
+            .collect();
+        let senders: Vec<Value> = raw_senders
+            .into_iter()
+            .map(|(src_sid, msg_count, unread_count, latest_seq)| {
+                let source_title = resolve_title(&src_sid);
+                json!({
+                    "source_session_id": src_sid,
+                    "source_title": source_title,
+                    "message_count": msg_count,
+                    "unread_count": unread_count.max(0),
+                    "latest_seq": latest_seq,
+                })
+            })
+            .collect();
+        Ok(json!({ "session_id": session_id, "messages": msgs, "has_more": has_more, "next_cursor": next_cursor, "senders": senders }))
     }
 
     pub fn read_sender_inbox(&self, target_sid: &str, source_sid: &str, reader_run_id: &str, request_id: &str, after_seq: i64, limit: i64) -> Result<Value, ApiError> {
@@ -625,7 +785,23 @@ fn default_limit() -> i64 { MAX_PAGE_ITEMS }
 #[derive(Deserialize)]
 struct CreateRouteBody { target_session_id: String, alias: String, #[serde(default)] actions: Vec<String>, #[serde(default)] handover_and_archive: bool }
 #[derive(Deserialize)]
-struct PatchRouteBody { expected_revision: u64, alias: Option<String>, actions: Option<Vec<String>>, handover_and_archive: Option<bool> }
+#[serde(untagged)]
+enum ExpectedRev {
+    Num(u64),
+    Str(String),
+}
+impl ExpectedRev {
+    fn parse(&self) -> Result<u64, ApiError> {
+        match self {
+            ExpectedRev::Num(n) => Ok(*n),
+            ExpectedRev::Str(s) => s.trim().parse::<u64>().map_err(|_| ApiError::detail(StatusCode::BAD_REQUEST, "invalid expected_revision")),
+        }
+    }
+}
+#[derive(Deserialize)]
+struct PatchRouteBody { expected_revision: ExpectedRev, alias: Option<String>, actions: Option<Vec<String>>, handover_and_archive: Option<bool> }
+#[derive(Deserialize, Default)]
+struct DeleteRouteQuery { #[serde(default)] expected_revision: Option<String> }
 #[derive(Deserialize)]
 struct HandoffBody { body: String, #[serde(default)] target_session_id: Option<String>, #[serde(default)] action: Option<String>, #[serde(default)] reply_to_message_id: Option<String>, #[serde(default)] wait_for_response: bool }
 #[derive(Deserialize)]
@@ -684,12 +860,20 @@ async fn create_route_h(State(mb): State<Arc<CrossChatMailbox>>, Path(id): Path<
 
 async fn patch_route_h(State(mb): State<Arc<CrossChatMailbox>>, Path((id, rid)): Path<(String, String)>, h: HeaderMap, Json(b): Json<PatchRouteBody>) -> Response {
     if let Err(r) = check_auth(&mb.store, &h) { return r; }
-    res_json(mb.patch_route(&id, &rid, b.expected_revision, b.alias, b.actions, b.handover_and_archive).map(|route| json!({ "route": route })))
+    let exp = match b.expected_revision.parse() { Ok(v) => v, Err(e) => return e.into_response() };
+    res_json(mb.patch_route(&id, &rid, exp, b.alias, b.actions, b.handover_and_archive).map(|route| json!({ "route": route })))
 }
 
-async fn delete_route_h(State(mb): State<Arc<CrossChatMailbox>>, Path((id, rid)): Path<(String, String)>, h: HeaderMap) -> Response {
+async fn delete_route_h(State(mb): State<Arc<CrossChatMailbox>>, Path((id, rid)): Path<(String, String)>, Query(q): Query<DeleteRouteQuery>, h: HeaderMap) -> Response {
     if let Err(r) = check_auth(&mb.store, &h) { return r; }
-    res_json(mb.revoke_route(&id, &rid))
+    let exp = match q.expected_revision.as_deref() {
+        Some(s) => match s.trim().parse::<u64>() {
+            Ok(v) => Some(v),
+            Err(_) => return ApiError::detail(StatusCode::BAD_REQUEST, "invalid expected_revision").into_response(),
+        },
+        None => None,
+    };
+    res_json(mb.revoke_route_with_revision(&id, &rid, exp))
 }
 
 async fn agent_list_routes_h(State(mb): State<Arc<CrossChatMailbox>>, req: Request) -> Response {

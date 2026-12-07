@@ -33,7 +33,7 @@ CREATE TABLE IF NOT EXISTS managed_host_bindings (hub_id TEXT PRIMARY KEY, serve
 CREATE TABLE IF NOT EXISTS bootstrap_delegations (id TEXT PRIMARY KEY, request_id TEXT NOT NULL UNIQUE, proof_hash TEXT NOT NULL UNIQUE, recipient_email TEXT NOT NULL, display_name TEXT NOT NULL, device_label TEXT NOT NULL, transport TEXT NOT NULL, expires_at INTEGER NOT NULL, redeemed_at INTEGER, created_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS principals (id TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('human','service','node')), display_name TEXT NOT NULL, email TEXT, status TEXT NOT NULL DEFAULT 'active', created_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS teams (id TEXT PRIMARY KEY, name TEXT NOT NULL, owner_principal_id TEXT NOT NULL REFERENCES principals(id), created_at INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS memberships (id TEXT PRIMARY KEY, team_id TEXT NOT NULL REFERENCES teams(id) ON DELETE CASCADE, principal_id TEXT NOT NULL REFERENCES principals(id) ON DELETE CASCADE, role TEXT NOT NULL CHECK(role IN ('owner','admin','member','node')), status TEXT NOT NULL DEFAULT 'active', created_at INTEGER NOT NULL, UNIQUE(team_id, principal_id));
+CREATE TABLE IF NOT EXISTS memberships (id TEXT PRIMARY KEY, team_id TEXT NOT NULL REFERENCES teams(id) ON DELETE CASCADE, principal_id TEXT NOT NULL REFERENCES principals(id) ON DELETE CASCADE, role TEXT NOT NULL CHECK(role IN ('owner','admin','member','node','guest')), status TEXT NOT NULL DEFAULT 'active', created_at INTEGER NOT NULL, UNIQUE(team_id, principal_id));
 CREATE TABLE IF NOT EXISTS invitations (id TEXT PRIMARY KEY, team_id TEXT NOT NULL REFERENCES teams(id) ON DELETE CASCADE, token_hash TEXT NOT NULL UNIQUE, role TEXT NOT NULL, recipient_email TEXT, invited_by TEXT NOT NULL REFERENCES principals(id), expires_at INTEGER NOT NULL, redeemed_at INTEGER, revoked_at INTEGER, created_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS owner_recovery_claims (id TEXT PRIMARY KEY, principal_id TEXT NOT NULL REFERENCES principals(id), token_hash TEXT NOT NULL UNIQUE, expires_at INTEGER NOT NULL, redeemed_at INTEGER, created_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS device_sessions (id TEXT PRIMARY KEY, principal_id TEXT NOT NULL REFERENCES principals(id) ON DELETE CASCADE, device_label TEXT NOT NULL, refresh_hash TEXT NOT NULL UNIQUE, revoked_at INTEGER, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL);
@@ -116,8 +116,32 @@ pub const TEAM_HUB_TABLES: &[&str] = &[
 pub struct TeamHubDb { path: PathBuf, db: Arc<UnifiedMetaDb> }
 
 pub fn now_unix() -> i64 { Utc::now().timestamp() }
+pub fn unix_to_iso(ts: i64) -> String {
+    chrono::DateTime::<Utc>::from_timestamp(ts, 0)
+        .unwrap_or_else(Utc::now)
+        .to_rfc3339()
+}
 pub fn sha256_hex(data: &[u8]) -> String { hex::encode(Sha256::digest(data)) }
+pub fn compute_hub_id(server_identity: &str) -> String {
+    format!("hub_{}", &sha256_hex(server_identity.as_bytes())[..16])
+}
 fn new_id(prefix: &str) -> String { format!("{prefix}_{}", &Uuid::new_v4().simple().to_string()[..16]) }
+pub(crate) fn slugify_name(name: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in name.chars() {
+        let low = ch.to_ascii_lowercase();
+        if low.is_ascii_alphanumeric() {
+            out.push(low);
+            last_dash = false;
+        } else if !out.is_empty() && !last_dash {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() { "general".into() } else { trimmed.chars().take(64).collect() }
+}
 
 /// Validates an OpenSSH `ssh-ed25519 <base64>` public key and returns `(canonical, sha256_hex)`.
 pub fn parse_openssh_ed25519_pubkey(raw: &str) -> Result<(String, String)> {
@@ -158,6 +182,35 @@ pub(crate) fn decode_std_base64(input: &str) -> Option<Vec<u8>> {
 fn init_team_hub_schema(db: &UnifiedMetaDb) -> Result<()> {
     db.init_subsystem_once("team_hub", |conn| {
         conn.execute_batch(SCHEMA_SQL)?;
+        // Upgrade pre-existing `memberships` tables whose CHECK constraint lacked `'guest'`.
+        let mem_sql: Option<String> = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='memberships'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(sql) = mem_sql {
+            if !sql.contains("'guest'") {
+                conn.execute_batch(
+                    "BEGIN IMMEDIATE;
+                     CREATE TABLE memberships_migrated (
+                         id TEXT PRIMARY KEY,
+                         team_id TEXT NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+                         principal_id TEXT NOT NULL REFERENCES principals(id) ON DELETE CASCADE,
+                         role TEXT NOT NULL CHECK(role IN ('owner','admin','member','node','guest')),
+                         status TEXT NOT NULL DEFAULT 'active',
+                         created_at INTEGER NOT NULL,
+                         UNIQUE(team_id, principal_id)
+                     );
+                     INSERT INTO memberships_migrated(id,team_id,principal_id,role,status,created_at)
+                         SELECT id,team_id,principal_id,role,status,created_at FROM memberships;
+                     DROP TABLE memberships;
+                     ALTER TABLE memberships_migrated RENAME TO memberships;
+                     COMMIT;",
+                )?;
+            }
+        }
         let (ts, digest) = (now_unix(), sha256_hex(SCHEMA_SQL.as_bytes()));
         for (ver, name) in MIGRATIONS {
             let dig = sha256_hex(format!("{ver}:{name}:{digest}").as_bytes());
@@ -254,18 +307,20 @@ impl TeamHubDb {
     pub fn redeem_bootstrap(&self, proof_hash: &str, team_name: &str, refresh_hash: &str) -> Result<(String, String, String)> {
         let ts = now_unix();
         self.db.write(|c| {
-            let row: Option<(String, String, String, String, i64, Option<i64>)> = c.query_row(
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let row: Option<(String, String, String, String, i64, Option<i64>)> = tx.query_row(
                 "SELECT id,recipient_email,display_name,device_label,expires_at,redeemed_at FROM bootstrap_delegations WHERE proof_hash=?1",
                 params![proof_hash], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
             ).optional()?;
             let (did, email, dname, dev, exp, red) = row.ok_or_else(|| anyhow!("invalid bootstrap proof"))?;
             if red.is_some() || exp <= ts { bail!("bootstrap proof expired or already redeemed"); }
             let (pid, tid, mid, sid) = (new_id("prn"), new_id("team"), new_id("mem"), new_id("dses"));
-            c.execute("UPDATE bootstrap_delegations SET redeemed_at=?1 WHERE id=?2", params![ts, did])?;
-            c.execute("INSERT INTO principals(id,kind,display_name,email,status,created_at) VALUES(?1,'human',?2,?3,'active',?4)", params![pid, dname, email, ts])?;
-            c.execute("INSERT INTO teams(id,name,owner_principal_id,created_at) VALUES(?1,?2,?3,?4)", params![tid, team_name, pid, ts])?;
-            c.execute("INSERT INTO memberships(id,team_id,principal_id,role,status,created_at) VALUES(?1,?2,?3,'owner','active',?4)", params![mid, tid, pid, ts])?;
-            c.execute("INSERT INTO device_sessions(id,principal_id,device_label,refresh_hash,expires_at,created_at) VALUES(?1,?2,?3,?4,?5,?6)", params![sid, pid, dev, refresh_hash, ts + 30 * 86400, ts])?;
+            tx.execute("UPDATE bootstrap_delegations SET redeemed_at=?1 WHERE id=?2", params![ts, did])?;
+            tx.execute("INSERT INTO principals(id,kind,display_name,email,status,created_at) VALUES(?1,'human',?2,?3,'active',?4)", params![pid, dname, email, ts])?;
+            tx.execute("INSERT INTO teams(id,name,owner_principal_id,created_at) VALUES(?1,?2,?3,?4)", params![tid, team_name, pid, ts])?;
+            tx.execute("INSERT INTO memberships(id,team_id,principal_id,role,status,created_at) VALUES(?1,?2,?3,'owner','active',?4)", params![mid, tid, pid, ts])?;
+            tx.execute("INSERT INTO device_sessions(id,principal_id,device_label,refresh_hash,expires_at,created_at) VALUES(?1,?2,?3,?4,?5,?6)", params![sid, pid, dev, refresh_hash, ts + 30 * 86400, ts])?;
+            tx.commit()?;
             Ok((pid, tid, sid))
         })
     }
@@ -308,17 +363,122 @@ impl TeamHubDb {
     pub fn redeem_invitation(&self, token_hash: &str, display_name: &str, email: &str, device_label: &str, refresh_hash: &str) -> Result<(String, String, String)> {
         let ts = now_unix();
         self.db.write(|c| {
-            let (inv_id, tid, role, exp, red, rev): (String, String, String, i64, Option<i64>, Option<i64>) = c.query_row(
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let (inv_id, tid, role, exp, red, rev): (String, String, String, i64, Option<i64>, Option<i64>) = tx.query_row(
                 "SELECT id,team_id,role,expires_at,redeemed_at,revoked_at FROM invitations WHERE token_hash=?1",
                 params![token_hash], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
             ).optional()?.ok_or_else(|| anyhow!("invalid invitation"))?;
             if red.is_some() || rev.is_some() || exp <= ts { bail!("invitation expired, revoked, or already redeemed"); }
             let (pid, mid, sid) = (new_id("prn"), new_id("mem"), new_id("dses"));
-            c.execute("UPDATE invitations SET redeemed_at=?1 WHERE id=?2", params![ts, inv_id])?;
-            c.execute("INSERT INTO principals(id,kind,display_name,email,status,created_at) VALUES(?1,'human',?2,?3,'active',?4)", params![pid, display_name, email, ts])?;
-            c.execute("INSERT INTO memberships(id,team_id,principal_id,role,status,created_at) VALUES(?1,?2,?3,?4,'active',?5)", params![mid, tid, pid, role, ts])?;
-            c.execute("INSERT INTO device_sessions(id,principal_id,device_label,refresh_hash,expires_at,created_at) VALUES(?1,?2,?3,?4,?5,?6)", params![sid, pid, device_label, refresh_hash, ts + 30 * 86400, ts])?;
+            tx.execute("UPDATE invitations SET redeemed_at=?1 WHERE id=?2", params![ts, inv_id])?;
+            tx.execute("INSERT INTO principals(id,kind,display_name,email,status,created_at) VALUES(?1,'human',?2,?3,'active',?4)", params![pid, display_name, email, ts])?;
+            tx.execute("INSERT INTO memberships(id,team_id,principal_id,role,status,created_at) VALUES(?1,?2,?3,?4,'active',?5)", params![mid, tid, pid, role, ts])?;
+            tx.execute("INSERT INTO device_sessions(id,principal_id,device_label,refresh_hash,expires_at,created_at) VALUES(?1,?2,?3,?4,?5,?6)", params![sid, pid, device_label, refresh_hash, ts + 30 * 86400, ts])?;
+            tx.commit()?;
             Ok((pid, tid, sid))
+        })
+    }
+    pub fn first_team_id(&self) -> Result<Option<String>> {
+        self.db.read(|c| {
+            Ok(c.query_row("SELECT id FROM teams ORDER BY created_at ASC, rowid ASC LIMIT 1", [], |r| r.get(0)).optional()?)
+        })
+    }
+    pub fn get_membership_role(&self, team_id: &str, principal_id: &str) -> Result<Option<String>> {
+        self.db.read(|c| {
+            Ok(c.query_row(
+                "SELECT role FROM memberships WHERE team_id=?1 AND principal_id=?2 AND status='active'",
+                params![team_id, principal_id],
+                |r| r.get(0),
+            ).optional()?)
+        })
+    }
+    pub fn list_members(&self, team_id: &str) -> Result<Vec<Value>> {
+        self.db.read(|c| {
+            let mut st = c.prepare(
+                "SELECT m.principal_id, p.email, p.display_name, m.role, m.status
+                 FROM memberships m JOIN principals p ON p.id=m.principal_id
+                 WHERE m.team_id=?1 ORDER BY m.created_at ASC, m.rowid ASC"
+            )?;
+            let rows = st.query_map(params![team_id], |r| {
+                let raw_role: String = r.get(3)?;
+                let role = if raw_role == "node" { "automation".to_string() } else { raw_role };
+                Ok(json!({
+                    "principal_id": r.get::<_, String>(0)?,
+                    "email": r.get::<_, Option<String>>(1)?,
+                    "display_name": r.get::<_, String>(2)?,
+                    "role": role,
+                    "status": r.get::<_, String>(4)?,
+                }))
+            })?;
+            Ok(rows.filter_map(Result::ok).collect())
+        })
+    }
+    pub fn update_member(&self, team_id: &str, principal_id: &str, role: Option<&str>, status: Option<&str>) -> Result<Option<Value>> {
+        self.db.write(|c| {
+            let existing: Option<(String, String)> = c.query_row(
+                "SELECT role, status FROM memberships WHERE team_id=?1 AND principal_id=?2",
+                params![team_id, principal_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            ).optional()?;
+            let Some((cur_role, cur_status)) = existing else { return Ok(None); };
+            let next_role = role.unwrap_or(&cur_role);
+            let next_status = status.unwrap_or(&cur_status);
+            c.execute(
+                "UPDATE memberships SET role=?1, status=?2 WHERE team_id=?3 AND principal_id=?4",
+                params![next_role, next_status, team_id, principal_id],
+            )?;
+            let row = c.query_row(
+                "SELECT m.principal_id, p.email, p.display_name, m.role, m.status
+                 FROM memberships m JOIN principals p ON p.id=m.principal_id
+                 WHERE m.team_id=?1 AND m.principal_id=?2",
+                params![team_id, principal_id],
+                |r| {
+                    let rr: String = r.get(3)?;
+                    let wire_role = if rr == "node" { "automation".to_string() } else { rr };
+                    Ok(json!({
+                        "principal_id": r.get::<_, String>(0)?,
+                        "email": r.get::<_, Option<String>>(1)?,
+                        "display_name": r.get::<_, String>(2)?,
+                        "role": wire_role,
+                        "status": r.get::<_, String>(4)?,
+                    }))
+                },
+            ).optional()?;
+            Ok(row)
+        })
+    }
+    pub fn list_invitations(&self, team_id: &str) -> Result<Vec<Value>> {
+        self.db.read(|c| {
+            let mut st = c.prepare(
+                "SELECT id, recipient_email, role, invited_by, created_at, expires_at
+                 FROM invitations
+                 WHERE team_id=?1 AND redeemed_at IS NULL AND revoked_at IS NULL
+                 ORDER BY created_at DESC"
+            )?;
+            let rows = st.query_map(params![team_id], |r| {
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    "invitee_email": r.get::<_, Option<String>>(1)?.unwrap_or_else(|| "invitee@example.com".into()),
+                    "role": r.get::<_, String>(2)?,
+                    "issued_by_principal_id": r.get::<_, String>(3)?,
+                    "created_at": unix_to_iso(r.get::<_, i64>(4)?),
+                    "expires_at": unix_to_iso(r.get::<_, i64>(5)?),
+                }))
+            })?;
+            Ok(rows.filter_map(Result::ok).collect())
+        })
+    }
+    pub fn revoke_invitation(&self, team_id: &str, invitation_id: &str) -> Result<bool> {
+        self.db.write(|c| {
+            Ok(c.execute(
+                "UPDATE invitations SET revoked_at=?1 WHERE team_id=?2 AND id=?3 AND revoked_at IS NULL AND redeemed_at IS NULL",
+                params![now_unix(), team_id, invitation_id],
+            )? > 0)
+        })
+    }
+    pub fn get_channel_team_id(&self, channel_id: &str) -> Result<Option<String>> {
+        self.db.read(|c| {
+            Ok(c.query_row("SELECT team_id FROM channels WHERE id=?1", params![channel_id], |r| r.get(0)).optional()?)
         })
     }
     pub fn enroll_node(&self, team_id: &str, server_identity: &str, display_name: &str, openssh_ed25519: &str) -> Result<Value> {
@@ -342,8 +502,154 @@ impl TeamHubDb {
     pub fn list_teams_for(&self, principal_id: &str) -> Result<Vec<Value>> {
         self.db.read(|c| {
             let mut st = c.prepare("SELECT t.id,t.name,m.role,t.created_at FROM teams t JOIN memberships m ON m.team_id=t.id WHERE m.principal_id=?1 AND m.status='active'")?;
-            let rows = st.query_map(params![principal_id], |r| Ok(json!({ "id": r.get::<_, String>(0)?, "name": r.get::<_, String>(1)?, "role": r.get::<_, String>(2)?, "created_at": r.get::<_, i64>(3)? })))?;
+            let rows = st.query_map(params![principal_id], |r| {
+                let id: String = r.get(0)?;
+                let name: String = r.get(1)?;
+                let raw_role: String = r.get(2)?;
+                let role = if raw_role == "node" { "automation".to_string() } else { raw_role };
+                let created_at: i64 = r.get(3)?;
+                Ok(json!({
+                    "id": id,
+                    "kind": "shared",
+                    "slug": slugify_name(&name),
+                    "display_name": name,
+                    "name": name,
+                    "role": role,
+                    "status": "active",
+                    "created_at": created_at,
+                }))
+            })?;
             Ok(rows.filter_map(Result::ok).collect())
+        })
+    }
+    pub fn is_bootstrapped(&self) -> Result<bool> {
+        self.db.read(|c| {
+            let count: i64 = c.query_row("SELECT COUNT(*) FROM principals WHERE kind='human'", [], |r| r.get(0))?;
+            Ok(count > 0)
+        })
+    }
+    pub fn get_principal(&self, principal_id: &str) -> Result<Option<Value>> {
+        self.db.read(|c| {
+            Ok(c.query_row(
+                "SELECT id,kind,display_name,email,status FROM principals WHERE id=?1",
+                params![principal_id],
+                |r| Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    "kind": r.get::<_, String>(1)?,
+                    "display_name": r.get::<_, String>(2)?,
+                    "email": r.get::<_, Option<String>>(3)?,
+                    "status": r.get::<_, String>(4)?,
+                })),
+            ).optional()?)
+        })
+    }
+    pub fn get_device_session(&self, session_id: &str) -> Result<Option<(Value, i64)>> {
+        self.db.read(|c| {
+            Ok(c.query_row(
+                "SELECT id,device_label,expires_at FROM device_sessions WHERE id=?1",
+                params![session_id],
+                |r| {
+                    let id: String = r.get(0)?;
+                    let label: String = r.get(1)?;
+                    let exp: i64 = r.get(2)?;
+                    Ok((json!({
+                        "id": id,
+                        "device_label": label,
+                        "expires_at": unix_to_iso(exp),
+                    }), exp))
+                },
+            ).optional()?)
+        })
+    }
+    pub fn get_team(&self, team_id: &str) -> Result<Option<Value>> {
+        self.db.read(|c| {
+            Ok(c.query_row(
+                "SELECT id,name FROM teams WHERE id=?1",
+                params![team_id],
+                |r| {
+                    let id: String = r.get(0)?;
+                    let name: String = r.get(1)?;
+                    Ok(json!({ "id": id, "name": name, "display_name": name, "slug": slugify_name(&name) }))
+                },
+            ).optional()?)
+        })
+    }
+    pub fn get_message_recipients(&self, team_id: &str, message_id: &str) -> Result<Vec<(String, String, i64)>> {
+        self.db.read(|c| {
+            let mut st = c.prepare("SELECT recipient_id,receipt_state,updated_at FROM team_message_recipients WHERE team_id=?1 AND message_id=?2 ORDER BY rowid ASC")?;
+            let rows = st.query_map(params![team_id, message_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            Ok(rows.filter_map(Result::ok).collect())
+        })
+    }
+    pub fn post_bulletin_with_seq(&self, team_id: &str, author_id: &str, title: &str, body: &str) -> Result<(String, i64, i64)> {
+        let (id, ts) = (new_id("blt"), now_unix());
+        self.db.write(|c| {
+            c.execute("INSERT INTO network_boards(id,team_id,author_id,title,body,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7)", params![id, team_id, author_id, title, body, ts, ts])?;
+            c.execute("INSERT INTO team_bulletin_changes(team_id,post_id,action,changed_at) VALUES(?1,?2,'created',?3)", params![team_id, id, ts])?;
+            let seq = c.last_insert_rowid();
+            Ok((id, seq, ts))
+        })
+    }
+    pub fn list_bulletin_with_seq(&self, team_id: &str) -> Result<Vec<(String, i64, String, String, String, i64)>> {
+        self.db.read(|c| {
+            let mut st = c.prepare(
+                "SELECT b.id, COALESCE((SELECT MAX(c.seq) FROM team_bulletin_changes c WHERE c.team_id=b.team_id AND c.post_id=b.id), b.rowid), b.author_id, b.title, b.body, b.created_at
+                 FROM network_boards b WHERE b.team_id=?1 AND b.deleted_at IS NULL ORDER BY 2 ASC"
+            )?;
+            let rows = st.query_map(params![team_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?;
+            Ok(rows.filter_map(Result::ok).collect())
+        })
+    }
+    pub fn update_attachment_uploaded_bytes(&self, attachment_id: &str, uploaded_bytes: u64) -> Result<()> {
+        self.db.write(|c| {
+            c.execute("UPDATE team_attachments SET uploaded_bytes=?1 WHERE id=?2", params![uploaded_bytes as i64, attachment_id])
+        })?;
+        Ok(())
+    }
+    pub fn get_attachment_full(&self, team_id: &str, attachment_id: &str) -> Result<Option<Value>> {
+        self.db.read(|c| {
+            Ok(c.query_row(
+                "SELECT id,message_id,filename,content_type,declared_size,uploaded_bytes,expected_sha256,actual_sha256,status,storage_path,created_at FROM team_attachments WHERE team_id=?1 AND id=?2",
+                params![team_id, attachment_id],
+                |r| Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    "message_id": r.get::<_, Option<String>>(1)?,
+                    "filename": r.get::<_, String>(2)?,
+                    "content_type": r.get::<_, String>(3)?,
+                    "declared_size": r.get::<_, i64>(4)?,
+                    "uploaded_bytes": r.get::<_, i64>(5)?,
+                    "expected_sha256": r.get::<_, Option<String>>(6)?,
+                    "actual_sha256": r.get::<_, Option<String>>(7)?,
+                    "status": r.get::<_, String>(8)?,
+                    "storage_path": r.get::<_, String>(9)?,
+                    "created_at": r.get::<_, i64>(10)?,
+                })),
+            ).optional()?)
+        })
+    }
+    pub fn get_team_skill(&self, team_id: &str, skill_id: &str) -> Result<Option<Value>> {
+        self.db.read(|c| {
+            Ok(c.query_row(
+                "SELECT s.id,s.slug,s.title,s.pinned,s.archived,s.latest_version,s.created_by,s.updated_at,
+                        COALESCE((SELECT COUNT(*) FROM team_skill_versions v WHERE v.skill_id=s.id), 1),
+                        COALESCE((SELECT LENGTH(CAST(v.body AS BLOB)) FROM team_skill_versions v WHERE v.skill_id=s.id AND v.version=s.latest_version), 1),
+                        COALESCE((SELECT v.created_at FROM team_skill_versions v WHERE v.skill_id=s.id AND v.version=1), s.updated_at)
+                 FROM team_skills s WHERE s.team_id=?1 AND s.id=?2",
+                params![team_id, skill_id],
+                |r| Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    "slug": r.get::<_, String>(1)?,
+                    "title": r.get::<_, String>(2)?,
+                    "pinned": r.get::<_, i64>(3)? != 0,
+                    "archived": r.get::<_, i64>(4)? != 0,
+                    "latest_version": r.get::<_, i64>(5)?,
+                    "created_by": r.get::<_, String>(6)?,
+                    "updated_at": r.get::<_, i64>(7)?,
+                    "versions_count": r.get::<_, i64>(8)?,
+                    "body_bytes": r.get::<_, i64>(9)?,
+                    "created_at": r.get::<_, i64>(10)?,
+                })),
+            ).optional()?)
         })
     }
     pub fn post_bulletin(&self, team_id: &str, author_id: &str, title: &str, body: &str) -> Result<Value> {
@@ -377,11 +683,78 @@ impl TeamHubDb {
             Ok((TeamMessageRow { id, queue_ordinal: ord, team_id: team_id.into(), kind: "message".into(), destination: destination.into(), mail_subject: subject.into(), title: String::new(), body: body.into(), thread_id, parent_message_id: parent_id.map(ToString::to_string), sender_principal_id: Some(sender_id.into()), created_at: ts }, seq))
         })
     }
+    pub fn get_team_message(&self, team_id: &str, message_id: &str) -> Result<Option<TeamMessageRow>> {
+        self.db.read(|c| {
+            Ok(c.query_row(
+                "SELECT id,queue_ordinal,team_id,kind,destination,mail_subject,title,body,thread_id,parent_message_id,sender_principal_id,created_at
+                 FROM team_messages WHERE team_id=?1 AND id=?2 AND deleted_at IS NULL",
+                params![team_id, message_id],
+                Self::map_msg,
+            ).optional()?)
+        })
+    }
     pub fn list_team_messages(&self, team_id: &str, limit: i64) -> Result<Vec<TeamMessageRow>> {
         self.db.read(|c| {
             let mut st = c.prepare("SELECT id,queue_ordinal,team_id,kind,destination,mail_subject,title,body,thread_id,parent_message_id,sender_principal_id,created_at FROM team_messages WHERE team_id=?1 AND deleted_at IS NULL ORDER BY queue_ordinal DESC LIMIT ?2")?;
             let rows = st.query_map(params![team_id, limit], Self::map_msg)?;
             Ok(rows.filter_map(Result::ok).collect())
+        })
+    }
+    pub fn list_team_messages_after(&self, team_id: &str, after_sequence: i64, limit: i64) -> Result<Vec<TeamMessageRow>> {
+        self.db.read(|c| {
+            let mut st = c.prepare("SELECT id,queue_ordinal,team_id,kind,destination,mail_subject,title,body,thread_id,parent_message_id,sender_principal_id,created_at FROM team_messages WHERE team_id=?1 AND deleted_at IS NULL AND queue_ordinal>?2 ORDER BY queue_ordinal ASC LIMIT ?3")?;
+            let rows = st.query_map(params![team_id, after_sequence, limit], Self::map_msg)?;
+            Ok(rows.filter_map(Result::ok).collect())
+        })
+    }
+    pub fn list_message_revisions(&self, team_id: &str, message_id: &str) -> Result<Vec<(i64, String, String, i64)>> {
+        self.db.read(|c| {
+            let mut st = c.prepare("SELECT version,body,edited_by,created_at FROM team_message_revisions WHERE team_id=?1 AND message_id=?2 ORDER BY version ASC")?;
+            let rows = st.query_map(params![team_id, message_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            Ok(rows.filter_map(Result::ok).collect())
+        })
+    }
+    pub fn record_message_receipt(&self, team_id: &str, message_id: &str, actor_principal_id: &str, state: &str, recipient_id: Option<&str>) -> Result<Option<Vec<(String, String, i64)>>> {
+        let ts = now_unix();
+        self.db.write(|c| {
+            let exists: Option<String> = c.query_row(
+                "SELECT id FROM team_messages WHERE team_id=?1 AND id=?2 AND deleted_at IS NULL",
+                params![team_id, message_id],
+                |r| r.get(0),
+            ).optional()?;
+            if exists.is_none() {
+                return Ok(None);
+            }
+            if let Some(rcpt) = recipient_id.filter(|s| !s.trim().is_empty() && *s != "@@all" && *s != "all") {
+                let updated = c.execute(
+                    "UPDATE team_message_recipients SET receipt_state=?1, inbox_unread=CASE WHEN ?1='read' THEN 0 ELSE inbox_unread END, updated_at=?2 WHERE team_id=?3 AND message_id=?4 AND recipient_id=?5",
+                    params![state, ts, team_id, message_id, rcpt],
+                )?;
+                if updated == 0 {
+                    c.execute(
+                        "INSERT INTO team_message_recipients(team_id,message_id,recipient_id,inbox_unread,receipt_state,updated_at) VALUES(?1,?2,?3,?4,?5,?6)",
+                        params![team_id, message_id, rcpt, if state == "read" { 0 } else { 1 }, state, ts],
+                    )?;
+                }
+            } else {
+                let updated = c.execute(
+                    "UPDATE team_message_recipients SET receipt_state=?1, inbox_unread=CASE WHEN ?1='read' THEN 0 ELSE inbox_unread END, updated_at=?2 WHERE team_id=?3 AND message_id=?4 AND recipient_id NOT IN ('@@all','all')",
+                    params![state, ts, team_id, message_id],
+                )?;
+                if updated == 0 {
+                    let fallback = format!("human:{actor_principal_id}");
+                    c.execute(
+                        "INSERT INTO team_message_recipients(team_id,message_id,recipient_id,inbox_unread,receipt_state,updated_at) VALUES(?1,?2,?3,?4,?5,?6)
+                         ON CONFLICT(team_id,message_id,recipient_id) DO UPDATE SET receipt_state=excluded.receipt_state, inbox_unread=excluded.inbox_unread, updated_at=excluded.updated_at",
+                        params![team_id, message_id, fallback, if state == "read" { 0 } else { 1 }, state, ts],
+                    )?;
+                }
+            }
+            let mut st = c.prepare(
+                "SELECT recipient_id,receipt_state,updated_at FROM team_message_recipients WHERE team_id=?1 AND message_id=?2 AND recipient_id NOT IN ('@@all','all') ORDER BY rowid ASC"
+            )?;
+            let rows: Vec<(String, String, i64)> = st.query_map(params![team_id, message_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.filter_map(Result::ok).collect();
+            Ok(Some(rows))
         })
     }
     pub fn search_team_messages_fts(&self, team_id: &str, query: &str, limit: i64) -> Result<Vec<TeamMessageRow>> {
@@ -476,13 +849,65 @@ impl TeamHubDb {
     }
     pub fn list_team_skills(&self, team_id: &str) -> Result<Vec<Value>> {
         self.db.read(|c| {
-            let mut st = c.prepare("SELECT id,slug,title,pinned,archived,latest_version,updated_at FROM team_skills WHERE team_id=?1 ORDER BY pinned DESC, updated_at DESC")?;
-            let rows = st.query_map(params![team_id], |r| Ok(json!({ "id": r.get::<_, String>(0)?, "slug": r.get::<_, String>(1)?, "title": r.get::<_, String>(2)?, "pinned": r.get::<_, i64>(3)? != 0, "archived": r.get::<_, i64>(4)? != 0, "latest_version": r.get::<_, i64>(5)?, "updated_at": r.get::<_, i64>(6)? })))?;
+            let mut st = c.prepare(
+                "SELECT s.id,s.slug,s.title,s.pinned,s.archived,s.latest_version,s.created_by,s.updated_at,
+                        COALESCE((SELECT COUNT(*) FROM team_skill_versions v WHERE v.skill_id=s.id), 1),
+                        COALESCE((SELECT LENGTH(CAST(v.body AS BLOB)) FROM team_skill_versions v WHERE v.skill_id=s.id AND v.version=s.latest_version), 1),
+                        COALESCE((SELECT v.created_at FROM team_skill_versions v WHERE v.skill_id=s.id AND v.version=1), s.updated_at)
+                 FROM team_skills s WHERE s.team_id=?1 ORDER BY s.pinned DESC, s.updated_at DESC"
+            )?;
+            let rows = st.query_map(params![team_id], |r| Ok(json!({
+                "id": r.get::<_, String>(0)?,
+                "slug": r.get::<_, String>(1)?,
+                "title": r.get::<_, String>(2)?,
+                "pinned": r.get::<_, i64>(3)? != 0,
+                "archived": r.get::<_, i64>(4)? != 0,
+                "latest_version": r.get::<_, i64>(5)?,
+                "created_by": r.get::<_, String>(6)?,
+                "updated_at": r.get::<_, i64>(7)?,
+                "versions_count": r.get::<_, i64>(8)?,
+                "body_bytes": r.get::<_, i64>(9)?,
+                "created_at": r.get::<_, i64>(10)?,
+            })))?;
             Ok(rows.filter_map(Result::ok).collect())
         })
     }
+    pub fn list_team_skill_versions(&self, skill_id: &str) -> Result<Vec<(i64, String, String, String, i64)>> {
+        self.db.read(|c| {
+            let mut st = c.prepare(
+                "SELECT version,body,sha256,created_by,created_at FROM team_skill_versions WHERE skill_id=?1 ORDER BY version DESC"
+            )?;
+            let rows = st.query_map(params![skill_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
+            Ok(rows.filter_map(Result::ok).collect())
+        })
+    }
+    pub fn get_team_skill_version(&self, skill_id: &str, version: i64) -> Result<Option<(i64, String, String, String, i64)>> {
+        self.db.read(|c| {
+            Ok(c.query_row(
+                "SELECT version,body,sha256,created_by,created_at FROM team_skill_versions WHERE skill_id=?1 AND version=?2",
+                params![skill_id, version],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            ).optional()?)
+        })
+    }
     pub fn set_skill_flag(&self, team_id: &str, skill_id: &str, col: &str, val: bool) -> Result<bool> {
-        let sql = match col { "pinned" => "UPDATE team_skills SET pinned=?1, updated_at=?2 WHERE team_id=?3 AND id=?4", "archived" => "UPDATE team_skills SET archived=?1, updated_at=?2 WHERE team_id=?3 AND id=?4", _ => bail!("invalid flag") };
+        let sql = match col {
+            "pinned" => {
+                if val {
+                    "UPDATE team_skills SET pinned=1, archived=0, updated_at=?2 WHERE team_id=?3 AND id=?4 AND (?1=1 OR 1=1)"
+                } else {
+                    "UPDATE team_skills SET pinned=?1, updated_at=?2 WHERE team_id=?3 AND id=?4"
+                }
+            }
+            "archived" => {
+                if val {
+                    "UPDATE team_skills SET archived=1, pinned=0, updated_at=?2 WHERE team_id=?3 AND id=?4 AND (?1=1 OR 1=1)"
+                } else {
+                    "UPDATE team_skills SET archived=?1, updated_at=?2 WHERE team_id=?3 AND id=?4"
+                }
+            }
+            _ => bail!("invalid flag"),
+        };
         self.db.write(|c| Ok(c.execute(sql, params![if val { 1 } else { 0 }, now_unix(), team_id, skill_id])? > 0))
     }
     pub fn create_channel(&self, team_id: &str, slug: &str, name: &str, actor: &str) -> Result<Value> {

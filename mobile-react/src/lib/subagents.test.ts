@@ -702,6 +702,85 @@ for (const [terminalType, patch] of [
     matches(agents.find(a => a.id === 'call-1'), { backend: 'gemini', name: 'Codebase Researcher', kind: 'research', status: 'completed' }, 'Antigravity invoke_subagent completes')
     matches(agents.find(a => a.id === 'call-2'), { backend: 'gemini', name: 'code_explorer', kind: 'code_explorer', status: 'stopped' }, 'Antigravity invoke_agent stopped output')
   }
+
+  // keeps Antigravity invoke_subagent running on async launch receipt instead of completing in 0s
+  {
+    const launchReceipt = 'Created the following subagent:\n{\n  "conversationId": "conv-sub-1"\n}\nThe subagent will send you a message when it has completed its task.'
+    const liveAgents = subagentsFromEvents([
+      event(1, 'tool_started', {
+        run_id: 'run-agy', backend: 'gemini', tool_id: 'call-empty', ts: '2026-12-06T23:00:00Z',
+        tool: { id: 'call-empty', name: 'invoke_subagent', input: { TypeName: 'research', Role: 'Reviewer A', Prompt: 'Audit' } },
+      }),
+      event(2, 'tool_finished', {
+        run_id: 'run-agy', backend: 'gemini', tool_id: 'call-empty', ts: '2026-12-06T23:00:00Z', exit_code: 0,
+        tool: { id: 'call-empty', name: 'invoke_subagent' }, output: '',
+      }),
+      event(3, 'tool_started', {
+        run_id: 'run-agy', backend: 'gemini', tool_id: 'call-json', ts: '2026-12-06T23:00:01Z',
+        tool: { id: 'call-json', name: 'invoke_subagent', input: { TypeName: 'self', Role: 'Fix Worker', Prompt: 'Fix' } },
+      }),
+      event(4, 'tool_finished', {
+        run_id: 'run-agy', backend: 'gemini', tool_id: 'call-json', ts: '2026-12-06T23:00:01Z', exit_code: 0,
+        tool: { id: 'call-json', name: 'invoke_subagent' }, output: launchReceipt,
+      }),
+    ], 'gemini')
+
+    assert.equal(liveAgents.length, 2)
+    matches(liveAgents.find(a => a.id === 'call-empty'), {
+      backend: 'gemini', name: 'Reviewer A', status: 'running', background: true, latestActivity: 'Running in the background',
+    }, 'empty invoke_subagent output stays running in background')
+    matches(liveAgents.find(a => a.id === 'call-json'), {
+      backend: 'gemini', name: 'Fix Worker', status: 'running', background: true, providerRef: 'conv-sub-1', latestActivity: 'Running in the background',
+    }, 'JSON launch receipt stays running with conversationId providerRef')
+
+    // Mid-turn authoritative subagent_state binds via conversationId without affecting sibling
+    const midTurn = subagentsFromEvents([
+      event(1, 'tool_started', {
+        run_id: 'run-agy', backend: 'gemini', tool_id: 'call-empty', ts: '2026-12-06T23:00:00Z',
+        tool: { id: 'call-empty', name: 'invoke_subagent', input: { TypeName: 'research', Role: 'Reviewer A', Prompt: 'Audit' } },
+      }),
+      event(2, 'tool_finished', {
+        run_id: 'run-agy', backend: 'gemini', tool_id: 'call-empty', ts: '2026-12-06T23:00:00Z', exit_code: 0,
+        tool: { id: 'call-empty', name: 'invoke_subagent' }, output: '',
+      }),
+      event(3, 'tool_started', {
+        run_id: 'run-agy', backend: 'gemini', tool_id: 'call-json', ts: '2026-12-06T23:00:01Z',
+        tool: { id: 'call-json', name: 'invoke_subagent', input: { TypeName: 'self', Role: 'Fix Worker', Prompt: 'Fix' } },
+      }),
+      event(4, 'tool_finished', {
+        run_id: 'run-agy', backend: 'gemini', tool_id: 'call-json', ts: '2026-12-06T23:00:01Z', exit_code: 0,
+        tool: { id: 'call-json', name: 'invoke_subagent' }, output: launchReceipt,
+      }),
+      event(5, 'subagent_state', {
+        run_id: 'run-agy', backend: 'gemini', ts: '2026-12-06T23:02:01Z',
+        subagent_id: 'conv-sub-1', subagent_status: 'completed', subagent_summary: 'All fixes verified',
+      }),
+    ], 'gemini')
+
+    const completed = midTurn.find(a => a.id === 'conv-sub-1')!
+    matches(completed, {
+      status: 'completed', summary: 'All fixes verified', updatedAt: '2026-12-06T23:02:01Z',
+    }, 'authoritative subagent_state binds via conversationId')
+    assert.equal(Date.parse(completed.updatedAt) - Date.parse(completed.startedAt), 120_000)
+    matches(midTurn.find(a => a.id === 'call-empty'), { status: 'running' }, 'sibling remains running')
+
+    // Non-authoritative sibling completes at turn_finished with real elapsed duration (not 0s)
+    const ended = subagentsFromEvents([
+      event(1, 'tool_started', {
+        run_id: 'run-agy', backend: 'gemini', tool_id: 'call-empty', ts: '2026-12-06T23:00:00Z',
+        tool: { id: 'call-empty', name: 'invoke_subagent', input: { TypeName: 'research', Role: 'Reviewer A', Prompt: 'Audit' } },
+      }),
+      event(2, 'tool_finished', {
+        run_id: 'run-agy', backend: 'gemini', tool_id: 'call-empty', ts: '2026-12-06T23:00:00Z', exit_code: 0,
+        tool: { id: 'call-empty', name: 'invoke_subagent' }, output: '',
+      }),
+      event(3, 'turn_finished', {
+        run_id: 'run-agy', backend: 'gemini', ts: '2026-12-06T23:05:00Z', exit_code: 0,
+      }),
+    ], 'gemini')
+    matches(ended[0], { status: 'completed', updatedAt: '2026-12-06T23:05:00Z' }, 'sibling completes at turn_finished')
+    assert.equal(Date.parse(ended[0].updatedAt) - Date.parse(ended[0].startedAt), 300_000)
+  }
 }
 
 console.log('subagent parser regressions passed')

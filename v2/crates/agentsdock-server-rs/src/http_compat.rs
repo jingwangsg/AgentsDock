@@ -10,7 +10,7 @@ use crate::ws_close::{
     WS_CLOSE_NORMAL, WS_CLOSE_NOT_FOUND, WS_CLOSE_UNAUTHORIZED,
 };
 use agentsdock_core::timeline::client_safe_event;
-use agentsdock_proto::Backend;
+use agentsdock_proto::{Backend, Event};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
@@ -34,6 +34,8 @@ pub struct ServerServices {
     pub jobs_store: Arc<crate::jobs_daemon::JobsStore>,
     pub mailbox: Arc<crate::mailbox_cross_chat::CrossChatMailbox>,
     pub cross_server_mail: Arc<crate::cross_server_mail::CrossServerMailService>,
+    pub mail_hints_broker: Arc<crate::team_mail_hints::RuntimeMailHintsBroker>,
+    pub team_hub_mgr: Arc<crate::team_hub_api::TeamHubManager>,
     pub secure_peer_mgr: Arc<crate::secure_peer_api::SecurePeerManager>,
 }
 
@@ -71,6 +73,12 @@ impl ServerServices {
         cross_server_mail.set_remote_manager(remote_mgr.clone());
         cross_server_mail.set_mailbox(mailbox.clone());
 
+        let mail_hints_broker =
+            crate::team_mail_hints::RuntimeMailHintsBroker::from_store(store.clone());
+        let team_hub_mgr = crate::team_hub_api::TeamHubManager::from_store(store.clone());
+        team_hub_mgr.set_mail_hints_broker(mail_hints_broker.clone());
+        store.set_team_hub_manager(Arc::downgrade(&team_hub_mgr));
+
         let secure_peer_mgr = crate::secure_peer_api::SecurePeerManager::from_store(store.clone());
 
         Arc::new(Self {
@@ -83,6 +91,8 @@ impl ServerServices {
             jobs_store,
             mailbox,
             cross_server_mail,
+            mail_hints_broker,
+            team_hub_mgr,
             secure_peer_mgr,
         })
     }
@@ -112,6 +122,7 @@ pub fn build_router_with_services(
     store.set_surfaces_revision(services.surfaces_store.surfaces_revision());
     store.set_folder_order_revision(services.surfaces_store.folder_order_revision());
     store.set_group_chats_revision(services.group_mgr.revision());
+    store.set_team_hub_manager(Arc::downgrade(&services.team_hub_mgr));
 
     let core_routes = Router::new()
         .route("/api/health", get(health))
@@ -192,7 +203,9 @@ pub fn build_router_with_services(
             crate::cross_server_mail::router_with_service(services.cross_server_mail.clone())
                 .layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
         )
-        .merge(crate::team_mail_hints::router(store.clone()))
+        .merge(crate::team_mail_hints::router_with_broker(
+            services.mail_hints_broker.clone(),
+        ))
         // Wave 2 — Domain G: Remote Servers, Reverse Proxy, Team Hub, Secure Peers, Server Lifecycle
         .merge(crate::remote_servers_api::router_with_manager(
             services.remote_mgr.clone(),
@@ -202,7 +215,7 @@ pub fn build_router_with_services(
                 .layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
         )
         .merge(
-            crate::team_hub_api::router(store.clone())
+            crate::team_hub_api::router_with_manager(services.team_hub_mgr.clone())
                 .layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
         )
         .merge(
@@ -667,6 +680,152 @@ fn default_limit() -> usize {
     200
 }
 
+/// Sanitizes legacy persisted reasoning events (`reasoning_done`, covered or orphan
+/// `reasoning_delta`, and legacy `ephemeral: true` rows) and coalesces consecutive
+/// `assistant_text` delta chunks sharing `(run_id, item_id)` with a non-empty `item_id`.
+pub fn sanitize_session_events_for_read(events: Vec<Event>) -> Vec<Event> {
+    let mut completed_reasoning: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
+    for ev in &events {
+        if matches!(ev.event_type.as_str(), "reasoning_summary" | "reasoning_text") {
+            let run_id = ev.run_id.as_deref().unwrap_or("").trim();
+            let item_id = ev.item_id.as_deref().unwrap_or("").trim();
+            if !run_id.is_empty() || !item_id.is_empty() {
+                completed_reasoning.insert((run_id.to_string(), item_id.to_string()));
+            }
+        }
+    }
+
+    let mut out: Vec<Event> = Vec::with_capacity(events.len());
+    let mut orphan_reasoning_idx: std::collections::HashMap<(String, String), usize> =
+        std::collections::HashMap::new();
+
+    for mut ev in events {
+        if ev.event_type == "reasoning_done" {
+            continue;
+        }
+        if ev.extra.get("ephemeral").and_then(|v| v.as_bool()) == Some(true) {
+            continue;
+        }
+        if ev.event_type == "reasoning_delta" {
+            let run_id = ev.run_id.as_deref().unwrap_or("").trim().to_string();
+            let item_id = ev.item_id.as_deref().unwrap_or("").trim().to_string();
+            let has_key = !run_id.is_empty() || !item_id.is_empty();
+            if has_key && completed_reasoning.contains(&(run_id.clone(), item_id.clone())) {
+                continue;
+            }
+            if has_key {
+                let key = (run_id, item_id);
+                if let Some(&idx) = orphan_reasoning_idx.get(&key) {
+                    let prev = &mut out[idx];
+                    if let Some(chunk) = ev.text.as_deref() {
+                        match prev.text.as_mut() {
+                            Some(t) => t.push_str(chunk),
+                            None => prev.text = Some(chunk.to_string()),
+                        }
+                    }
+                    if prev.reasoning_after_seq.is_none() {
+                        prev.reasoning_after_seq = ev.reasoning_after_seq;
+                    }
+                    let prev_through = prev
+                        .extra
+                        .get("merged_through_seq")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(prev.seq);
+                    let ev_through = ev
+                        .extra
+                        .get("merged_through_seq")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(ev.seq)
+                        .max(ev.seq);
+                    if ev_through > prev_through {
+                        prev.extra
+                            .insert("merged_through_seq".into(), serde_json::json!(ev_through));
+                    }
+                    continue;
+                }
+                ev.event_type = "reasoning_summary".to_string();
+                ev.phase = Some("summary".to_string());
+                ev.delta = None;
+                orphan_reasoning_idx.insert(key, out.len());
+                out.push(ev);
+                continue;
+            }
+            if ev.text.as_deref().map(str::trim).is_none_or(str::is_empty) {
+                continue;
+            }
+            ev.event_type = "reasoning_summary".to_string();
+            ev.phase = Some("summary".to_string());
+            ev.delta = None;
+            out.push(ev);
+            continue;
+        }
+
+        if ev.event_type == "assistant_text"
+            && ev.delta == Some(true)
+            && ev
+                .item_id
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty())
+        {
+            let item_id = ev.item_id.as_deref().unwrap().trim();
+            let run_id = ev.run_id.as_deref().unwrap_or("").trim();
+            let can_merge = out.last().is_some_and(|prev| {
+                prev.event_type == "assistant_text"
+                    && prev.delta == Some(true)
+                    && prev.item_id.as_deref().map(str::trim) == Some(item_id)
+                    && prev.run_id.as_deref().unwrap_or("").trim() == run_id
+            });
+            if can_merge {
+                let prev = out.last_mut().unwrap();
+                if let Some(chunk) = ev.text.as_deref() {
+                    match prev.text.as_mut() {
+                        Some(t) => t.push_str(chunk),
+                        None => prev.text = Some(chunk.to_string()),
+                    }
+                }
+                let prev_through = prev
+                    .extra
+                    .get("merged_through_seq")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(prev.seq);
+                let ev_through = ev
+                    .extra
+                    .get("merged_through_seq")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(ev.seq)
+                    .max(ev.seq);
+                prev.extra.insert(
+                    "merged_through_seq".into(),
+                    serde_json::json!(prev_through.max(ev_through)),
+                );
+                continue;
+            }
+        }
+
+        out.push(ev);
+    }
+
+    if !orphan_reasoning_idx.is_empty() {
+        let orphan_positions: std::collections::HashSet<usize> =
+            orphan_reasoning_idx.into_values().collect();
+        let mut idx = 0usize;
+        out.retain(|ev| {
+            let cur = idx;
+            idx += 1;
+            if orphan_positions.contains(&cur)
+                && ev.text.as_deref().map(str::trim).is_none_or(str::is_empty)
+            {
+                return false;
+            }
+            true
+        });
+    }
+
+    out
+}
+
 async fn get_session(
     State(store): State<Arc<ServerStore>>,
     headers: HeaderMap,
@@ -688,12 +847,33 @@ async fn get_session(
     if q.after == 0 {
         match store.load_events_page_raw_json_with_options(&session_id, q.before, limit, q.skeleton) {
             Ok(raw_events) => {
-                let total = raw_events.len();
+                let raw_count = raw_events.len();
                 let window_count = store
                     .count_events_window(&session_id, 0, q.before)
-                    .unwrap_or(total);
-                let events_omitted_before = window_count.saturating_sub(total);
+                    .unwrap_or(raw_count);
+                let events_omitted_before = window_count.saturating_sub(raw_count);
                 let has_more = events_omitted_before > 0;
+                let needs_sanitize = raw_events.iter().any(|s| {
+                    s.contains("\"reasoning_delta\"")
+                        || s.contains("\"reasoning_done\"")
+                        || s.contains("\"delta\":true")
+                        || s.contains("\"delta\": true")
+                        || s.contains("\"ephemeral\":true")
+                        || s.contains("\"ephemeral\": true")
+                });
+                let raw_events = if needs_sanitize {
+                    let parsed: Vec<Event> = raw_events
+                        .iter()
+                        .filter_map(|s| serde_json::from_str::<Event>(s).ok())
+                        .collect();
+                    sanitize_session_events_for_read(parsed)
+                        .into_iter()
+                        .filter_map(|ev| serde_json::to_string(&ev).ok())
+                        .collect()
+                } else {
+                    raw_events
+                };
+                let total = raw_events.len();
                 let sess_json = serde_json::to_string(&session).unwrap_or_else(|_| "{}".into());
                 let queued_json = serde_json::to_string(&store.list_queued(&session_id).unwrap_or_default())
                     .unwrap_or_else(|_| "[]".into());
@@ -743,12 +923,14 @@ async fn get_session(
         }
     }
     match store.load_events_page_with_options(&session_id, q.after, q.before, limit, q.skeleton) {
-        Ok(events) => {
+        Ok(raw_events) => {
+            let raw_count = raw_events.len();
             let window_count = store
                 .count_events_window(&session_id, q.after, q.before)
-                .unwrap_or(events.len());
-            let events_omitted_after = window_count.saturating_sub(events.len());
+                .unwrap_or(raw_count);
+            let events_omitted_after = window_count.saturating_sub(raw_count);
             let has_more = events_omitted_after > 0;
+            let events = sanitize_session_events_for_read(raw_events);
             let queued_turns = store.list_queued(&session_id).unwrap_or_default();
             let pins = store.list_pins(&session_id).unwrap_or_default();
             Json(serde_json::json!({
@@ -1842,26 +2024,42 @@ async fn handle_events_ws(
 
     // Full catchup pagination beyond 500 events.
     loop {
-        let Ok(page) = store.load_events_page_with_options(&session_id, last_sent_seq, None, 500, skeleton) else {
+        let Ok(raw_page) = store.load_events_page_with_options(&session_id, last_sent_seq, None, 500, skeleton) else {
             break;
         };
-        if page.is_empty() {
+        if raw_page.is_empty() {
             break;
         }
-        let page_len = page.len();
+        let page_len = raw_page.len();
+        let raw_max_seq = raw_page.last().map(|e| e.seq).unwrap_or(last_sent_seq);
+        let page = sanitize_session_events_for_read(raw_page);
         for ev in page {
-            if ev.seq <= last_sent_seq {
+            let ev_end_seq = ev
+                .extra
+                .get("merged_through_seq")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(ev.seq)
+                .max(ev.seq);
+            if ev_end_seq <= last_sent_seq {
                 continue;
             }
-            last_sent_seq = ev.seq;
+            last_sent_seq = ev_end_seq;
             if let Ok(txt) = serde_json::to_string(&ev) {
                 if socket.send(Message::Text(txt)).await.is_err() {
                     return;
                 }
             }
         }
+        last_sent_seq = last_sent_seq.max(raw_max_seq);
         if page_len < 500 {
             break;
+        }
+    }
+    if let Some(snap) = store.reasoning_stream_snapshot_if_active(&session_id) {
+        if let Ok(txt) = serde_json::to_string(&snap) {
+            if socket.send(Message::Text(txt)).await.is_err() {
+                return;
+            }
         }
     }
 

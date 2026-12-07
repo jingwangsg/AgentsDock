@@ -27,7 +27,7 @@ use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use tokio::sync::{broadcast, Mutex as AsyncMutex};
-use tokio::task::JoinHandle;
+use tokio::task::AbortHandle;
 use uuid::Uuid;
 
 pub const MAX_QUESTION_CHARS: usize = 8_000;
@@ -162,7 +162,7 @@ fn default_executor() -> SideChatExecutor {
 pub struct SideChatService {
     pub store: Arc<ServerStore>, db: Arc<UnifiedMetaDb>,
     locks: Mutex<HashMap<(String, String), Arc<AsyncMutex<()>>>>,
-    tasks: Mutex<HashMap<(String, String), JoinHandle<()>>>,
+    tasks: Mutex<HashMap<(String, String, String), AbortHandle>>,
     broadcast_tx: broadcast::Sender<Value>, executor: Mutex<SideChatExecutor>,
 }
 
@@ -315,12 +315,17 @@ impl SideChatService {
         self.emit_updated(&session.id, rev);
 
         let svc = Arc::clone(self);
-        let key = (owner.clone(), session.id.clone());
+        let key = (owner.clone(), session.id.clone(), request_id.clone());
         let sid = session.id.clone();
         let sc_id = side_chat_id.clone();
         let req_id = request_id.clone();
         let exec = self.executor.lock().clone();
         let handle = tokio::spawn(async move {
+            struct CleanupGuard { svc: Arc<SideChatService>, key: (String, String, String) }
+            impl Drop for CleanupGuard {
+                fn drop(&mut self) { self.svc.tasks.lock().remove(&self.key); }
+            }
+            let _cleanup = CleanupGuard { svc: svc.clone(), key: (owner.clone(), sid.clone(), req_id.clone()) };
             let (s_svc, s_owner, s_sid, s_sc, s_req) = (svc.clone(), owner.clone(), sid.clone(), sc_id.clone(), req_id.clone());
             let on_step: Arc<dyn Fn(Value) + Send + Sync> = Arc::new(move |step| {
                 let (svc2, o2, sid2, sc2, req2) = (s_svc.clone(), s_owner.clone(), s_sid.clone(), s_sc.clone(), s_req.clone());
@@ -331,9 +336,8 @@ impl SideChatService {
                 question: stored_q, file_ids: dedup_files, history, carrier, on_step,
             }).await;
             svc.finish_exchange(&owner, &sid, &sc_id, &req_id, res).await;
-            svc.tasks.lock().remove(&(owner, sid));
         });
-        self.tasks.lock().insert(key, handle);
+        self.tasks.lock().insert(key, handle.abort_handle());
         Ok(state)
     }
 
@@ -421,12 +425,14 @@ impl SideChatService {
                     doc.last_request_id = Some(request_id.to_string());
                     doc.revision = doc.revision.saturating_add(1);
                     self.save_doc(owner, session_id, &doc, None)?;
-                    if let Some(t) = self.tasks.lock().remove(&(owner.to_string(), session_id.to_string())) { t.abort(); }
+                    if let Some(t) = self.tasks.lock().remove(&(owner.to_string(), session_id.to_string(), request_id.to_string())) { t.abort(); }
                     (Self::to_public_state(&doc), Some(doc.revision))
                 } else {
+                    if let Some(t) = self.tasks.lock().remove(&(owner.to_string(), session_id.to_string(), request_id.to_string())) { t.abort(); }
                     (Self::to_public_state(&doc), None)
                 }
             } else {
+                if let Some(t) = self.tasks.lock().remove(&(owner.to_string(), session_id.to_string(), request_id.to_string())) { t.abort(); }
                 if self.get_receipt(owner, session_id, request_id)?.is_none() {
                     let _ = self.save_doc(owner, session_id, &doc, Some((request_id, &receipt_digest("", &[]))));
                 }
@@ -445,7 +451,17 @@ impl SideChatService {
             if expected_side_chat_id.is_some_and(|id| doc.side_chat_id != id) {
                 return Ok(Self::to_public_state(&doc));
             }
-            if let Some(t) = self.tasks.lock().remove(&(owner.to_string(), session_id.to_string())) { t.abort(); }
+            {
+                let mut tasks = self.tasks.lock();
+                let keys: Vec<(String, String, String)> = tasks
+                    .keys()
+                    .filter(|(o, s, _)| o == owner && s == session_id)
+                    .cloned()
+                    .collect();
+                for k in keys {
+                    if let Some(t) = tasks.remove(&k) { t.abort(); }
+                }
+            }
             doc.side_chat_id = Uuid::new_v4().simple().to_string();
             doc.exchanges.clear();
             doc.last_request_id = None;
@@ -488,7 +504,7 @@ pub fn router_with_state(state: Arc<SideChatService>) -> Router {
         .route("/api/sessions/:id/side-chat/rewind", post(rewind_side_chat))
         .route("/api/sessions/:id/side-chat/requests/:request_id", delete(cancel_side_chat_request))
         .route("/api/sessions/:id/side-chat/:side_chat_id", delete(clear_side_chat_by_id))
-        .route("/api/sessions/:id/side-questions", get(get_side_chat).post(post_side_chat))
+        .route("/api/sessions/:id/side-questions", get(get_side_chat).post(post_side_question_sync))
         .route("/api/sessions/:id/side-questions/:request_id", delete(legacy_cancel_side_question))
         .route("/api/sessions/:id/side-chats", get(get_side_chat).delete(delete_side_chat))
         .route("/api/sessions/:id/side-chats/:side_chat_id", delete(legacy_close_side_chat))
@@ -498,6 +514,133 @@ pub fn router_with_state(state: Arc<SideChatService>) -> Router {
 async fn get_side_chat(State(svc): State<Arc<SideChatService>>, AxumPath(id): AxumPath<String>, method: Method, headers: HeaderMap, RawQuery(q): RawQuery) -> Response {
     let (owner, _) = match guard_owner(&svc, &method, &headers, q.as_deref(), &id) { Ok(v) => v, Err(r) => return r };
     match svc.snapshot(&owner, &id).await { Ok(st) => no_store_json(StatusCode::OK, st), Err((c, m)) => json_error(c, m) }
+}
+
+async fn post_side_question_sync(State(svc): State<Arc<SideChatService>>, AxumPath(id): AxumPath<String>, method: Method, headers: HeaderMap, RawQuery(q): RawQuery, Json(body): Json<Value>) -> Response {
+    let (owner, session) = match guard_owner(&svc, &method, &headers, q.as_deref(), &id) { Ok(v) => v, Err(r) => return r };
+    let Some(req_id) = body.get("request_id").and_then(Value::as_str).map(ToString::to_string) else { return json_error(StatusCode::BAD_REQUEST, "Invalid side question fields"); };
+    let Some(question) = body.get("question").and_then(Value::as_str).map(ToString::to_string) else { return json_error(StatusCode::BAD_REQUEST, "Invalid side question fields"); };
+    if !valid_id(&req_id) { return json_error(StatusCode::BAD_REQUEST, "Invalid side question request ID"); }
+    let file_ids: Vec<String> = body.get("file_ids").and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(ToString::to_string).collect()).unwrap_or_default();
+    if file_ids.len() > MAX_ATTACHMENT_FILES || file_ids.iter().any(|f| !valid_id(f)) {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid attachment file IDs");
+    }
+    if question.chars().count() > MAX_QUESTION_CHARS || (question.trim().is_empty() && file_ids.is_empty()) {
+        return json_error(StatusCode::BAD_REQUEST, "Question must contain 1 to 8000 characters or attach files");
+    }
+    let (doc_side_chat_id, rev) = {
+        let lock = svc.key_lock(&owner, &id);
+        let _g = lock.lock().await;
+        let mut doc = match svc.load_doc(&owner, &id) { Ok(d) => d, Err((c, m)) => return json_error(c, m) };
+        let now = now_iso();
+        if let Some(ex) = doc.exchanges.iter_mut().find(|e| e.request_id == req_id) {
+            ex.status = "running".into();
+            ex.updated_at = now;
+        } else {
+            doc.exchanges.push(SideChatExchange {
+                request_id: req_id.clone(),
+                question: question.clone(),
+                status: "running".into(),
+                created_at: now.clone(),
+                updated_at: now,
+                answer: None,
+                context_note: None,
+                error: None,
+                file_ids: file_ids.clone(),
+                steps: Vec::new(),
+                _provider_turn_id: None,
+            });
+        }
+        doc.revision = doc.revision.saturating_add(1);
+        if let Err((c, m)) = svc.save_doc(&owner, &id, &doc, None) {
+            return json_error(c, m);
+        }
+        (doc.side_chat_id.clone(), doc.revision)
+    };
+    svc.emit_updated(&id, rev);
+    let side_chat_id = body
+        .get("side_chat_id")
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+        .unwrap_or_else(|| doc_side_chat_id.clone());
+    let allow_cmds = body.get("allow_commands").and_then(Value::as_bool).unwrap_or(false);
+    let carrier = carrier_descriptor_for_session(
+        &session, allow_cmds,
+        body.get("model").and_then(Value::as_str),
+        body.get("effort").and_then(Value::as_str),
+        body.get("service_tier").or_else(|| body.get("serviceTier")).and_then(Value::as_str),
+    );
+    let history: Vec<(String, String)> = body.get("history").and_then(Value::as_array).map(|arr| {
+        let mut pairs = Vec::new();
+        let mut iter = arr.iter();
+        while let (Some(u), Some(a)) = (iter.next(), iter.next()) {
+            let ut = u.get("text").and_then(Value::as_str).unwrap_or("").to_string();
+            let at = a.get("text").and_then(Value::as_str).unwrap_or("").to_string();
+            pairs.push((ut, at));
+        }
+        pairs
+    }).unwrap_or_default();
+    let backend = carrier.backend.clone();
+    let exec = svc.executor.lock().clone();
+    let task_key = (owner.clone(), id.clone(), req_id.clone());
+    let dispatch = SideChatDispatch {
+        session_id: id.clone(),
+        side_chat_id,
+        request_id: req_id.clone(),
+        question,
+        file_ids,
+        history,
+        carrier,
+        on_step: Arc::new(|_| {}),
+    };
+    let handle = tokio::spawn(async move { (exec)(dispatch).await });
+    let abort_handle = handle.abort_handle();
+    svc.tasks.lock().insert(task_key.clone(), abort_handle.clone());
+
+    struct SyncTaskGuard {
+        svc: Arc<SideChatService>,
+        key: (String, String, String),
+        abort: AbortHandle,
+    }
+    impl Drop for SyncTaskGuard {
+        fn drop(&mut self) {
+            self.abort.abort();
+            self.svc.tasks.lock().remove(&self.key);
+        }
+    }
+    let guard = SyncTaskGuard {
+        svc: Arc::clone(&svc),
+        key: task_key,
+        abort: abort_handle,
+    };
+
+    let join_res = handle.await;
+    drop(guard);
+
+    match join_res {
+        Ok(Ok(ans)) => {
+            svc.finish_exchange(&owner, &id, &doc_side_chat_id, &req_id, Ok(ans.clone())).await;
+            let mut payload = json!({
+                "request_id": req_id,
+                "session_id": id,
+                "backend": backend,
+                "answer": ans.answer,
+            });
+            if !ans.context_note.trim().is_empty() {
+                payload["context_note"] = json!(ans.context_note);
+            }
+            no_store_json(StatusCode::OK, payload)
+        }
+        Ok(Err((c, m))) => {
+            svc.finish_exchange(&owner, &id, &doc_side_chat_id, &req_id, Err((c, m.clone()))).await;
+            json_error(c, m)
+        }
+        Err(_) => {
+            let _ = svc.cancel_request(&owner, &id, &req_id).await;
+            json_error(StatusCode::CONFLICT, "Side question was cancelled")
+        }
+    }
 }
 
 async fn post_side_chat(State(svc): State<Arc<SideChatService>>, AxumPath(id): AxumPath<String>, method: Method, headers: HeaderMap, RawQuery(q): RawQuery, Json(body): Json<Value>) -> Response {

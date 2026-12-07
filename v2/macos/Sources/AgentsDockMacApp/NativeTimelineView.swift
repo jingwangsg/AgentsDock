@@ -434,17 +434,26 @@ public struct NativeTimelineView: View {
             .onHover { inside in hoveredRowId = inside ? rowKey : nil }
 
             if isOpen {
-                Text(row.body ?? "")
-                    .font(ZedFonts.ui(13))
-                    .lineSpacing(4)
-                    .foregroundColor(p.muted)
-                    .textSelection(.enabled)
-                    .padding(.leading, 14)
-                    .overlay(alignment: .leading) {
-                        Rectangle().fill(p.border).frame(width: 1)
+                let blocks = targetMarkdownBySeq["\(row.seq ?? 0)"] ?? []
+                VStack(alignment: .leading, spacing: 6) {
+                    if blocks.isEmpty {
+                        Text(row.body ?? "")
+                            .font(ZedFonts.ui(13))
+                            .lineSpacing(4)
+                            .foregroundColor(p.muted)
+                            .textSelection(.enabled)
+                    } else {
+                        ForEach(blocks) { item in
+                            renderMarkdownBlock(item.block, p: p)
+                        }
                     }
-                    .padding(.leading, 10)
-                    .padding(.bottom, 6)
+                }
+                .padding(.leading, 14)
+                .overlay(alignment: .leading) {
+                    Rectangle().fill(p.border).frame(width: 1)
+                }
+                .padding(.leading, 10)
+                .padding(.bottom, 6)
             }
         }
     }

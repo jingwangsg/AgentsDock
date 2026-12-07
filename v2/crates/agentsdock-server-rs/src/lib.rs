@@ -56,6 +56,8 @@ pub mod unified_db;
 pub mod workspace_api;
 pub mod workspace_git_api;
 pub mod ws_close;
+#[cfg(test)]
+mod wire_contract_tests;
 
 use agentsdock_proto::{QuicServer, QuicServerConfig};
 use anyhow::Result;

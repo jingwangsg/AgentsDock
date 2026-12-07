@@ -311,13 +311,15 @@ class AcpTurn:
             # A command's output is an object; a file read, an MCP tool or a declined action sends text.
             raw = update.get("rawOutput")
             output = raw if isinstance(raw, str) else raw.get("output") if isinstance(raw, dict) else None
-            raw = raw if isinstance(raw, dict) else {}
+            raw_obj = raw if isinstance(raw, dict) else {}
             if not isinstance(output, str):
                 output = "".join(
                     part["content"]["text"] for part in update.get("content") or []
                     if isinstance(part, dict) and isinstance(part.get("content"), dict)
                     and isinstance(part["content"].get("text"), str))
-            exit_code = raw.get("exit_code")
+            if not output and isinstance(raw, (dict, list)) and raw:
+                output = json.dumps(raw, ensure_ascii=False)
+            exit_code = raw_obj.get("exit_code")
             if type(exit_code) is not int:
                 exit_code = int(update["status"] == "failed")
             events.append(("tool_finished", {"tool_id": call, "tool": self.calls.pop(call),

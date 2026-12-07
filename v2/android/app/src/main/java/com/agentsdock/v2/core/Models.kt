@@ -50,6 +50,7 @@ data class TimelineRowUi(
     val id: String,
     val kind: String,
     val seq: Long,
+    val eventId: String = "",
     val text: String,
     val summary: String,
     val body: String,
@@ -258,7 +259,8 @@ data class SearchHitUi(
     val sessionId: String,
     val sessionTitle: String,
     val eventSeq: Long,
-    val snippet: String
+    val snippet: String,
+    val eventId: String = ""
 )
 
 data class EngineNotificationUi(

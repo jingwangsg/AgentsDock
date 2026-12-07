@@ -516,12 +516,13 @@ pub extern "system" fn Java_com_agentsdock_v2_core_NativeBridge_nativeWaitQuicPu
             }
         };
 
+        let token_hash = agentsdock_core::engine::sha256_hex(profile.access_token.as_bytes());
         let key = format!(
             "{}|{}|{}|{}",
             profile.id,
             raw_q,
             profile.cert_fingerprint_sha256.as_deref().unwrap_or(""),
-            profile.access_token.len()
+            token_hash
         );
         let slot = {
             let mut map = push_streams().lock();

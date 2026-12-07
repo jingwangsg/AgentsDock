@@ -121,13 +121,115 @@ export function boundedTraceText(event: Event): string {
     : text.length
   if (text.length <= TRACE_TEXT_LIMIT && reportedLength === text.length) return text
 
-  if (event.type === 'reasoning_summary') {
+  if (event.type === 'reasoning_summary' || event.type === 'reasoning_text' || event.type === 'reasoning_delta') {
     const fold = foldMarkdownSource(text, TRACE_TEXT_LIMIT)
     const visible = fold.visible.trimEnd()
     return `${visible}\n\n… ${Math.max(0, reportedLength - fold.cutIndex)} characters hidden`
   }
   const visible = text.slice(0, TRACE_TEXT_LIMIT).trimEnd()
   return `${visible}\n… ${Math.max(0, reportedLength - visible.length)} characters hidden`
+}
+
+function reasoningDeltaText(event: Event): string {
+  if (typeof event.text === 'string') return event.text
+  const rawDelta = (event as { delta?: unknown }).delta
+  if (typeof rawDelta === 'string') return rawDelta
+  if (typeof event.message === 'string') return event.message
+  return ''
+}
+
+/**
+ * Drop ephemeral `reasoning_done` markers, suppress `reasoning_delta` packets
+ * that already have a durable `reasoning_summary`/`reasoning_text` for the same
+ * `(run_id, item_id)`, and coalesce orphan `reasoning_delta` chunks into a
+ * `reasoning_summary` (`phase: 'summary'`) for Markdown rendering.
+ */
+export function normalizeTraceReasoningEvents(events: readonly Event[]): Event[] {
+  if (!events.some(event => event.type === 'reasoning_delta' || event.type === 'reasoning_done')) {
+    return events as Event[]
+  }
+  const durableKeys = new Set<string>()
+  for (const event of events) {
+    if (
+      (event.type === 'reasoning_summary' || event.type === 'reasoning_text')
+      && event.phase !== 'commentary'
+      && Boolean(event.text?.trim())
+    ) {
+      const itemId = event.item_id?.trim()
+      if (itemId) durableKeys.add(`${event.run_id?.trim() || ''}\0${itemId}`)
+    }
+  }
+
+  const out: Event[] = []
+  const byItemKey = new Map<string, number>()
+  const syntheticIndices = new Set<number>()
+  let openItemless: { runId: string; index: number } | null = null
+
+  for (const event of events) {
+    if (event.type === 'reasoning_done') {
+      openItemless = null
+      continue
+    }
+    if (event.type === 'reasoning_delta') {
+      const runId = event.run_id?.trim() || ''
+      const itemId = event.item_id?.trim() || ''
+      const key = itemId ? `${runId}\0${itemId}` : ''
+      if (key && durableKeys.has(key)) continue
+      const chunk = reasoningDeltaText(event)
+      if (!chunk) continue
+      if (key) {
+        openItemless = null
+        const existingIndex = byItemKey.get(key)
+        if (existingIndex != null) {
+          const existing = out[existingIndex]
+          out[existingIndex] = {
+            ...existing,
+            text: (existing.text ?? '') + chunk,
+            ...(existing.reasoning_after_seq == null && event.reasoning_after_seq != null
+              ? { reasoning_after_seq: event.reasoning_after_seq }
+              : {}),
+            ...(!existing.trace_counts && event.trace_counts ? { trace_counts: event.trace_counts } : {}),
+          }
+        } else {
+          const index = out.length
+          out.push({
+            ...event,
+            type: 'reasoning_summary',
+            phase: 'summary',
+            text: chunk,
+          })
+          byItemKey.set(key, index)
+          syntheticIndices.add(index)
+        }
+      } else if (openItemless && openItemless.runId === runId) {
+        const existing = out[openItemless.index]
+        out[openItemless.index] = {
+          ...existing,
+          text: (existing.text ?? '') + chunk,
+          ...(existing.reasoning_after_seq == null && event.reasoning_after_seq != null
+            ? { reasoning_after_seq: event.reasoning_after_seq }
+            : {}),
+          ...(!existing.trace_counts && event.trace_counts ? { trace_counts: event.trace_counts } : {}),
+        }
+      } else {
+        const index = out.length
+        out.push({
+          ...event,
+          type: 'reasoning_summary',
+          phase: 'summary',
+          text: chunk,
+        })
+        openItemless = { runId, index }
+        syntheticIndices.add(index)
+      }
+      continue
+    }
+    openItemless = null
+    out.push(event)
+  }
+
+  if (!syntheticIndices.size) return out
+  return out.filter((event, index) => !syntheticIndices.has(index) || Boolean(event.text?.trim()))
 }
 
 export function reasoningTraceHeadline(value?: string | null): string {
@@ -180,6 +282,7 @@ const TRACE_COUNT_EVENT_TYPES = new Set([
   'tool_finished',
   'reasoning_summary',
   'reasoning_text',
+  'reasoning_delta',
   'code_diff',
 ])
 
@@ -247,7 +350,7 @@ export function summarizeTraceCounts(
   const covered = (seq: number) => baselines.some(interval => seq >= interval.from_seq && seq <= interval.through_seq)
   let pendingLegacy: { runId: string; name: string } | null = null
   const seenReasoningItems = new Set<string>()
-  const ordered = [...displayEvents].sort((left, right) => left.seq - right.seq)
+  const ordered = normalizeTraceReasoningEvents([...displayEvents].sort((left, right) => left.seq - right.seq))
   for (const event of ordered) {
     if (covered(event.seq)) continue
     if (event.type === 'tool_started') {
@@ -533,6 +636,9 @@ function boundToolText(text: string): string {
 }
 
 function traceTextSource(event: Event): unknown {
+  if (event.type === 'reasoning_delta') {
+    return reasoningDeltaText(event)
+  }
   if (event.type === 'tool_started' && event.tool?.input != null) {
     return readableToolInput(event.tool.name, event.tool.input)
   }

@@ -196,13 +196,19 @@ class AgentsDockRepository(
             while (isActive && !closed.get()) {
                 val snap = _snapshot.value
                 val activeProfile = snap.profiles.firstOrNull { it.id == snap.activeProfileId }
-                if (!foreground.get() || activeProfile == null || activeProfile.quicAddr.isNullOrBlank()) {
+                val effectiveQuicAddr = resolveEffectiveQuicAddr(activeProfile, snap.health)
+                if (!foreground.get() || activeProfile == null || effectiveQuicAddr == null) {
                     quicPushHealthy.set(false)
                     delay(2_000L)
                     continue
                 }
                 val token = tokenStore.readToken(activeProfile.id) ?: activeProfile.accessToken
-                val profJson = profileToJson(activeProfile, token).toString()
+                val effectiveProfile = if (activeProfile.quicAddr.isNullOrBlank()) {
+                    activeProfile.copy(quicAddr = effectiveQuicAddr)
+                } else {
+                    activeProfile
+                }
+                val profJson = profileToJson(effectiveProfile, token).toString()
                 val activeSid = snap.activeSession?.id ?: ""
                 val raw = try {
                     NativeBridge.nativeWaitQuicPushEventJson(profJson, activeSid, 1_200L)
@@ -593,6 +599,10 @@ class AgentsDockRepository(
         })
     }
 
+    fun selectTerminalSurface(surfaceId: String?) {
+        dispatchAsync(buildSelectTerminalSurfaceCommand(surfaceId))
+    }
+
     fun toggleTheme() {
         val next = if (_snapshot.value.theme == "light") "dark" else "light"
         dispatchAsync(JSONObject().apply {
@@ -644,4 +654,31 @@ class AgentsDockRepository(
             put("preferred_transport", prof.preferredTransport)
             put("bandwidth_mode", prof.bandwidthMode)
         }
+
+    companion object {
+        fun buildSelectTerminalSurfaceCommand(surfaceId: String?): JSONObject =
+            JSONObject().apply {
+                put("type", "select_terminal_surface")
+                val clean = surfaceId?.trim()?.takeIf { it.isNotEmpty() }
+                if (clean == null) {
+                    put("surface_id", JSONObject.NULL)
+                } else {
+                    put("surface_id", clean)
+                }
+            }
+
+        fun resolveEffectiveQuicAddr(profile: ServerProfileUi?, health: HealthUi?): String? {
+            if (profile == null) return null
+            val explicit = profile.quicAddr?.trim()?.takeIf { it.isNotEmpty() }
+            if (explicit != null) return explicit
+            val quicPort = health?.quicPort?.takeIf { it in 1..65535 } ?: return null
+            val rawUrl = profile.serverUrl.trim().takeIf { it.isNotEmpty() } ?: return null
+            val host = try {
+                java.net.URI(rawUrl).host?.trim()?.takeIf { it.isNotEmpty() }
+            } catch (_: Throwable) {
+                null
+            } ?: return null
+            return if (host.contains(':') && !host.startsWith("[")) "[$host]:$quicPort" else "$host:$quicPort"
+        }
+    }
 }

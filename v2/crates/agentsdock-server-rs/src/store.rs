@@ -148,6 +148,40 @@ pub fn resume_interrupted_turns_from_env() -> bool {
         .unwrap_or(false)
 }
 
+#[derive(Debug, Clone)]
+struct ReasoningStreamEntry {
+    run_id: String,
+    item_id: String,
+    backend: String,
+    phase: String,
+    text: String,
+    after_seq: i64,
+    ts: String,
+}
+
+fn is_ephemeral_runner_event(ev: &Event) -> bool {
+    matches!(ev.event_type.as_str(), "reasoning_delta" | "reasoning_done")
+        || ev.extra.get("ephemeral").and_then(|v| v.as_bool()) == Some(true)
+}
+
+fn reasoning_stream_key(ev: &Event) -> (String, String) {
+    let run_id = ev
+        .run_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("run")
+        .to_string();
+    let item_id = ev
+        .item_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("reasoning")
+        .to_string();
+    (run_id, item_id)
+}
+
 pub struct ServerStore {
     #[cfg(unix)]
     pub(crate) ssh_worker: Option<crate::remote_servers_api::SshWorker>,
@@ -156,8 +190,9 @@ pub struct ServerStore {
     state_dir: PathBuf,
     server_identity: String,
     server_instance_id: String,
-    server_name: String,
+    server_name: RwLock<String>,
     auth_token: String,
+    team_hub_mgr: RwLock<Option<Weak<crate::team_hub_api::TeamHubManager>>>,
     resume_interrupted_turns: bool,
     pending_restart_resumes: Mutex<Vec<RestartResumeCandidate>>,
     quic_port: AtomicU16,
@@ -195,6 +230,9 @@ pub struct ServerStore {
     event_hub: Mutex<HashMap<String, broadcast::Sender<Event>>>,
     /// Unified zero-copy `Arc<SafeWireEvent>` broadcast bus + `tokio::sync::watch` revision hub.
     event_bus: Arc<crate::event_bus::EventBus>,
+    /// In-memory ephemeral reasoning stream accumulator keyed by `session_id -> (run_id, item_id)`.
+    reasoning_streams: Mutex<HashMap<String, BTreeMap<(String, String), ReasoningStreamEntry>>>,
+    reasoning_stream_revision: AtomicU64,
     summary_tx: broadcast::Sender<Session>,
 }
 
@@ -411,8 +449,9 @@ impl ServerStore {
             state_dir,
             server_identity,
             server_instance_id: format!("boot_{}", &Uuid::new_v4().simple().to_string()[..12]),
-            server_name,
+            server_name: RwLock::new(server_name),
             auth_token,
+            team_hub_mgr: RwLock::new(None),
             resume_interrupted_turns,
             pending_restart_resumes: Mutex::new(pending_restart_resumes),
             quic_port: AtomicU16::new(0),
@@ -436,6 +475,8 @@ impl ServerStore {
             health_cache: RwLock::new(None),
             event_hub: Mutex::new(HashMap::new()),
             event_bus: Arc::new(crate::event_bus::EventBus::new()),
+            reasoning_streams: Mutex::new(HashMap::new()),
+            reasoning_stream_revision: AtomicU64::new(0),
             summary_tx,
         })
     }
@@ -618,8 +659,25 @@ impl ServerStore {
         &self.server_identity
     }
 
-    pub fn server_name(&self) -> &str {
-        &self.server_name
+    pub fn server_name(&self) -> String {
+        self.server_name.read().clone()
+    }
+
+    pub fn set_server_name(&self, name: impl Into<String>) {
+        let trimmed = name.into();
+        if !trimmed.trim().is_empty() {
+            *self.server_name.write() = trimmed;
+            self.invalidate_health_cache();
+        }
+    }
+
+    pub fn set_team_hub_manager(&self, mgr: Weak<crate::team_hub_api::TeamHubManager>) {
+        *self.team_hub_mgr.write() = Some(mgr);
+        self.invalidate_health_cache();
+    }
+
+    pub fn invalidate_health_cache(&self) {
+        *self.health_cache.write() = None;
     }
 
     pub fn server_instance_id(&self) -> &str {
@@ -834,7 +892,9 @@ impl ServerStore {
                 "available": true,
                 "required": false,
                 "version": 1,
-                "path_template": "/api/sessions/{session_id}/ports/{port}/ws",
+                "message": "Authenticated session-lifecycle-scoped loopback proxying is available.",
+                "action": null,
+                "path_template": "/api/sessions/{session_id}/ports/{port}/tunnel/ws",
                 "websocket_path_template": "/api/sessions/{session_id}/ports/{port}/tunnel/ws",
                 "websocket_protocol": crate::port_tunnel::PORT_TUNNEL_PROTOCOL,
                 "transport": "binary_websocket",
@@ -856,6 +916,18 @@ impl ServerStore {
             serde_json::Value::Bool(self.resume_interrupted_turns),
         );
         caps.insert("provider_commands_v1".into(), serde_json::json!({ "available": true, "version": 1 }));
+        caps.insert(
+            "local_provider_commands_v1".into(),
+            serde_json::json!({
+                "available": true,
+                "required": false,
+                "version": 1,
+                "endpoint": "/api/sessions/{session_id}/provider-commands",
+                "supported_backends": ["codex", "claude", "opencode"],
+                "message": "Session-scoped provider commands are available.",
+                "action": null
+            }),
+        );
         caps.insert("runtime_cli_updates_v1".into(), serde_json::json!({ "available": true, "version": 1 }));
         caps.insert("codex_interactive_v1".into(), serde_json::json!({ "available": true, "version": 1 }));
         caps.insert(
@@ -918,11 +990,43 @@ impl ServerStore {
                 "permission_modes": crate::opencode_runner::OPENCODE_PERMISSION_MODES
             }),
         );
-        caps.insert("local_session_import_v1".into(), serde_json::json!({ "available": true, "version": 1 }));
-        caps.insert("local_session_import_cursor_v1".into(), serde_json::json!({ "available": true, "version": 1 }));
-        caps.insert("local_session_import_gemini_v1".into(), serde_json::json!({ "available": true, "version": 1 }));
+        caps.insert(
+            "local_session_import_v1".into(),
+            serde_json::json!({
+                "available": true,
+                "required": false,
+                "message": "Bounded local session import is available.",
+                "action": null,
+                "version": 1,
+                "max_batch_items": 50,
+                "max_list_items": 200,
+                "backend_filter": true
+            }),
+        );
+        caps.insert(
+            "local_session_import_cursor_v1".into(),
+            serde_json::json!({
+                "available": true,
+                "required": false,
+                "message": "Cursor local session import is available.",
+                "action": null,
+                "version": 1,
+                "history_mode": "initial_text_snapshot"
+            }),
+        );
+        caps.insert(
+            "local_session_import_gemini_v1".into(),
+            serde_json::json!({
+                "available": true,
+                "version": 1,
+                "history_mode": "initial_text_snapshot"
+            }),
+        );
         caps.insert("background_activity_v1".into(), serde_json::json!({ "available": true, "claude_tasks": true }));
-        caps.insert("subagent_limit_v1".into(), serde_json::json!({ "available": true, "version": 1 }));
+        caps.insert(
+            "subagent_limit_v1".into(),
+            serde_json::json!({ "available": true, "version": 1, "backends": ["codex", "claude"] }),
+        );
 
         // Wave 2 Domain E/F/G capabilities
         static CANVAS_CAP_CACHE: OnceLock<serde_json::Value> = OnceLock::new();
@@ -1005,22 +1109,44 @@ impl ServerStore {
                 "attachments": true
             }),
         );
+        let active_team_hub = self.team_hub_mgr.read().as_ref().and_then(Weak::upgrade);
+        let hints_enabled = self.has_auth_token();
+        let hint_hub_id = crate::team_hub_db::compute_hub_id(&self.server_identity);
+        let hint_team_id = active_team_hub
+            .as_ref()
+            .and_then(|mgr| mgr.active_team_id())
+            .unwrap_or_else(|| "default".to_string());
+        let hint_mailbox = if hints_enabled {
+            serde_json::json!({
+                "hub_id": hint_hub_id,
+                "team_id": hint_team_id,
+                "recipient_server_id": self.server_identity,
+            })
+        } else {
+            serde_json::Value::Null
+        };
+        // Exact keys required by Electron parseTeamMailHintsCapability & parseTeamActivityHintsCapability.
         caps.insert(
             "team_mail_hints_v1".into(),
             serde_json::json!({
-                "available": self.has_auth_token(),
+                "enabled": hints_enabled,
                 "version": 1,
-                "protocol": crate::team_mail_hints::MAIL_HINTS_PROTOCOL_V1,
-                "stream_path": "/api/team-mail-hints/events"
+                "websocket_path": "/api/team-mail-hints/events",
+                "websocket_protocol": crate::team_mail_hints::MAIL_HINTS_PROTOCOL_V1,
+                "mailbox_coverage": true,
+                "mailbox": hint_mailbox
             }),
         );
         caps.insert(
             "team_mail_hints_v2".into(),
             serde_json::json!({
-                "available": self.has_auth_token(),
+                "enabled": hints_enabled,
                 "version": 2,
-                "protocol": crate::team_mail_hints::MAIL_HINTS_PROTOCOL_V2,
-                "stream_path": "/api/team-mail-hints/events"
+                "websocket_path": "/api/team-mail-hints/events",
+                "websocket_protocol": crate::team_mail_hints::MAIL_HINTS_PROTOCOL_V2,
+                "mailbox_coverage": true,
+                "bulletin_coverage": true,
+                "mailbox": hint_mailbox
             }),
         );
         caps.insert(
@@ -1051,8 +1177,17 @@ impl ServerStore {
         agent_team_cap["reference_kinds"] = serde_json::json!(["recipient", "skill"]);
         caps.insert("agent_team_messages_v1".into(), agent_team_cap);
         let mut remotes = serde_json::json!({
-            "available": self.has_auth_token(), "version": 1, "admin_path": crate::remote_servers_api::ADMIN_PATH,
-            "proxy_prefix": crate::remote_servers_api::PROXY_PREFIX, "delegated_hub": true
+            "available": self.has_auth_token(),
+            "required": false,
+            "version": 1,
+            "admin_path": crate::remote_servers_api::ADMIN_PATH,
+            "proxy_prefix": crate::remote_servers_api::PROXY_PREFIX,
+            "ssh_available": true,
+            "update_all_hub_first": true,
+            "ids": [],
+            "hidden": [],
+            "names": [],
+            "delegated_hub": null
         });
         #[cfg(unix)]
         if let Some(worker) = &self.ssh_worker {
@@ -1062,15 +1197,45 @@ impl ServerStore {
             remotes["names"] = serde_json::json!(records.iter().map(|r| &r.name).collect::<Vec<_>>());
         }
         caps.insert("remote_servers_v1".into(), remotes);
-        caps.insert(
-            "team_hub_v1".into(),
-            serde_json::json!({
-                "available": self.has_auth_token(),
-                "version": 1,
-                "mount_paths": ["/api/team-hub", "/api/team-hub-server"],
-                "admin_path": "/api/admin/team-hub/host"
-            }),
-        );
+        let (team_hub_cap, team_hub_host_control_cap) = if let Some(ref mgr) = active_team_hub {
+            (
+                mgr.team_hub_capability_v1(),
+                mgr.team_hub_host_control_capability_v1(),
+            )
+        } else {
+            (
+                serde_json::json!({
+                    "available": false,
+                    "designated_host": false,
+                    "version": 1,
+                    "base_path": null,
+                    "hub_id": null,
+                    "host_server_identity": null,
+                    "transport": null,
+                    "hub_url": null,
+                    "routes": [],
+                    "message": if self.has_auth_token() { "Team Hub host is not enabled on this server." } else { "Team Hub requires authenticated AgentsServer mode." },
+                    "action": null
+                }),
+                serde_json::json!({
+                    "available": self.has_auth_token(),
+                    "version": 1,
+                    "enabled": false,
+                    "can_enable": self.has_auth_token(),
+                    "can_disable": false,
+                    "server_bootstrap": self.has_auth_token(),
+                    "rename_existing_host": self.has_auth_token(),
+                    "required": false,
+                    "status_path": "/api/admin/team-hub/host",
+                    "enable_path": "/api/admin/team-hub/host/enable",
+                    "disable_path": "/api/admin/team-hub/host/disable",
+                    "message": if self.has_auth_token() { "Team Hub host control is available." } else { "Team Hub host control requires authenticated AgentsServer mode." },
+                    "action": null
+                }),
+            )
+        };
+        caps.insert("team_hub_v1".into(), team_hub_cap);
+        caps.insert("team_hub_host_control_v1".into(), team_hub_host_control_cap);
         let secure_peers_cap = serde_json::json!({
             "available": self.has_auth_token(),
             "version": 1,
@@ -1083,8 +1248,14 @@ impl ServerStore {
             "server_restart".into(),
             serde_json::json!({
                 "available": self.has_auth_token(),
-                "version": 1,
-                "path": "/api/admin/restart"
+                "required": false,
+                "version": 2,
+                "message": "Managed server restart is available.",
+                "action": null,
+                "path": "/api/admin/restart",
+                "force_restart": true,
+                "force_confirmation_required": true,
+                "blocker_snapshot": null
             }),
         );
         caps.insert(
@@ -1112,7 +1283,7 @@ impl ServerStore {
         Ok(Health {
             ok: true,
             server_identity: Some(self.server_identity.clone()),
-            server_name: Some(self.server_name.clone()),
+            server_name: Some(self.server_name()),
             server_instance_id: Some(self.server_instance_id.clone()),
             server_version: Some(RELEASE_VERSION.into()),
             api_contract_version: 28,
@@ -1601,6 +1772,7 @@ impl ServerStore {
             self.close_pty(session_id);
             let removed = self.local.delete_session_checked(PROFILE_LOCAL, session_id)?;
             self.event_hub.lock().remove(session_id);
+            self.reasoning_streams.lock().remove(session_id);
             self.emergency_alert_counts.lock().remove(session_id);
             if !removed {
                 return Ok(false);
@@ -1633,11 +1805,255 @@ impl ServerStore {
         Ok(())
     }
 
+    pub fn broadcast_ephemeral_event(&self, session_id: &str, mut ev: Event) {
+        ev.seq = 0;
+        if ev.session_id.is_empty() {
+            ev.session_id = session_id.to_string();
+        }
+        if ev.ts.is_empty() {
+            ev.ts = Utc::now().to_rfc3339();
+        }
+        let tx = self.session_channel(session_id);
+        let _ = tx.send(ev.clone());
+        if self.event_bus.receiver_count() > 0 {
+            self.event_bus.publish_event(session_id, &ev);
+        }
+    }
+
+    fn build_reasoning_stream_snapshot(&self, session_id: &str) -> Event {
+        let rev = self.reasoning_stream_revision.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut entries: Vec<ReasoningStreamEntry> = {
+            let streams = self.reasoning_streams.lock();
+            streams
+                .get(session_id)
+                .map(|m| m.values().cloned().collect())
+                .unwrap_or_default()
+        };
+        entries.sort_by_key(|e| e.phase == "reasoning");
+        let mut remaining = 1_000_000usize;
+        let mut items: Vec<serde_json::Value> = Vec::new();
+        for entry in entries {
+            if entry.text.trim().is_empty() {
+                continue;
+            }
+            let (text, truncated) = if entry.text.len() > remaining {
+                let mut end = remaining;
+                while end > 0 && !entry.text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                (&entry.text[..end], true)
+            } else {
+                (entry.text.as_str(), false)
+            };
+            remaining = remaining.saturating_sub(text.len());
+            let mut item = serde_json::json!({
+                "run_id": entry.run_id,
+                "item_id": entry.item_id,
+                "backend": entry.backend,
+                "phase": entry.phase,
+                "text": text,
+                "after_seq": entry.after_seq.max(0),
+                "ts": entry.ts,
+            });
+            if truncated {
+                item.as_object_mut()
+                    .unwrap()
+                    .insert("text_truncated".into(), serde_json::json!(true));
+            }
+            items.push(item);
+            if remaining == 0 || items.len() == 256 {
+                break;
+            }
+        }
+        let mut extra = BTreeMap::new();
+        extra.insert(
+            "instance_id".into(),
+            serde_json::json!(self.server_instance_id),
+        );
+        extra.insert("revision".into(), serde_json::json!(rev));
+        extra.insert("items".into(), serde_json::Value::Array(items));
+        Event {
+            seq: 0,
+            session_id: session_id.to_string(),
+            event_type: "reasoning_summary_stream".into(),
+            ts: Utc::now().to_rfc3339(),
+            extra,
+            ..Default::default()
+        }
+    }
+
+    pub fn reasoning_stream_snapshot_if_active(&self, session_id: &str) -> Option<Event> {
+        let has_active = self
+            .reasoning_streams
+            .lock()
+            .get(session_id)
+            .is_some_and(|m| m.values().any(|e| !e.text.trim().is_empty()));
+        has_active.then(|| self.build_reasoning_stream_snapshot(session_id))
+    }
+
+    fn clear_reasoning_stream_item(
+        &self,
+        session_id: &str,
+        run_id: &str,
+        item_id: Option<&str>,
+    ) -> bool {
+        let mut streams = self.reasoning_streams.lock();
+        let Some(sess_map) = streams.get_mut(session_id) else {
+            return false;
+        };
+        let removed = if let Some(iid) = item_id {
+            sess_map
+                .remove(&(run_id.to_string(), iid.to_string()))
+                .is_some()
+        } else {
+            let before = sess_map.len();
+            sess_map.retain(|(rid, _), _| rid != run_id);
+            sess_map.len() != before
+        };
+        if sess_map.is_empty() {
+            streams.remove(session_id);
+        }
+        removed
+    }
+
+    /// Routes provider runner events: keeps `reasoning_delta`, `reasoning_done`, and any
+    /// `ephemeral: true` event (e.g. `provider_runtime_changed`) strictly ephemeral over WS
+    /// without persisting to SQLite, clears in-memory reasoning streams on final summary/done/turn
+    /// completion, and persists durable events via `append_event_persisted`.
+    pub fn emit_runner_event(
+        &self,
+        session_id: &str,
+        ev: Event,
+        skeleton_threshold: usize,
+    ) -> Result<Option<Event>> {
+        if ev.event_type == "reasoning_delta" {
+            if self.deleting_sessions.lock().contains(session_id) {
+                return Ok(None);
+            }
+            let (run_id, item_id) = reasoning_stream_key(&ev);
+            let delta = ev.text.as_deref().unwrap_or("");
+            let backend_str = match ev.backend {
+                Some(Backend::Gemini) => "gemini",
+                _ => "codex",
+            };
+            let phase_str = if ev.phase.as_deref() == Some("reasoning") {
+                "reasoning"
+            } else {
+                "summary"
+            };
+            let after_seq = ev
+                .reasoning_after_seq
+                .unwrap_or_else(|| self.max_event_seq(session_id).unwrap_or(0))
+                .max(0);
+            let ts = if ev.ts.is_empty() {
+                Utc::now().to_rfc3339()
+            } else {
+                ev.ts.clone()
+            };
+            {
+                let mut streams = self.reasoning_streams.lock();
+                let entry = streams
+                    .entry(session_id.to_string())
+                    .or_default()
+                    .entry((run_id.clone(), item_id.clone()))
+                    .or_insert_with(|| ReasoningStreamEntry {
+                        run_id,
+                        item_id,
+                        backend: backend_str.to_string(),
+                        phase: phase_str.to_string(),
+                        text: String::new(),
+                        after_seq,
+                        ts,
+                    });
+                entry.text.push_str(delta);
+            }
+            let snap = self.build_reasoning_stream_snapshot(session_id);
+            self.broadcast_ephemeral_event(session_id, snap);
+            return Ok(None);
+        }
+        if ev.event_type == "reasoning_done" {
+            let (run_id, item_id) = reasoning_stream_key(&ev);
+            let _ = self.clear_reasoning_stream_item(session_id, &run_id, Some(&item_id));
+            if !self.deleting_sessions.lock().contains(session_id) {
+                let snap = self.build_reasoning_stream_snapshot(session_id);
+                self.broadcast_ephemeral_event(session_id, snap);
+            }
+            return Ok(None);
+        }
+        if ev.extra.get("ephemeral").and_then(|v| v.as_bool()) == Some(true) {
+            if !self.deleting_sessions.lock().contains(session_id) {
+                self.broadcast_ephemeral_event(session_id, ev);
+            }
+            return Ok(None);
+        }
+        if matches!(
+            ev.event_type.as_str(),
+            "reasoning_summary" | "reasoning_text"
+        ) {
+            let (run_id, item_id) = reasoning_stream_key(&ev);
+            let written = self.append_event_persisted(session_id, ev, skeleton_threshold)?;
+            if self.clear_reasoning_stream_item(session_id, &run_id, Some(&item_id)) {
+                let snap = self.build_reasoning_stream_snapshot(session_id);
+                self.broadcast_ephemeral_event(session_id, snap);
+            }
+            return Ok(Some(written));
+        }
+        let written = self.append_event_persisted(session_id, ev, skeleton_threshold)?;
+        if matches!(
+            written.event_type.as_str(),
+            "turn_finished" | "turn_stopped" | "turn_interrupted"
+        ) {
+            if let Some(rid) = written
+                .run_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if self.clear_reasoning_stream_item(session_id, rid, None) {
+                    let snap = self.build_reasoning_stream_snapshot(session_id);
+                    self.broadcast_ephemeral_event(session_id, snap);
+                }
+            }
+        }
+        Ok(Some(written))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn append_event_raw_for_test(
+        &self,
+        session_id: &str,
+        ev: Event,
+        skeleton_threshold: usize,
+    ) -> Result<Event> {
+        self.append_event_persisted(session_id, ev, skeleton_threshold)
+    }
+
     /// Appends an event atomically via `LocalStore::append_event_tx`, stores any large tool output
     /// in the content-addressed Zstd blob store, updates session cursors and `global_lsn` in one
     /// SQLite transaction, and broadcasts to subscribed clients (filtering `summary_tx` to
     /// `turn_started`/`turn_finished`/`turn_stopped` so token deltas never flood the summary WS).
+    /// Ephemeral runner events (`reasoning_delta`, `reasoning_done`, or `ephemeral: true`) are
+    /// routed through `emit_runner_event` and never persisted to SQLite.
     pub fn append_event(
+        &self,
+        session_id: &str,
+        ev: Event,
+        skeleton_threshold: usize,
+    ) -> Result<Event> {
+        if is_ephemeral_runner_event(&ev) {
+            let mut returned = ev.clone();
+            returned.seq = 0;
+            if returned.session_id.is_empty() {
+                returned.session_id = session_id.to_string();
+            }
+            let _ = self.emit_runner_event(session_id, ev, skeleton_threshold)?;
+            return Ok(returned);
+        }
+        self.emit_runner_event(session_id, ev, skeleton_threshold)?
+            .ok_or_else(|| anyhow!("durable event unexpectedly skipped persistence"))
+    }
+
+    fn append_event_persisted(
         &self,
         session_id: &str,
         mut ev: Event,

@@ -12,7 +12,7 @@ import { isImportedProviderInterruption } from '@shared/provider-origin'
 import { codexLifecycleSemanticKey, isCompactionCompletedEvent, isCompactionStartedEvent, isNativeSteerEvent } from '@shared/semantic-timeline'
 import type { ChatReference, CodeDiffFileSummary, CrossChatExchange, Event, Health, PinnedItem, QueuedTurn, WorkspaceProfileScope } from '@shared/types'
 import type { JobItem, MediaItem, MessageItem, ProgressItem, RenderTimelineItem, SystemItem } from '../lib/timeline'
-import { progressEventSequence, progressToolStartSequences, cursorThoughtEvent, extractUnifiedDiff, isHandoffDigestEvent, isPublicCommentary, isTimelineError, jobDisplaySelection, jobResultPresentation, messageItemText, messageText, omitTerminalClaudeFinalCommentary, summarizeStructuredToolDiff } from '../lib/timeline'
+import { progressEventSequence, progressToolStartSequences, cursorThoughtEvent, extractUnifiedDiff, isHandoffDigestEvent, isPublicCommentary, isTimelineError, jobDisplaySelection, jobResultPresentation, messageItemText, messageText, normalizeTraceReasoningEvents, omitTerminalClaudeFinalCommentary, summarizeStructuredToolDiff } from '../lib/timeline'
 import { parseReviewableDiff, type CodeReviewTarget } from '../lib/unified-diff'
 import { activeEmergencyAlert } from '../lib/emergency-alert'
 import { reasoningItemKey } from '../lib/timeline-reasoning-stream'
@@ -292,16 +292,27 @@ function timelineActionError(error: unknown): string {
 }
 
 function mergeTraceEvents(first: Event[], second: Event[]): Event[] {
+  const rawDeltaIds = new Set<string>()
+  for (const event of second) {
+    if (event.type === 'reasoning_delta') rawDeltaIds.add(event.id)
+  }
+  const syntheticTraceCounts = new Map<string, NonNullable<Event['trace_counts']>>()
   const byKey = new Map<string, Event>()
   for (const event of [...first, ...second]) {
+    if (event.type === 'reasoning_done') continue
+    if (event.type === 'reasoning_summary' && rawDeltaIds.has(event.id)) {
+      if (event.trace_counts) syntheticTraceCounts.set(event.id, event.trace_counts)
+      continue
+    }
     const key = (event.type === 'reasoning_summary' || event.type === 'reasoning_text') && !isPublicCommentary(event)
       ? reasoningItemKey(event)
       : event.id
     const existing = byKey.get(key)
+    const preservedCounts = existing?.trace_counts ?? syntheticTraceCounts.get(event.id)
     byKey.set(
       key,
-      existing?.trace_counts && !event.trace_counts
-        ? { ...event, trace_counts: existing.trace_counts }
+      preservedCounts && !event.trace_counts
+        ? { ...event, trace_counts: preservedCounts }
         : event
     )
   }
@@ -394,7 +405,8 @@ function adjacentLegacyToolsMatch(started: Event, finished: Event): boolean {
 function buildTraceActivity(events: Event[]): TraceActivityEntry[] {
   const entries: TraceActivityEntry[] = []
   const toolsByIdentity = new Map<string, number>()
-  for (const event of [...events].sort((left, right) => progressEventSequence(left) - progressEventSequence(right) || left.seq - right.seq)) {
+  const normalized = normalizeTraceReasoningEvents(events)
+  for (const event of [...normalized].sort((left, right) => progressEventSequence(left) - progressEventSequence(right) || left.seq - right.seq)) {
     if (event.type === 'reasoning_summary' || event.type === 'reasoning_text' || isPublicCommentary(event)) {
       if (!traceReasoningText(event)) continue
       if (isPublicCommentary(event)) {
@@ -629,9 +641,10 @@ function TraceDisclosure({
     const promotedIds = new Set(promotedCommentaryIds)
     // A loaded page holds the events as the server stored them; the row's own went through the projection.
     const merged = loadedEvents ? mergeTraceEvents(runActivity?.sourceEvents ?? events, loadedEvents.map(event => cursorThoughtEvent(event, backend))) : events
+    const normalizedReasoning = normalizeTraceReasoningEvents(merged)
     const normalized = loadedEvents
-      ? omitTerminalClaudeFinalCommentary(merged, runActivity?.finalEvents ?? merged)
-      : merged
+      ? omitTerminalClaudeFinalCommentary(normalizedReasoning, runActivity?.finalEvents ?? normalizedReasoning)
+      : normalizedReasoning
     const ordering = runActivity?.toolStartSequences && loadedEvents
       ? { ...runActivity, toolStartSequences: progressToolStartSequences(merged, runActivity.toolStartSequences) }
       : runActivity
@@ -2841,10 +2854,10 @@ function JobView({ item, sessionId, profileScope, pinnedItemIds }: { item: JobIt
     const traceSource = String(latestStatusSource.run_id || '').trim() === traceRunId
       ? latestStatusSource
       : { ...latestStatusSource, run_id: traceRunId }
-    return mergeTraceEvents([traceSource], item.events.filter(event => (
+    return normalizeTraceReasoningEvents(mergeTraceEvents([traceSource], item.events.filter(event => (
       event.run_id === traceRunId
-      && ['reasoning_summary', 'reasoning_text', 'tool_started', 'tool_finished', 'code_diff'].includes(event.type)
-    )))
+      && ['reasoning_summary', 'reasoning_text', 'reasoning_delta', 'tool_started', 'tool_finished', 'code_diff'].includes(event.type)
+    ))))
   }, [item.events, latestStatusSource, traceRunId])
   const latestRunTraceAnchor = useMemo(() => {
     if (!traceRunId) return 0

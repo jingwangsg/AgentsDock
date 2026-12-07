@@ -358,6 +358,32 @@ impl BrowserProxyManager {
             .map(|p| p.target.clone())
     }
 
+    pub fn dispose_surface(&self, surface_id: &str) {
+        if surface_id.is_empty() {
+            return;
+        }
+        self.proxies.lock().retain(|_, p| {
+            if p.target.surface_id == surface_id {
+                p.abort.abort();
+                false
+            } else {
+                true
+            }
+        });
+        self.origins.lock().retain(|(sid, _, _), o| {
+            if sid == surface_id {
+                o.abort.abort();
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    pub fn dispose_session(&self, session_id: &str) {
+        self.dispose_surface(session_id);
+    }
+
     pub fn dispose_all(&self) {
         for (_, p) in self.proxies.lock().drain() {
             p.abort.abort();

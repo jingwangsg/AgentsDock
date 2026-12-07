@@ -1,6 +1,7 @@
 import AppKit
 import CAgentsDockDesktopHost
 import Foundation
+import UniformTypeIdentifiers
 import UserNotifications
 import WebKit
 
@@ -13,9 +14,9 @@ private struct BridgeStartResponse: Decodable {
 }
 
 @MainActor
-final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
-    private var window: NSWindow!
-    private var webView: WKWebView!
+final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate, UNUserNotificationCenterDelegate {
+    private var window: NSWindow?
+    private var webView: WKWebView?
     private var secondaryWindows: [NSWindow] = []
     private var windowWebViews: [ObjectIdentifier: WKWebView] = [:]
     private var hotkeyManager: GlobalHotkeyManager?
@@ -23,7 +24,25 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
     private var bridgePort: UInt16 = 0
     private var bridgeToken: String = ""
     private var isSmokeTest: Bool = false
-    private var allowCloseNow: Bool = false
+    private var notificationAuthRequested: Bool = false
+    private struct PendingWindowClose {
+        let requestId: String
+        let timeoutWorkItem: DispatchWorkItem
+    }
+    private struct PendingAppTermination {
+        var pendingByWindow: [ObjectIdentifier: String]
+        let timeoutWorkItem: DispatchWorkItem
+    }
+
+    private static let closeFlushTimeoutSeconds: TimeInterval = 5.0
+    private static let launchingFileExtensions: Set<String> = [
+        "app", "command", "tool", "terminal", "workflow", "action",
+        "pkg", "mpkg", "jar", "py", "sh", "zsh", "bash", "pl", "rb",
+    ]
+    private var pendingCloses: [ObjectIdentifier: PendingWindowClose] = [:]
+    private var allowedCloseWindows: Set<ObjectIdentifier> = []
+    private var pendingTermination: PendingAppTermination?
+    private var terminationApproved: Bool = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let env = ProcessInfo.processInfo.environment
@@ -59,6 +78,7 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
         setupMenuBar()
         setupWindowAndWebView()
         if !isSmokeTest {
+            _ = ensureNotificationCenterConfigured()
             hotkeyManager = GlobalHotkeyManager(userDataDir: userDataDir) { [weak self] in
                 self?.bringToFront()
             }
@@ -67,7 +87,7 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
         }
 
         if let url = URL(string: "http://127.0.0.1:\(port)/") {
-            webView.load(URLRequest(url: url))
+            webView?.load(URLRequest(url: url))
         }
 
         if isSmokeTest {
@@ -75,7 +95,56 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
         }
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if isSmokeTest || terminationApproved {
+            return .terminateNow
+        }
+        if pendingTermination != nil {
+            return .terminateLater
+        }
+        let openTargets: [(ObjectIdentifier, WKWebView)] = windowWebViews.compactMap { winId, wv in
+            allowedCloseWindows.contains(winId) ? nil : (winId, wv)
+        }
+        if openTargets.isEmpty {
+            terminationApproved = true
+            return .terminateNow
+        }
+
+        var pendingByWindow: [ObjectIdentifier: String] = [:]
+        var requestsToEmit: [(WKWebView, String)] = []
+        for (winId, wv) in openTargets {
+            clearPendingClose(for: winId)
+            let reqId = "quit-\(UUID().uuidString)"
+            pendingByWindow[winId] = reqId
+            requestsToEmit.append((wv, reqId))
+        }
+
+        let timeoutWorkItem = DispatchWorkItem { [weak self] in
+            guard let self, self.pendingTermination != nil else { return }
+            self.pendingTermination = nil
+            self.terminationApproved = true
+            for winId in self.windowWebViews.keys {
+                self.allowedCloseWindows.insert(winId)
+            }
+            NSApp.reply(toApplicationShouldTerminate: true)
+        }
+        pendingTermination = PendingAppTermination(
+            pendingByWindow: pendingByWindow,
+            timeoutWorkItem: timeoutWorkItem
+        )
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.closeFlushTimeoutSeconds, execute: timeoutWorkItem)
+
+        for (wv, reqId) in requestsToEmit {
+            emitLocalEvent(on: wv, name: "native:close-request", payload: ["requestId": reqId])
+        }
+        return .terminateLater
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
+        if let pending = pendingTermination {
+            pending.timeoutWorkItem.cancel()
+            pendingTermination = nil
+        }
         hotkeyManager?.unregisterAll()
         if hostHandle != 0 {
             agentsdock_desktop_host_stop(hostHandle)
@@ -83,9 +152,32 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
         }
     }
 
+    private func activeWindow() -> NSWindow? {
+        if let key = NSApp.keyWindow, windowWebViews[ObjectIdentifier(key)] != nil {
+            return key
+        }
+        if let visible = NSApp.windows.first(where: { $0.isVisible && windowWebViews[ObjectIdentifier($0)] != nil }) {
+            return visible
+        }
+        if let primary = window, windowWebViews[ObjectIdentifier(primary)] != nil {
+            return primary
+        }
+        return secondaryWindows.first(where: { windowWebViews[ObjectIdentifier($0)] != nil })
+    }
+
+    private func activeWebView() -> WKWebView? {
+        if let win = activeWindow(), let wv = windowWebViews[ObjectIdentifier(win)] {
+            return wv
+        }
+        if let primary = window, let wv = windowWebViews[ObjectIdentifier(primary)] {
+            return wv
+        }
+        return windowWebViews.values.first
+    }
+
     func bringToFront() {
         NSApp.activate(ignoringOtherApps: true)
-        if let target = NSApp.windows.first(where: { $0.isVisible }) ?? window {
+        if let target = activeWindow() {
             if target.isMiniaturized {
                 target.deminiaturize(nil)
             }
@@ -98,30 +190,68 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        if sender !== window {
-            secondaryWindows.removeAll { $0 === sender }
-            windowWebViews.removeValue(forKey: ObjectIdentifier(sender))
+        let winId = ObjectIdentifier(sender)
+        if isSmokeTest || terminationApproved || allowedCloseWindows.remove(winId) != nil {
+            clearPendingClose(for: winId)
             return true
         }
-        if allowCloseNow || isSmokeTest {
+        guard let targetWv = windowWebViews[winId] else {
+            clearPendingClose(for: winId)
             return true
         }
-        let reqId = UUID().uuidString
-        let payload = "{\"requestId\":\"\(reqId)\"}"
-        if hostHandle != 0 {
-            payload.withCString { p in
-                "native:close-request".withCString { n in
-                    _ = agentsdock_desktop_host_push_event(hostHandle, n, p)
-                }
+        if pendingCloses[winId] != nil {
+            return false
+        }
+        let reqId = "close-\(UUID().uuidString)"
+        let timeoutWorkItem = DispatchWorkItem { [weak self, weak sender] in
+            guard let self, let sender else { return }
+            let id = ObjectIdentifier(sender)
+            guard self.pendingCloses[id]?.requestId == reqId else { return }
+            self.pendingCloses.removeValue(forKey: id)
+            self.allowedCloseWindows.insert(id)
+            sender.close()
+        }
+        pendingCloses[winId] = PendingWindowClose(requestId: reqId, timeoutWorkItem: timeoutWorkItem)
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.closeFlushTimeoutSeconds, execute: timeoutWorkItem)
+        emitLocalEvent(on: targetWv, name: "native:close-request", payload: ["requestId": reqId])
+        return false
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard let closingWindow = notification.object as? NSWindow else { return }
+        let winId = ObjectIdentifier(closingWindow)
+        clearPendingClose(for: winId)
+        allowedCloseWindows.remove(winId)
+        secondaryWindows.removeAll { $0 === closingWindow }
+        windowWebViews.removeValue(forKey: winId)
+
+        if window === closingWindow {
+            if let promoted = secondaryWindows.first(where: { windowWebViews[ObjectIdentifier($0)] != nil }) {
+                secondaryWindows.removeAll { $0 === promoted }
+                window = promoted
+                webView = windowWebViews[ObjectIdentifier(promoted)]
+            } else {
+                window = nil
+                webView = nil
             }
         }
-        // Fallback timeout in case renderer does not acknowledge within 400ms.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
-            guard let self, !self.allowCloseNow else { return }
-            self.allowCloseNow = true
-            self.window.close()
+
+        if var pending = pendingTermination, pending.pendingByWindow.removeValue(forKey: winId) != nil {
+            if pending.pendingByWindow.isEmpty {
+                pending.timeoutWorkItem.cancel()
+                pendingTermination = nil
+                terminationApproved = true
+                NSApp.reply(toApplicationShouldTerminate: true)
+            } else {
+                pendingTermination = pending
+            }
         }
-        return false
+    }
+
+    private func clearPendingClose(for winId: ObjectIdentifier) {
+        if let pending = pendingCloses.removeValue(forKey: winId) {
+            pending.timeoutWorkItem.cancel()
+        }
     }
 
     private func makeConfiguredWebView(frame: NSRect) -> WKWebView {
@@ -159,31 +289,33 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
 
     private func setupWindowAndWebView() {
         let frame = NSRect(x: 0, y: 0, width: 1360, height: 860)
-        window = NSWindow(
+        let win = NSWindow(
             contentRect: frame,
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
-        window.title = "AgentsDock"
-        window.titleVisibility = .hidden
-        window.titlebarAppearsTransparent = true
-        window.isReleasedWhenClosed = false
-        window.delegate = self
-        window.setFrameAutosaveName("AgentsDockMainWindow")
-        if !window.setFrameUsingName("AgentsDockMainWindow") {
-            window.center()
+        win.title = "AgentsDock"
+        win.titleVisibility = .hidden
+        win.titlebarAppearsTransparent = true
+        win.isReleasedWhenClosed = false
+        win.delegate = self
+        win.setFrameAutosaveName("AgentsDockMainWindow")
+        if !win.setFrameUsingName("AgentsDockMainWindow") {
+            win.center()
         }
 
-        webView = makeConfiguredWebView(frame: window.contentView!.bounds)
-        window.contentView?.addSubview(webView)
-        windowWebViews[ObjectIdentifier(window)] = webView
+        let wv = makeConfiguredWebView(frame: win.contentView!.bounds)
+        win.contentView?.addSubview(wv)
+        self.window = win
+        self.webView = wv
+        windowWebViews[ObjectIdentifier(win)] = wv
 
         if !isSmokeTest {
-            window.makeKeyAndOrderFront(nil)
+            win.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
         } else {
-            window.orderBack(nil)
+            win.orderBack(nil)
         }
     }
 
@@ -215,26 +347,57 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
         }
     }
 
+    private func makeMenuCommandItem(
+        title: String,
+        command: String,
+        keyEquivalent: String,
+        modifiers: NSEvent.ModifierFlags = [.command]
+    ) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: #selector(handleMenuCommand(_:)), keyEquivalent: keyEquivalent)
+        item.keyEquivalentModifierMask = modifiers
+        item.target = self
+        item.representedObject = command
+        return item
+    }
+
+    @objc private func handleMenuCommand(_ sender: NSMenuItem) {
+        guard let command = sender.representedObject as? String,
+              let activeWv = activeWebView() else { return }
+        emitLocalEvent(on: activeWv, name: "native:menu", payload: ["command": command])
+    }
+
     private func setupMenuBar() {
         let mainMenu = NSMenu()
+        let downArrowKey = String(UnicodeScalar(NSDownArrowFunctionKey)!)
 
         // App menu
         let appMenuItem = NSMenuItem()
         let appMenu = NSMenu()
         appMenu.addItem(withTitle: "About AgentsDock", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
         appMenu.addItem(.separator())
+        appMenu.addItem(makeMenuCommandItem(title: "Check for Updates…", command: "check-update", keyEquivalent: "", modifiers: []))
+        appMenu.addItem(makeMenuCommandItem(title: "Settings…", command: "settings", keyEquivalent: ","))
+        appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Hide AgentsDock", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         appMenu.addItem(withTitle: "Quit AgentsDock", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appMenuItem.submenu = appMenu
         mainMenu.addItem(appMenuItem)
 
-        // File menu (New Window Cmd+N, Close Window Cmd+W)
+        // File menu
         let fileMenuItem = NSMenuItem()
         let fileMenu = NSMenu(title: "File")
+        fileMenu.addItem(makeMenuCommandItem(title: "New Chat", command: "new-chat", keyEquivalent: "n"))
         let newWinItem = NSMenuItem(title: "New Window", action: #selector(openNewWindow), keyEquivalent: "n")
+        newWinItem.keyEquivalentModifierMask = [.command, .shift]
         newWinItem.target = self
         fileMenu.addItem(newWinItem)
-        fileMenu.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        fileMenu.addItem(makeMenuCommandItem(title: "Open Workspace File", command: "open-workspace-file", keyEquivalent: "o"))
+        fileMenu.addItem(makeMenuCommandItem(title: "Attach Files…", command: "attach-files", keyEquivalent: "o", modifiers: [.command, .shift]))
+        fileMenu.addItem(.separator())
+        fileMenu.addItem(makeMenuCommandItem(title: "Close", command: "close-surface", keyEquivalent: "w"))
+        let closeWinItem = NSMenuItem(title: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        closeWinItem.keyEquivalentModifierMask = [.command, .shift]
+        fileMenu.addItem(closeWinItem)
         fileMenuItem.submenu = fileMenu
         mainMenu.addItem(fileMenuItem)
 
@@ -251,31 +414,165 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
         editMenuItem.submenu = editMenu
         mainMenu.addItem(editMenuItem)
 
-        // View menu
+        // Chat menu
+        let chatMenuItem = NSMenuItem()
+        let chatMenu = NSMenu(title: "Chat")
+        chatMenu.addItem(makeMenuCommandItem(title: "Switch Chat", command: "find-chat", keyEquivalent: "p"))
+        chatMenu.addItem(makeMenuCommandItem(title: "Rename Chat", command: "rename-chat", keyEquivalent: "r"))
+        chatMenu.addItem(makeMenuCommandItem(title: "Find in Chat", command: "find-in-current-chat", keyEquivalent: "f"))
+        chatMenu.addItem(makeMenuCommandItem(title: "Next Workspace Tab", command: "next-workspace-tab", keyEquivalent: "\t", modifiers: [.control]))
+        chatMenu.addItem(makeMenuCommandItem(title: "Previous Workspace Tab", command: "previous-workspace-tab", keyEquivalent: "\t", modifiers: [.control, .shift]))
+        chatMenu.addItem(.separator())
+        chatMenu.addItem(makeMenuCommandItem(title: "Toggle Inspector", command: "toggle-inspector", keyEquivalent: "l"))
+        chatMenu.addItem(makeMenuCommandItem(title: "Jump to Latest", command: "jump-latest", keyEquivalent: downArrowKey))
+        chatMenuItem.submenu = chatMenu
+        mainMenu.addItem(chatMenuItem)
+
+        // Server menu
+        let serverMenuItem = NSMenuItem()
+        let serverMenu = NSMenu(title: "Server")
+        serverMenu.addItem(makeMenuCommandItem(title: "Next Server", command: "next-server", keyEquivalent: "]", modifiers: [.option, .shift]))
+        serverMenu.addItem(makeMenuCommandItem(title: "Previous Server", command: "previous-server", keyEquivalent: "[", modifiers: [.option, .shift]))
+        serverMenuItem.submenu = serverMenu
+        mainMenu.addItem(serverMenuItem)
+
+        // View menu (Cmd+R is Rename Chat, so Reload uses Option+Cmd+R)
         let viewMenuItem = NSMenuItem()
         let viewMenu = NSMenu(title: "View")
         let reloadItem = NSMenuItem(title: "Reload", action: #selector(reloadWebView), keyEquivalent: "r")
+        reloadItem.keyEquivalentModifierMask = [.command, .option]
         reloadItem.target = self
         viewMenu.addItem(reloadItem)
         viewMenuItem.submenu = viewMenu
         mainMenu.addItem(viewMenuItem)
 
+        // Window menu
+        let windowMenuItem = NSMenuItem()
+        let windowMenu = NSMenu(title: "Window")
+        windowMenu.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windowMenu.addItem(withTitle: "Zoom", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
+        windowMenu.addItem(.separator())
+        windowMenu.addItem(withTitle: "Bring All to Front", action: #selector(NSApplication.arrangeInFront(_:)), keyEquivalent: "")
+        windowMenuItem.submenu = windowMenu
+        mainMenu.addItem(windowMenuItem)
+
         NSApp.mainMenu = mainMenu
+        NSApp.windowsMenu = windowMenu
     }
 
     @objc private func reloadWebView() {
-        let activeWv = NSApp.keyWindow.flatMap { windowWebViews[ObjectIdentifier($0)] } ?? webView
-        activeWv?.reload()
+        activeWebView()?.reload()
+    }
+
+    static func isTrustedBridgeOrigin(
+        isMainFrame: Bool,
+        protocol proto: String,
+        host: String,
+        port: Int,
+        bridgePort: UInt16
+    ) -> Bool {
+        guard isMainFrame, bridgePort != 0 else { return false }
+        return proto.lowercased() == "http" && host == "127.0.0.1" && port == Int(bridgePort)
+    }
+
+    static func isAllowedMainFrameNavigationURL(_ url: URL?, bridgePort: UInt16) -> Bool {
+        guard let url else { return false }
+        if url.absoluteString == "about:blank" {
+            return true
+        }
+        guard bridgePort != 0,
+              url.user == nil,
+              url.password == nil,
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http",
+              let host = url.host?.lowercased(),
+              host == "127.0.0.1",
+              url.port == Int(bridgePort) else {
+            return false
+        }
+        return true
+    }
+
+    static func supportsUserNotifications(bundle: Bundle = .main) -> Bool {
+        bundle.bundleURL.pathExtension == "app" && bundle.bundleIdentifier != nil
+    }
+
+    private func ensureNotificationCenterConfigured() -> UNUserNotificationCenter? {
+        guard Self.supportsUserNotifications() else { return nil }
+        let center = UNUserNotificationCenter.current()
+        if center.delegate !== self {
+            center.delegate = self
+        }
+        if !notificationAuthRequested {
+            notificationAuthRequested = true
+            center.requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
+        }
+        return center
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .sound])
+    }
+
+    private func openOrRevealSafeLocalPath(
+        raw: String,
+        notFoundPrefix: String,
+        openErrorPrefix: String,
+        on targetWebView: WKWebView,
+        id: Int
+    ) {
+        let expanded = NSString(string: raw).expandingTildeInPath
+        guard expanded.hasPrefix("/") else {
+            resolveNative(on: targetWebView, id: id, ok: false, error: "File path must be absolute: \(raw)")
+            return
+        }
+        let originalURL = URL(fileURLWithPath: expanded)
+        let resolvedURL = originalURL.resolvingSymlinksInPath()
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: resolvedURL.path, isDirectory: &isDir) else {
+            resolveNative(on: targetWebView, id: id, ok: false, error: "\(notFoundPrefix): \(expanded)")
+            return
+        }
+        let resolvedExt = resolvedURL.pathExtension.lowercased()
+        let originalExt = originalURL.pathExtension.lowercased()
+        let isExecutableFile = !isDir.boolValue && FileManager.default.isExecutableFile(atPath: resolvedURL.path)
+        if Self.launchingFileExtensions.contains(resolvedExt)
+            || Self.launchingFileExtensions.contains(originalExt)
+            || isExecutableFile {
+            NSWorkspace.shared.activateFileViewerSelecting([resolvedURL])
+            resolveNative(on: targetWebView, id: id, ok: true, result: true)
+            return
+        }
+        if NSWorkspace.shared.open(resolvedURL) {
+            resolveNative(on: targetWebView, id: id, ok: true, result: true)
+        } else {
+            resolveNative(on: targetWebView, id: id, ok: false, error: "\(openErrorPrefix): \(expanded)")
+        }
     }
 
     // Handle native macOS IPC calls from window.agentsDock.native / files.
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        // Strictly reject messages from subframes (sandboxed Canvas/Browser iframes) or non-bridge origins.
+        let origin = message.frameInfo.securityOrigin
+        guard Self.isTrustedBridgeOrigin(
+            isMainFrame: message.frameInfo.isMainFrame,
+            protocol: origin.protocol,
+            host: origin.host,
+            port: origin.port,
+            bridgePort: bridgePort
+        ) else {
+            return
+        }
         guard let body = message.body as? [String: Any],
               let id = body["id"] as? Int,
               let channel = body["channel"] as? String else { return }
         let args = body["args"] as? [Any] ?? []
-        let targetWebView = message.webView ?? webView!
-        let targetWindow = targetWebView.window ?? window!
+        guard let targetWebView = message.webView ?? activeWebView() else { return }
+        let targetWindow = targetWebView.window ?? activeWindow()
 
         switch channel {
         case "native:clipboard:read":
@@ -293,8 +590,16 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
             resolveNative(on: targetWebView, id: id, ok: true, result: payload)
 
         case "native:global-hotkey:set":
-            let payload = hotkeyManager?.setAccelerator(args.first) ?? ["accelerator": NSNull(), "error": "Hotkey manager unavailable"]
-            resolveNative(on: targetWebView, id: id, ok: true, result: payload)
+            guard let manager = hotkeyManager else {
+                resolveNative(on: targetWebView, id: id, ok: false, error: "Hotkey manager unavailable")
+                return
+            }
+            do {
+                let payload = try manager.setAccelerator(args.first)
+                resolveNative(on: targetWebView, id: id, ok: true, result: payload)
+            } catch {
+                resolveNative(on: targetWebView, id: id, ok: false, error: error.localizedDescription)
+            }
 
         case "native:open-external":
             if let raw = args.first as? String,
@@ -307,32 +612,165 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
                 resolveNative(on: targetWebView, id: id, ok: false, error: "Unsupported external URL")
             }
 
-        case "native:open-file-path":
+        case "native:file-exists":
             if let raw = args.first as? String, !raw.isEmpty {
                 let expanded = NSString(string: raw).expandingTildeInPath
-                NSWorkspace.shared.open(URL(fileURLWithPath: expanded))
-                resolveNative(on: targetWebView, id: id, ok: true, result: true)
+                resolveNative(on: targetWebView, id: id, ok: true, result: FileManager.default.fileExists(atPath: expanded))
             } else {
                 resolveNative(on: targetWebView, id: id, ok: true, result: false)
             }
 
+        case "native:open-file-path":
+            guard let raw = args.first as? String, !raw.isEmpty else {
+                resolveNative(on: targetWebView, id: id, ok: false, error: "Missing file path")
+                return
+            }
+            openOrRevealSafeLocalPath(
+                raw: raw,
+                notFoundPrefix: "File not found",
+                openErrorPrefix: "Could not open file",
+                on: targetWebView,
+                id: id
+            )
+
+        case "native:open-local-path":
+            guard let raw = args.first as? String, !raw.isEmpty else {
+                resolveNative(on: targetWebView, id: id, ok: false, error: "Missing local file path")
+                return
+            }
+            openOrRevealSafeLocalPath(
+                raw: raw,
+                notFoundPrefix: "Not found on this computer",
+                openErrorPrefix: "Could not open local path",
+                on: targetWebView,
+                id: id
+            )
+
         case "native:show-item":
             if let path = args.first as? String, !path.isEmpty {
                 let expanded = NSString(string: path).expandingTildeInPath
+                guard FileManager.default.fileExists(atPath: expanded) else {
+                    resolveNative(on: targetWebView, id: id, ok: true, result: false)
+                    return
+                }
                 NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: expanded)])
                 resolveNative(on: targetWebView, id: id, ok: true, result: true)
             } else {
                 resolveNative(on: targetWebView, id: id, ok: true, result: false)
             }
 
-        case "native:open-in-zed":
-            if let input = args.first as? [String: Any], let path = input["path"] as? String {
-                let proc = Process()
-                proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-                proc.arguments = ["zed", path]
-                try? proc.run()
+        case "native:save-text-file":
+            guard let content = args.first as? String else {
+                resolveNative(on: targetWebView, id: id, ok: false, error: "Missing text content to save")
+                return
             }
-            resolveNative(on: targetWebView, id: id, ok: true, result: true)
+            guard let targetWindow else {
+                resolveNative(on: targetWebView, id: id, ok: false, error: "No active window")
+                return
+            }
+            let suggestedName = (args.count > 1 ? args[1] as? String : nil)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let panel = NSSavePanel()
+            if let downloadsDir = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first {
+                panel.directoryURL = downloadsDir
+            }
+            if let name = suggestedName, !name.isEmpty {
+                panel.nameFieldStringValue = URL(fileURLWithPath: name).lastPathComponent
+            }
+            if args.count > 2, let exts = args[2] as? [String], !exts.isEmpty {
+                let types = exts.compactMap { UTType(filenameExtension: $0) }
+                if !types.isEmpty {
+                    panel.allowedContentTypes = types
+                    panel.allowsOtherFileTypes = true
+                }
+            }
+            panel.beginSheetModal(for: targetWindow) { [weak self] resp in
+                guard let self else { return }
+                guard resp == .OK, let url = panel.url else {
+                    self.resolveNative(on: targetWebView, id: id, ok: true, result: NSNull())
+                    return
+                }
+                do {
+                    try content.write(to: url, atomically: true, encoding: .utf8)
+                    self.resolveNative(on: targetWebView, id: id, ok: true, result: url.path)
+                } catch {
+                    self.resolveNative(on: targetWebView, id: id, ok: false, error: error.localizedDescription)
+                }
+            }
+
+        case "native:open-in-zed":
+            guard let input = args.first as? [String: Any] else {
+                resolveNative(on: targetWebView, id: id, ok: false, error: "Invalid open-in-zed request")
+                return
+            }
+            let target: String
+            do {
+                target = try Self.buildZedTarget(from: input)
+            } catch {
+                resolveNative(on: targetWebView, id: id, ok: false, error: error.localizedDescription)
+                return
+            }
+            guard let cliPath = Self.findZedCLI() else {
+                resolveNative(on: targetWebView, id: id, ok: false, error: "Zed CLI not found. Install Zed and run \"Install CLI\" from its Zed menu.")
+                return
+            }
+            let sshHost = (input["sshHost"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let hostAlias = (input["hostAlias"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let tunnelPort = (input["tunnelPort"] as? NSNumber).flatMap { (1...65535).contains($0.intValue) ? $0.intValue : nil }
+            let sshUser = (input["sshUser"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let wv = targetWebView
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                do {
+                    if !hostAlias.isEmpty && !sshHost.isEmpty {
+                        try Self.prepareSshHostAlias(
+                            alias: hostAlias,
+                            sshHost: sshHost,
+                            tunnelPort: tunnelPort,
+                            sshUser: sshUser
+                        )
+                    }
+                } catch {
+                    let msg = error.localizedDescription
+                    DispatchQueue.main.async { [weak self] in
+                        self?.resolveNative(on: wv, id: id, ok: false, error: msg)
+                    }
+                    return
+                }
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: cliPath)
+                proc.arguments = [target]
+                let errPipe = Pipe()
+                proc.standardError = errPipe
+                proc.standardOutput = FileHandle.nullDevice
+                do {
+                    try proc.run()
+                } catch {
+                    let msg = error.localizedDescription
+                    DispatchQueue.main.async { [weak self] in
+                        self?.resolveNative(on: wv, id: id, ok: false, error: msg)
+                    }
+                    return
+                }
+                let timeoutWork = DispatchWorkItem {
+                    if proc.isRunning {
+                        proc.terminate()
+                    }
+                }
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 15.0, execute: timeoutWork)
+                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                proc.waitUntilExit()
+                timeoutWork.cancel()
+                let errText = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let status = proc.terminationStatus
+                let reason = proc.terminationReason
+                DispatchQueue.main.async { [weak self] in
+                    if reason == .exit && status == 0 {
+                        self?.resolveNative(on: wv, id: id, ok: true, result: true)
+                    } else {
+                        let detail = errText.isEmpty ? "Zed CLI exited with status \(status)" : errText
+                        self?.resolveNative(on: wv, id: id, ok: false, error: detail)
+                    }
+                }
+            }
 
         case "native:set-badge":
             let count = (args.first as? Int) ?? 0
@@ -340,14 +778,15 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
             resolveNative(on: targetWebView, id: id, ok: true, result: true)
 
         case "native:notify":
-            if let payload = args.first as? [String: Any] {
+            if let payload = args.first as? [String: Any],
+               let center = ensureNotificationCenterConfigured() {
                 let title = (payload["title"] as? String) ?? "AgentsDock"
                 let text = (payload["body"] as? String) ?? ""
                 let content = UNMutableNotificationContent()
                 content.title = title
                 content.body = text
                 let req = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
-                UNUserNotificationCenter.current().add(req)
+                center.add(req)
             }
             resolveNative(on: targetWebView, id: id, ok: true, result: true)
 
@@ -355,20 +794,70 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
             resolveNative(on: targetWebView, id: id, ok: true, result: true)
 
         case "native:close-window":
-            if targetWindow === window {
-                allowCloseNow = true
+            guard let targetWindow else {
+                resolveNative(on: targetWebView, id: id, ok: true, result: true)
+                return
             }
-            targetWindow.close()
+            let winId = ObjectIdentifier(targetWindow)
+            clearPendingClose(for: winId)
+            allowedCloseWindows.insert(winId)
             resolveNative(on: targetWebView, id: id, ok: true, result: true)
+            DispatchQueue.main.async { [weak targetWindow] in
+                targetWindow?.close()
+            }
 
         case "native:close-flush-complete":
-            if targetWindow === window {
-                allowCloseNow = true
+            guard let targetWindow, let requestId = args.first as? String else {
+                resolveNative(on: targetWebView, id: id, ok: true, result: false)
+                return
             }
-            targetWindow.close()
+            let winId = ObjectIdentifier(targetWindow)
+            let saved = (args.count > 1 ? args[1] as? Bool : nil) ?? true
+            if var pendingTerm = pendingTermination, pendingTerm.pendingByWindow[winId] == requestId {
+                pendingTerm.pendingByWindow.removeValue(forKey: winId)
+                if !saved {
+                    pendingTerm.timeoutWorkItem.cancel()
+                    pendingTermination = nil
+                    terminationApproved = false
+                    resolveNative(on: targetWebView, id: id, ok: true, result: false)
+                    NSApp.reply(toApplicationShouldTerminate: false)
+                    return
+                }
+                resolveNative(on: targetWebView, id: id, ok: true, result: true)
+                if pendingTerm.pendingByWindow.isEmpty {
+                    pendingTerm.timeoutWorkItem.cancel()
+                    pendingTermination = nil
+                    terminationApproved = true
+                    for openId in windowWebViews.keys {
+                        allowedCloseWindows.insert(openId)
+                    }
+                    NSApp.reply(toApplicationShouldTerminate: true)
+                } else {
+                    pendingTermination = pendingTerm
+                }
+                return
+            }
+            guard let pending = pendingCloses[winId],
+                  pending.requestId == requestId else {
+                resolveNative(on: targetWebView, id: id, ok: true, result: false)
+                return
+            }
+            clearPendingClose(for: winId)
+            if !saved {
+                resolveNative(on: targetWebView, id: id, ok: true, result: false)
+                return
+            }
+            allowedCloseWindows.insert(winId)
             resolveNative(on: targetWebView, id: id, ok: true, result: true)
+            DispatchQueue.main.async { [weak targetWindow] in
+                targetWindow?.close()
+            }
 
-        case "files:choose":
+        case "files:choose", "native:pick-files":
+            guard let targetWindow else {
+                resolveNative(on: targetWebView, id: id, ok: true, result: [])
+                return
+            }
             let panel = NSOpenPanel()
             panel.canChooseFiles = true
             panel.canChooseDirectories = false
@@ -376,10 +865,102 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
             panel.beginSheetModal(for: targetWindow) { [weak self] resp in
                 guard let self else { return }
                 let paths = resp == .OK ? panel.urls.map { $0.path } : []
+                if self.hostHandle != 0 {
+                    for path in paths {
+                        _ = path.withCString { cPath in
+                            agentsdock_desktop_host_admit_upload_path(self.hostHandle, cPath)
+                        }
+                    }
+                }
                 self.resolveNative(on: targetWebView, id: id, ok: true, result: paths)
             }
 
+        case "native:pick-team-secret":
+            guard let targetWindow else {
+                resolveNative(on: targetWebView, id: id, ok: false, error: "No active window")
+                return
+            }
+            let purpose = ((args.first as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap {
+                $0.isEmpty ? nil : $0
+            } ?? "invitation_token"
+            let panel = NSOpenPanel()
+            panel.canChooseFiles = true
+            panel.canChooseDirectories = false
+            panel.allowsMultipleSelection = false
+            if purpose == "device_recovery_proof" {
+                panel.title = "Select device recovery proof"
+                panel.message = "Choose the file containing your Team Hub device recovery proof."
+            } else {
+                panel.title = "Select invitation token"
+                panel.message = "Choose the file containing your Team Hub invitation token."
+            }
+            panel.beginSheetModal(for: targetWindow) { [weak self] resp in
+                guard let self else { return }
+                guard resp == .OK, let url = panel.url else {
+                    self.resolveNative(on: targetWebView, id: id, ok: false, error: "Secret file selection was canceled.")
+                    return
+                }
+                guard self.hostHandle != 0 else {
+                    self.resolveNative(on: targetWebView, id: id, ok: false, error: "Desktop host is not running.")
+                    return
+                }
+                do {
+                    let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
+                    if let fileSize = (attrs[.size] as? NSNumber)?.intValue, fileSize > 65_536 {
+                        self.resolveNative(on: targetWebView, id: id, ok: false, error: "Selected secret file is too large.")
+                        return
+                    }
+                    let rawData = try Data(contentsOf: url)
+                    guard let text = String(data: rawData, encoding: .utf8) else {
+                        self.resolveNative(on: targetWebView, id: id, ok: false, error: "Selected secret file is not valid UTF-8 text.")
+                        return
+                    }
+                    let secret = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !secret.isEmpty else {
+                        self.resolveNative(on: targetWebView, id: id, ok: false, error: "Selected secret file is empty.")
+                        return
+                    }
+                    let rawPtr: UnsafeMutablePointer<CChar>? = purpose.withCString { cPurpose in
+                        secret.withCString { cSecret in
+                            agentsdock_desktop_host_store_ephemeral_secret(self.hostHandle, cPurpose, cSecret)
+                        }
+                    }
+                    guard let ptr = rawPtr else {
+                        self.resolveNative(on: targetWebView, id: id, ok: false, error: "Failed to store secret in desktop host.")
+                        return
+                    }
+                    defer { agentsdock_desktop_host_free_string(ptr) }
+                    let returned = String(cString: ptr).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let secretHandle: String?
+                    if returned.hasPrefix("{"),
+                       let data = returned.data(using: .utf8),
+                       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                        if let ok = obj["ok"] as? Bool, !ok {
+                            let errMsg = (obj["error"] as? String) ?? "Failed to store secret in desktop host."
+                            self.resolveNative(on: targetWebView, id: id, ok: false, error: errMsg)
+                            return
+                        }
+                        secretHandle = (obj["secretHandle"] as? String)
+                            ?? (obj["secret_handle"] as? String)
+                            ?? (obj["handle"] as? String)
+                    } else {
+                        secretHandle = returned
+                    }
+                    guard let handle = secretHandle?.trimmingCharacters(in: .whitespacesAndNewlines), !handle.isEmpty else {
+                        self.resolveNative(on: targetWebView, id: id, ok: false, error: "Desktop host returned an empty secret handle.")
+                        return
+                    }
+                    self.resolveNative(on: targetWebView, id: id, ok: true, result: ["secretHandle": handle])
+                } catch {
+                    self.resolveNative(on: targetWebView, id: id, ok: false, error: error.localizedDescription)
+                }
+            }
+
         case "files:save":
+            guard let targetWindow else {
+                resolveNative(on: targetWebView, id: id, ok: true, result: NSNull())
+                return
+            }
             let panel = NSSavePanel()
             if let file = args.count > 1 ? args[1] as? [String: Any] : nil,
                let name = (file["name"] as? String) ?? (file["filename"] as? String) ?? (file["path"] as? String) {
@@ -408,6 +989,342 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
         }
     }
 
+    private func emitLocalEvent(on wv: WKWebView, name: String, payload: Any) {
+        guard let nameData = try? JSONSerialization.data(withJSONObject: [name], options: []),
+              let nameArr = String(data: nameData, encoding: .utf8),
+              nameArr.count >= 2,
+              let payloadData = try? JSONSerialization.data(withJSONObject: [payload], options: []),
+              let payloadArr = String(data: payloadData, encoding: .utf8),
+              payloadArr.count >= 2 else {
+            return
+        }
+        let nameJson = String(nameArr.dropFirst().dropLast())
+        let payloadJson = String(payloadArr.dropFirst().dropLast())
+        let js = "window.__agentsDockEmitEvent && window.__agentsDockEmitEvent(\(nameJson), \(payloadJson));"
+        wv.evaluateJavaScript(js, completionHandler: nil)
+    }
+
+    private static func findZedCLI(
+        env: [String: String] = ProcessInfo.processInfo.environment,
+        homeDir: String = NSHomeDirectory(),
+        isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }
+    ) -> String? {
+        var candidates = [
+            "/opt/homebrew/bin/zed",
+            "/usr/local/bin/zed",
+            "\(homeDir)/.local/bin/zed",
+            "/Applications/Zed.app/Contents/MacOS/cli",
+        ]
+        if let pathEnv = env["PATH"] {
+            for dir in pathEnv.split(separator: ":") where !dir.isEmpty {
+                let candidate = "\(dir)/zed"
+                if !candidates.contains(candidate) {
+                    candidates.append(candidate)
+                }
+            }
+        }
+        return candidates.first(where: isExecutable)
+    }
+
+    private nonisolated static let sshHostAliasPattern = #"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"#
+    private nonisolated static let sshDestinationPattern = #"^[A-Za-z0-9_.@%+:\[\]-]+$"#
+    private nonisolated static let sshUserPattern = #"^[A-Za-z0-9._-]+$"#
+
+    private nonisolated static func sshDestination(for sshHost: String) throws -> String {
+        let host = sshHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        if host.hasPrefix("osmo@") {
+            throw NSError(domain: "AgentsDockZed", code: 3, userInfo: [NSLocalizedDescriptionKey: "An osmo@ workflow is reached through `osmo workflow exec`; it has no plain SSH host."])
+        }
+        let stripped: String
+        if host.hasPrefix("oci@") || host.hasPrefix("aws@") {
+            stripped = String(host.dropFirst(4))
+        } else {
+            stripped = host
+        }
+        guard !stripped.isEmpty,
+              !stripped.hasPrefix("-"),
+              stripped.range(of: sshDestinationPattern, options: .regularExpression) != nil else {
+            throw NSError(domain: "AgentsDockZed", code: 4, userInfo: [NSLocalizedDescriptionKey: "The SSH host for this server is invalid."])
+        }
+        return stripped
+    }
+
+    private nonisolated static func validateSshAlias(_ alias: String) throws {
+        guard alias.range(of: sshHostAliasPattern, options: .regularExpression) != nil,
+              alias != ".",
+              alias != "..",
+              !alias.contains("/"),
+              !alias.contains("\\") else {
+            throw NSError(domain: "AgentsDockZed", code: 2, userInfo: [NSLocalizedDescriptionKey: "The SSH host alias for this server is invalid."])
+        }
+    }
+
+    private nonisolated static func isSingleLineConfigValue(_ value: String) -> Bool {
+        !value.isEmpty && value.rangeOfCharacter(from: .newlines) == nil && !value.contains("\0")
+    }
+
+    private nonisolated static func hubSshAliasHost(alias: String, hostsDir: String) -> String? {
+        guard alias.range(of: sshHostAliasPattern, options: .regularExpression) != nil else { return nil }
+        let filePath = URL(fileURLWithPath: hostsDir).appendingPathComponent(alias).path
+        guard let content = try? String(contentsOfFile: filePath, encoding: .utf8),
+              let firstLine = content.split(separator: "\n", omittingEmptySubsequences: false).first else {
+            return nil
+        }
+        let line = String(firstLine)
+        let pattern = #"^# Added by the AgentsDock hub for the remote server \S+ \(([^()\s]+)\)\."#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
+              match.numberOfRanges >= 2,
+              let range = Range(match.range(at: 1), in: line) else {
+            return nil
+        }
+        return String(line[range])
+    }
+
+    private nonisolated static func resolveSshOptions(destination: String) throws -> [String: [String]] {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+        proc.arguments = ["-G", destination]
+        let outPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = FileHandle.nullDevice
+        try proc.run()
+        let timeoutWork = DispatchWorkItem {
+            if proc.isRunning { proc.terminate() }
+        }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 15.0, execute: timeoutWork)
+        let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+        timeoutWork.cancel()
+        guard proc.terminationReason == .exit && proc.terminationStatus == 0 else {
+            throw NSError(domain: "AgentsDockZed", code: 5, userInfo: [NSLocalizedDescriptionKey: "Could not resolve SSH configuration for \(destination)."])
+        }
+        let output = String(data: data, encoding: .utf8) ?? ""
+        var options: [String: [String]] = [:]
+        for line in output.split(separator: "\n") {
+            guard let spaceIdx = line.firstIndex(of: " "), spaceIdx > line.startIndex else { continue }
+            let key = String(line[..<spaceIdx]).lowercased()
+            let val = String(line[line.index(after: spaceIdx)...])
+            options[key, default: []].append(val)
+        }
+        return options
+    }
+
+    private nonisolated static func tunnelSshHostFileContent(
+        alias: String,
+        sshHost: String,
+        localPort: Int,
+        options: [String: [String]]
+    ) throws -> String {
+        try validateSshAlias(alias)
+        guard isSingleLineConfigValue(sshHost) else {
+            throw NSError(domain: "AgentsDockZed", code: 4, userInfo: [NSLocalizedDescriptionKey: "The SSH host for this server is invalid."])
+        }
+        var lines = [
+            "# Added by AgentsDock for the server \"\(alias)\" (SSH host \(sshHost)). Reaches its sshd through AgentsDock's port tunnel, which exists only while AgentsDock runs. Rewritten when that server is opened in Zed; turning off Forward SSH removes it.",
+            "Host \(alias)",
+            "  HostName 127.0.0.1",
+            "  Port \(localPort)",
+        ]
+        let identityOptions: [(String, String)] = [
+            ("user", "User"),
+            ("identityfile", "IdentityFile"),
+            ("identitiesonly", "IdentitiesOnly"),
+        ]
+        for (key, name) in identityOptions {
+            for raw in options[key] ?? [] where isSingleLineConfigValue(raw) && raw != "none" {
+                lines.append("  \(name) \(raw)")
+            }
+        }
+        lines.append("  StrictHostKeyChecking no")
+        lines.append("  UserKnownHostsFile /dev/null")
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    private nonisolated static func sshHostFileContent(
+        alias: String,
+        sshHost: String,
+        options: [String: [String]],
+        homeDir: String
+    ) throws -> String {
+        try validateSshAlias(alias)
+        guard isSingleLineConfigValue(sshHost) else {
+            throw NSError(domain: "AgentsDockZed", code: 4, userInfo: [NSLocalizedDescriptionKey: "The SSH host for this server is invalid."])
+        }
+        let skyBundlePath = "\(homeDir)/.sky/certs/requests-ca-bundle.pem"
+        let caBundle = FileManager.default.fileExists(atPath: skyBundlePath) ? skyBundlePath : nil
+        var lines = [
+            "# Added by AgentsDock for the server \"\(alias)\" (SSH host \(sshHost)). Rewritten when that server is opened or changes; turning off Forward SSH removes it.",
+            "Host \(alias)",
+        ]
+        let copiedOptions: [(String, String)] = [
+            ("hostname", "HostName"),
+            ("user", "User"),
+            ("port", "Port"),
+            ("identityfile", "IdentityFile"),
+            ("identitiesonly", "IdentitiesOnly"),
+            ("forwardagent", "ForwardAgent"),
+            ("stricthostkeychecking", "StrictHostKeyChecking"),
+            ("userknownhostsfile", "UserKnownHostsFile"),
+            ("globalknownhostsfile", "GlobalKnownHostsFile"),
+            ("setenv", "SetEnv"),
+            ("serveraliveinterval", "ServerAliveInterval"),
+            ("proxyjump", "ProxyJump"),
+            ("proxycommand", "ProxyCommand"),
+        ]
+        for (key, name) in copiedOptions {
+            for raw in options[key] ?? [] {
+                var value = raw
+                if key == "stricthostkeychecking" {
+                    if raw == "false" { value = "no" }
+                    else if raw == "true" { value = "yes" }
+                }
+                if key == "proxycommand", let bundle = caBundle, value.contains("websocket_proxy.py") {
+                    let quoted = "'\(bundle.replacingOccurrences(of: "'", with: "'\\''"))'"
+                    let strippedExec = value.replacingOccurrences(of: #"^exec\s+"#, with: "", options: .regularExpression)
+                    value = "env SSL_CERT_FILE=\(quoted) REQUESTS_CA_BUNDLE=\(quoted) \(strippedExec)"
+                }
+                if !isSingleLineConfigValue(value) || value == "none" || (key == "serveraliveinterval" && value == "0") {
+                    continue
+                }
+                lines.append("  \(name) \(value)")
+            }
+        }
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    private nonisolated static func ensureSshConfigInclude(
+        hostsDir: String,
+        sshConfigPath: String,
+        homeDir: String
+    ) throws {
+        let displayDir = hostsDir.hasPrefix("\(homeDir)/")
+            ? "~\(hostsDir.dropFirst(homeDir.count))"
+            : hostsDir
+        let includeLine = "Include \(displayDir)/*"
+        let fm = FileManager.default
+        let existing = (try? String(contentsOfFile: sshConfigPath, encoding: .utf8)) ?? ""
+        if existing.split(separator: "\n").contains(where: { $0.trimmingCharacters(in: .whitespacesAndNewlines) == includeLine }) {
+            return
+        }
+        let sshDir = URL(fileURLWithPath: sshConfigPath).deletingLastPathComponent().path
+        try fm.createDirectory(atPath: sshDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let updated = "\(includeLine)\n\(existing)"
+        try updated.write(toFile: sshConfigPath, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: sshConfigPath)
+    }
+
+    private nonisolated static func prepareSshHostAlias(
+        alias: String,
+        sshHost: String,
+        tunnelPort: Int?,
+        sshUser: String?,
+        homeDir: String = NSHomeDirectory()
+    ) throws {
+        try validateSshAlias(alias)
+        guard isSingleLineConfigValue(sshHost) else {
+            throw NSError(domain: "AgentsDockZed", code: 4, userInfo: [NSLocalizedDescriptionKey: "The SSH host for this server is invalid."])
+        }
+        if let u = sshUser, !u.isEmpty {
+            guard u.range(of: sshUserPattern, options: .regularExpression) != nil else {
+                throw NSError(domain: "AgentsDockZed", code: 6, userInfo: [NSLocalizedDescriptionKey: "The SSH username for this server is invalid."])
+            }
+        }
+
+        let hostsDir = "\(homeDir)/.agentsdock/ssh"
+        let sshConfigPath = "\(homeDir)/.ssh/config"
+        if let hubHost = hubSshAliasHost(alias: alias, hostsDir: hostsDir) {
+            if hubHost != sshHost {
+                throw NSError(domain: "AgentsDockZed", code: 7, userInfo: [
+                    NSLocalizedDescriptionKey: "The SSH alias \"\(alias)\" belongs to another server the hub keeps; rename this server on this Mac to open it in Zed."
+                ])
+            }
+            return
+        }
+
+        let content: String
+        if let localPort = tunnelPort {
+            var options: [String: [String]]
+            if sshHost.hasPrefix("osmo@") {
+                options = ["user": [(sshUser?.isEmpty == false ? sshUser! : "root")]]
+            } else {
+                let destination = try sshDestination(for: sshHost)
+                options = (try? resolveSshOptions(destination: destination)) ?? [:]
+                if let u = sshUser, !u.isEmpty {
+                    options["user"] = [u]
+                }
+            }
+            let resolvedPort = options["port"]?.first
+            if let resolvedPort, resolvedPort != "22", (sshUser == nil || sshUser!.isEmpty) {
+                content = try sshHostFileContent(alias: alias, sshHost: sshHost, options: options, homeDir: homeDir)
+            } else {
+                content = try tunnelSshHostFileContent(alias: alias, sshHost: sshHost, localPort: localPort, options: options)
+            }
+        } else {
+            if sshHost.hasPrefix("osmo@") {
+                throw NSError(domain: "AgentsDockZed", code: 8, userInfo: [
+                    NSLocalizedDescriptionKey: "Opening an osmo@ workflow in Zed needs a newer AgentsServer on it: update the remote server."
+                ])
+            }
+            let destination = try sshDestination(for: sshHost)
+            var options = try resolveSshOptions(destination: destination)
+            if let u = sshUser, !u.isEmpty {
+                options["user"] = [u]
+            }
+            content = try sshHostFileContent(alias: alias, sshHost: sshHost, options: options, homeDir: homeDir)
+        }
+
+        let fm = FileManager.default
+        try fm.createDirectory(atPath: hostsDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let aliasURL = URL(fileURLWithPath: hostsDir).appendingPathComponent(alias)
+        guard aliasURL.deletingLastPathComponent().standardized.path == URL(fileURLWithPath: hostsDir).standardized.path else {
+            throw NSError(domain: "AgentsDockZed", code: 2, userInfo: [NSLocalizedDescriptionKey: "The SSH host alias for this server is invalid."])
+        }
+        try content.write(to: aliasURL, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: aliasURL.path)
+        try ensureSshConfigInclude(hostsDir: hostsDir, sshConfigPath: sshConfigPath, homeDir: homeDir)
+    }
+
+    private static func buildZedTarget(from input: [String: Any]) throws -> String {
+        guard let rawPath = input["path"] as? String else {
+            throw NSError(domain: "AgentsDockZed", code: 1, userInfo: [NSLocalizedDescriptionKey: "Open in Zed needs an absolute path."])
+        }
+        let path = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard path.hasPrefix("/") else {
+            throw NSError(domain: "AgentsDockZed", code: 1, userInfo: [NSLocalizedDescriptionKey: "Open in Zed needs an absolute path."])
+        }
+        let line: Int? = (input["line"] as? NSNumber).flatMap { $0.intValue > 0 ? $0.intValue : nil }
+        let column: Int? = (input["column"] as? NSNumber).flatMap { $0.intValue > 0 ? $0.intValue : nil }
+        let location: String
+        if let line {
+            location = column.map { ":\(line):\($0)" } ?? ":\(line)"
+        } else {
+            location = ""
+        }
+
+        let sshHost = (input["sshHost"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if sshHost.isEmpty {
+            return "\(path)\(location)"
+        }
+
+        let hostAlias = (input["hostAlias"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let destination: String
+        if !hostAlias.isEmpty {
+            try validateSshAlias(hostAlias)
+            destination = hostAlias
+        } else {
+            destination = try sshDestination(for: sshHost)
+        }
+
+        var segmentAllowed = CharacterSet.alphanumerics
+        segmentAllowed.insert(charactersIn: "-_.!~*'()")
+        let encodedPath = path
+            .split(separator: "/", omittingEmptySubsequences: false)
+            .map { seg in String(seg).addingPercentEncoding(withAllowedCharacters: segmentAllowed) ?? String(seg) }
+            .joined(separator: "/")
+        return "ssh://\(destination)\(encodedPath)\(location)"
+    }
+
     private func resolveNative(on wv: WKWebView, id: Int, ok: Bool, result: Any = NSNull(), error: String? = nil) {
         let resultJson: String
         if let data = try? JSONSerialization.data(withJSONObject: [result], options: []),
@@ -428,6 +1345,30 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
         wv.evaluateJavaScript(js, completionHandler: nil)
     }
 
+    // Restrict main-frame navigations strictly to the authenticated local bridge origin (and about:blank).
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void
+    ) {
+        if navigationAction.targetFrame?.isMainFrame == true {
+            let url = navigationAction.request.url
+            if Self.isAllowedMainFrameNavigationURL(url, bridgePort: bridgePort) {
+                decisionHandler(.allow)
+                return
+            }
+            if navigationAction.navigationType == .linkActivated,
+               let url,
+               let scheme = url.scheme?.lowercased(),
+               ["http", "https", "mailto"].contains(scheme) {
+                NSWorkspace.shared.open(url)
+            }
+            decisionHandler(.cancel)
+            return
+        }
+        decisionHandler(.allow)
+    }
+
     // Open external target=_blank links in the user's default browser.
     func webView(
         _ webView: WKWebView,
@@ -437,7 +1378,7 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
     ) -> WKWebView? {
         if let url = navigationAction.request.url,
            let scheme = url.scheme?.lowercased(),
-           ["http", "https"].contains(scheme) {
+           ["http", "https", "mailto"].contains(scheme) {
             NSWorkspace.shared.open(url)
         }
         return nil

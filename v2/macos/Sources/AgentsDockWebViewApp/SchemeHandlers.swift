@@ -22,34 +22,67 @@ final class AgentsDockSchemeHandler: NSObject, WKURLSchemeHandler {
         super.init()
     }
 
+    static func rewriteTargetURL(for reqUrl: URL, schemeKind: String, bridgePort: UInt16) -> URL? {
+        guard let reqComponents = URLComponents(url: reqUrl, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+
+        if schemeKind == "media" {
+            guard let encodedHost = reqComponents.percentEncodedHost, !encodedHost.isEmpty else {
+                return nil
+            }
+            let encodedPath = reqComponents.percentEncodedPath
+            var out = URLComponents()
+            out.scheme = "http"
+            out.host = "127.0.0.1"
+            out.port = Int(bridgePort)
+            out.percentEncodedPath = "/__bridge/media/\(encodedHost)\(encodedPath)"
+            if let encodedQuery = reqComponents.percentEncodedQuery, !encodedQuery.isEmpty {
+                out.percentEncodedQuery = encodedQuery
+            }
+            return out.url
+        } else {
+            // agentsdock-canvas://canvas/<profileId>/<generation>/<sessionId>/<name>/index.html?theme=<json>
+            let encodedComps = reqComponents.percentEncodedPath
+                .split(separator: "/", omittingEmptySubsequences: true)
+                .map(String.init)
+            guard encodedComps.count >= 4 else {
+                return nil
+            }
+            let encodedProfileId = encodedComps[0]
+            let encodedSessionId = encodedComps[2]
+            let encodedName = encodedComps[3]
+            let decodedTheme: String? = reqComponents.percentEncodedQueryItems?
+                .first(where: { $0.name == "theme" })?
+                .value
+                .flatMap { $0.replacingOccurrences(of: "+", with: "%20").removingPercentEncoding }
+                ?? reqComponents.queryItems?.first(where: { $0.name == "theme" })?.value
+            let theme = (decodedTheme?.isEmpty == false) ? decodedTheme! : "dark"
+            let encodedTheme = percentEncodeQueryValue(theme)
+
+            var out = URLComponents()
+            out.scheme = "http"
+            out.host = "127.0.0.1"
+            out.port = Int(bridgePort)
+            out.percentEncodedPath = "/__bridge/canvas/\(encodedProfileId)/\(encodedSessionId)/\(encodedName)"
+            out.percentEncodedQuery = "theme=\(encodedTheme)"
+            return out.url
+        }
+    }
+
+    static func percentEncodeQueryValue(_ value: String) -> String {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
+    }
+
     func webView(_ webView: WKWebView, start urlSchemeTask: any WKURLSchemeTask) {
         guard let reqUrl = urlSchemeTask.request.url else {
             urlSchemeTask.didFailWithError(URLError(.badURL))
             return
         }
 
-        let targetUrl: URL?
-        if schemeKind == "media" {
-            let host = reqUrl.host ?? ""
-            let path = reqUrl.path
-            targetUrl = URL(string: "http://127.0.0.1:\(bridgePort)/__bridge/media/\(host)\(path)")
-        } else {
-            // agentsdock-canvas://canvas/<profileId>/<generation>/<sessionId>/<name>/<theme>
-            let comps = reqUrl.pathComponents.filter { $0 != "/" }
-            if comps.count >= 4 {
-                let profileId = comps[0]
-                let sessionId = comps[2]
-                let name = comps[3]
-                let theme = comps.count >= 5 ? comps[4] : "dark"
-                targetUrl = URL(
-                    string: "http://127.0.0.1:\(bridgePort)/__bridge/canvas/\(profileId)/\(sessionId)/\(name)?theme=\(theme)"
-                )
-            } else {
-                targetUrl = nil
-            }
-        }
-
-        guard let target = targetUrl else {
+        guard let target = Self.rewriteTargetURL(for: reqUrl, schemeKind: schemeKind, bridgePort: bridgePort) else {
             urlSchemeTask.didFailWithError(URLError(.badURL))
             return
         }

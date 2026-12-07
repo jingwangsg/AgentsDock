@@ -308,12 +308,62 @@ fn event_tool_input(ev: &Event) -> Option<&serde_json::Value> {
 }
 
 fn reasoning_summary_line(body: &str) -> String {
-    body.lines()
-        .find(|l| !l.trim().is_empty())
-        .unwrap_or("Thinking")
-        .chars()
-        .take(96)
-        .collect()
+    let raw = body
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let without_heading = {
+        let trimmed_hashes = raw.trim_start_matches('#');
+        if trimmed_hashes.len() < raw.len()
+            && (trimmed_hashes.is_empty() || trimmed_hashes.starts_with(char::is_whitespace))
+        {
+            trimmed_hashes.trim_start()
+        } else {
+            raw
+        }
+    };
+    let cleaned = without_heading.replace("**", "").replace('`', "");
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "Thinking".to_string()
+    } else {
+        trimmed.chars().take(96).collect()
+    }
+}
+
+fn is_gemini_invoke_subagent_async_launch(
+    backend: Backend,
+    tool_name: &str,
+    is_err: bool,
+    ev: &Event,
+) -> bool {
+    if backend != Backend::Gemini || is_err {
+        return false;
+    }
+    let leaf = tool_name
+        .rsplit(|c| c == ':' || c == '.' || c == '/')
+        .next()
+        .unwrap_or(tool_name);
+    if !leaf.eq_ignore_ascii_case("invoke_subagent") {
+        return false;
+    }
+    if ev.extra.get("stopped").and_then(|v| v.as_bool()) == Some(true) || ev.output_blob.is_some()
+    {
+        return false;
+    }
+    let raw = ev.output.as_deref().unwrap_or("").trim();
+    if raw == "Antigravity CLI stopped before reporting the tool result." {
+        return false;
+    }
+    if raw.is_empty() {
+        return true;
+    }
+    let lower = raw.to_ascii_lowercase();
+    lower.starts_with("created the following subagent")
+        || raw.contains("\"conversationId\"")
+        || (lower.contains("conversationid") && raw.contains(':'))
+        || lower.contains("the subagent will send you a message when it has completed")
 }
 
 fn is_cross_chat_event_type(event_type: &str) -> bool {
@@ -441,10 +491,16 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
     // Track active streaming assistant delta accumulator per (run_id, item_id) so multiple token
     // deltas coalesce into a single assistant row anchored to the first chunk's seq.
     let mut open_assistant_idx: Option<(Option<String>, Option<String>, usize)> = None;
+    // Keep (run_id, item_id) -> row index for streamed assistant items even across interleaved events.
+    let mut assistant_rows_by_key: HashMap<(Option<String>, String), usize> = HashMap::new();
     // Track active streaming reasoning delta accumulator per (run_id, item_id).
     let mut open_reasoning_idx: Option<(Option<String>, Option<String>, usize)> = None;
+    // Deduplicate reasoning_delta / reasoning_summary / reasoning_done sharing (run_id, item_id).
+    let mut reasoning_rows_by_key: HashMap<(Option<String>, String), usize> = HashMap::new();
     // Track open running tool rows keyed by tool_id for exact parallel tool pairing.
     let mut open_tools_by_id: HashMap<String, usize> = HashMap::new();
+    // Track Gemini invoke_subagent tool rows kept in "running" after async launch receipts.
+    let mut async_running_tool_indices: HashSet<usize> = HashSet::new();
 
     // Collect closed `[from_seq, through_seq]` ranges from any `history_rewound` tombstones so
     // stale or unpruned rows inside a rewound range are never projected alongside replacement turns.
@@ -743,14 +799,25 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
                     continue;
                 }
                 let item_id = event_item_id(ev);
-                if let Some((ref cur_run, ref cur_item, idx)) = open_assistant_idx {
-                    if *cur_run == ev.run_id && cur_item.as_deref() == item_id {
-                        if let Some(TimelineRow::AssistantMessage { text, .. }) = rows.get_mut(idx)
-                        {
-                            text.push_str(delta);
-                            // load-bearing: keep seq anchored to first chunk so Markdown cache and UI row IDs stay stable.
-                            continue;
-                        }
+                let existing_idx = open_assistant_idx
+                    .as_ref()
+                    .and_then(|(cur_run, cur_item, idx)| {
+                        (*cur_run == ev.run_id && cur_item.as_deref() == item_id).then_some(*idx)
+                    })
+                    .or_else(|| {
+                        item_id.and_then(|iid| {
+                            assistant_rows_by_key
+                                .get(&(ev.run_id.clone(), iid.to_string()))
+                                .copied()
+                        })
+                    });
+                if let Some(idx) = existing_idx {
+                    if let Some(TimelineRow::AssistantMessage { text, .. }) = rows.get_mut(idx) {
+                        text.push_str(delta);
+                        // load-bearing: keep seq anchored to first chunk so Markdown cache and UI row IDs stay stable.
+                        open_assistant_idx =
+                            Some((ev.run_id.clone(), item_id.map(str::to_string), idx));
+                        continue;
                     }
                 }
                 let idx = rows.len();
@@ -762,6 +829,9 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
                     partial: true,
                     backend: Some(effective_backend),
                 });
+                if let Some(iid) = item_id {
+                    assistant_rows_by_key.insert((ev.run_id.clone(), iid.to_string()), idx);
+                }
                 open_assistant_idx = Some((ev.run_id.clone(), item_id.map(str::to_string), idx));
             }
 
@@ -773,15 +843,28 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
                     if chunk.is_empty() {
                         continue;
                     }
-                    if let Some((ref cur_run, ref cur_item, idx)) = open_assistant_idx {
-                        if *cur_run == ev.run_id && cur_item.as_deref() == item_id {
-                            if let Some(TimelineRow::AssistantMessage { text, partial, .. }) =
-                                rows.get_mut(idx)
-                            {
-                                text.push_str(chunk);
-                                *partial = ev.partial;
-                                continue;
-                            }
+                    let existing_idx = open_assistant_idx
+                        .as_ref()
+                        .and_then(|(cur_run, cur_item, idx)| {
+                            (*cur_run == ev.run_id && cur_item.as_deref() == item_id)
+                                .then_some(*idx)
+                        })
+                        .or_else(|| {
+                            item_id.and_then(|iid| {
+                                assistant_rows_by_key
+                                    .get(&(ev.run_id.clone(), iid.to_string()))
+                                    .copied()
+                            })
+                        });
+                    if let Some(idx) = existing_idx {
+                        if let Some(TimelineRow::AssistantMessage { text, partial, .. }) =
+                            rows.get_mut(idx)
+                        {
+                            text.push_str(chunk);
+                            *partial = ev.partial;
+                            open_assistant_idx =
+                                Some((ev.run_id.clone(), item_id.map(str::to_string), idx));
+                            continue;
                         }
                     }
                     let idx = rows.len();
@@ -793,6 +876,9 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
                         partial: ev.partial,
                         backend: Some(effective_backend),
                     });
+                    if let Some(iid) = item_id {
+                        assistant_rows_by_key.insert((ev.run_id.clone(), iid.to_string()), idx);
+                    }
                     open_assistant_idx =
                         Some((ev.run_id.clone(), item_id.map(str::to_string), idx));
                     continue;
@@ -806,21 +892,35 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
                 if final_text.is_empty() {
                     continue;
                 }
-                if let Some((ref cur_run, ref cur_item, idx)) = open_assistant_idx {
-                    if *cur_run == ev.run_id
-                        && (cur_item.is_none()
-                            || item_id.is_none()
-                            || cur_item.as_deref() == item_id)
+                let existing_idx = open_assistant_idx
+                    .as_ref()
+                    .and_then(|(cur_run, cur_item, idx)| {
+                        (*cur_run == ev.run_id
+                            && (cur_item.is_none()
+                                || item_id.is_none()
+                                || cur_item.as_deref() == item_id))
+                            .then_some((*idx, cur_item.clone()))
+                    })
+                    .or_else(|| {
+                        item_id.and_then(|iid| {
+                            assistant_rows_by_key
+                                .get(&(ev.run_id.clone(), iid.to_string()))
+                                .copied()
+                                .map(|idx| (idx, Some(iid.to_string())))
+                        })
+                    });
+                if let Some((idx, matched_item)) = existing_idx {
+                    if let Some(TimelineRow::AssistantMessage { text, partial, .. }) =
+                        rows.get_mut(idx)
                     {
-                        if let Some(TimelineRow::AssistantMessage { text, partial, .. }) =
-                            rows.get_mut(idx)
-                        {
-                            *text = final_text.to_string();
-                            *partial = ev.partial;
-                            // load-bearing: preserve first-chunk seq anchor on finalization.
-                            open_assistant_idx = None;
-                            continue;
+                        *text = final_text.to_string();
+                        *partial = ev.partial;
+                        // load-bearing: preserve first-chunk seq anchor on finalization.
+                        if let Some(iid) = item_id.or(matched_item.as_deref()) {
+                            assistant_rows_by_key.remove(&(ev.run_id.clone(), iid.to_string()));
                         }
+                        open_assistant_idx = None;
+                        continue;
                     }
                 }
                 rows.push(TimelineRow::AssistantMessage {
@@ -849,26 +949,38 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
                         .get("reasoning_after_seq")
                         .and_then(|v| v.as_i64())
                 });
-                if let Some((ref cur_run, ref cur_item, idx)) = open_reasoning_idx {
-                    if *cur_run == ev.run_id && cur_item.as_deref() == item_id {
-                        if let Some(TimelineRow::ReasoningTrace {
-                            body,
-                            summary,
-                            placement_seq,
-                            partial,
-                            ..
-                        }) = rows.get_mut(idx)
-                        {
-                            body.push_str(delta);
-                            *summary = reasoning_summary_line(body);
-                            if matches!(effective_backend, Backend::Codex | Backend::Gemini) {
-                                if let Some(after) = after_seq {
-                                    *placement_seq = after;
-                                }
+                let existing_idx = open_reasoning_idx
+                    .as_ref()
+                    .and_then(|(cur_run, cur_item, idx)| {
+                        (*cur_run == ev.run_id && cur_item.as_deref() == item_id).then_some(*idx)
+                    })
+                    .or_else(|| {
+                        item_id.and_then(|iid| {
+                            reasoning_rows_by_key
+                                .get(&(ev.run_id.clone(), iid.to_string()))
+                                .copied()
+                        })
+                    });
+                if let Some(idx) = existing_idx {
+                    if let Some(TimelineRow::ReasoningTrace {
+                        body,
+                        summary,
+                        placement_seq,
+                        partial,
+                        ..
+                    }) = rows.get_mut(idx)
+                    {
+                        body.push_str(delta);
+                        *summary = reasoning_summary_line(body);
+                        if matches!(effective_backend, Backend::Codex | Backend::Gemini) {
+                            if let Some(after) = after_seq {
+                                *placement_seq = after;
                             }
-                            *partial = true;
-                            continue;
                         }
+                        *partial = true;
+                        open_reasoning_idx =
+                            Some((ev.run_id.clone(), item_id.map(str::to_string), idx));
+                        continue;
                     }
                 }
                 if let Some(ref rid) = ev.run_id {
@@ -896,6 +1008,9 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
                     partial: true,
                     collapsed_by_default: true,
                 });
+                if let Some(iid) = item_id {
+                    reasoning_rows_by_key.insert((ev.run_id.clone(), iid.to_string()), idx);
+                }
                 open_reasoning_idx = Some((ev.run_id.clone(), item_id.map(str::to_string), idx));
             }
 
@@ -912,33 +1027,43 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
                     .as_deref()
                     .or(ev.message.as_deref())
                     .unwrap_or("");
-                if let Some((ref cur_run, ref cur_item, idx)) = open_reasoning_idx {
-                    if *cur_run == ev.run_id
-                        && (cur_item.is_none()
-                            || item_id.is_none()
-                            || cur_item.as_deref() == item_id)
+                let existing_idx = open_reasoning_idx
+                    .as_ref()
+                    .and_then(|(cur_run, cur_item, idx)| {
+                        (*cur_run == ev.run_id
+                            && (cur_item.is_none()
+                                || item_id.is_none()
+                                || cur_item.as_deref() == item_id))
+                            .then_some(*idx)
+                    })
+                    .or_else(|| {
+                        item_id.and_then(|iid| {
+                            reasoning_rows_by_key
+                                .get(&(ev.run_id.clone(), iid.to_string()))
+                                .copied()
+                        })
+                    });
+                if let Some(idx) = existing_idx {
+                    if let Some(TimelineRow::ReasoningTrace {
+                        body,
+                        summary,
+                        placement_seq,
+                        partial,
+                        ..
+                    }) = rows.get_mut(idx)
                     {
-                        if let Some(TimelineRow::ReasoningTrace {
-                            body,
-                            summary,
-                            placement_seq,
-                            partial,
-                            ..
-                        }) = rows.get_mut(idx)
-                        {
-                            if !final_body.trim().is_empty() {
-                                *body = final_body.to_string();
-                                *summary = reasoning_summary_line(body);
-                            }
-                            if matches!(effective_backend, Backend::Codex | Backend::Gemini) {
-                                if let Some(after) = after_seq {
-                                    *placement_seq = after;
-                                }
-                            }
-                            *partial = ev.partial;
-                            open_reasoning_idx = None;
-                            continue;
+                        if !final_body.trim().is_empty() {
+                            *body = final_body.to_string();
+                            *summary = reasoning_summary_line(body);
                         }
+                        if matches!(effective_backend, Backend::Codex | Backend::Gemini) {
+                            if let Some(after) = after_seq {
+                                *placement_seq = after;
+                            }
+                        }
+                        *partial = ev.partial;
+                        open_reasoning_idx = None;
+                        continue;
                     }
                 }
                 open_reasoning_idx = None;
@@ -958,6 +1083,7 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
                 };
                 let body = final_body.to_string();
                 let summary = reasoning_summary_line(&body);
+                let idx = rows.len();
                 rows.push(TimelineRow::ReasoningTrace {
                     seq: ev.seq,
                     placement_seq,
@@ -969,11 +1095,15 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
                     partial: ev.partial,
                     collapsed_by_default: true,
                 });
+                if let Some(iid) = item_id {
+                    reasoning_rows_by_key.insert((ev.run_id.clone(), iid.to_string()), idx);
+                }
             }
 
             "reasoning" | "thinking" | "reasoning_summary" | "reasoning_summary_stream" => {
                 open_assistant_idx = None;
                 open_reasoning_idx = None;
+                let item_id = event_item_id(ev);
                 let body = ev
                     .text
                     .as_deref()
@@ -983,23 +1113,48 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
                 if body.trim().is_empty() {
                     continue;
                 }
-                if let Some(ref rid) = ev.run_id {
-                    if let Some(run) = runs_map.get_mut(rid) {
-                        run.reasoning_count += 1;
-                    }
-                }
                 let after_seq = ev.reasoning_after_seq.or_else(|| {
                     ev.extra
                         .get("reasoning_after_seq")
                         .and_then(|v| v.as_i64())
                 });
+                let summary_line = reasoning_summary_line(&body);
+                if let Some(iid) = item_id {
+                    if let Some(&existing_idx) =
+                        reasoning_rows_by_key.get(&(ev.run_id.clone(), iid.to_string()))
+                    {
+                        if let Some(TimelineRow::ReasoningTrace {
+                            body: existing_body,
+                            summary: existing_summary,
+                            placement_seq: existing_placement_seq,
+                            partial: existing_partial,
+                            ..
+                        }) = rows.get_mut(existing_idx)
+                        {
+                            *existing_body = body;
+                            *existing_summary = summary_line;
+                            if matches!(effective_backend, Backend::Codex | Backend::Gemini) {
+                                if let Some(after) = after_seq {
+                                    *existing_placement_seq = after;
+                                }
+                            }
+                            *existing_partial = ev.partial;
+                            continue;
+                        }
+                    }
+                }
+                if let Some(ref rid) = ev.run_id {
+                    if let Some(run) = runs_map.get_mut(rid) {
+                        run.reasoning_count += 1;
+                    }
+                }
                 let placement_seq = if matches!(effective_backend, Backend::Codex | Backend::Gemini)
                 {
                     after_seq.unwrap_or(ev.seq)
                 } else {
                     ev.seq
                 };
-                let summary_line = reasoning_summary_line(&body);
+                let idx = rows.len();
                 rows.push(TimelineRow::ReasoningTrace {
                     seq: ev.seq,
                     placement_seq,
@@ -1012,6 +1167,9 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
                     // Native parity: reasoning starts collapsed into disclosure rail
                     collapsed_by_default: true,
                 });
+                if let Some(iid) = item_id {
+                    reasoning_rows_by_key.insert((ev.run_id.clone(), iid.to_string()), idx);
+                }
             }
 
             "tool_started" | "tool_use" | "tool_call" => {
@@ -1078,15 +1236,29 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
                     });
                 let mut attached = false;
                 if let Some(tid) = event_tool_id(ev) {
-                    if let Some(idx) = open_tools_by_id.remove(tid) {
+                    if let Some(&idx) = open_tools_by_id.get(tid) {
                         if let Some(TimelineRow::ToolActivity {
+                            tool_name,
                             status,
                             output_preview,
                             output_blob,
                             ..
                         }) = rows.get_mut(idx)
                         {
-                            *status = final_status.into();
+                            let keep_running = is_gemini_invoke_subagent_async_launch(
+                                effective_backend,
+                                tool_name,
+                                is_err,
+                                ev,
+                            );
+                            if keep_running {
+                                *status = "running".into();
+                                async_running_tool_indices.insert(idx);
+                            } else {
+                                *status = final_status.into();
+                                open_tools_by_id.remove(tid);
+                                async_running_tool_indices.remove(&idx);
+                            }
                             *output_preview = preview.clone();
                             *output_blob = ev.output_blob.clone();
                             attached = true;
@@ -1095,17 +1267,29 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
                 } else {
                     for (idx, row) in rows.iter_mut().enumerate().rev() {
                         if let TimelineRow::ToolActivity {
+                            tool_name,
                             status,
                             output_preview,
                             output_blob,
                             ..
                         } = row
                         {
-                            if status == "running" {
-                                *status = final_status.into();
+                            if status == "running" && !async_running_tool_indices.contains(&idx) {
+                                let keep_running = is_gemini_invoke_subagent_async_launch(
+                                    effective_backend,
+                                    tool_name,
+                                    is_err,
+                                    ev,
+                                );
+                                if keep_running {
+                                    *status = "running".into();
+                                    async_running_tool_indices.insert(idx);
+                                } else {
+                                    *status = final_status.into();
+                                    open_tools_by_id.retain(|_, v| *v != idx);
+                                }
                                 *output_preview = preview.clone();
                                 *output_blob = ev.output_blob.clone();
-                                open_tools_by_id.retain(|_, v| *v != idx);
                                 attached = true;
                                 break;
                             }
@@ -1116,6 +1300,16 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
                     let tool_name = event_tool_name(ev);
                     let input_preview =
                         format_tool_input_preview(&tool_name, event_tool_input(ev));
+                    let row_status = if is_gemini_invoke_subagent_async_launch(
+                        effective_backend,
+                        &tool_name,
+                        is_err,
+                        ev,
+                    ) {
+                        "running"
+                    } else {
+                        final_status
+                    };
                     rows.push(TimelineRow::ToolActivity {
                         seq: ev.seq,
                         ts: ev.ts.clone(),
@@ -1124,7 +1318,7 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
                         input_preview,
                         output_preview: preview,
                         output_blob: ev.output_blob.clone(),
-                        status: final_status.into(),
+                        status: row_status.into(),
                     });
                 }
             }
@@ -2332,5 +2526,380 @@ mod tests {
             })
             .collect();
         assert_eq!(user_texts, vec!["first", "replacement"]);
+    }
+
+    #[test]
+    fn strips_markdown_from_reasoning_summary_and_deduplicates_delta_vs_summary() {
+        let events = vec![
+            Event {
+                seq: 1,
+                event_type: "turn_started".into(),
+                run_id: Some("r1".into()),
+                prompt: Some("Update components".into()),
+                ..Default::default()
+            },
+            Event {
+                seq: 2,
+                event_type: "reasoning_delta".into(),
+                run_id: Some("r1".into()),
+                item_id: Some("th-42".into()),
+                reasoning_after_seq: Some(1),
+                text: Some("**Integrating Component Updates**\n\nChecking ".into()),
+                ..Default::default()
+            },
+            Event {
+                seq: 3,
+                event_type: "reasoning_delta".into(),
+                run_id: Some("r1".into()),
+                item_id: Some("th-42".into()),
+                reasoning_after_seq: Some(1),
+                text: Some("`timeline.rs`.".into()),
+                ..Default::default()
+            },
+            Event {
+                seq: 4,
+                event_type: "reasoning_summary".into(),
+                run_id: Some("r1".into()),
+                item_id: Some("th-42".into()),
+                reasoning_after_seq: Some(1),
+                text: Some("**Integrating Component Updates**\n\nChecking `timeline.rs`.".into()),
+                partial: false,
+                ..Default::default()
+            },
+            Event {
+                seq: 5,
+                event_type: "reasoning_done".into(),
+                run_id: Some("r1".into()),
+                item_id: Some("th-42".into()),
+                reasoning_after_seq: Some(1),
+                partial: false,
+                ..Default::default()
+            },
+            Event {
+                seq: 6,
+                event_type: "reasoning_summary".into(),
+                run_id: Some("r1".into()),
+                item_id: Some("th-43".into()),
+                text: Some("## Checking `engine.rs` **snapshot**\nDetails".into()),
+                ..Default::default()
+            },
+        ];
+
+        let tl = project_semantic_timeline(&events, Backend::Gemini);
+        let reasoning_rows: Vec<_> = tl
+            .rows
+            .iter()
+            .filter_map(|r| match r {
+                TimelineRow::ReasoningTrace {
+                    seq,
+                    summary,
+                    body,
+                    partial,
+                    ..
+                } => Some((*seq, summary.as_str(), body.as_str(), *partial)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            reasoning_rows,
+            vec![
+                (
+                    2,
+                    "Integrating Component Updates",
+                    "**Integrating Component Updates**\n\nChecking `timeline.rs`.",
+                    false,
+                ),
+                (
+                    6,
+                    "Checking engine.rs snapshot",
+                    "## Checking `engine.rs` **snapshot**\nDetails",
+                    false,
+                ),
+            ]
+        );
+        assert_eq!(tl.runs[0].reasoning_count, 2);
+    }
+
+    #[test]
+    fn keeps_gemini_invoke_subagent_running_on_async_launch_receipt() {
+        let events = vec![
+            Event {
+                seq: 1,
+                event_type: "tool_started".into(),
+                run_id: Some("r1".into()),
+                tool_id: Some("call_empty".into()),
+                tool_name: Some("invoke_subagent".into()),
+                ..Default::default()
+            },
+            Event {
+                seq: 2,
+                event_type: "tool_finished".into(),
+                run_id: Some("r1".into()),
+                tool_id: Some("call_empty".into()),
+                output: Some("".into()),
+                ..Default::default()
+            },
+            Event {
+                seq: 3,
+                event_type: "tool_started".into(),
+                run_id: Some("r1".into()),
+                tool_id: Some("call_created".into()),
+                tool_name: Some("invoke_subagent".into()),
+                ..Default::default()
+            },
+            Event {
+                seq: 4,
+                event_type: "tool_finished".into(),
+                run_id: Some("r1".into()),
+                tool_id: Some("call_created".into()),
+                output: Some("Created the following subagent: worker-1".into()),
+                ..Default::default()
+            },
+            Event {
+                seq: 5,
+                event_type: "tool_started".into(),
+                run_id: Some("r1".into()),
+                tool_id: Some("call_conv".into()),
+                tool_name: Some("invoke_subagent".into()),
+                ..Default::default()
+            },
+            Event {
+                seq: 6,
+                event_type: "tool_finished".into(),
+                run_id: Some("r1".into()),
+                tool_id: Some("call_conv".into()),
+                output: Some(r#"{"conversationId":"conv-abc-123"}"#.into()),
+                ..Default::default()
+            },
+            // Error on invoke_subagent must still mark error
+            Event {
+                seq: 7,
+                event_type: "tool_started".into(),
+                run_id: Some("r1".into()),
+                tool_id: Some("call_err".into()),
+                tool_name: Some("invoke_subagent".into()),
+                ..Default::default()
+            },
+            Event {
+                seq: 8,
+                event_type: "tool_finished".into(),
+                run_id: Some("r1".into()),
+                tool_id: Some("call_err".into()),
+                is_error: Some(true),
+                output: Some("".into()),
+                ..Default::default()
+            },
+            // Ordinary tool with empty output still completes
+            Event {
+                seq: 9,
+                event_type: "tool_started".into(),
+                run_id: Some("r1".into()),
+                tool_id: Some("call_read".into()),
+                tool_name: Some("read_file".into()),
+                ..Default::default()
+            },
+            Event {
+                seq: 10,
+                event_type: "tool_finished".into(),
+                run_id: Some("r1".into()),
+                tool_id: Some("call_read".into()),
+                output: Some("".into()),
+                ..Default::default()
+            },
+        ];
+
+        let tl = project_semantic_timeline(&events, Backend::Gemini);
+        let statuses: Vec<(i64, &str, &str)> = tl
+            .rows
+            .iter()
+            .filter_map(|r| match r {
+                TimelineRow::ToolActivity {
+                    seq,
+                    tool_name,
+                    status,
+                    ..
+                } => Some((*seq, tool_name.as_str(), status.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            statuses,
+            vec![
+                (1, "invoke_subagent", "running"),
+                (3, "invoke_subagent", "running"),
+                (5, "invoke_subagent", "running"),
+                (7, "invoke_subagent", "error"),
+                (9, "read_file", "completed"),
+            ]
+        );
+    }
+
+    #[test]
+    fn coalesces_codex_delta_assistant_text_and_preserves_whitespace_chunks() {
+        let events = vec![
+            Event {
+                seq: 1,
+                event_type: "turn_started".into(),
+                run_id: Some("r1".into()),
+                backend: Some(Backend::Codex),
+                prompt: Some("Summarize status".into()),
+                ..Default::default()
+            },
+            Event {
+                seq: 2,
+                event_type: "assistant_text".into(),
+                run_id: Some("r1".into()),
+                backend: Some(Backend::Codex),
+                item_id: Some("msg_codex_1".into()),
+                delta: Some(true),
+                text: Some("All".into()),
+                ..Default::default()
+            },
+            // Whitespace-only token chunk must be preserved verbatim between words
+            Event {
+                seq: 3,
+                event_type: "assistant_text".into(),
+                run_id: Some("r1".into()),
+                backend: Some(Backend::Codex),
+                item_id: Some("msg_codex_1".into()),
+                delta: Some(true),
+                text: Some(" ".into()),
+                ..Default::default()
+            },
+            Event {
+                seq: 4,
+                event_type: "assistant_text".into(),
+                run_id: Some("r1".into()),
+                backend: Some(Backend::Codex),
+                item_id: Some("msg_codex_1".into()),
+                delta: Some(true),
+                text: Some("checks".into()),
+                ..Default::default()
+            },
+            // Interleaved runtime & reasoning_done events must not split the same item_id
+            Event {
+                seq: 5,
+                event_type: "provider_runtime_changed".into(),
+                run_id: Some("r1".into()),
+                backend: Some(Backend::Codex),
+                ..Default::default()
+            },
+            Event {
+                seq: 6,
+                event_type: "reasoning_done".into(),
+                run_id: Some("r1".into()),
+                backend: Some(Backend::Codex),
+                item_id: Some("rs_1".into()),
+                ..Default::default()
+            },
+            Event {
+                seq: 7,
+                event_type: "assistant_text".into(),
+                run_id: Some("r1".into()),
+                backend: Some(Backend::Codex),
+                item_id: Some("msg_codex_1".into()),
+                delta: Some(true),
+                text: Some("\n\n".into()),
+                ..Default::default()
+            },
+            Event {
+                seq: 8,
+                event_type: "assistant_text".into(),
+                run_id: Some("r1".into()),
+                backend: Some(Backend::Codex),
+                item_id: Some("msg_codex_1".into()),
+                delta: Some(true),
+                text: Some("passed.".into()),
+                ..Default::default()
+            },
+            // Distinct item_id starts a separate AssistantMessage row
+            Event {
+                seq: 9,
+                event_type: "assistant_text".into(),
+                run_id: Some("r1".into()),
+                backend: Some(Backend::Codex),
+                item_id: Some("msg_codex_2".into()),
+                delta: Some(true),
+                text: Some("Next".into()),
+                ..Default::default()
+            },
+            Event {
+                seq: 10,
+                event_type: "assistant_text".into(),
+                run_id: Some("r1".into()),
+                backend: Some(Backend::Codex),
+                item_id: Some("msg_codex_2".into()),
+                delta: Some(true),
+                text: Some(" step".into()),
+                ..Default::default()
+            },
+        ];
+
+        let tl = project_semantic_timeline(&events, Backend::Codex);
+        let assistant_rows: Vec<(i64, &str, Option<Backend>)> = tl
+            .rows
+            .iter()
+            .filter_map(|r| match r {
+                TimelineRow::AssistantMessage {
+                    seq,
+                    text,
+                    backend,
+                    ..
+                } => Some((*seq, text.as_str(), *backend)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            assistant_rows,
+            vec![
+                (2, "All checks\n\npassed.", Some(Backend::Codex)),
+                (9, "Next step", Some(Backend::Codex)),
+            ]
+        );
+
+        // Also verify another non-Gemini backend (Claude) coalesces delta assistant_text chunks
+        let claude_events = vec![
+            Event {
+                seq: 1,
+                event_type: "assistant_text".into(),
+                run_id: Some("rc1".into()),
+                backend: Some(Backend::Claude),
+                item_id: Some("claude_msg_1".into()),
+                delta: Some(true),
+                text: Some("Hello".into()),
+                ..Default::default()
+            },
+            Event {
+                seq: 2,
+                event_type: "assistant_text".into(),
+                run_id: Some("rc1".into()),
+                backend: Some(Backend::Claude),
+                item_id: Some("claude_msg_1".into()),
+                delta: Some(true),
+                text: Some(" ".into()),
+                ..Default::default()
+            },
+            Event {
+                seq: 3,
+                event_type: "assistant_text".into(),
+                run_id: Some("rc1".into()),
+                backend: Some(Backend::Claude),
+                item_id: Some("claude_msg_1".into()),
+                delta: Some(true),
+                text: Some("Claude".into()),
+                ..Default::default()
+            },
+        ];
+        let claude_tl = project_semantic_timeline(&claude_events, Backend::Claude);
+        assert_eq!(claude_tl.rows.len(), 1);
+        assert!(matches!(
+            &claude_tl.rows[0],
+            TimelineRow::AssistantMessage {
+                seq: 1,
+                text,
+                backend: Some(Backend::Claude),
+                ..
+            } if text == "Hello Claude"
+        ));
     }
 }

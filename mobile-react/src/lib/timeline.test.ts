@@ -2027,3 +2027,95 @@ console.log('timeline projection regressions passed')
   assert(standaloneRows.length === 1 && standaloneRows[0].event.type === 'turn_finished',
     'a standalone failed turn_finished without a prior error must still render')
 }
+
+{
+  // Legacy persisted reasoning_delta and reasoning_done handling: hidden reasoning_done,
+  // redundant deltas suppressed by durable reasoning_summary, orphan deltas coalesced into
+  // reasoning_summary without ever leaking into standalone system rows.
+  assert(
+    projectTimeline([event(1, 'reasoning_done', { run_id: 'run-done', item_id: 'th-1' })], [], 'gemini').length === 0,
+    'standalone reasoning_done must be hidden and never create rows',
+  )
+
+  const dedupedTurn = projectTimeline([
+    event(1, 'turn_started', { backend: 'gemini', run_id: 'run-rd-1', prompt: 'Inspect' }),
+    event(2, 'reasoning_delta', { backend: 'gemini', run_id: 'run-rd-1', item_id: 'th-1', text: '**Step 1**\n', reasoning_after_seq: 1 }),
+    event(3, 'reasoning_delta', { backend: 'gemini', run_id: 'run-rd-1', item_id: 'th-1', text: 'Read `app.ts`.', reasoning_after_seq: 1 }),
+    event(4, 'reasoning_summary', { backend: 'gemini', run_id: 'run-rd-1', item_id: 'th-1', phase: 'summary', text: '**Step 1**\nRead `app.ts`.', reasoning_after_seq: 1 }),
+    event(5, 'reasoning_done', { backend: 'gemini', run_id: 'run-rd-1', item_id: 'th-1', reasoning_after_seq: 1 }),
+    event(6, 'assistant_text', { backend: 'gemini', run_id: 'run-rd-1', delta: true, item_id: 'txt-1', text: 'All good.' }),
+    event(7, 'turn_finished', { backend: 'gemini', run_id: 'run-rd-1', result_text: 'All good.' }),
+  ], [], 'gemini')
+  assert(!dedupedTurn.some(row => row.kind === 'system'), 'reasoning_delta/reasoning_done must never leak into system rows')
+  const dedupedTraces = dedupedTurn.filter(row => row.kind === 'trace')
+  assert(dedupedTraces.length === 1 && dedupedTraces[0].events.length === 1, 'trace should contain only the single durable reasoning_summary')
+  assert(dedupedTraces[0].events[0].type === 'reasoning_summary' && dedupedTraces[0].events[0].id === 'event-4',
+    'durable reasoning_summary should supersede matching reasoning_delta packets')
+
+  const orphanTurn = projectTimeline([
+    event(1, 'turn_started', { backend: 'gemini', run_id: 'run-rd-2', prompt: 'Analyze' }),
+    event(2, 'tool_started', { backend: 'gemini', run_id: 'run-rd-2', tool: { id: 't1', name: 'read_file' } }),
+    event(3, 'tool_finished', { backend: 'gemini', run_id: 'run-rd-2', tool_id: 't1', tool: { id: 't1', name: 'read_file' }, output: 'ok' }),
+    event(4, 'reasoning_delta', { backend: 'gemini', run_id: 'run-rd-2', item_id: 'th-orphan', text: '**Checking**\n', reasoning_after_seq: 1 }),
+    event(5, 'reasoning_delta', { backend: 'gemini', run_id: 'run-rd-2', item_id: 'th-orphan', text: 'Found `issue`.', reasoning_after_seq: 1 }),
+    event(6, 'reasoning_done', { backend: 'gemini', run_id: 'run-rd-2', item_id: 'th-orphan' }),
+    event(7, 'turn_finished', { backend: 'gemini', run_id: 'run-rd-2', result_text: 'Done.' }),
+  ], [], 'gemini')
+  assert(!orphanTurn.some(row => row.kind === 'system'), 'orphan reasoning_delta/done must never become system rows')
+  const orphanTrace = orphanTurn.find(row => row.kind === 'trace')
+  assert(Boolean(orphanTrace), 'orphan reasoning_delta turn should produce a trace row')
+  const thoughtEvents = orphanTrace!.events.filter(e => e.type === 'reasoning_summary')
+  assert(
+    thoughtEvents.length === 1
+    && thoughtEvents[0].phase === 'summary'
+    && thoughtEvents[0].text === '**Checking**\nFound `issue`.'
+    && orphanTrace!.events[0].id === thoughtEvents[0].id,
+    'orphan reasoning_delta chunks should coalesce into reasoning_summary and honor reasoning_after_seq placement',
+  )
+
+  // Orphan reasoning_delta without turn_started (partial history window) stays in trace, never system.
+  const partialWindow = projectTimeline([
+    event(10, 'reasoning_delta', { backend: 'gemini', run_id: 'run-partial', item_id: 'th-p', text: 'Partial ' }),
+    event(11, 'reasoning_delta', { backend: 'gemini', run_id: 'run-partial', item_id: 'th-p', text: 'thought' }),
+    event(12, 'reasoning_done', { backend: 'gemini', run_id: 'run-partial', item_id: 'th-p' }),
+  ], [], 'gemini')
+  assert(partialWindow.length === 1 && partialWindow[0].kind === 'trace',
+    `orphan reasoning_delta without turn_started must still project as a trace row, got ${partialWindow.map(r => r.kind).join(',')}`)
+  assert(partialWindow[0].events.length === 1 && partialWindow[0].events[0].type === 'reasoning_summary' && partialWindow[0].events[0].text === 'Partial thought',
+    'partial window deltas should coalesce into one reasoning_summary')
+}
+
+{
+  // Codex delta assistant_text chunks sharing item_id (including whitespace-only tokens) must coalesce into one message.
+  const codex = { backend: 'codex' as const, run_id: 'codex-delta-run' }
+  const chunk = (seq: number, text: string, item_id = 'msg_1') => event(seq, 'assistant_text', { ...codex, delta: true, text, item_id })
+  const stream = [
+    event(1, 'turn_started', { ...codex, prompt: 'Save' }),
+    chunk(2, '恢'),
+    chunk(3, '复'),
+    chunk(4, '后的'),
+    chunk(5, ' '),
+    chunk(6, '首次'),
+    chunk(7, '\n'),
+    chunk(8, '保存'),
+  ]
+  for (const terminal of [null, {}, { result_text: '恢复后的 首次\n保存' }]) {
+    const rows = projectTimeline(terminal ? [...stream, event(9, 'turn_finished', { ...codex, ...terminal })] : stream, [], 'codex')
+    const assistantRows = rows.filter(row => row.kind === 'message' && row.role === 'assistant')
+    assert(
+      assistantRows.length === 1 && assistantRows[0].events.length === 1 && rowText(assistantRows[0]) === '恢复后的 首次\n保存',
+      `Codex delta chunks must coalesce into one assistant message, got ${assistantRows.length} rows: ${JSON.stringify(assistantRows.map(rowText))}`,
+    )
+  }
+
+  // Truncated Codex delta replay reconciles against the terminal turn_finished snapshot.
+  const truncatedRows = projectTimeline([
+    chunk(6, '首次'),
+    chunk(8, '保存'),
+    event(9, 'turn_finished', { ...codex, result_text: '恢复后的 首次\n保存' }),
+  ], [], 'codex').filter(row => row.kind === 'message' && row.role === 'assistant')
+  assert(
+    truncatedRows.length === 1 && rowText(truncatedRows[0]) === '恢复后的 首次\n保存',
+    `truncated Codex delta replay must reconcile with turn_finished snapshot, got ${JSON.stringify(truncatedRows.map(rowText))}`,
+  )
+}

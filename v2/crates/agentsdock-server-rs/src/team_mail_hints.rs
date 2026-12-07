@@ -61,6 +61,8 @@ fn is_valid_skill_slug(s: &str) -> bool {
         && bytes.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
 }
 
+fn default_true() -> bool { true }
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TeamMailGrant {
     pub route_id: String,
@@ -69,6 +71,10 @@ pub struct TeamMailGrant {
     pub target_id: String,
     pub recipient_kind: String,
     pub display_name: String,
+    #[serde(default = "default_true")]
+    pub available: bool,
+    #[serde(default)]
+    pub unavailable_reason: Option<String>,
     pub durable_server_binding: Value,
     pub created_at: String,
     pub updated_at: String,
@@ -77,22 +83,67 @@ pub struct TeamMailGrant {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HintCursor {
     pub team_id: String,
+    pub recipient_server_id: String,
     pub mail_seq: u64,
+    pub arrival_id: Option<String>,
     pub bulletin_seq: u64,
+    pub bulletin_change_id: Option<String>,
+    pub bulletin_message_id: Option<String>,
+    pub bulletin_change_kind: Option<String>,
+    pub bulletin_message_version: Option<u64>,
     pub reset: bool,
     pub updated_at: String,
 }
 
 impl HintCursor {
-    pub fn as_version_value(&self, version: u8) -> Value {
-        if version == 2 {
+    fn mail_cursor_value(&self) -> Value {
+        json!({
+            "version": 1,
+            "team_id": self.team_id,
+            "recipient_server_id": self.recipient_server_id,
+            "through_sequence": self.mail_seq,
+            "arrival_id": if self.mail_seq == 0 { Value::Null } else { self.arrival_id.clone().map(Value::String).unwrap_or(Value::Null) },
+            "reset": self.reset,
+        })
+    }
+
+    fn bulletin_cursor_value(&self) -> Value {
+        if self.bulletin_seq == 0 {
             json!({
+                "version": 1,
                 "team_id": self.team_id,
-                "mail": { "team_id": self.team_id, "seq": self.mail_seq, "reset": self.reset, "updated_at": self.updated_at },
-                "bulletin": { "team_id": self.team_id, "seq": self.bulletin_seq, "reset": self.reset, "updated_at": self.updated_at },
+                "through_sequence": 0,
+                "change_id": Value::Null,
+                "message_id": Value::Null,
+                "change_kind": Value::Null,
+                "message_version": Value::Null,
+                "reset": self.reset,
             })
         } else {
-            json!({ "team_id": self.team_id, "seq": self.mail_seq, "reset": self.reset, "updated_at": self.updated_at })
+            json!({
+                "version": 1,
+                "team_id": self.team_id,
+                "through_sequence": self.bulletin_seq,
+                "change_id": self.bulletin_change_id,
+                "message_id": self.bulletin_message_id,
+                "change_kind": self.bulletin_change_kind,
+                "message_version": self.bulletin_message_version,
+                "reset": self.reset,
+            })
+        }
+    }
+
+    pub fn as_version_value(&self, version: u8) -> Value {
+        if version == 2 {
+            // Exact 3 outer keys required by Electron parseTeamActivityHintPacket: version, mail, bulletin.
+            json!({
+                "version": 2,
+                "mail": self.mail_cursor_value(),
+                "bulletin": self.bulletin_cursor_value(),
+            })
+        } else {
+            // Exact 6 keys required by Electron parseMailArrivalHint.
+            self.mail_cursor_value()
         }
     }
 }
@@ -142,7 +193,7 @@ impl RuntimeMailHintsBroker {
     pub fn new(store: Arc<ServerStore>, registry: Arc<AgentAuthorityRegistry>, state_dir: PathBuf) -> Arc<Self> {
         let grants = load_grants_from_disk(&state_dir);
         Arc::new(Self {
-            hub_id: format!("hub_{}", store.server_identity()),
+            hub_id: crate::team_hub_db::compute_hub_id(store.server_identity()),
             store,
             registry,
             state_dir,
@@ -162,6 +213,8 @@ impl RuntimeMailHintsBroker {
         Self::new(store, reg, dir)
     }
 
+    pub fn hub_id(&self) -> &str { &self.hub_id }
+
     pub fn set_enabled(&self, enabled: bool) { self.enabled.store(enabled, Ordering::Release); }
     pub fn is_enabled(&self) -> bool { self.enabled.load(Ordering::Acquire) }
 
@@ -172,8 +225,21 @@ impl RuntimeMailHintsBroker {
 
     fn channel_for(&self, team_id: &str) -> watch::Sender<HintCursor> {
         let mut map = self.cursors.lock();
+        let recipient_server_id = self.store.server_identity().to_string();
         map.entry(team_id.to_string()).or_insert_with(|| {
-            let init = HintCursor { team_id: team_id.to_string(), mail_seq: 0, bulletin_seq: 0, reset: false, updated_at: Utc::now().to_rfc3339() };
+            let init = HintCursor {
+                team_id: team_id.to_string(),
+                recipient_server_id,
+                mail_seq: 0,
+                arrival_id: None,
+                bulletin_seq: 0,
+                bulletin_change_id: None,
+                bulletin_message_id: None,
+                bulletin_change_kind: None,
+                bulletin_message_version: None,
+                reset: false,
+                updated_at: Utc::now().to_rfc3339(),
+            };
             watch::channel(init).0
         }).clone()
     }
@@ -185,27 +251,42 @@ impl RuntimeMailHintsBroker {
     }
 
     /// Publish a coalescing mail arrival hint (strictly monotonic `mail_seq`).
-    pub fn publish_mail_hint(&self, team_id: &str) -> HintCursor {
+    pub fn publish_mail_hint_with_id(&self, team_id: &str, arrival_id: Option<String>) -> HintCursor {
         let tx = self.channel_for(team_id);
         let mut next = tx.borrow().clone();
         next.mail_seq = next.mail_seq.saturating_add(1);
+        next.arrival_id = Some(arrival_id.unwrap_or_else(|| new_hex_id("tmsg")));
         next.reset = false;
         next.updated_at = Utc::now().to_rfc3339();
-        let _ = tx.send(next.clone());
+        let _ = tx.send_replace(next.clone());
+        self.store.event_bus().state().bump_mail_hints();
+        next
+    }
+
+    /// Publish a coalescing mail arrival hint (strictly monotonic `mail_seq`).
+    pub fn publish_mail_hint(&self, team_id: &str) -> HintCursor {
+        self.publish_mail_hint_with_id(team_id, None)
+    }
+
+    /// Publish a coalescing bulletin hint (strictly monotonic `bulletin_seq`).
+    pub fn publish_bulletin_hint_with_id(&self, team_id: &str, message_id: Option<String>, change_kind: &str) -> HintCursor {
+        let tx = self.channel_for(team_id);
+        let mut next = tx.borrow().clone();
+        next.bulletin_seq = next.bulletin_seq.saturating_add(1);
+        next.bulletin_change_id = Some(new_hex_id("bchg"));
+        next.bulletin_message_id = Some(message_id.unwrap_or_else(|| new_hex_id("tmsg")));
+        next.bulletin_change_kind = Some(change_kind.to_string());
+        next.bulletin_message_version = Some(1);
+        next.reset = false;
+        next.updated_at = Utc::now().to_rfc3339();
+        let _ = tx.send_replace(next.clone());
         self.store.event_bus().state().bump_mail_hints();
         next
     }
 
     /// Publish a coalescing bulletin hint (strictly monotonic `bulletin_seq`).
     pub fn publish_bulletin_hint(&self, team_id: &str) -> HintCursor {
-        let tx = self.channel_for(team_id);
-        let mut next = tx.borrow().clone();
-        next.bulletin_seq = next.bulletin_seq.saturating_add(1);
-        next.reset = false;
-        next.updated_at = Utc::now().to_rfc3339();
-        let _ = tx.send(next.clone());
-        self.store.event_bus().state().bump_mail_hints();
-        next
+        self.publish_bulletin_hint_with_id(team_id, None, "created")
     }
 
     pub fn add_team_message(&self, msg: TeamMessageRecord) {
@@ -249,6 +330,8 @@ impl RuntimeMailHintsBroker {
             target_id: target_id.trim().to_string(),
             recipient_kind: recipient_kind.unwrap_or("server").to_string(),
             display_name: display_name.trim().to_string(),
+            available: true,
+            unavailable_reason: None,
             durable_server_binding: json!({
                 "version": 1, "team_id": team_id, "hub_id": self.hub_id,
                 "target_id": target_id.trim(), "server_identity": self.store.server_identity(),
@@ -640,13 +723,13 @@ mod tests {
         let (_, snap_b) = ws_read(&mut sv2).await;
         let snap: Value = serde_json::from_slice(&snap_b).unwrap();
         assert_eq!(snap["type"], "snapshot");
-        let seq0 = snap["cursor"]["mail"]["seq"].as_u64().unwrap();
+        let seq0 = snap["cursor"]["mail"]["through_sequence"].as_u64().unwrap();
         broker.publish_mail_hint("team_alpha");
         broker.publish_mail_hint("team_alpha");
         let (_, hint_b) = ws_read(&mut sv2).await;
         let hint: Value = serde_json::from_slice(&hint_b).unwrap();
         assert_eq!(hint["type"], "hint");
-        assert!(hint["cursor"]["mail"]["seq"].as_u64().unwrap() > seq0);
+        assert!(hint["cursor"]["mail"]["through_sequence"].as_u64().unwrap() > seq0);
 
         srv.abort();
     }

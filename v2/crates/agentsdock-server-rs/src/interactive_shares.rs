@@ -351,10 +351,11 @@ fn create_interactive_impl(svc: &InteractiveShareService, session_id: &str, body
     match svc.create_share(session_id, body.get("title").and_then(Value::as_str), body.get("expires_at").and_then(Value::as_f64), &base) {
         Ok((meta, invite)) => {
             let path = format!("/interactive-chat/{}", meta.id);
+            let url_val = if base.is_empty() { Value::Null } else { json!(format!("{base}{path}")) };
             guest_json(StatusCode::CREATED, json!({
                 "id": meta.id, "title": meta.title, "created_at": meta.created_at, "expires_at": meta.expires_at,
                 "revoked_at": meta.revoked_at, "redeemed_at": meta.redeemed_at,
-                "path": path, "url": format!("{base}{path}"), "access_token": invite,
+                "path": path, "url": url_val, "access_token": invite,
             }))
         }
         Err((st, msg)) => json_error(st, msg),

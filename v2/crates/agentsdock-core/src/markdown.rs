@@ -1,6 +1,7 @@
 use pulldown_cmark::{CodeBlockKind, Event as MdEvent, Options, Parser, Tag, TagEnd};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -217,13 +218,219 @@ pub fn parse_markdown_blocks(markdown: &str) -> Vec<RenderBlock> {
     blocks
 }
 
+fn pick_bold_sentinel(s: &str) -> Option<char> {
+    // Private Use Area scalar (Unicode category Co: neither whitespace nor punctuation in CommonMark).
+    (0xE000u32..=0xF8FFu32)
+        .filter_map(char::from_u32)
+        .find(|&ch| !s.contains(ch))
+}
+
+fn strip_sentinel<'a>(s: &'a str, sentinel: Option<char>) -> Cow<'a, str> {
+    match sentinel {
+        Some(ch) if s.contains(ch) => Cow::Owned(s.replace(ch, "")),
+        _ => Cow::Borrowed(s),
+    }
+}
+
+fn is_thematic_break_line(trimmed: &str) -> bool {
+    let mut marker: Option<u8> = None;
+    let mut count = 0usize;
+    for b in trimmed.bytes() {
+        match b {
+            b'*' | b'-' | b'_' => {
+                if let Some(m) = marker {
+                    if m != b {
+                        return false;
+                    }
+                } else {
+                    marker = Some(b);
+                }
+                count += 1;
+            }
+            b' ' | b'\t' => {}
+            _ => return false,
+        }
+    }
+    count >= 3
+}
+
+fn is_list_item_start(trimmed: &str) -> bool {
+    if trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ ") {
+        return true;
+    }
+    let bytes = trimmed.as_bytes();
+    let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+    digits > 0
+        && digits <= 9
+        && bytes.get(digits).is_some_and(|&b| b == b'.' || b == b')')
+        && bytes.get(digits + 1).is_some_and(|&b| b == b' ' || b == b'\t')
+}
+
+fn find_inline_code_close(bytes: &[u8], after_open: usize, tick_len: usize) -> Option<usize> {
+    let mut j = after_open;
+    while j < bytes.len() {
+        if bytes[j] == b'`' {
+            let mut run = 1usize;
+            while j + run < bytes.len() && bytes[j + run] == b'`' {
+                run += 1;
+            }
+            if run == tick_len {
+                return Some(j);
+            }
+            j += run;
+        } else {
+            j += 1;
+        }
+    }
+    None
+}
+
+fn normalize_cjk_bold_chunk(chunk: &str, sentinel: char, out: &mut String) {
+    if !chunk.contains("**") {
+        out.push_str(chunk);
+        return;
+    }
+
+    let bytes = chunk.as_bytes();
+    let mut open_bold: Vec<usize> = Vec::new();
+    let mut open_bold_italic: Vec<usize> = Vec::new();
+    let mut insertions: Vec<usize> = Vec::new();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                if i + 1 < bytes.len() && bytes[i + 1].is_ascii_punctuation() {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            b'`' => {
+                let mut tick_len = 1usize;
+                while i + tick_len < bytes.len() && bytes[i + tick_len] == b'`' {
+                    tick_len += 1;
+                }
+                if let Some(close) = find_inline_code_close(bytes, i + tick_len, tick_len) {
+                    i = close + tick_len;
+                } else {
+                    i += tick_len;
+                }
+            }
+            b'*' => {
+                let mut run_len = 1usize;
+                while i + run_len < bytes.len() && bytes[i + run_len] == b'*' {
+                    run_len += 1;
+                }
+                if run_len == 2 || run_len == 3 {
+                    let prev_char = chunk[..i].chars().next_back();
+                    let next_char = chunk[i + run_len..].chars().next();
+                    let can_open = next_char.is_some_and(|c| !c.is_whitespace());
+                    let can_close = prev_char.is_some_and(|c| !c.is_whitespace());
+                    let stack = if run_len == 2 {
+                        &mut open_bold
+                    } else {
+                        &mut open_bold_italic
+                    };
+                    if can_close && !stack.is_empty() {
+                        let open_end = stack.pop().unwrap();
+                        insertions.push(open_end);
+                        insertions.push(i);
+                    } else if can_open {
+                        stack.push(i + run_len);
+                    }
+                }
+                i += run_len;
+            }
+            _ => {
+                let ch_len = chunk[i..].chars().next().map_or(1, char::len_utf8);
+                i += ch_len;
+            }
+        }
+    }
+
+    if insertions.is_empty() {
+        out.push_str(chunk);
+        return;
+    }
+
+    insertions.sort_unstable();
+    let mut cursor = 0usize;
+    for pos in insertions {
+        out.push_str(&chunk[cursor..pos]);
+        out.push(sentinel);
+        cursor = pos;
+    }
+    out.push_str(&chunk[cursor..]);
+}
+
+/// Code-fence and inline-code aware CJK-friendly bold normalizer.
+/// CommonMark refuses `**...**` when punctuation adjoins CJK characters (e.g. `**原因：**测试`,
+/// `**「测试」**内容`, `**本机 Hub（`127.0.0.1:7850`）**：**是新 Rust Hub**`). Wrapping matched
+/// delimiters internally with an unused PUA sentinel ensures pulldown-cmark treats them as valid
+/// left/right-flanking emphasis runs; the sentinel is stripped from every emitted text node.
+fn normalize_cjk_bold<'a>(markdown: &'a str) -> (Cow<'a, str>, Option<char>) {
+    if !markdown.contains("**") {
+        return (Cow::Borrowed(markdown), None);
+    }
+    let Some(sentinel) = pick_bold_sentinel(markdown) else {
+        return (Cow::Borrowed(markdown), None);
+    };
+
+    let mut out = String::with_capacity(markdown.len() + 32);
+    let mut chunk = String::new();
+    let mut fence: Option<(char, usize)> = None;
+
+    for line in markdown.split_inclusive('\n') {
+        let was_in_fence = fence.is_some();
+        update_code_fence_state(line, &mut fence);
+        if was_in_fence || fence.is_some() {
+            if !chunk.is_empty() {
+                normalize_cjk_bold_chunk(&chunk, sentinel, &mut out);
+                chunk.clear();
+            }
+            out.push_str(line);
+            continue;
+        }
+
+        let trimmed = line.trim();
+        if trimmed.is_empty() || is_thematic_break_line(trimmed) {
+            if !chunk.is_empty() {
+                normalize_cjk_bold_chunk(&chunk, sentinel, &mut out);
+                chunk.clear();
+            }
+            out.push_str(line);
+        } else if trimmed.starts_with('#') {
+            if !chunk.is_empty() {
+                normalize_cjk_bold_chunk(&chunk, sentinel, &mut out);
+                chunk.clear();
+            }
+            normalize_cjk_bold_chunk(line, sentinel, &mut out);
+        } else if is_list_item_start(trimmed) {
+            if !chunk.is_empty() {
+                normalize_cjk_bold_chunk(&chunk, sentinel, &mut out);
+                chunk.clear();
+            }
+            chunk.push_str(line);
+        } else {
+            chunk.push_str(line);
+        }
+    }
+    if !chunk.is_empty() {
+        normalize_cjk_bold_chunk(&chunk, sentinel, &mut out);
+    }
+
+    (Cow::Owned(out), Some(sentinel))
+}
+
 fn parse_cmark_segment(markdown: &str, out: &mut Vec<RenderBlock>) {
+    let (normalized, sentinel) = normalize_cjk_bold(markdown);
     let mut opts = Options::empty();
     opts.insert(Options::ENABLE_TABLES);
     opts.insert(Options::ENABLE_STRIKETHROUGH);
     opts.insert(Options::ENABLE_TASKLISTS);
 
-    let parser = Parser::new_ext(markdown, opts);
+    let parser = Parser::new_ext(&normalized, opts);
 
     let mut heading_level: Option<u8> = None;
     let mut in_paragraph = false;
@@ -297,7 +504,10 @@ fn parse_cmark_segment(markdown: &str, out: &mut Vec<RenderBlock>) {
                 Tag::Emphasis => italic = true,
                 Tag::Link { dest_url, .. } => {
                     if !in_table && !in_blockquote {
-                        active_link = Some((String::new(), dest_url.to_string()));
+                        active_link = Some((
+                            String::new(),
+                            strip_sentinel(&dest_url, sentinel).into_owned(),
+                        ));
                     }
                 }
                 _ => {}
@@ -400,36 +610,40 @@ fn parse_cmark_segment(markdown: &str, out: &mut Vec<RenderBlock>) {
                 _ => {}
             },
             MdEvent::Text(t) => {
+                let cleaned = strip_sentinel(&t, sentinel);
                 if let Some((_, ref mut code)) = in_code_block {
-                    code.push_str(&t);
+                    code.push_str(&cleaned);
+                } else if cleaned.is_empty() {
+                    continue;
                 } else if in_table {
-                    current_cell.push_str(&t);
+                    current_cell.push_str(&cleaned);
                 } else if in_blockquote {
-                    blockquote_text.push_str(&t);
+                    blockquote_text.push_str(&cleaned);
                 } else if let Some((ref mut label, _)) = active_link {
-                    label.push_str(&t);
+                    label.push_str(&cleaned);
                 } else if bold {
                     inlines.push(RenderInline::Bold {
-                        text: t.to_string(),
+                        text: cleaned.into_owned(),
                     });
                 } else if italic {
                     inlines.push(RenderInline::Italic {
-                        text: t.to_string(),
+                        text: cleaned.into_owned(),
                     });
                 } else {
-                    tokenize_mentions_and_math(&t, &mut inlines);
+                    tokenize_mentions_and_math(&cleaned, &mut inlines);
                 }
             }
             MdEvent::Code(c) => {
+                let cleaned = strip_sentinel(&c, sentinel);
                 if in_table {
-                    current_cell.push_str(&c);
+                    current_cell.push_str(&cleaned);
                 } else if in_blockquote {
-                    blockquote_text.push_str(&c);
+                    blockquote_text.push_str(&cleaned);
                 } else if let Some((ref mut label, _)) = active_link {
-                    label.push_str(&c);
+                    label.push_str(&cleaned);
                 } else {
                     inlines.push(RenderInline::Code {
-                        code: c.to_string(),
+                        code: cleaned.into_owned(),
                     });
                 }
             }
@@ -676,5 +890,104 @@ mod tests {
                 ("bold italic code", "https://example.com"),
             ]
         );
+    }
+
+    fn assert_no_leaked_markers(blocks: &[RenderBlock]) {
+        let json = serde_json::to_string(blocks).unwrap();
+        assert!(
+            !json.chars().any(|c| ('\u{E000}'..='\u{F8FF}').contains(&c)),
+            "leaked PUA sentinel in blocks: {json}"
+        );
+    }
+
+    #[test]
+    fn normalizes_cjk_bold_with_punctuation_and_inline_code_without_leaks() {
+        // Case 1: bold containing inline code followed by CJK colon and another bold span
+        let md1 = "**本机 Hub（`127.0.0.1:7850`，`HOST_A`）**：**是新 Rust Hub**";
+        let blocks1 = parse_markdown_blocks(md1);
+        assert_no_leaked_markers(&blocks1);
+        assert_eq!(blocks1.len(), 1);
+        let RenderBlock::Paragraph { inlines } = &blocks1[0] else {
+            panic!("expected Paragraph, got {:?}", blocks1[0]);
+        };
+        assert_eq!(
+            inlines,
+            &vec![
+                RenderInline::Bold { text: "本机 Hub（".into() },
+                RenderInline::Code { code: "127.0.0.1:7850".into() },
+                RenderInline::Bold { text: "，".into() },
+                RenderInline::Code { code: "HOST_A".into() },
+                RenderInline::Bold { text: "）".into() },
+                RenderInline::Text { text: "：".into() },
+                RenderInline::Bold { text: "是新 Rust Hub".into() },
+            ]
+        );
+
+        // Case 2: bold ending with ASCII ellipsis followed by fullwidth question mark
+        let md2 = "**是否同时授权...**？";
+        let blocks2 = parse_markdown_blocks(md2);
+        assert_no_leaked_markers(&blocks2);
+        assert_eq!(
+            blocks2,
+            vec![RenderBlock::Paragraph {
+                inlines: vec![
+                    RenderInline::Bold { text: "是否同时授权...".into() },
+                    RenderInline::Text { text: "？".into() },
+                ]
+            }]
+        );
+
+        // Case 3: bold wrapping CJK corner brackets followed directly by CJK text
+        let md3 = "**「测试」**内容";
+        let blocks3 = parse_markdown_blocks(md3);
+        assert_no_leaked_markers(&blocks3);
+        assert_eq!(
+            blocks3,
+            vec![RenderBlock::Paragraph {
+                inlines: vec![
+                    RenderInline::Bold { text: "「测试」".into() },
+                    RenderInline::Text { text: "内容".into() },
+                ]
+            }]
+        );
+
+        // Case 4: bold ending with fullwidth colon followed directly by CJK text
+        let md4 = "**原因：**测试";
+        let blocks4 = parse_markdown_blocks(md4);
+        assert_no_leaked_markers(&blocks4);
+        assert_eq!(
+            blocks4,
+            vec![RenderBlock::Paragraph {
+                inlines: vec![
+                    RenderInline::Bold { text: "原因：".into() },
+                    RenderInline::Text { text: "测试".into() },
+                ]
+            }]
+        );
+
+        // Case 5: fenced code block and inline code spans containing `**` stay literal
+        let md5 = "Inline `**原因：**测试` and **含 `**literal**` 的粗体：**正文\n\n```markdown\n**「测试」**内容\n```\n";
+        let blocks5 = parse_markdown_blocks(md5);
+        assert_no_leaked_markers(&blocks5);
+        assert_eq!(blocks5.len(), 2);
+        assert_eq!(
+            blocks5[0],
+            RenderBlock::Paragraph {
+                inlines: vec![
+                    RenderInline::Text { text: "Inline ".into() },
+                    RenderInline::Code { code: "**原因：**测试".into() },
+                    RenderInline::Text { text: " and ".into() },
+                    RenderInline::Bold { text: "含 ".into() },
+                    RenderInline::Code { code: "**literal**".into() },
+                    RenderInline::Bold { text: " 的粗体：".into() },
+                    RenderInline::Text { text: "正文".into() },
+                ]
+            }
+        );
+        assert!(matches!(
+            &blocks5[1],
+            RenderBlock::CodeBlock { language, code, .. }
+                if language == "markdown" && code == "**「测试」**内容\n"
+        ));
     }
 }

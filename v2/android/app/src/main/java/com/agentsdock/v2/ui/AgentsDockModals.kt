@@ -254,7 +254,8 @@ fun SettingsModal(
 ) {
     var creatingNew by remember { mutableStateOf(false) }
     val activeProf = if (creatingNew) null else snap.activeProfile
-    val profKey = if (creatingNew) "profile-" + System.currentTimeMillis() else (snap.activeProfileId ?: activeProf?.id ?: "default")
+    val newProfileId = remember(creatingNew) { "profile-" + System.currentTimeMillis() }
+    val profKey = if (creatingNew) newProfileId else (snap.activeProfileId ?: activeProf?.id ?: "default")
     var name by remember(profKey, creatingNew) { mutableStateOf(activeProf?.name ?: "Local Hub") }
     var url by remember(profKey, creatingNew) { mutableStateOf(activeProf?.serverUrl ?: "http://127.0.0.1:7850") }
     var quic by remember(profKey, creatingNew) { mutableStateOf(activeProf?.quicAddr ?: "") }

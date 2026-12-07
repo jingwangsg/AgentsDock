@@ -6,7 +6,7 @@
 use crate::store::ServerStore;
 use crate::surfaces_folders::{check_auth, default_state_dir, json_error, load_all_events_asc, sanitize_segment};
 use axum::{
-    extract::{Path as AxumPath, Query, State},
+    extract::{DefaultBodyLimit, Path as AxumPath, Query, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, patch, post},
@@ -52,10 +52,43 @@ const RUNTIME_FILES: &[&str] = &[
     "AUTHORING.md", "compile.cjs", "katex.js", "markdown.js",
     "modules.json", "sdk.d.ts", "shell.html", "usage-bar.js", "vendor.js",
 ];
+const EMBEDDED_RUNTIME_FILES: &[&str] = &[
+    "AUTHORING.md", "katex.js", "markdown.js", "modules.json",
+    "sdk.d.ts", "shell.html", "usage-bar.js", "vendor.js", "vendor.js.LEGAL.txt",
+];
 const VENDOR_SCRIPTS: &[&str] = &["vendor.js", "usage-bar.js", "katex.js", "markdown.js"];
 const AGENT_FILES: &[&str] = &["AUTHORING.md", "sdk.d.ts"];
-const FALLBACK_AUTHORING_MD: &str = "# Agent Canvas Authoring\n\nExport a default React component in `<name>.canvas.tsx` importing only from `@zed/canvas`.\n";
-const FALLBACK_SDK_DTS: &str = "declare module '@zed/canvas' { export const Markdown: any; export const Card: any; }\n";
+
+const EMBEDDED_VENDOR_JS: &[u8] = include_bytes!("../../../../server/canvas_runtime/vendor.js");
+const EMBEDDED_USAGE_BAR_JS: &[u8] = include_bytes!("../../../../server/canvas_runtime/usage-bar.js");
+const EMBEDDED_KATEX_JS: &[u8] = include_bytes!("../../../../server/canvas_runtime/katex.js");
+const EMBEDDED_MARKDOWN_JS: &[u8] = include_bytes!("../../../../server/canvas_runtime/markdown.js");
+const EMBEDDED_SHELL_HTML: &[u8] = include_bytes!("../../../../server/canvas_runtime/shell.html");
+const EMBEDDED_VENDOR_LEGAL_TXT: &[u8] = include_bytes!("../../../../server/canvas_runtime/vendor.js.LEGAL.txt");
+const EMBEDDED_AUTHORING_MD: &[u8] = include_bytes!("../../../../server/canvas_runtime/AUTHORING.md");
+const EMBEDDED_SDK_DTS: &[u8] = include_bytes!("../../../../server/canvas_runtime/sdk.d.ts");
+const EMBEDDED_MODULES_JSON: &[u8] = include_bytes!("../../../../server/canvas_runtime/modules.json");
+
+fn embedded_runtime_asset(name: &str) -> Option<&'static [u8]> {
+    match name {
+        "vendor.js" => Some(EMBEDDED_VENDOR_JS),
+        "usage-bar.js" => Some(EMBEDDED_USAGE_BAR_JS),
+        "katex.js" => Some(EMBEDDED_KATEX_JS),
+        "markdown.js" => Some(EMBEDDED_MARKDOWN_JS),
+        "shell.html" => Some(EMBEDDED_SHELL_HTML),
+        "vendor.js.LEGAL.txt" => Some(EMBEDDED_VENDOR_LEGAL_TXT),
+        "AUTHORING.md" => Some(EMBEDDED_AUTHORING_MD),
+        "sdk.d.ts" => Some(EMBEDDED_SDK_DTS),
+        "modules.json" => Some(EMBEDDED_MODULES_JSON),
+        _ => None,
+    }
+}
+
+fn read_runtime_asset(runtime_dir: Option<&Path>, name: &str) -> Option<Vec<u8>> {
+    runtime_dir
+        .and_then(|rd| fs::read(rd.join(name)).ok())
+        .or_else(|| embedded_runtime_asset(name).map(|b| b.to_vec()))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CanvasSummary { pub name: String, pub path: String, pub revision: u64, pub size: u64, pub updated_at: String }
@@ -172,9 +205,7 @@ pub fn provision_session_canvas_dir_with_runtime(state_dir: &Path, session_id: &
     let dir = canvas_dir_for_session(state_dir, session_id)?;
     fs::create_dir_all(&dir)?;
     for &fname in AGENT_FILES {
-        let data = runtime_dir.and_then(|rd| fs::read(rd.join(fname)).ok()).unwrap_or_else(|| {
-            if fname == "AUTHORING.md" { FALLBACK_AUTHORING_MD.as_bytes().to_vec() } else { FALLBACK_SDK_DTS.as_bytes().to_vec() }
-        });
+        let Some(data) = read_runtime_asset(runtime_dir, fname) else { continue };
         let target = dir.join(fname);
         if fs::read(&target).ok().as_deref() != Some(data.as_slice()) { atomic_replace(&target, &data)?; }
     }
@@ -238,20 +269,31 @@ const OXC_COMPILER_TAG: &str = "oxc-v1";
 const NODE_COMPILER_TAG: &str = "node-tsc-v1";
 
 pub fn runtime_version(runtime_dir: Option<&Path>) -> Option<String> {
-    let rd = runtime_dir?;
-    static VER_CACHE: std::sync::OnceLock<parking_lot::RwLock<HashMap<PathBuf, (std::time::Instant, Option<String>)>>> = std::sync::OnceLock::new();
+    static VER_CACHE: std::sync::OnceLock<parking_lot::RwLock<HashMap<Option<PathBuf>, (std::time::Instant, Option<String>)>>> = std::sync::OnceLock::new();
+    let key = runtime_dir.map(Path::to_path_buf);
     let lock = VER_CACHE.get_or_init(|| parking_lot::RwLock::new(HashMap::new()));
-    if let Some((at, ver)) = lock.read().get(rd) {
+    if let Some((at, ver)) = lock.read().get(&key) {
         if at.elapsed() < CAPABILITY_CACHE_TTL {
             return ver.clone();
         }
     }
-    let computed = (|| -> Option<String> {
+    let from_disk = runtime_dir.and_then(|rd| {
         let mut h = Sha256::new();
-        for &name in RUNTIME_FILES { h.update(name.as_bytes()); h.update(&fs::read(rd.join(name)).ok()?); }
+        for &name in RUNTIME_FILES {
+            h.update(name.as_bytes());
+            h.update(&fs::read(rd.join(name)).ok()?);
+        }
         Some(hex::encode(h.finalize()))
-    })();
-    lock.write().insert(rd.to_path_buf(), (std::time::Instant::now(), computed.clone()));
+    });
+    let computed = from_disk.or_else(|| {
+        let mut h = Sha256::new();
+        for &name in EMBEDDED_RUNTIME_FILES {
+            h.update(name.as_bytes());
+            h.update(&read_runtime_asset(runtime_dir, name)?);
+        }
+        Some(hex::encode(h.finalize()))
+    });
+    lock.write().insert(key, (std::time::Instant::now(), computed.clone()));
     computed
 }
 
@@ -264,9 +306,9 @@ pub fn capability(runtime_dir: Option<&Path>) -> CanvasCapability {
             return cap.clone();
         }
     }
-    let ver = runtime_version(runtime_dir).or_else(|| Some("oxc-native".to_string()));
+    let ver = runtime_version(runtime_dir);
     let cap = CanvasCapability {
-        available: true,
+        available: ver.is_some(),
         version: 1,
         runtime_version: ver,
         comments: true,
@@ -278,14 +320,14 @@ pub fn capability(runtime_dir: Option<&Path>) -> CanvasCapability {
 }
 
 fn load_sdk_exports(runtime_dir: Option<&Path>) -> Option<HashSet<String>> {
-    let rd = runtime_dir?;
-    static MOD_CACHE: std::sync::OnceLock<parking_lot::RwLock<HashMap<PathBuf, Option<HashSet<String>>>>> = std::sync::OnceLock::new();
+    static MOD_CACHE: std::sync::OnceLock<parking_lot::RwLock<HashMap<Option<PathBuf>, Option<HashSet<String>>>>> = std::sync::OnceLock::new();
+    let key = runtime_dir.map(Path::to_path_buf);
     let lock = MOD_CACHE.get_or_init(|| parking_lot::RwLock::new(HashMap::new()));
-    if let Some(cached) = lock.read().get(rd) {
+    if let Some(cached) = lock.read().get(&key) {
         return cached.clone();
     }
-    let parsed = fs::read_to_string(rd.join("modules.json"))
-        .ok()
+    let parsed = read_runtime_asset(runtime_dir, "modules.json")
+        .and_then(|bytes| String::from_utf8(bytes).ok())
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
         .and_then(|v| v.get("@zed/canvas")?.as_array().cloned())
         .map(|arr| {
@@ -293,7 +335,7 @@ fn load_sdk_exports(runtime_dir: Option<&Path>) -> Option<HashSet<String>> {
                 .filter_map(|v| v.as_str().map(ToString::to_string))
                 .collect::<HashSet<String>>()
         });
-    lock.write().insert(rd.to_path_buf(), parsed.clone());
+    lock.write().insert(key, parsed.clone());
     parsed
 }
 
@@ -856,6 +898,7 @@ pub fn router_with_state(state: Arc<CanvasService>) -> Router {
         .route("/api/sessions/:id/canvases/:name/comments/:comment_id/messages", post(reply_comment_handler))
         .route("/api/sessions/:id/canvases/:name/comments/:comment_id/reply", post(reply_comment_handler))
         .route("/api/canvas-runtime/:asset", get(get_runtime_asset_handler))
+        .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
         .with_state(state)
 }
 
@@ -1028,16 +1071,21 @@ async fn get_runtime_asset_handler(State(svc): State<Arc<CanvasService>>, AxumPa
         "shell.html" => "text/html; charset=utf-8",
         _ => return json_error(StatusCode::NOT_FOUND, "unknown runtime asset"),
     };
-    let Some(rd) = &svc.runtime_dir else { return json_error(StatusCode::NOT_FOUND, "runtime asset missing"); };
+    let rd = svc.runtime_dir.as_deref();
     let data = if asset == "vendor.js" {
         let mut combined = Vec::new();
         for (i, part) in VENDOR_SCRIPTS.iter().enumerate() {
-            let Ok(b) = fs::read(rd.join(part)) else { return json_error(StatusCode::NOT_FOUND, "runtime asset missing"); };
+            let Some(b) = read_runtime_asset(rd, part) else { return json_error(StatusCode::NOT_FOUND, "runtime asset missing"); };
             if i > 0 { combined.push(b'\n'); }
             combined.extend_from_slice(&b);
         }
         combined
-    } else { match fs::read(rd.join(&asset)) { Ok(b) => b, Err(_) => return json_error(StatusCode::NOT_FOUND, "runtime asset missing") } };
+    } else {
+        match read_runtime_asset(rd, &asset) {
+            Some(b) => b,
+            None => return json_error(StatusCode::NOT_FOUND, "runtime asset missing"),
+        }
+    };
     (StatusCode::OK, [
         (header::CONTENT_TYPE, HeaderValue::from_static(media_type)),
         (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
@@ -1101,7 +1149,10 @@ mod tests {
         assert_eq!(ok_put.status(), StatusCode::OK);
 
         let too_big = "x".repeat(MAX_STATE_BYTES + 10);
-        assert_eq!(client.put(format!("{base}/api/sessions/{sid}/canvases/demo/state")).json(&json!({ "state": { "big": too_big } })).send().await.unwrap().status(), StatusCode::PAYLOAD_TOO_LARGE);
+        match client.put(format!("{base}/api/sessions/{sid}/canvases/demo/state")).json(&json!({ "state": { "big": too_big } })).send().await {
+            Ok(resp) => assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE),
+            Err(err) => assert!(err.is_request() || err.is_body(), "unexpected transport error on oversized state: {err}"),
+        }
         assert_eq!(client.put(format!("{base}/api/sessions/{sid}/canvases/demo/state")).json(&json!({ "state": { "tab": 2 } })).send().await.unwrap().status(), StatusCode::OK);
         let st: Value = client.get(format!("{base}/api/sessions/{sid}/canvases/demo/state")).send().await.unwrap().json().await.unwrap();
         assert_eq!(st["state"]["tab"], 2);
@@ -1178,10 +1229,13 @@ globalThis.__zedCanvasModules = {{
     fn oxc_compiles_tsx_executes_in_node_and_validates_rules() {
         let rt = locate_test_runtime_dir();
 
-        // Capability is always available even without runtime_dir
+        // Capability is always available even without runtime_dir (backed by embedded runtime assets)
         let cap_none = capability(None);
         assert!(cap_none.available);
-        assert_eq!(cap_none.runtime_version.as_deref(), Some("oxc-native"));
+        let ver_none = cap_none.runtime_version.as_deref().unwrap_or("");
+        assert_eq!(ver_none.len(), 64, "expected sha256 runtime_version, got: {ver_none}");
+        assert!(ver_none.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(cap_none.runtime_version, runtime_version(None));
 
         // 1. Full TSX with interfaces, generics, Fragment, destructured & aliased imports, type import
         let rich_tsx = r#"

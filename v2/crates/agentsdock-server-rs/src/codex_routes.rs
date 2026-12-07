@@ -69,12 +69,14 @@ impl CodexRouteState {
     fn public_provider_status(&self) -> serde_json::Value {
         match self.read_provider() {
             Some(p) => serde_json::json!({
-                "available": true, "configured": true, "credential_id": p.credential_id, "base_url": p.base_url,
+                "available": true, "configured": true, "wire_api": "responses",
+                "credential_id": p.credential_id, "base_url": p.base_url,
                 "model": p.model, "has_api_key": !p.api_key.is_empty(), "models": p.discovered_models,
                 "compatibility": p.compatibility, "updated_at": p.updated_at,
             }),
             None => serde_json::json!({
-                "available": true, "configured": false, "credential_id": null, "base_url": null,
+                "available": true, "configured": false, "wire_api": "responses",
+                "credential_id": null, "base_url": null,
                 "model": null, "has_api_key": false, "models": [], "compatibility": {},
             }),
         }
@@ -538,16 +540,26 @@ async fn delete_admin_provider(State(st): State<CodexRouteState>, headers: Heade
     (StatusCode::OK, [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))], Json(st.public_provider_status())).into_response()
 }
 
+fn default_codex_efforts() -> serde_json::Value {
+    serde_json::json!([
+        { "value": "low", "label": "Low" },
+        { "value": "medium", "label": "Medium" },
+        { "value": "high", "label": "High" },
+    ])
+}
+
 async fn discover_endpoint_models(client: &reqwest::Client, base_url: &str, api_key: &str) -> serde_json::Value {
+    let efforts = default_codex_efforts();
     match client.get(format!("{}/models", base_url.trim_end_matches('/'))).header(header::AUTHORIZATION, format!("Bearer {api_key}")).timeout(Duration::from_secs(10)).send().await {
         Ok(r) if r.status().is_success() => {
             let models: Vec<serde_json::Value> = r.json::<serde_json::Value>().await.ok()
                 .and_then(|v| v.get("data").and_then(|d| d.as_array()).cloned()).unwrap_or_default().into_iter()
-                .filter_map(|row| row.get("id").and_then(|x| x.as_str()).map(|id| serde_json::json!({ "id": id }))).collect();
-            serde_json::json!({ "ok": true, "models": models })
+                .filter_map(|row| row.get("id").and_then(|x| x.as_str()).map(|id| serde_json::json!({ "value": id, "label": id, "id": id }))).collect();
+            let default_model = models.first().and_then(|m| m.get("value")).and_then(|v| v.as_str()).map(ToString::to_string);
+            serde_json::json!({ "ok": true, "models": models, "efforts": efforts, "model_efforts": {}, "default_model": default_model, "default_effort": null })
         }
-        Ok(r) => serde_json::json!({ "ok": false, "status": r.status().as_u16(), "models": [] }),
-        Err(_) => serde_json::json!({ "ok": false, "status": "unreachable", "models": [] }),
+        Ok(r) => serde_json::json!({ "ok": false, "http_status": r.status().as_u16(), "status": if matches!(r.status().as_u16(), 401 | 403) { "authentication_failed" } else { "failed" }, "models": [], "efforts": efforts, "model_efforts": {}, "default_model": null, "default_effort": null }),
+        Err(_) => serde_json::json!({ "ok": false, "status": "connection_failed", "models": [], "efforts": efforts, "model_efforts": {}, "default_model": null, "default_effort": null }),
     }
 }
 
@@ -584,20 +596,28 @@ async fn post_admin_provider_test(State(st): State<CodexRouteState>, headers: He
         }
     };
     let Some(model_id) = model.filter(|m| !m.trim().is_empty()) else {
-        return (StatusCode::OK, [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))], Json(discover_endpoint_models(&st.http_client, &base_url, &api_key).await)).into_response();
+        let mut discovered = discover_endpoint_models(&st.http_client, &base_url, &api_key).await;
+        let ok = discovered.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+        if let Some(obj) = discovered.as_object_mut() {
+            obj.insert("status".into(), serde_json::json!(if ok { "ready" } else { obj.get("status").and_then(|v| v.as_str()).unwrap_or("failed") }));
+        }
+        return (StatusCode::OK, [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))], Json(discovered)).into_response();
     };
     let resp = st.http_client.post(format!("{}/responses", base_url.trim_end_matches('/')))
         .header(header::AUTHORIZATION, format!("Bearer {api_key}")).timeout(Duration::from_secs(15))
         .json(&serde_json::json!({ "model": model_id, "input": "ping", "max_output_tokens": 16 })).send().await;
-    let (ok, compat) = match resp {
-        Ok(r) if r.status().is_success() => (true, "verified"),
-        Ok(r) if matches!(r.status().as_u16(), 400 | 404 | 422) => (false, "unsupported"),
-        _ => (false, "unverified"),
+    let (ok, status_str, compat) = match resp {
+        Ok(r) if r.status().is_success() => (true, "ready", "verified"),
+        Ok(r) if matches!(r.status().as_u16(), 401 | 403) => (false, "authentication_failed", "unverified"),
+        Ok(r) if r.status().as_u16() == 404 => (false, "model_unavailable", "unsupported"),
+        Ok(r) if matches!(r.status().as_u16(), 400 | 422) => (false, "unsupported", "unsupported"),
+        Ok(_) => (false, "failed", "unverified"),
+        Err(_) => (false, "connection_failed", "unverified"),
     };
     if let Some(mut saved) = st.read_provider() {
         if saved.base_url == base_url { saved.compatibility.insert(model_id.clone(), compat.to_string()); let _ = st.write_provider(&saved); }
     }
-    (StatusCode::OK, [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))], Json(serde_json::json!({ "ok": ok, "model": model_id, "compatibility": compat }))).into_response()
+    (StatusCode::OK, [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))], Json(serde_json::json!({ "ok": ok, "status": status_str, "model": model_id, "compatibility": compat }))).into_response()
 }
 
 fn mcp_err(id: serde_json::Value, code: i64, msg: &str) -> Response {

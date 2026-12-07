@@ -38,12 +38,14 @@ pub struct TimelineLandmark {
     pub key: String,
     pub kind: String,
     pub title: String,
+    pub preview: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub meta: Option<String>,
     pub start_seq: i64,
     pub end_seq: i64,
     pub visible_count: usize,
     pub ts: String,
+    pub timestamp: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -91,8 +93,11 @@ impl SearchExportState {
                 }
             }
         }
-        let events = load_all_events_asc(&self.store, &session.id)?;
-        let payload = compute_timeline_index(&session.id, &events);
+        let raw_events = load_all_events_asc(&self.store, &session.id)?;
+        let raw_max_seq = raw_events.iter().map(|e| e.seq).max().unwrap_or(0);
+        let events = crate::http_compat::sanitize_session_events_for_read(raw_events);
+        let mut payload = compute_timeline_index(&session.id, &events);
+        payload.latest_seq = payload.latest_seq.max(raw_max_seq);
         {
             let mut cache = self.index_cache.lock();
             if cache.len() >= 256 {
@@ -188,7 +193,7 @@ fn event_search_role_and_text(ev: &Event) -> Option<(&'static str, String)> {
             let text = ev.text.as_deref().or(ev.result_text.as_deref()).unwrap_or("").trim();
             (!text.is_empty()).then(|| ("assistant", text.to_string()))
         }
-        "reasoning_summary" => {
+        "reasoning_summary" | "reasoning_text" => {
             let text = ev.text.as_deref().unwrap_or("").trim();
             (!text.is_empty()).then(|| ("assistant", text.to_string()))
         }
@@ -380,7 +385,13 @@ async fn search_chats_route(
     candidates.sort_by(|a, b| a.0.cmp(&b.0));
     let truncated = candidates.len() > limit;
     let chats: Vec<Value> = candidates.into_iter().take(limit).map(|(_, v)| v).collect();
-    Json(serde_json::json!({ "chats": chats, "query": q.q, "limit": limit, "truncated": truncated })).into_response()
+    Json(serde_json::json!({
+        "chats": chats,
+        "query": q.q,
+        "limit": limit,
+        "truncated": truncated,
+        "server_identity": st.store.server_identity(),
+    })).into_response()
 }
 
 async fn timeline_index_route(
@@ -422,11 +433,13 @@ async fn export_session_route(
         Ok(ev) => ev,
         Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
-    let safe_events: Vec<Event> = raw_events
-        .iter()
-        .filter(|e| !is_internal_hidden_event(e))
-        .map(client_safe_event)
-        .collect();
+    let safe_events: Vec<Event> = crate::http_compat::sanitize_session_events_for_read(
+        raw_events
+            .into_iter()
+            .filter(|e| !is_internal_hidden_event(e))
+            .map(|e| client_safe_event(&e))
+            .collect(),
+    );
 
     let body = match fmt.as_str() {
         "markdown" => export_session_markdown(&sess, &safe_events),
@@ -468,6 +481,7 @@ pub fn compute_timeline_index(session_id: &str, events: &[Event]) -> TimelineInd
         key: String,
         kind: String,
         title: String,
+        preview: String,
         tools: usize,
         thoughts: usize,
         files: usize,
@@ -518,6 +532,7 @@ pub fn compute_timeline_index(session_id: &str, events: &[Event]) -> TimelineInd
                 key,
                 kind: kind.to_string(),
                 title: String::new(),
+                preview: String::new(),
                 tools: 0,
                 thoughts: 0,
                 files: 0,
@@ -538,7 +553,7 @@ pub fn compute_timeline_index(session_id: &str, events: &[Event]) -> TimelineInd
         if entry.job_timeline_group_id.is_none() { entry.job_timeline_group_id = job_group; }
         match t {
             "tool_started" => entry.tools += 1,
-            "reasoning_summary" | "reasoning_done" => entry.thoughts += 1,
+            "reasoning_summary" | "reasoning_text" => entry.thoughts += 1,
             "file_uploaded" | "artifact_created" => entry.files += 1,
             _ => {}
         }
@@ -554,6 +569,13 @@ pub fn compute_timeline_index(session_id: &str, events: &[Event]) -> TimelineInd
             };
             if let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) {
                 entry.title = derive_landmark_title(s);
+                if entry.preview.is_empty() {
+                    entry.preview = s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(160).collect();
+                }
+            }
+        } else if entry.preview.is_empty() {
+            if let Some(s) = ev.text.as_deref().or(ev.result_text.as_deref()).or(ev.message.as_deref()).map(str::trim).filter(|s| !s.is_empty()) {
+                entry.preview = s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(160).collect();
             }
         }
     }
@@ -568,9 +590,11 @@ pub fn compute_timeline_index(session_id: &str, events: &[Event]) -> TimelineInd
             if a.files > 0 { parts.push(format!("{} {}", a.files, if a.files == 1 { "file" } else { "files" })); }
             let meta = (!parts.is_empty()).then(|| parts.join(" · "));
             let title = if a.title.is_empty() { format!("{} #{}", a.kind, a.start_seq) } else { a.title };
+            let preview = if a.preview.is_empty() { title.clone() } else { a.preview };
+            let timestamp = a.ts.clone();
             TimelineLandmark {
-                key: a.key, kind: a.kind, title, meta, start_seq: a.start_seq, end_seq: a.end_seq,
-                visible_count: a.visible_count, ts: a.ts, run_id: a.run_id, job_id: a.job_id,
+                key: a.key, kind: a.kind, title, preview, meta, start_seq: a.start_seq, end_seq: a.end_seq,
+                visible_count: a.visible_count, ts: a.ts, timestamp, run_id: a.run_id, job_id: a.job_id,
                 job_timeline_group_id: a.job_timeline_group_id, counterpart_session_id: a.counterpart_session_id,
                 direction: a.direction,
             }

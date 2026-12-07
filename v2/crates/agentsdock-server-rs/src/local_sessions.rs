@@ -53,7 +53,6 @@ pub struct LocalSessionCandidate {
     pub backend: String,
     pub label: String,
     pub updated_at: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transcript_path: Option<String>,
@@ -314,8 +313,21 @@ async fn bulk_import_route(
             Ok(sess) => {
                 let _ = st.store.record_provider_session_id(&sess.id, backend, &item.provider_session_id);
                 let (imported, _, _) = st.import_transcript_events(&sess.id, backend, &item.provider_session_id, false, None);
-                owned.insert(key);
-                results.push(serde_json::json!({ "provider_session_id": item.provider_session_id, "backend": bk_str, "session_id": sess.id, "ok": true, "imported": imported }));
+                if imported == 0 {
+                    let _ = st.store.delete_session(&sess.id);
+                    results.push(serde_json::json!({
+                        "provider_session_id": item.provider_session_id,
+                        "backend": bk_str,
+                        "session_id": null,
+                        "ok": false,
+                        "imported": 0,
+                        "code": "empty_transcript",
+                        "error": "The selected local transcript contains no importable messages.",
+                    }));
+                } else {
+                    owned.insert(key);
+                    results.push(serde_json::json!({ "provider_session_id": item.provider_session_id, "backend": bk_str, "session_id": sess.id, "ok": true, "imported": imported }));
+                }
             }
             Err(e) => {
                 results.push(serde_json::json!({ "provider_session_id": item.provider_session_id, "backend": bk_str, "session_id": null, "ok": false, "imported": 0, "code": "import_failed", "error": e.to_string() }));
@@ -378,7 +390,7 @@ async fn reload_history_route(
         None => 0,
     };
     let latest = st.store.get_session(&session_id).ok().flatten().unwrap_or(sess);
-    Json(serde_json::json!({ "ok": true, "session": latest, "imported": imported })).into_response()
+    Json(serde_json::json!({ "ok": true, "session": latest, "imported": imported, "removed": [] })).into_response()
 }
 
 async fn reorder_session_route(

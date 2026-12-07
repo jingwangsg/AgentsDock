@@ -743,7 +743,8 @@ impl CodexEventProjector {
                     let item_id = notif.params.get("itemId").and_then(|v| v.as_str()).unwrap_or("codex-reason").to_string();
                     let after = *self.reasoning_after_seq.entry(item_id.clone()).or_insert(current_seq);
                     self.reasoning_buf.entry(item_id.clone()).or_default().push_str(delta);
-                    out.push(Event { event_type: "reasoning_delta".into(), run_id: Some(self.run_id.clone()), backend: Some(Backend::Codex), text: Some(delta.to_string()), item_id: Some(item_id), reasoning_after_seq: Some(after), ..Default::default() });
+                    let phase = if notif.method == "item/reasoning/textDelta" { "reasoning" } else { "summary" };
+                    out.push(Event { event_type: "reasoning_delta".into(), run_id: Some(self.run_id.clone()), backend: Some(Backend::Codex), phase: Some(phase.into()), text: Some(delta.to_string()), item_id: Some(item_id), reasoning_after_seq: Some(after), ..Default::default() });
                 }
             }
             "item/started" => {

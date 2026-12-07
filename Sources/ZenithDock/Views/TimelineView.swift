@@ -2636,6 +2636,9 @@ final class TimelineRow: Identifiable {
 
     private static let nonPrimaryPageEventTypes: Set<String> = [
         "reasoning_summary",
+        "reasoning_delta",
+        "reasoning_text",
+        "reasoning_done",
         "tool_started",
         "tool_finished",
         "idle_warning",
@@ -2691,6 +2694,8 @@ private enum TimelineRows {
 
     private static let traceTypes: Set<String> = [
         "reasoning_summary",
+        "reasoning_delta",
+        "reasoning_text",
         "tool_started",
         "tool_finished",
         "idle_warning",
@@ -2861,6 +2866,9 @@ private enum TimelineRows {
         }
 
         for event in events {
+            if event.type == "reasoning_done" {
+                continue
+            }
             if event.type == "job_ran", let runID = event.run_id, let jobRun = jobRuns[runID] {
                 flushAgentRun()
                 flushOrphanTrace()
@@ -3089,6 +3097,9 @@ private enum TimelineRows {
              "process_started",
              "provider_session",
              "reasoning_summary",
+             "reasoning_delta",
+             "reasoning_text",
+             "reasoning_done",
              "tool_started",
              "tool_finished",
              "raw_event",

@@ -1220,5 +1220,82 @@ describe('subagentsFromEvents', () => {
         backend: 'gemini', name: 'code_explorer', kind: 'code_explorer', status: 'stopped'
       })
     })
+
+    it('keeps Antigravity invoke_subagent running on async launch receipt instead of completing in 0s', () => {
+      const launchReceipt = 'Created the following subagent:\n{\n  "conversationId": "conv-sub-1"\n}\nThe subagent will send you a message when it has completed its task.'
+      const liveAgents = subagentsFromEvents([
+        event(1, 'tool_started', {
+          run_id: 'run-agy', backend: 'gemini', tool_id: 'call-empty', ts: '2026-12-06T23:00:00Z',
+          tool: { id: 'call-empty', name: 'invoke_subagent', input: { TypeName: 'research', Role: 'Reviewer A', Prompt: 'Audit' } }
+        }),
+        event(2, 'tool_finished', {
+          run_id: 'run-agy', backend: 'gemini', tool_id: 'call-empty', ts: '2026-12-06T23:00:00Z', exit_code: 0,
+          tool: { id: 'call-empty', name: 'invoke_subagent' }, output: ''
+        }),
+        event(3, 'tool_started', {
+          run_id: 'run-agy', backend: 'gemini', tool_id: 'call-json', ts: '2026-12-06T23:00:01Z',
+          tool: { id: 'call-json', name: 'invoke_subagent', input: { TypeName: 'self', Role: 'Fix Worker', Prompt: 'Fix' } }
+        }),
+        event(4, 'tool_finished', {
+          run_id: 'run-agy', backend: 'gemini', tool_id: 'call-json', ts: '2026-12-06T23:00:01Z', exit_code: 0,
+          tool: { id: 'call-json', name: 'invoke_subagent' }, output: launchReceipt
+        }),
+      ], 'gemini')
+
+      expect(liveAgents).toHaveLength(2)
+      expect(liveAgents.find(a => a.id === 'call-empty')).toMatchObject({
+        backend: 'gemini', name: 'Reviewer A', status: 'running', background: true
+      })
+      expect(liveAgents.find(a => a.id === 'call-json')).toMatchObject({
+        backend: 'gemini', name: 'Fix Worker', status: 'running', background: true, providerRef: 'conv-sub-1'
+      })
+
+      // Mid-turn authoritative subagent_state binds via conversationId without affecting sibling
+      const midTurn = subagentsFromEvents([
+        event(1, 'tool_started', {
+          run_id: 'run-agy', backend: 'gemini', tool_id: 'call-empty', ts: '2026-12-06T23:00:00Z',
+          tool: { id: 'call-empty', name: 'invoke_subagent', input: { TypeName: 'research', Role: 'Reviewer A', Prompt: 'Audit' } }
+        }),
+        event(2, 'tool_finished', {
+          run_id: 'run-agy', backend: 'gemini', tool_id: 'call-empty', ts: '2026-12-06T23:00:00Z', exit_code: 0,
+          tool: { id: 'call-empty', name: 'invoke_subagent' }, output: ''
+        }),
+        event(3, 'tool_started', {
+          run_id: 'run-agy', backend: 'gemini', tool_id: 'call-json', ts: '2026-12-06T23:00:01Z',
+          tool: { id: 'call-json', name: 'invoke_subagent', input: { TypeName: 'self', Role: 'Fix Worker', Prompt: 'Fix' } }
+        }),
+        event(4, 'tool_finished', {
+          run_id: 'run-agy', backend: 'gemini', tool_id: 'call-json', ts: '2026-12-06T23:00:01Z', exit_code: 0,
+          tool: { id: 'call-json', name: 'invoke_subagent' }, output: launchReceipt
+        }),
+        event(5, 'subagent_state', {
+          run_id: 'run-agy', backend: 'gemini', ts: '2026-12-06T23:02:01Z',
+          subagent_id: 'conv-sub-1', subagent_status: 'completed', subagent_summary: 'All fixes verified'
+        }),
+      ], 'gemini')
+
+      expect(midTurn.find(a => a.id === 'conv-sub-1')).toMatchObject({
+        status: 'completed', summary: 'All fixes verified', updatedAt: '2026-12-06T23:02:01Z'
+      })
+      expect(subagentActiveElapsedMs(midTurn.find(a => a.id === 'conv-sub-1')!)).toBe(120_000)
+      expect(midTurn.find(a => a.id === 'call-empty')).toMatchObject({ status: 'running' })
+
+      // Non-authoritative sibling completes at turn_finished with real elapsed duration (not 0s)
+      const ended = subagentsFromEvents([
+        event(1, 'tool_started', {
+          run_id: 'run-agy', backend: 'gemini', tool_id: 'call-empty', ts: '2026-12-06T23:00:00Z',
+          tool: { id: 'call-empty', name: 'invoke_subagent', input: { TypeName: 'research', Role: 'Reviewer A', Prompt: 'Audit' } }
+        }),
+        event(2, 'tool_finished', {
+          run_id: 'run-agy', backend: 'gemini', tool_id: 'call-empty', ts: '2026-12-06T23:00:00Z', exit_code: 0,
+          tool: { id: 'call-empty', name: 'invoke_subagent' }, output: ''
+        }),
+        event(3, 'turn_finished', {
+          run_id: 'run-agy', backend: 'gemini', ts: '2026-12-06T23:05:00Z', exit_code: 0
+        }),
+      ], 'gemini')
+      expect(ended[0]).toMatchObject({ status: 'completed', updatedAt: '2026-12-06T23:05:00Z' })
+      expect(subagentActiveElapsedMs(ended[0])).toBe(300_000)
+    })
   })
 })

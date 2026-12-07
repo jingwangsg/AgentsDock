@@ -9,6 +9,7 @@ import {
   boundedTraceText,
   buildMobileTraceItems,
   mergeTraceEventsPreservingCounts,
+  normalizeTraceReasoningEvents,
   reasoningTraceHeadline,
   reasoningTracePreview,
   selectTraceDetailRenderEvents,
@@ -254,6 +255,68 @@ assert(toolTraceHeadline(liveDelta[1]) === '/repo/a.ts', 'AGY Path surfaces as t
 assert(
   toolTraceHeadline({ tool: { name: 'write_file', title: 'File server/hub.py', input: { Content: 'pass' } } }) === 'File server/hub.py',
   'AGY tool.title surfaces when Path is omitted from input',
+)
+
+// boundedTraceText applies Markdown-safe folding to reasoning_text and reasoning_delta as well as reasoning_summary.
+for (const reasoningType of ['reasoning_text', 'reasoning_delta'] as const) {
+  const mathText = boundedTraceText(event(600, formula, reasoningType))
+  assert(!mathText.includes('$'), `${reasoningType} truncation must not slice a math delimiter`)
+  assert(mathText.includes('characters hidden'), `${reasoningType} truncation should report hidden characters`)
+  const codeText = boundedTraceText(event(601, fenced, reasoningType))
+  assert(!codeText.includes('```'), `${reasoningType} truncation must not slice a fenced code block`)
+}
+
+// normalizeTraceReasoningEvents: fast path, reasoning_done removal, redundant delta suppression, and orphan delta coalescing.
+assert(
+  normalizeTraceReasoningEvents(small) === small,
+  'normalizeTraceReasoningEvents should return the same array reference when no delta/done events exist',
+)
+
+const withDurableSummary: Event[] = [
+  { ...event(700, '**Plan**\n', 'reasoning_delta'), run_id: 'run-a', item_id: 'th-1', reasoning_after_seq: 699 },
+  { ...event(701, 'Check `file.ts`.', 'reasoning_delta'), run_id: 'run-a', item_id: 'th-1', reasoning_after_seq: 699 },
+  { ...event(702, '**Plan**\nCheck `file.ts`.', 'reasoning_summary'), run_id: 'run-a', item_id: 'th-1', phase: 'summary', reasoning_after_seq: 699 },
+  { ...event(703, '', 'reasoning_done'), run_id: 'run-a', item_id: 'th-1', reasoning_after_seq: 699 },
+]
+const normalizedDurable = normalizeTraceReasoningEvents(withDurableSummary)
+assert(
+  normalizedDurable.length === 1 && normalizedDurable[0].id === 'trace-702' && normalizedDurable[0].type === 'reasoning_summary',
+  `expected durable reasoning_summary to suppress deltas and drop reasoning_done, got ${JSON.stringify(normalizedDurable.map(e => [e.id, e.type]))}`,
+)
+
+const orphanDeltas: Event[] = [
+  { ...event(710, '**Step 1**\n', 'reasoning_delta'), run_id: 'run-b', item_id: 'th-2', reasoning_after_seq: 709 },
+  { ...event(711, '- Inspect `timeline.ts`', 'reasoning_delta'), run_id: 'run-b', item_id: 'th-2', reasoning_after_seq: 709 },
+  { ...event(712, '', 'reasoning_done'), run_id: 'run-b', item_id: 'th-2' },
+  { ...event(713, '   ', 'reasoning_delta'), run_id: 'run-b', item_id: 'th-empty' },
+  { ...event(714, '', 'tool_started'), run_id: 'run-b', tool: { id: 't1', name: 'read_file' } },
+  { ...event(715, 'No-id ', 'reasoning_delta'), run_id: 'run-b' },
+  { ...event(716, 'thought A', 'reasoning_delta'), run_id: 'run-b' },
+  { ...event(717, '', 'reasoning_done'), run_id: 'run-b' },
+  { ...event(718, 'Thought B', 'reasoning_delta'), run_id: 'run-b' },
+]
+const normalizedOrphans = normalizeTraceReasoningEvents(orphanDeltas)
+assert(normalizedOrphans.length === 4, `expected 4 normalized events (3 thoughts + 1 tool), got ${normalizedOrphans.length}`)
+assert(
+  normalizedOrphans[0].type === 'reasoning_summary'
+  && normalizedOrphans[0].phase === 'summary'
+  && normalizedOrphans[0].text === '**Step 1**\n- Inspect `timeline.ts`'
+  && normalizedOrphans[0].reasoning_after_seq === 709,
+  'orphan itemized deltas should coalesce into one reasoning_summary preserving Markdown and reasoning_after_seq',
+)
+assert(normalizedOrphans[1].type === 'tool_started', 'intervening tool stays in chronological place')
+assert(
+  normalizedOrphans[2].type === 'reasoning_summary' && normalizedOrphans[2].text === 'No-id thought A',
+  'adjacent itemless deltas should coalesce',
+)
+assert(
+  normalizedOrphans[3].type === 'reasoning_summary' && normalizedOrphans[3].text === 'Thought B',
+  'reasoning_done should separate subsequent itemless deltas',
+)
+const orphanCounts = summarizeTraceCounts(orphanDeltas, orphanDeltas)
+assert(
+  orphanCounts.thoughtCount === 3 && orphanCounts.toolCount === 1,
+  `expected 3 thoughts and 1 tool for orphan deltas, got ${orphanCounts.thoughtCount}/${orphanCounts.toolCount}`,
 )
 
 console.log('trace detail bounds passed')

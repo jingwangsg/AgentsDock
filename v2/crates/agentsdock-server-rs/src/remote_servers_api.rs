@@ -491,7 +491,7 @@ impl RemoteServerManager {
             (Some(c), Some(s)) => json!({
                 "active": true, "remote_id": s.id, "remote_name": s.name, "reverse_port": c.reverse_port,
                 "proxy_remotes": c.proxy_remotes, "reachable": true, "hub_identity": s.peer_server_identity,
-                "provider_auth_mode": "synced", "delegated_remote_count": 0,
+                "provider_auth_mode": "remote", "delegated_remote_count": 0,
             }),
             _ => json!({
                 "active": false, "remote_id": Value::Null, "remote_name": Value::Null, "reverse_port": Value::Null,
@@ -647,11 +647,22 @@ impl RemoteServerManager {
     pub fn configure_delegated_hub(&self, req: DelegatedHubUpdateReq) -> Result<Value, ApiError> {
         validate_remote_id(&req.remote_id)?;
         if let Some(p) = req.reverse_port { validate_port(p)?; }
-        if self.get(&req.remote_id).is_none() { return Err(ApiError::detail(StatusCode::NOT_FOUND, "Unknown remote server.")); }
+        let srv = self.get(&req.remote_id).ok_or_else(|| ApiError::detail(StatusCode::NOT_FOUND, "Unknown remote server."))?;
         let cfg = DelegatedHubConfig { remote_id: req.remote_id, reverse_port: req.reverse_port, proxy_remotes: req.proxy_remotes };
         *self.delegated_hub.write() = Some(cfg);
         self.persist_delegated(&self.delegated_hub.read())?;
-        Ok(json!({ "delegated_hub": self.delegated_hub_status(), "auth_synced": req.sync_auth }))
+        let auth_sync = if req.sync_auth {
+            json!({
+                "remote_id": srv.id,
+                "remote_name": srv.name,
+                "synced": Vec::<String>::new(),
+                "skipped": Vec::<String>::new(),
+                "promoted_standalone_hub": false,
+            })
+        } else {
+            Value::Null
+        };
+        Ok(json!({ "delegated_hub": self.delegated_hub_status(), "auth_sync": auth_sync }))
     }
     pub fn clear_delegated_hub(&self) -> Result<Value, ApiError> {
         *self.delegated_hub.write() = None;
@@ -830,7 +841,7 @@ async fn h_update_all(State(m): State<Arc<RemoteServerManager>>, h: HeaderMap, R
     let req = body.map(|Json(b)| b).unwrap_or_default();
     if !req.force {
         let active = m.store.health().map(|hl| hl.active.len()).unwrap_or(0);
-        if active > 0 { return Ok(Json(json!({ "running": [{ "id": "hub", "name": "Hub", "running": active }] })).into_response()); }
+        if active > 0 { return Ok(Json(json!({ "running": [{ "id": Value::Null, "running": active }] })).into_response()); }
     }
     Ok((StatusCode::ACCEPTED, Json(json!({ "job_id": m.start_update_all(req.force, req.hub_first)?.job_id }))).into_response())
 }
@@ -853,8 +864,14 @@ async fn h_del_sync(State(m): State<Arc<RemoteServerManager>>, h: HeaderMap, Raw
     let req = body.map(|Json(b)| b).unwrap_or_default();
     let rid = req.remote_id.or_else(|| m.delegated_hub.read().as_ref().map(|c| c.remote_id.clone()))
         .ok_or_else(|| ApiError::detail(StatusCode::CONFLICT, "No delegated hub configured."))?;
-    if m.get(&rid).is_none() { return Err(ApiError::detail(StatusCode::NOT_FOUND, "Unknown remote server.")); }
-    Ok(Json(json!({ "synced": true, "remote_id": rid, "promoted": req.promote_standalone_hub })))
+    let srv = m.get(&rid).ok_or_else(|| ApiError::detail(StatusCode::NOT_FOUND, "Unknown remote server."))?;
+    Ok(Json(json!({
+        "remote_id": srv.id,
+        "remote_name": srv.name,
+        "synced": Vec::<String>::new(),
+        "skipped": Vec::<String>::new(),
+        "promoted_standalone_hub": req.promote_standalone_hub,
+    })))
 }
 
 #[cfg(test)]

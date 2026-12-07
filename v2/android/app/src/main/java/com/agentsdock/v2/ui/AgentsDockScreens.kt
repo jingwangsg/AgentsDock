@@ -7,6 +7,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -34,6 +35,88 @@ enum class MobileTab(val label: String) {
 }
 
 /**
+ * Tracks active terminal vs browser surfaces independently so a browser surface ID can never leak
+ * into terminal input/resize or the Terminal tab header, and new/selected chats cleanly reset
+ * surface state and active tab.
+ */
+data class WorkspaceSurfaceState(
+    val activeTab: MobileTab = MobileTab.Chat,
+    val activeTerminalSurfaceId: String? = null,
+    val activeBrowserSurfaceId: String? = null,
+    val canvasUrl: String = ""
+) {
+    val hasActiveSurface: Boolean
+        get() = !activeTerminalSurfaceId.isNullOrBlank() || !activeBrowserSurfaceId.isNullOrBlank()
+
+    fun resolveTerminalTargetId(surfaces: List<SurfaceUi>, activeSessionId: String?): String? {
+        val termId = activeTerminalSurfaceId?.trim()?.takeIf { id ->
+            id.isNotEmpty() &&
+                !id.startsWith("browser_") &&
+                surfaces.none { it.id == id && it.kind == "browser" }
+        }
+        return termId ?: activeSessionId?.trim()?.takeIf { it.isNotEmpty() }
+    }
+
+    fun resolveHeaderTitle(surfaces: List<SurfaceUi>, activeSessionTitle: String?): String =
+        when (activeTab) {
+            MobileTab.Terminal -> {
+                val termSurf = activeTerminalSurfaceId?.let { id ->
+                    surfaces.firstOrNull { it.id == id && it.kind != "browser" }
+                }
+                termSurf?.name?.takeIf { it.isNotBlank() }
+                    ?: activeSessionTitle?.takeIf { it.isNotBlank() }
+                    ?: "AgentsDock"
+            }
+            MobileTab.Canvas -> {
+                val browserSurf = activeBrowserSurfaceId?.let { id ->
+                    surfaces.firstOrNull { it.id == id && it.kind == "browser" }
+                }
+                browserSurf?.name?.takeIf { it.isNotBlank() }
+                    ?: activeSessionTitle?.takeIf { it.isNotBlank() }
+                    ?: "AgentsDock"
+            }
+            else -> activeSessionTitle?.takeIf { it.isNotBlank() } ?: "AgentsDock"
+        }
+
+    fun onOpenSurface(surface: SurfaceUi): WorkspaceSurfaceState =
+        if (surface.kind == "browser") {
+            copy(
+                activeTab = MobileTab.Canvas,
+                activeBrowserSurfaceId = surface.id,
+                activeTerminalSurfaceId = null,
+                canvasUrl = surface.url.orEmpty()
+            )
+        } else {
+            copy(
+                activeTab = MobileTab.Terminal,
+                activeTerminalSurfaceId = surface.id,
+                activeBrowserSurfaceId = null
+            )
+        }
+
+    fun onSelectSession(): WorkspaceSurfaceState = copy(
+        activeTab = MobileTab.Chat,
+        activeTerminalSurfaceId = null,
+        activeBrowserSurfaceId = null
+    )
+
+    fun onCreateSession(): WorkspaceSurfaceState = copy(
+        activeTab = MobileTab.Chat,
+        activeTerminalSurfaceId = null,
+        activeBrowserSurfaceId = null
+    )
+
+    fun onBackFromDetail(): WorkspaceSurfaceState = copy(
+        activeTerminalSurfaceId = null,
+        activeBrowserSurfaceId = null
+    )
+
+    fun onTabChange(tab: MobileTab): WorkspaceSurfaceState = copy(activeTab = tab)
+
+    fun onCanvasUrlChange(url: String): WorkspaceSurfaceState = copy(canvasUrl = url)
+}
+
+/**
  * Pixel-matched native Android AgentsDock UI matching `docs/assets/agentsdock-overview.png`
  * and `mobile-react/src/theme.ts` (Zed One Dark `#2f343e`/`#282c33` & One Light `#ebebec`/`#fafafa`).
  * Automatically adapts between phone single-pane and foldable/tablet dual-pane!
@@ -53,11 +136,20 @@ fun AgentsDockRootScreen(repo: AgentsDockRepository) {
     var showSettings by remember { mutableStateOf(false) }
     var showNewChat by remember { mutableStateOf(false) }
     var managingSession by remember { mutableStateOf<SessionUi?>(null) }
-    var activeTab by remember { mutableStateOf(MobileTab.Chat) }
+    var surfaceState by remember(snap.activeProfileId) { mutableStateOf(WorkspaceSurfaceState()) }
+    var lastNotifiedTerminalSurfaceId by remember(snap.activeProfileId) { mutableStateOf<String?>(null) }
     var searchQuery by remember(snap.activeProfileId) { mutableStateOf("") }
     var draftText by remember(snap.activeProfileId, snap.activeSessionId) { mutableStateOf(snap.draft) }
-    var canvasUrl by remember(snap.activeProfileId) { mutableStateOf("") }
     var filterMode by remember { mutableStateOf("all") }
+
+    // Notify Rust core immediately whenever activeTerminalSurfaceId changes (critical on wide/foldable layouts).
+    LaunchedEffect(snap.activeProfileId, surfaceState.activeTerminalSurfaceId) {
+        val next = surfaceState.activeTerminalSurfaceId
+        if (next != lastNotifiedTerminalSurfaceId) {
+            lastNotifiedTerminalSurfaceId = next
+            repo.selectTerminalSurface(next)
+        }
+    }
 
     // Debounced draft persistence via set_draft so unfinished input survives restarts/rotation.
     LaunchedEffect(draftText, snap.activeSessionId) {
@@ -70,16 +162,11 @@ fun AgentsDockRootScreen(repo: AgentsDockRepository) {
     val selectSessionWithDraft: (String) -> Unit = { sid ->
         val prevSid = snap.activeSessionId
         repo.selectSession(sid, previousSessionId = prevSid, draftToPersist = draftText)
-        activeTab = MobileTab.Chat
+        surfaceState = surfaceState.onSelectSession()
     }
 
     val openSurface: (SurfaceUi) -> Unit = { surf ->
-        if (surf.kind == "browser") {
-            canvasUrl = surf.url.orEmpty()
-            activeTab = MobileTab.Canvas
-        } else {
-            activeTab = MobileTab.Terminal
-        }
+        surfaceState = surfaceState.onOpenSurface(surf)
         showChatScreen = true
     }
 
@@ -120,12 +207,11 @@ fun AgentsDockRootScreen(repo: AgentsDockRepository) {
                     ChatDetailScreen(
                         snap = snap,
                         palette = palette,
-                        activeTab = activeTab,
-                        onTabChange = { activeTab = it },
+                        surfaceState = surfaceState,
+                        onTabChange = { surfaceState = surfaceState.onTabChange(it) },
                         draftText = draftText,
                         onDraftChange = { draftText = it },
-                        canvasUrl = canvasUrl,
-                        onCanvasUrlChange = { canvasUrl = it },
+                        onCanvasUrlChange = { surfaceState = surfaceState.onCanvasUrlChange(it) },
                         expandedBlobs = expandedBlobs,
                         loadingBlobs = loadingBlobs,
                         blobErrors = blobErrors,
@@ -140,7 +226,7 @@ fun AgentsDockRootScreen(repo: AgentsDockRepository) {
                 }
             }
         } else {
-            if (!showChatScreen || snap.activeSession == null) {
+            if (!showChatScreen || (snap.activeSession == null && !surfaceState.hasActiveSurface)) {
                 SidebarScreen(
                     snap = snap,
                     palette = palette,
@@ -166,12 +252,11 @@ fun AgentsDockRootScreen(repo: AgentsDockRepository) {
                 ChatDetailScreen(
                     snap = snap,
                     palette = palette,
-                    activeTab = activeTab,
-                    onTabChange = { activeTab = it },
+                    surfaceState = surfaceState,
+                    onTabChange = { surfaceState = surfaceState.onTabChange(it) },
                     draftText = draftText,
                     onDraftChange = { draftText = it },
-                    canvasUrl = canvasUrl,
-                    onCanvasUrlChange = { canvasUrl = it },
+                    onCanvasUrlChange = { surfaceState = surfaceState.onCanvasUrlChange(it) },
                     expandedBlobs = expandedBlobs,
                     loadingBlobs = loadingBlobs,
                     blobErrors = blobErrors,
@@ -180,6 +265,7 @@ fun AgentsDockRootScreen(repo: AgentsDockRepository) {
                     showBack = true,
                     onBack = {
                         snap.activeSessionId?.let { repo.setDraft(it, draftText) }
+                        surfaceState = surfaceState.onBackFromDetail()
                         showChatScreen = false
                     },
                     onSelectSession = selectSessionWithDraft,
@@ -196,6 +282,7 @@ fun AgentsDockRootScreen(repo: AgentsDockRepository) {
                 onDismiss = { showNewChat = false },
                 onCreate = { title, backend, folder, cwd, model, effort ->
                     snap.activeSessionId?.let { repo.setDraft(it, draftText) }
+                    surfaceState = surfaceState.onCreateSession()
                     repo.createSession(title, backend, folder, cwd, model, effort)
                     showNewChat = false
                     showChatScreen = true
@@ -402,7 +489,7 @@ private fun SidebarScreen(
             verticalArrangement = Arrangement.spacedBy(2.dp)
         ) {
             if (searchQuery.isNotBlank()) {
-                items(searchHits, key = { "${it.sessionId}:${it.eventSeq}" }) { hit ->
+                itemsIndexed(searchHits, key = { idx, it -> SnapshotParser.searchHitKey(idx, it) }) { _, hit ->
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -582,11 +669,10 @@ private fun SidebarTopAction(icon: String, label: String, palette: ZedPalette, o
 private fun ChatDetailScreen(
     snap: EngineSnapshotUi,
     palette: ZedPalette,
-    activeTab: MobileTab,
+    surfaceState: WorkspaceSurfaceState,
     onTabChange: (MobileTab) -> Unit,
     draftText: String,
     onDraftChange: (String) -> Unit,
-    canvasUrl: String,
     onCanvasUrlChange: (String) -> Unit,
     expandedBlobs: Map<String, String>,
     loadingBlobs: Set<String>,
@@ -599,6 +685,8 @@ private fun ChatDetailScreen(
     onManageSession: (SessionUi) -> Unit,
     repo: AgentsDockRepository
 ) {
+    val activeTab = surfaceState.activeTab
+    val canvasUrl = surfaceState.canvasUrl
     val sess = snap.activeSession
     val expandedRows = remember(snap.activeProfileId, snap.activeSessionId) {
         mutableStateMapOf<String, Boolean>()
@@ -622,7 +710,7 @@ private fun ChatDetailScreen(
             }
             Column(Modifier.weight(1f)) {
                 Text(
-                    text = sess?.title ?: "AgentsDock",
+                    text = surfaceState.resolveHeaderTitle(snap.surfaces, sess?.title),
                     color = palette.text,
                     fontFamily = IbmPlexSansFamily,
                     fontWeight = FontWeight.SemiBold,
@@ -775,7 +863,7 @@ private fun ChatDetailScreen(
                         contentPadding = PaddingValues(vertical = 10.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        items(snap.timelineRows, key = { it.id }) { row ->
+                        itemsIndexed(snap.timelineRows, key = { idx, row -> "${row.id}:$idx" }) { _, row ->
                             when (row.kind) {
                                 "user_message" -> {
                                     // Exact Zed user message card (--bg surface, 1px border, 6dp radius, Lilex mono)
@@ -820,7 +908,13 @@ private fun ChatDetailScreen(
                                             Row(Modifier.padding(start = 8.dp, bottom = 6.dp)) {
                                                 Box(Modifier.width(1.dp).heightIn(min = 24.dp).background(palette.border))
                                                 Spacer(Modifier.width(10.dp))
-                                                Text(row.body, color = palette.muted, fontSize = 12.5.sp)
+                                                Box(Modifier.weight(1f)) {
+                                                    RenderedMarkdownBlocks(
+                                                        blocks = snap.renderedMarkdownBySeq[row.seq].orEmpty(),
+                                                        fallbackText = row.body,
+                                                        palette = palette
+                                                    )
+                                                }
                                             }
                                         }
                                     }
@@ -1073,17 +1167,20 @@ private fun ChatDetailScreen(
                     }
                 }
                 MobileTab.Terminal -> {
-                    NativeTerminalView(
-                        terminal = snap.terminal,
-                        palette = palette,
-                        bandwidthMode = snap.bandwidthMode,
-                        onSendInput = { txt ->
-                            sess?.let { repo.feedTerminal(it.id, txt) }
-                        },
-                        onResize = { cols, rows ->
-                            sess?.let { repo.resizeTerminal(it.id, cols, rows) }
-                        }
-                    )
+                    val terminalTargetId = surfaceState.resolveTerminalTargetId(snap.surfaces, sess?.id)
+                    key(terminalTargetId) {
+                        NativeTerminalView(
+                            terminal = snap.terminal?.takeIf { it.sessionId == terminalTargetId },
+                            palette = palette,
+                            bandwidthMode = snap.bandwidthMode,
+                            onSendInput = { txt ->
+                                terminalTargetId?.let { repo.feedTerminal(it, txt) }
+                            },
+                            onResize = { cols, rows ->
+                                terminalTargetId?.let { repo.resizeTerminal(it, cols, rows) }
+                            }
+                        )
+                    }
                 }
                 MobileTab.Canvas -> {
                     CanvasTabContent(

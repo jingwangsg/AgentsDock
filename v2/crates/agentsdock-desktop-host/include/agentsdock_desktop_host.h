@@ -36,6 +36,24 @@ int32_t agentsdock_desktop_host_push_event(
     const char *payload_json
 );
 
+/* Admits a user-selected file path (e.g. from NSOpenPanel) for upload via files:upload
+ * and files:stage-native-batch. Returns 1 on success, 0 otherwise.
+ */
+int32_t agentsdock_desktop_host_admit_upload_path(
+    uint64_t handle,
+    const char *path
+);
+
+/* Stores a one-time short-lived secret (120s TTL) bound to purpose and returns an opaque
+ * UTF-8 handle string, or NULL on error.
+ * Caller must free the returned string with agentsdock_desktop_host_free_string().
+ */
+char *agentsdock_desktop_host_store_ephemeral_secret(
+    uint64_t handle,
+    const char *purpose,
+    const char *secret
+);
+
 /* Frees any string allocated and returned by agentsdock_desktop_host_* functions. */
 void agentsdock_desktop_host_free_string(char *ptr);
 

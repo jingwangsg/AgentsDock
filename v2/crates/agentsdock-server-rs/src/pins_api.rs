@@ -26,6 +26,10 @@ pub const MAX_TIMELINE_PIN_BODY_CHARS: usize = 24_000;
 pub const MAX_TIMELINE_PIN_FILENAME_CHARS: usize = 4096;
 pub const MAX_TIMELINE_PIN_CONTENT_TYPE_CHARS: usize = 512;
 
+fn serialize_opt_str_as_empty<S: serde::Serializer>(val: &Option<String>, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(val.as_deref().unwrap_or(""))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TimelinePin {
     pub id: String,
@@ -46,7 +50,7 @@ pub struct TimelinePin {
     pub path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_path: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, serialize_with = "serialize_opt_str_as_empty")]
     pub title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subtitle: Option<String>,

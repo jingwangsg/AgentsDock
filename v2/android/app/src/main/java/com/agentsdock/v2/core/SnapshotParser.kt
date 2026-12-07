@@ -73,16 +73,18 @@ object SnapshotParser {
         val folderOrder = parseStringArray(root.optJSONArray("folder_order"))
 
         val tlObj = root.optJSONObject("timeline")
-        val rows = parseArray(tlObj?.optJSONArray("rows")) { o ->
+        val rows = parseArrayIndexed(tlObj?.optJSONArray("rows")) { index, o ->
             val kind = o.optCleanString("kind")
             val seq = if (o.has("seq") && !o.isNull("seq")) o.optLong("seq", 0) else o.optLong("first_seq", 0)
+            val eventId = o.optCleanString("event_id").ifEmpty { o.optCleanString("eventId") }
             val subId = o.optCleanString("subagent_id")
             val toolName = o.optCleanString("tool_name")
             val blobObj = o.optJSONObject("output_blob")
             TimelineRowUi(
-                id = "$kind-$seq-$subId-$toolName",
+                id = "$kind-$seq-$eventId-$subId-$toolName-$index",
                 kind = kind,
                 seq = seq,
+                eventId = eventId,
                 text = o.optCleanString("text"),
                 summary = o.optCleanString("summary"),
                 body = o.optCleanString("body"),
@@ -314,6 +316,9 @@ object SnapshotParser {
         )
     }
 
+    fun searchHitKey(index: Int, hit: SearchHitUi): String =
+        "${hit.sessionId}:${hit.eventSeq}:${hit.eventId}:$index"
+
     fun parseSearchHits(resultJson: String): List<SearchHitUi> {
         val obj = JSONObject(resultJson)
         val data = obj.optJSONArray("data") ?: return emptyList()
@@ -322,7 +327,8 @@ object SnapshotParser {
                 sessionId = o.optCleanString("session_id"),
                 sessionTitle = o.optCleanString("session_title"),
                 eventSeq = o.optLong("event_seq", 0),
-                snippet = o.optCleanString("snippet")
+                snippet = o.optCleanString("snippet"),
+                eventId = o.optCleanString("event_id").ifEmpty { o.optCleanString("eventId") }
             )
         }
     }
@@ -445,6 +451,16 @@ object SnapshotParser {
         for (i in 0 until arr.length()) {
             val item = arr.optJSONObject(i) ?: continue
             out.add(mapper(item))
+        }
+        return out
+    }
+
+    private inline fun <T> parseArrayIndexed(arr: JSONArray?, mapper: (Int, JSONObject) -> T): List<T> {
+        if (arr == null) return emptyList()
+        val out = ArrayList<T>(arr.length())
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            out.add(mapper(i, item))
         }
         return out
     }

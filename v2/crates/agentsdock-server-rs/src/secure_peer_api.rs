@@ -277,7 +277,8 @@ pub struct ConnectionRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerRecord {
     pub peer_id: String, pub team_id: String, pub display_name: String, pub pubkey_hex: String,
-    pub certificate_fingerprint: String, pub revoked: bool, pub trust_generation: u64,
+    pub certificate_fingerprint: String, pub revoked: bool, pub status: String,
+    pub connection_id: Option<String>, pub trust_generation: u64,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerRouteRecord {
@@ -353,12 +354,19 @@ impl SecurePeerManager {
     }
     pub fn status(&self) -> Value {
         let pool_stats = crate::federation_quic::FederationQuicPool::global().stats();
+        let connections: Vec<ConnectionRecord> = self.connections.read().values().cloned().collect();
+        let active_connection_id: Value = connections
+            .iter()
+            .find(|c| c.active)
+            .map(|c| Value::String(c.connection_id.clone()))
+            .unwrap_or(Value::Null);
         json!({
             "server_identity": self.store.server_identity(), "server_instance_id": self.server_instance_id(),
             "pubkey_hex": hex::encode(self.pubkey), "fingerprint": self.fingerprint,
-            "authority_epoch": self.authority_epoch(), "host": *self.host.read(),
+            "authority_epoch": self.authority_epoch(), "active_connection_id": active_connection_id,
+            "host": *self.host.read(),
             "pairings": self.pairings.read().values().cloned().collect::<Vec<_>>(),
-            "connections": self.connections.read().values().cloned().collect::<Vec<_>>(),
+            "connections": connections,
             "routes": self.routes.read().values().cloned().collect::<Vec<_>>(),
             "attachment_cache_bytes": self.cache.total_bytes(),
             "federation_transport": "quic_mux_with_http_fallback",
@@ -448,12 +456,38 @@ pub fn router_with_manager(mgr: Arc<SecurePeerManager>) -> Router {
 fn def_port() -> u16 { 8445 }
 #[derive(Deserialize)] struct PairReq { host: String, port: u16, display_name: String, #[serde(default)] requested_scopes: Vec<String>, #[serde(default)] expected_server_identity: Option<String>, #[serde(default)] expected_server_instance_id: Option<String>, #[serde(default)] expected_authority_epoch: Option<u64> }
 #[derive(Deserialize)] struct CompQ { expected_server_identity: String, expected_server_instance_id: String, expected_transcript_hash: String }
+fn de_opt_u64_or_string<'de, D>(d: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<Value>::deserialize(d)?;
+    match opt {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| serde::de::Error::custom("expected unsigned integer")),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                trimmed
+                    .parse::<u64>()
+                    .map(Some)
+                    .map_err(|_| serde::de::Error::custom("expected numeric revision string"))
+            }
+        }
+        _ => Err(serde::de::Error::custom("expected integer or numeric string")),
+    }
+}
+
 #[derive(Deserialize, Default)] struct TargetBody {
     #[serde(default)] expected_server_identity: Option<String>, #[serde(default)] expected_server_instance_id: Option<String>,
     #[serde(default)] expected_authority_epoch: Option<u64>, #[serde(default)] team_id: Option<String>,
     #[serde(default)] reason: Option<String>, #[serde(default)] expected_transcript_hash: Option<String>,
     #[serde(default)] expected_connection_id: Option<String>, #[serde(default)] host_ip: Option<String>,
-    #[serde(default)] port: Option<u16>, #[serde(default)] expected_revision: Option<u64>,
+    #[serde(default)] port: Option<u16>, #[serde(default, deserialize_with = "de_opt_u64_or_string")] expected_revision: Option<u64>,
 }
 #[derive(Deserialize)] struct RouteCreateReq {
     connection_id: String, chat_id: String, alias: String, display_title: String, #[serde(default)] actions: Vec<String>,
@@ -513,7 +547,7 @@ async fn h_pair_approve(State(m): State<Arc<SecurePeerManager>>, Path(id): Path<
     let (host, port, dname) = (rec.host.clone(), rec.port, rec.display_name.clone());
     drop(ps);
     let ep = m.bump_epoch();
-    m.peers.write().insert(peer_id.clone(), PeerRecord { peer_id: peer_id.clone(), team_id: tid.clone(), display_name: dname, pubkey_hex: hex::encode(m.pubkey), certificate_fingerprint: fp.clone(), revoked: false, trust_generation: 1 });
+    m.peers.write().insert(peer_id.clone(), PeerRecord { peer_id: peer_id.clone(), team_id: tid.clone(), display_name: dname, pubkey_hex: hex::encode(m.pubkey), certificate_fingerprint: fp.clone(), revoked: false, status: "approved".into(), connection_id: Some(conn_id.clone()), trust_generation: 1 });
     m.connections.write().insert(conn_id.clone(), ConnectionRecord { connection_id: conn_id, peer_id, team_id: tid, host_ip: host, port, active: false, certificate_fingerprint: fp, authority_epoch: ep });
     Ok(no_store(m.status()))
 }
@@ -558,9 +592,16 @@ async fn h_peer_revoke(State(m): State<Arc<SecurePeerManager>>, Path(id): Path<S
     let b = body.map(|Json(v)| v).unwrap_or_default();
     m.guard(&Method::POST, &h, q.as_deref(), b.expected_server_identity.as_deref(), b.expected_server_instance_id.as_deref(), b.expected_authority_epoch)?;
     let pid = parse_uuid(&id, "Peer")?;
-    m.peers.write().get_mut(&pid).ok_or_else(|| ApiError::detail(StatusCode::NOT_FOUND, "Unknown peer"))?.revoked = true;
+    let peer_out = {
+        let mut peers = m.peers.write();
+        let p = peers.get_mut(&pid).ok_or_else(|| ApiError::detail(StatusCode::NOT_FOUND, "Unknown peer"))?;
+        p.revoked = true;
+        p.status = "revoked".into();
+        p.clone()
+    };
     for c in m.connections.write().values_mut().filter(|c| c.peer_id == pid) { c.active = false; }
-    m.bump_epoch(); Ok(no_store(m.status()))
+    m.bump_epoch();
+    Ok(no_store(json!({ "peer": peer_out, "status": m.status() })))
 }
 async fn h_route_publish(State(m): State<Arc<SecurePeerManager>>, h: HeaderMap, RawQuery(q): RawQuery, Json(b): Json<RouteCreateReq>) -> Result<Response, ApiError> {
     m.guard(&Method::POST, &h, q.as_deref(), b.expected_server_identity.as_deref(), b.expected_server_instance_id.as_deref(), b.expected_authority_epoch)?;

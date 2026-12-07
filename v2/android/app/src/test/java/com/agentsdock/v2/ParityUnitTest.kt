@@ -1,8 +1,11 @@
 package com.agentsdock.v2
 
 import com.agentsdock.v2.core.*
+import com.agentsdock.v2.ui.MobileTab
+import com.agentsdock.v2.ui.WorkspaceSurfaceState
 import com.agentsdock.v2.ui.ZedOneDark
 import com.agentsdock.v2.ui.ZedOneLight
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -189,7 +192,7 @@ class ParityUnitTest {
     }
 
     @Test
-    fun nativeBridgeExposesAllThirteenJniExportsAndSecurityPoliciesWork() {
+    fun nativeBridgeExposesAllFourteenJniExportsAndSecurityPoliciesWork() {
         val jniMethods = setOf(
             "nativeVersion",
             "nativeCreate",
@@ -206,6 +209,7 @@ class ParityUnitTest {
             "nativeQuicSyncDeltaJson",
             "nativeWaitQuicPushEventJson"
         )
+        assertEquals(14, jniMethods.size)
         val declared = NativeBridge::class.java.declaredMethods.map { it.name }.toSet()
         for (name in jniMethods) {
             assertTrue("Missing JNI method $name in NativeBridge", declared.contains(name))
@@ -271,5 +275,186 @@ class ParityUnitTest {
         // Unsafe schemes must fail closed.
         assertNull(PairingUrlParser.parse("agentsdock://pair?url=file%3A%2F%2F%2Fetc%2Fpasswd&token=x"))
         assertNull(PairingUrlParser.parse("javascript:alert(1)"))
+    }
+
+    @Test
+    fun timelineRowsWithDuplicateOptimisticSeqZeroProduceDistinctKeys() {
+        val json = """
+        {
+          "revision": 1,
+          "timeline": {
+            "rows": [
+              {"kind":"user_message","seq":0,"text":"First optimistic prompt"},
+              {"kind":"user_message","seq":0,"text":"Second optimistic prompt"},
+              {"kind":"user_message","seq":0,"event_id":"opt_3","text":"Third optimistic prompt"}
+            ],
+            "latest_seq": 0
+          }
+        }
+        """.trimIndent()
+        val snap = SnapshotParser.parse(json)
+        assertEquals(3, snap.timelineRows.size)
+        val keys = snap.timelineRows.map { it.id }
+        assertEquals("Duplicate seq=0 timeline rows must produce unique LazyColumn keys", 3, keys.toSet().size)
+        assertTrue(keys[2].contains("opt_3"))
+    }
+
+    @Test
+    fun searchHitsWithDuplicateEventSeqZeroProduceDistinctKeys() {
+        val raw = """
+        {
+          "ok": true,
+          "data": [
+            {"session_id":"sess_1","session_title":"Deploy Runbook","event_seq":0,"event_id":"","snippet":"Deploy Runbook"},
+            {"session_id":"sess_1","session_title":"Deploy Runbook","event_seq":0,"event_id":"opt_1","snippet":"Deploy pending turn"},
+            {"session_id":"sess_1","session_title":"Deploy Runbook","event_seq":0,"event_id":"","snippet":"Another seq=0 hit"}
+          ]
+        }
+        """.trimIndent()
+        val hits = SnapshotParser.parseSearchHits(raw)
+        assertEquals(3, hits.size)
+        assertEquals("opt_1", hits[1].eventId)
+        val keys = hits.mapIndexed { idx, hit -> SnapshotParser.searchHitKey(idx, hit) }
+        assertEquals("Duplicate eventSeq=0 search hits must produce unique LazyColumn keys", 3, keys.toSet().size)
+    }
+
+    @Test
+    fun quicPushAddrAutoDiscoversFromHealthWhenProfileQuicAddrIsBlank() {
+        val baseProfile = ServerProfileUi(
+            id = "p1",
+            name = "Lab",
+            serverUrl = "http://10.0.0.5:7851",
+            quicAddr = null
+        )
+        val health = HealthUi(
+            ok = true,
+            serverIdentity = "srv_1",
+            serverName = "Lab",
+            serverInstanceId = null,
+            serverVersion = null,
+            defaultBackend = null,
+            defaultCwd = null,
+            quicPort = 7852
+        )
+        assertEquals("10.0.0.5:7852", AgentsDockRepository.resolveEffectiveQuicAddr(baseProfile, health))
+
+        val ipv6Profile = baseProfile.copy(serverUrl = "http://[::1]:7851", quicAddr = "   ")
+        assertEquals("[::1]:7852", AgentsDockRepository.resolveEffectiveQuicAddr(ipv6Profile, health))
+
+        val explicitProfile = baseProfile.copy(quicAddr = "quic.internal:9443")
+        assertEquals("quic.internal:9443", AgentsDockRepository.resolveEffectiveQuicAddr(explicitProfile, health))
+
+        assertNull(AgentsDockRepository.resolveEffectiveQuicAddr(baseProfile, health.copy(quicPort = null)))
+    }
+
+    @Test
+    fun workspaceSurfaceStateIsolatesBrowserFromTerminalAndResetsOnNewChat() {
+        val termA = SurfaceUi(
+            id = "term_alpha",
+            kind = "terminal",
+            name = "Alpha Shell",
+            folder = "General",
+            cwd = "/srv/a",
+            url = null
+        )
+        val termB = SurfaceUi(
+            id = "term_beta",
+            kind = "terminal",
+            name = "Beta Shell",
+            folder = "General",
+            cwd = "/srv/b",
+            url = null
+        )
+        val browserDocs = SurfaceUi(
+            id = "browser_docs",
+            kind = "browser",
+            name = "API Docs",
+            folder = "Research",
+            cwd = null,
+            url = "https://docs.example.com"
+        )
+        val surfaces = listOf(termA, termB, browserDocs)
+
+        // Opening a browser surface MUST NOT route terminal input/resize or Terminal header to browser_docs.
+        val afterBrowser = WorkspaceSurfaceState().onOpenSurface(browserDocs)
+        assertEquals(MobileTab.Canvas, afterBrowser.activeTab)
+        assertEquals("browser_docs", afterBrowser.activeBrowserSurfaceId)
+        assertNull(afterBrowser.activeTerminalSurfaceId)
+        assertEquals("https://docs.example.com", afterBrowser.canvasUrl)
+        assertEquals("API Docs", afterBrowser.resolveHeaderTitle(surfaces, "Main Chat"))
+
+        val switchedToTerminalTab = afterBrowser.onTabChange(MobileTab.Terminal)
+        assertEquals("sess_1", switchedToTerminalTab.resolveTerminalTargetId(surfaces, "sess_1"))
+        assertNull(switchedToTerminalTab.resolveTerminalTargetId(surfaces, null))
+        assertEquals("Main Chat", switchedToTerminalTab.resolveHeaderTitle(surfaces, "Main Chat"))
+
+        // Opening terminal surface A then switching to B on wide/foldable layout updates target & header.
+        val onTermA = switchedToTerminalTab.onOpenSurface(termA)
+        assertEquals(MobileTab.Terminal, onTermA.activeTab)
+        assertEquals("term_alpha", onTermA.activeTerminalSurfaceId)
+        assertNull(onTermA.activeBrowserSurfaceId)
+        assertEquals("term_alpha", onTermA.resolveTerminalTargetId(surfaces, "sess_1"))
+        assertEquals("Alpha Shell", onTermA.resolveHeaderTitle(surfaces, "Main Chat"))
+
+        val onTermB = onTermA.onOpenSurface(termB)
+        assertEquals(MobileTab.Terminal, onTermB.activeTab)
+        assertEquals("term_beta", onTermB.activeTerminalSurfaceId)
+        assertEquals("term_beta", onTermB.resolveTerminalTargetId(surfaces, "sess_1"))
+        assertEquals("Beta Shell", onTermB.resolveHeaderTitle(surfaces, "Main Chat"))
+
+        // NewChatModal.onCreate MUST clear both active surface IDs AND reset activeTab to Chat.
+        val afterNewChat = onTermB.onCreateSession()
+        assertEquals(MobileTab.Chat, afterNewChat.activeTab)
+        assertNull(afterNewChat.activeTerminalSurfaceId)
+        assertNull(afterNewChat.activeBrowserSurfaceId)
+        assertFalse(afterNewChat.hasActiveSurface)
+        assertEquals("sess_new", afterNewChat.resolveTerminalTargetId(surfaces, "sess_new"))
+    }
+
+    @Test
+    fun selectTerminalSurfaceCommandMatchesRustEngineWireContract() {
+        val selectCmd = AgentsDockRepository.buildSelectTerminalSurfaceCommand("term_alpha")
+        assertEquals("select_terminal_surface", selectCmd.getString("type"))
+        assertEquals("term_alpha", selectCmd.getString("surface_id"))
+
+        val clearCmd = AgentsDockRepository.buildSelectTerminalSurfaceCommand(null)
+        assertEquals("select_terminal_surface", clearCmd.getString("type"))
+        assertTrue(clearCmd.isNull("surface_id"))
+
+        val blankCmd = AgentsDockRepository.buildSelectTerminalSurfaceCommand("   ")
+        assertEquals("select_terminal_surface", blankCmd.getString("type"))
+        assertTrue(blankCmd.isNull("surface_id"))
+    }
+
+    @Test
+    fun reasoningTraceSeqResolvesPreparsedMarkdownBlocksIncludingBoldAndCode() {
+        val sample = """
+        {
+          "revision": 2,
+          "timeline": {
+            "rows": [
+              {"kind":"reasoning_trace","seq":11,"summary":"Integrating Component Updates","body":"**Integrating Component Updates**\n\nCheck `timeline.rs`."}
+            ],
+            "latest_seq": 11
+          },
+          "rendered_markdown_by_seq": {
+            "11": [
+              {"block_hash":"h1","block":{"kind":"paragraph","inlines":[{"kind":"bold","text":"Integrating Component Updates"}]}},
+              {"block_hash":"h2","block":{"kind":"paragraph","inlines":[{"kind":"text","text":"Check "},{"kind":"code","code":"timeline.rs"},{"kind":"text","text":"."}]}}
+            ]
+          }
+        }
+        """.trimIndent()
+        val snap = SnapshotParser.parse(sample)
+        assertEquals(1, snap.timelineRows.size)
+        val row = snap.timelineRows[0]
+        assertEquals("reasoning_trace", row.kind)
+        assertEquals("Integrating Component Updates", row.summary)
+        val blocks = snap.renderedMarkdownBySeq[row.seq].orEmpty()
+        assertEquals(2, blocks.size)
+        assertEquals("bold", blocks[0].block.inlines[0].kind)
+        assertEquals("Integrating Component Updates", blocks[0].block.inlines[0].text)
+        assertEquals("code", blocks[1].block.inlines[1].kind)
+        assertEquals("timeline.rs", blocks[1].block.inlines[1].code)
     }
 }

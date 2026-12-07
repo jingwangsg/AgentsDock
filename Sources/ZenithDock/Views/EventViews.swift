@@ -51,7 +51,9 @@ struct EventCard: View, Equatable {
     }
 
     var body: some View {
-        if event.type == "turn_started" {
+        if event.type == "reasoning_done" {
+            EmptyView()
+        } else if event.type == "turn_started" {
             HStack {
                 Spacer(minLength: 80)
                 MessageBubble(
@@ -163,9 +165,11 @@ struct EventCard: View, Equatable {
         switch event.type {
         case "assistant_text":
             MarkdownView(markdown: event.text ?? "", linkContext: linkContext)
-        case "reasoning_summary":
+        case "reasoning_done":
+            EmptyView()
+        case "reasoning_summary", "reasoning_delta", "reasoning_text":
             TraceDisclosureHeader(
-                title: (event.text ?? "Reasoning").split(separator: "\n").first.map(String.init) ?? "Reasoning",
+                title: cleanReasoningHeaderTitle(event.text),
                 detail: nil,
                 isExpanded: $expanded
             )
@@ -230,7 +234,7 @@ struct EventCard: View, Equatable {
         case "turn_queued": "Queued"
         case "turn_unqueued": "Removed from Queue"
         case "assistant_text": "Assistant"
-        case "reasoning_summary": "Reasoning Summary"
+        case "reasoning_summary", "reasoning_delta", "reasoning_text": "Reasoning Summary"
         case "tool_started": "Tool Started"
         case "tool_finished": "Tool Finished"
         case "artifact_created": "Artifact"
@@ -251,7 +255,7 @@ struct EventCard: View, Equatable {
     var icon: String {
         switch event.type {
         case "assistant_text": "text.bubble"
-        case "reasoning_summary": "brain.head.profile"
+        case "reasoning_summary", "reasoning_delta", "reasoning_text": "brain.head.profile"
         case "tool_started", "tool_finished": "terminal"
         case "artifact_created": "shippingbox"
         case "file_uploaded": "tray.and.arrow.up"
@@ -271,7 +275,7 @@ struct EventCard: View, Equatable {
     var color: Color {
         switch event.type {
         case "error": .red
-        case "reasoning_summary": .purple
+        case "reasoning_summary", "reasoning_delta", "reasoning_text": .purple
         case "tool_started", "tool_finished": .orange
         case "job_created", "job_ran", "job_deferred": .orange
         case "handoff_digest_started", "handoff_digest_ready", "handoff_digest_sent": .yellow
@@ -1414,10 +1418,13 @@ private enum TraceGroupSummaryCache {
     }
 
     private static func makeSummary(for events: [ZEvent]) -> TraceGroupComputedSummary {
-        let toolEventCount = events.filter { $0.type == "tool_started" || $0.type == "tool_finished" }.count
-        let reasoningCount = events.filter { $0.type == "reasoning_summary" }.count
-        let ids = Set(events.compactMap { $0.tool?.id ?? $0.tool_id })
-        let toolCount = ids.isEmpty ? events.filter { $0.type == "tool_started" }.count : ids.count
+        let visibleEvents = events.filter { $0.type != "reasoning_done" }
+        let toolEventCount = visibleEvents.filter { $0.type == "tool_started" || $0.type == "tool_finished" }.count
+        let reasoningCount = visibleEvents.filter {
+            $0.type == "reasoning_summary" || $0.type == "reasoning_delta" || $0.type == "reasoning_text"
+        }.count
+        let ids = Set(visibleEvents.compactMap { $0.tool?.id ?? $0.tool_id })
+        let toolCount = ids.isEmpty ? visibleEvents.filter { $0.type == "tool_started" }.count : ids.count
         let title: String
         if toolCount > 0 && reasoningCount == 0 {
             title = "Ran \(toolCount) \(toolCount == 1 ? "tool" : "tools")"
@@ -1434,12 +1441,12 @@ private enum TraceGroupSummaryCache {
         if reasoningCount > 0 {
             parts.append("\(reasoningCount) \(reasoningCount == 1 ? "thought" : "thoughts")")
         }
-        let other = events.count - toolEventCount - reasoningCount
+        let other = visibleEvents.count - toolEventCount - reasoningCount
         if other > 0 {
             parts.append("\(other) system")
         }
 
-        let previewText = tracePreviewText(for: events)
+        let previewText = tracePreviewText(for: visibleEvents)
         return TraceGroupComputedSummary(
             title: title,
             detail: parts.joined(separator: " · "),
@@ -1450,11 +1457,9 @@ private enum TraceGroupSummaryCache {
     private static func tracePreviewText(for events: [ZEvent]) -> String? {
         let pieces = events.compactMap { event -> String? in
             switch event.type {
-            case "reasoning_summary":
-                return event.text?
-                    .split(separator: "\n")
-                    .first?
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            case "reasoning_summary", "reasoning_delta", "reasoning_text":
+                let cleaned = cleanReasoningHeaderTitle(event.text, fallback: "")
+                return cleaned.isEmpty ? nil : cleaned
             case "tool_started", "tool_finished":
                 return toolPreview(for: event)
             default:
@@ -1540,28 +1545,32 @@ private struct TraceEventDetail: View {
     @State private var expanded = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            HStack(spacing: 8) {
-                Image(systemName: icon)
-                    .foregroundStyle(color)
-                    .frame(width: 18)
-                Text(title)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Text("#\(event.seq)")
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.tertiary)
+        if event.type == "reasoning_done" {
+            EmptyView()
+        } else {
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(spacing: 8) {
+                    Image(systemName: icon)
+                        .foregroundStyle(color)
+                        .frame(width: 18)
+                    Text(title)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text("#\(event.seq)")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                }
+                content
+                    .padding(.leading, 26)
             }
-            content
-                .padding(.leading, 26)
         }
     }
 
     @ViewBuilder
     private var content: some View {
         switch event.type {
-        case "reasoning_summary":
+        case "reasoning_summary", "reasoning_delta", "reasoning_text":
             MarkdownView(markdown: event.text ?? "", compact: true, linkContext: linkContext)
                 .foregroundStyle(.secondary)
         case "tool_started":
@@ -1610,7 +1619,7 @@ private struct TraceEventDetail: View {
 
     private var title: String {
         switch event.type {
-        case "reasoning_summary": "Reasoning"
+        case "reasoning_summary", "reasoning_delta", "reasoning_text": "Reasoning"
         case "tool_started": "Tool Started"
         case "tool_finished": "Tool Finished"
         case "raw_event": "Raw Event"
@@ -1634,7 +1643,7 @@ private struct TraceEventDetail: View {
 
     private var icon: String {
         switch event.type {
-        case "reasoning_summary": "brain.head.profile"
+        case "reasoning_summary", "reasoning_delta", "reasoning_text": "brain.head.profile"
         case "tool_started", "tool_finished": "terminal"
         case "raw_event": "curlybraces"
         case "job_created", "job_ran", "job_deferred": "clock.badge.checkmark"
@@ -1647,7 +1656,7 @@ private struct TraceEventDetail: View {
 
     private var color: Color {
         switch event.type {
-        case "reasoning_summary": .purple
+        case "reasoning_summary", "reasoning_delta", "reasoning_text": .purple
         case "tool_started", "tool_finished": .orange
         case "job_created", "job_ran", "job_deferred": .orange
         case "handoff_digest_started", "handoff_digest_ready", "handoff_digest_sent": .yellow
@@ -1693,6 +1702,29 @@ private struct JobEventSummary: View {
             return event.type
         }
     }
+}
+
+private func cleanReasoningHeaderTitle(_ text: String?, fallback: String = "Reasoning") -> String {
+    let firstLine = (text ?? "")
+        .split(separator: "\n")
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .first(where: { !$0.isEmpty }) ?? ""
+    var stripped = firstLine
+    while stripped.hasPrefix("#") {
+        stripped.removeFirst()
+    }
+    if stripped.count < firstLine.count {
+        if stripped.isEmpty || stripped.first?.isWhitespace == true {
+            stripped = stripped.trimmingCharacters(in: .whitespaces)
+        } else {
+            stripped = firstLine
+        }
+    }
+    stripped = stripped
+        .replacingOccurrences(of: "**", with: "")
+        .replacingOccurrences(of: "`", with: "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    return stripped.isEmpty ? fallback : stripped
 }
 
 private struct TraceDisclosureHeader: View {

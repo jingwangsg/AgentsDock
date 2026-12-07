@@ -194,6 +194,7 @@ const hiddenTypes = new Set([
   'emergency_alert_acknowledged',
   'claude_background_task_reconciliation_consumed',
   'turn_checkpoint',
+  'reasoning_done',
 ])
 const jobTypes = new Set(['job_created', 'job_ran', 'job_started', 'job_deferred', 'job_finished', 'job_error'])
 const jobStatusTypes = new Set([
@@ -319,6 +320,8 @@ export class TimelineProjector {
   private readonly silentInputRuns = new Set<string>()
   private readonly runBackends = new Map<string, NonNullable<Event['backend']>>()
   private readonly errorMessagesByRun = new Map<string, Set<string>>()
+  private readonly syntheticReasoningDeltas = new WeakSet<Event>()
+  private readonly closedItemlessReasoningDeltas = new WeakSet<Event>()
   private nativeCommentaryRecords: NativeCommentaryRecord[] = []
   private discardedCommentaryThroughSecond = Number.NEGATIVE_INFINITY
   private readonly scope: TimelineProjectionScope
@@ -653,6 +656,15 @@ export class TimelineProjector {
       if (turn && commit) this.writableTurn(turn).checkpointCommit = commit
       return
     }
+    if (event.type === 'reasoning_done') {
+      // Close any open itemless coalesced reasoning_delta so a later itemless thought starts cleanly.
+      const turn = event.run_id ? this.turnByRun.get(event.run_id) : this.activeTurn
+      const last = turn?.trace.at(-1)
+      if (last && this.syntheticReasoningDeltas.has(last) && !last.item_id?.trim()) {
+        this.closedItemlessReasoningDeltas.add(last)
+      }
+      return
+    }
     if (hiddenTypes.has(event.type)) return
 
     const interactionAuditKey = providerInteractionAuditKey(event)
@@ -831,7 +843,7 @@ export class TimelineProjector {
     if (event.type === 'assistant_text' || event.type === 'turn_finished') {
       const turn = this.writableTurn(this.ensureTurn(event))
       const text = event.type === 'turn_finished' ? event.result_text : event.text
-      if (event.backend === 'gemini' && event.type === 'assistant_text' && event.delta === true && event.item_id && text) {
+      if (event.type === 'assistant_text' && event.delta === true && event.item_id && text) {
         const previous = turn.assistant.at(-1)
         if (previous?.delta === true && previous.item_id === event.item_id) {
           if (previous.merged_through_seq == null || event.seq > previous.merged_through_seq) {
@@ -843,7 +855,7 @@ export class TimelineProjector {
             }
           }
         } else if (text.trim()) turn.assistant.push(event)
-      } else if (event.backend === 'gemini' && event.type === 'turn_finished' && text && turn.assistant.some(part => part.delta === true)) {
+      } else if (event.type === 'turn_finished' && text && turn.assistant.some(part => part.delta === true)) {
         // A truncated replay can start halfway through a native item. The terminal snapshot restores its full answer.
         // Whitespace is not compared: an item never starts with a chunk of only whitespace.
         if (turn.assistant.map(part => part.text).join('').replace(/\s+/g, '') !== text.replace(/\s+/g, '')) turn.assistant.splice(0, turn.assistant.length, event)
@@ -860,9 +872,17 @@ export class TimelineProjector {
       return
     }
 
+    if (event.type === 'reasoning_delta') {
+      const chunk = reasoningDeltaText(event)
+      if (!chunk) return
+      const turn = this.writableTurn(this.ensureTurn(event))
+      this.appendReasoningDeltaToList(turn.trace, event, chunk)
+      return
+    }
+
     if (traceTypes.has(event.type)) {
       const turn = this.writableTurn(this.ensureTurn(event))
-      turn.trace.push(event)
+      this.appendTraceEventToList(turn.trace, event)
       if (event.type === 'code_diff' && event.checkpoint_commit?.trim()) turn.checkpointCommit = event.checkpoint_commit.trim()
       return
     }
@@ -1310,12 +1330,18 @@ export class TimelineProjector {
       || event.type === 'code_diff'
       || event.type === 'reasoning_summary'
       || event.type === 'reasoning_text'
+      || event.type === 'reasoning_delta'
       || event.type === 'tool_started'
       || event.type === 'tool_finished'
     )) {
-      const index = state.latestRunExtras.findIndex(candidate => candidate.id === event.id)
-      if (index >= 0) state.latestRunExtras[index] = event
-      else state.latestRunExtras.push(event)
+      if (event.type === 'reasoning_delta') {
+        const chunk = reasoningDeltaText(event)
+        if (chunk) this.appendReasoningDeltaToList(state.latestRunExtras, event, chunk)
+      } else {
+        const index = state.latestRunExtras.findIndex(candidate => candidate.id === event.id)
+        if (index >= 0) state.latestRunExtras[index] = event
+        else this.appendTraceEventToList(state.latestRunExtras, event)
+      }
       if (state.latestRunExtras.length > MAX_LATEST_JOB_EXTRAS) {
         state.latestRunExtras.splice(0, state.latestRunExtras.length - MAX_LATEST_JOB_EXTRAS)
       }
@@ -1555,6 +1581,88 @@ export class TimelineProjector {
     const eventRunId = event.run_id?.trim() || ''
     const activeRunId = this.activeTurn?.runId?.trim() || ''
     return this.providerThreadForRun(eventRunId || activeRunId)
+  }
+
+  private appendReasoningDeltaToList(list: Event[], event: Event, chunk: string): void {
+    const runId = event.run_id?.trim() || ''
+    const itemId = event.item_id?.trim() || ''
+    if (itemId) {
+      const existingIndex = list.findIndex(candidate => (
+        (candidate.type === 'reasoning_summary' || candidate.type === 'reasoning_text')
+        && !isPublicCommentary(candidate)
+        && (candidate.run_id?.trim() || '') === runId
+        && candidate.item_id?.trim() === itemId
+      ))
+      if (existingIndex >= 0) {
+        const existing = list[existingIndex]
+        if (!this.syntheticReasoningDeltas.has(existing)) return
+        const merged: Event = {
+          ...existing,
+          text: (existing.text ?? '') + chunk,
+          ...(existing.reasoning_after_seq == null && event.reasoning_after_seq != null
+            ? { reasoning_after_seq: event.reasoning_after_seq }
+            : {}),
+          ...(!existing.trace_counts && event.trace_counts ? { trace_counts: event.trace_counts } : {})
+        }
+        this.syntheticReasoningDeltas.add(merged)
+        list[existingIndex] = merged
+        return
+      }
+    } else {
+      const previous = list.at(-1)
+      if (
+        previous
+        && this.syntheticReasoningDeltas.has(previous)
+        && !this.closedItemlessReasoningDeltas.has(previous)
+        && !previous.item_id?.trim()
+        && (previous.run_id?.trim() || '') === runId
+      ) {
+        const merged: Event = {
+          ...previous,
+          text: (previous.text ?? '') + chunk,
+          ...(previous.reasoning_after_seq == null && event.reasoning_after_seq != null
+            ? { reasoning_after_seq: event.reasoning_after_seq }
+            : {}),
+          ...(!previous.trace_counts && event.trace_counts ? { trace_counts: event.trace_counts } : {})
+        }
+        this.syntheticReasoningDeltas.add(merged)
+        list[list.length - 1] = merged
+        return
+      }
+    }
+    const coalesced: Event = {
+      ...event,
+      type: 'reasoning_summary',
+      phase: 'summary',
+      text: chunk
+    }
+    this.syntheticReasoningDeltas.add(coalesced)
+    list.push(coalesced)
+  }
+
+  private appendTraceEventToList(list: Event[], event: Event): void {
+    if (
+      (event.type === 'reasoning_summary' || event.type === 'reasoning_text')
+      && !isPublicCommentary(event)
+      && event.item_id?.trim()
+      && Boolean(event.text?.trim())
+    ) {
+      const runId = event.run_id?.trim() || ''
+      const itemId = event.item_id.trim()
+      const syntheticIndex = list.findIndex(candidate => (
+        this.syntheticReasoningDeltas.has(candidate)
+        && (candidate.run_id?.trim() || '') === runId
+        && candidate.item_id?.trim() === itemId
+      ))
+      if (syntheticIndex >= 0) {
+        const prior = list[syntheticIndex]
+        list[syntheticIndex] = prior.trace_counts && !event.trace_counts
+          ? { ...event, trace_counts: prior.trace_counts }
+          : event
+        return
+      }
+    }
+    list.push(event)
   }
 
   private writableTurn(turn: TurnItem): TurnItem {
@@ -2185,7 +2293,7 @@ function renderCrossChatMessage(item: SystemItem): SystemItem[] {
 export function activityEventSequence(event: Event, finals: Event[] = []): number {
   // A completed summary retains the place where its first live text appeared.
   // The durable sequence remains untouched for caching, read state and replay.
-  if ((event.type === 'reasoning_summary' || event.type === 'reasoning_text') && Number.isSafeInteger(event.reasoning_after_seq)
+  if ((event.type === 'reasoning_summary' || event.type === 'reasoning_text' || event.type === 'reasoning_delta') && Number.isSafeInteger(event.reasoning_after_seq)
     && event.reasoning_after_seq! >= 0 && event.reasoning_after_seq! < event.seq) return event.reasoning_after_seq! + 0.5
   if (!isPublicCommentary(event) || !event.run_id || !/(?:Z|[+-]\d{2}:\d{2})$/i.test(event.ts)) return event.seq
   const timestamp = Date.parse(event.ts)
@@ -2303,6 +2411,108 @@ function codexLifecycleEventPriority(event: Event): number {
   if (isCompactionCompletedEvent(event.type)) return 20
   if (isCompactionStartedEvent(event.type)) return 10
   return 0
+}
+
+function reasoningDeltaText(event: Event): string {
+  if (typeof event.text === 'string') return event.text
+  const rawDelta = (event as { delta?: unknown }).delta
+  if (typeof rawDelta === 'string') return rawDelta
+  if (typeof event.message === 'string') return event.message
+  return ''
+}
+
+/**
+ * Drop ephemeral `reasoning_done` markers, suppress `reasoning_delta` packets
+ * that already have a durable `reasoning_summary`/`reasoning_text` for the same
+ * `(run_id, item_id)`, and coalesce orphan `reasoning_delta` chunks into a
+ * `reasoning_summary` (`phase: 'summary'`) so Markdown rendering stays clean.
+ */
+export function normalizeTraceReasoningEvents(events: readonly Event[]): Event[] {
+  if (!events.some(event => event.type === 'reasoning_delta' || event.type === 'reasoning_done')) {
+    return events as Event[]
+  }
+  const durableKeys = new Set<string>()
+  for (const event of events) {
+    if (
+      (event.type === 'reasoning_summary' || event.type === 'reasoning_text')
+      && !isPublicCommentary(event)
+      && Boolean(event.text?.trim())
+    ) {
+      const itemId = event.item_id?.trim()
+      if (itemId) durableKeys.add(`${event.run_id?.trim() || ''}\0${itemId}`)
+    }
+  }
+
+  const out: Event[] = []
+  const byItemKey = new Map<string, number>()
+  const syntheticIndices = new Set<number>()
+  let openItemless: { runId: string; index: number } | null = null
+
+  for (const event of events) {
+    if (event.type === 'reasoning_done') {
+      openItemless = null
+      continue
+    }
+    if (event.type === 'reasoning_delta') {
+      const runId = event.run_id?.trim() || ''
+      const itemId = event.item_id?.trim() || ''
+      const key = itemId ? `${runId}\0${itemId}` : ''
+      if (key && durableKeys.has(key)) continue
+      const chunk = reasoningDeltaText(event)
+      if (!chunk) continue
+      if (key) {
+        openItemless = null
+        const existingIndex = byItemKey.get(key)
+        if (existingIndex != null) {
+          const existing = out[existingIndex]
+          out[existingIndex] = {
+            ...existing,
+            text: (existing.text ?? '') + chunk,
+            ...(existing.reasoning_after_seq == null && event.reasoning_after_seq != null
+              ? { reasoning_after_seq: event.reasoning_after_seq }
+              : {}),
+            ...(!existing.trace_counts && event.trace_counts ? { trace_counts: event.trace_counts } : {})
+          }
+        } else {
+          const index = out.length
+          out.push({
+            ...event,
+            type: 'reasoning_summary',
+            phase: 'summary',
+            text: chunk
+          })
+          byItemKey.set(key, index)
+          syntheticIndices.add(index)
+        }
+      } else if (openItemless && openItemless.runId === runId) {
+        const existing = out[openItemless.index]
+        out[openItemless.index] = {
+          ...existing,
+          text: (existing.text ?? '') + chunk,
+          ...(existing.reasoning_after_seq == null && event.reasoning_after_seq != null
+            ? { reasoning_after_seq: event.reasoning_after_seq }
+            : {}),
+          ...(!existing.trace_counts && event.trace_counts ? { trace_counts: event.trace_counts } : {})
+        }
+      } else {
+        const index = out.length
+        out.push({
+          ...event,
+          type: 'reasoning_summary',
+          phase: 'summary',
+          text: chunk
+        })
+        openItemless = { runId, index }
+        syntheticIndices.add(index)
+      }
+      continue
+    }
+    openItemless = null
+    out.push(event)
+  }
+
+  if (!syntheticIndices.size) return out
+  return out.filter((event, index) => !syntheticIndices.has(index) || Boolean(event.text?.trim()))
 }
 
 export function isPublicCommentary(event: Event): boolean {
@@ -2589,7 +2799,7 @@ export function eventErrorText(event: Event): string {
 }
 
 export function messageItemText(item: MessageItem): string {
-  if (item.role === 'assistant' && item.events.every(event => event.backend === 'gemini' && event.delta === true)) return item.events.map(messageText).join('')
+  if (item.role === 'assistant' && item.events.every(event => event.delta === true)) return item.events.map(messageText).join('')
   return item.events.map(messageText).map(value => value.trim()).filter(Boolean).join('\n\n')
 }
 

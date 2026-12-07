@@ -159,10 +159,14 @@ fn ser_timestamp_or_string<S>(value: &str, serializer: S) -> Result<S::Ok, S::Er
 where
     S: serde::Serializer,
 {
-    if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
-        if let Ok(ms) = value.parse::<i64>() {
+    let trimmed = value.trim();
+    if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        if let Ok(ms) = trimmed.parse::<i64>() {
             return serializer.serialize_i64(ms);
         }
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+        return serializer.serialize_i64(dt.timestamp_millis().max(0));
     }
     serializer.serialize_str(value)
 }
@@ -629,9 +633,13 @@ pub struct Surface {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct GroupChat {
     pub id: String,
+    #[serde(default)]
     pub title: String,
+    #[serde(default)]
     pub members: Vec<GroupChatMember>,
+    #[serde(default)]
     pub created_at: String,
+    #[serde(default)]
     pub updated_at: String,
     #[serde(default)]
     pub latest_seq: i64,
@@ -639,8 +647,11 @@ pub struct GroupChat {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct GroupChatMember {
+    #[serde(alias = "server_identity", default)]
     pub server_id: String,
+    #[serde(default)]
     pub session_id: String,
+    #[serde(default)]
     pub title: String,
 }
 
@@ -1287,6 +1298,22 @@ mod tests {
         assert_eq!(pin_json["createdAt"], 1733300000000i64);
         assert!(pin_json.get("event_seq").is_none());
         assert!(pin_json.get("label").is_none());
+
+        // RFC3339 created_at on PinnedItem must ALSO serialize as integer epoch ms (never string).
+        let rfc_pin = PinnedItem {
+            id: "message:e2".into(),
+            session_id: "s1".into(),
+            kind: Some("message".into()),
+            event_id: Some("e2".into()),
+            title: Some("Checkpoint".into()),
+            created_at: "2026-12-06T00:00:00Z".into(),
+            ..Default::default()
+        };
+        let rfc_json = serde_json::to_value(&rfc_pin).unwrap();
+        assert_eq!(rfc_json["createdAt"].as_i64(), Some(1796515200000i64));
+        assert!(rfc_json["createdAt"].is_i64());
+        assert!(rfc_json.get("label").is_none());
+        assert!(rfc_json.get("event_seq").is_none());
 
         // Session omits inactive emergency_alert and accepts null pending counts.
         let sess: Session = serde_json::from_str(

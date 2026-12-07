@@ -170,6 +170,9 @@ impl JobsStore {
         if let Some(v) = patch.max_runs { job.max_runs = v; }
         if let Some(v) = patch.first_run_at { job.first_run_at = v.and_then(non_empty); }
         if let Some(v) = patch.scheduled_run_at { job.scheduled_run_at = v; job.scheduled_run_at_iso = v.and_then(epoch_to_iso); }
+        if let Some(v) = patch.schedule_kind {
+            job.schedule_kind = v.and_then(non_empty).map(|k| if k == "once" { "interval".into() } else { k });
+        }
         if let Some(v) = patch.backend { job.backend = v; }
         if let Some(v) = patch.model { job.model = v.and_then(non_empty); }
         if let Some(v) = patch.effort { job.effort = v.and_then(non_empty); }
@@ -177,7 +180,33 @@ impl JobsStore {
         if let Some(v) = patch.team_references { job.team_references = v; }
         job.schedule_kind = Some(infer_schedule_kind(&job));
         job.updated_at = Some(Utc::now().to_rfc3339());
-        refresh_next_run(&mut job, Utc::now()).map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
+        if let Some(explicit_next) = patch.next_run_at {
+            match explicit_next {
+                None => {
+                    job.next_run_at = None;
+                    job.next_run_at_iso = None;
+                }
+                Some(NextRunAtInput::Epoch(ts)) => {
+                    job.next_run_at = Some(ts);
+                    job.next_run_at_iso = epoch_to_iso(ts);
+                }
+                Some(NextRunAtInput::Iso(raw)) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        job.next_run_at = None;
+                        job.next_run_at_iso = None;
+                    } else {
+                        let dt = chrono::DateTime::parse_from_rfc3339(trimmed)
+                            .map_err(|_| (StatusCode::UNPROCESSABLE_ENTITY, "next_run_at must be an RFC3339 timestamp".into()))?;
+                        let utc = dt.with_timezone(&Utc);
+                        job.next_run_at = Some(utc.timestamp() as f64);
+                        job.next_run_at_iso = Some(utc.to_rfc3339());
+                    }
+                }
+            }
+        } else {
+            refresh_next_run(&mut job, Utc::now()).map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
+        }
         map.insert(job_id.to_string(), job.clone());
         self.persist_locked(&map);
         let _ = self.store.upsert_job(&job);
@@ -566,18 +595,20 @@ fn refresh_next_run(job: &mut Job, now: DateTime<Utc>) -> Result<(), String> {
 }
 
 fn infer_schedule_kind(job: &Job) -> String {
-    if let Some(k) = job.schedule_kind.as_deref().filter(|s| !s.is_empty()) { return k.to_string(); }
-    if job.cron_expression.is_some() { "cron".into() }
-    else if job.rrule.is_some() { "rrule".into() }
-    else if job.interval_seconds.is_some() { "interval".into() }
-    else { "once".into() }
+    if job.cron_expression.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        "cron".into()
+    } else if job.rrule.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        "rrule".into()
+    } else {
+        "interval".into()
+    }
 }
 
 pub fn public_job_json(job: &Job) -> Value {
     let mut v = serde_json::to_value(job).unwrap_or(Value::Null);
     if let Some(obj) = v.as_object_mut() {
         obj.entry("timezone").or_insert_with(|| Value::String("UTC".into()));
-        obj.entry("schedule_kind").or_insert_with(|| Value::String(infer_schedule_kind(job)));
+        obj.insert("schedule_kind".into(), Value::String(infer_schedule_kind(job)));
         obj.entry("loop").or_insert(Value::Bool(job.loop_enabled.unwrap_or(false)));
     }
     v
@@ -644,16 +675,38 @@ pub struct CreateJobBody {
     #[serde(default)] pub max_runs: Option<u64>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum NextRunAtInput {
+    Iso(String),
+    Epoch(f64),
+}
+
+fn de_double_opt<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(d).map(Some)
+}
+
 #[derive(Debug, Deserialize, Default)]
 pub struct UpdateJobBody {
     #[serde(default)] pub title: Option<String>, #[serde(default)] pub prompt: Option<String>,
-    #[serde(default)] pub cron_expression: Option<Option<String>>, #[serde(default)] pub interval_seconds: Option<Option<u64>>,
-    #[serde(default)] pub rrule: Option<Option<String>>, #[serde(default)] pub timezone: Option<Option<String>>,
+    #[serde(default, deserialize_with = "de_double_opt")] pub cron_expression: Option<Option<String>>,
+    #[serde(default, deserialize_with = "de_double_opt")] pub interval_seconds: Option<Option<u64>>,
+    #[serde(default, deserialize_with = "de_double_opt")] pub rrule: Option<Option<String>>,
+    #[serde(default, deserialize_with = "de_double_opt")] pub timezone: Option<Option<String>>,
     #[serde(default)] pub enabled: Option<bool>, #[serde(default)] pub context_mode: Option<String>,
     #[serde(default)] pub archive_successful_runs: Option<bool>, #[serde(default, rename = "loop")] pub loop_enabled: Option<bool>,
-    #[serde(default)] pub max_runs: Option<Option<u64>>, #[serde(default)] pub first_run_at: Option<Option<String>>,
-    #[serde(default)] pub scheduled_run_at: Option<Option<f64>>, #[serde(default)] pub backend: Option<Option<Backend>>,
-    #[serde(default)] pub model: Option<Option<String>>, #[serde(default)] pub effort: Option<Option<String>>,
+    #[serde(default, deserialize_with = "de_double_opt")] pub max_runs: Option<Option<u64>>,
+    #[serde(default, deserialize_with = "de_double_opt")] pub first_run_at: Option<Option<String>>,
+    #[serde(default, deserialize_with = "de_double_opt")] pub scheduled_run_at: Option<Option<f64>>,
+    #[serde(default, deserialize_with = "de_double_opt")] pub next_run_at: Option<Option<NextRunAtInput>>,
+    #[serde(default, deserialize_with = "de_double_opt")] pub schedule_kind: Option<Option<String>>,
+    #[serde(default, deserialize_with = "de_double_opt")] pub backend: Option<Option<Backend>>,
+    #[serde(default, deserialize_with = "de_double_opt")] pub model: Option<Option<String>>,
+    #[serde(default, deserialize_with = "de_double_opt")] pub effort: Option<Option<String>>,
     #[serde(default)] pub chat_references: Option<Vec<ChatReference>>, #[serde(default)] pub team_references: Option<Vec<TeamReference>>,
 }
 
@@ -661,7 +714,7 @@ pub struct UpdateJobBody {
 struct ListJobsQuery { session_id: Option<String> }
 
 #[derive(Deserialize)]
-struct JobRunsQuery { before_seq: Option<i64>, #[serde(default = "default_runs_limit")] limit: usize }
+struct JobRunsQuery { before_seq: Option<i64>, #[serde(default = "default_runs_limit")] limit: usize, #[serde(default)] timeline_group_id: Option<String> }
 fn default_runs_limit() -> usize { 20 }
 
 #[derive(Deserialize)]
@@ -733,27 +786,53 @@ async fn get_job_runs_route(State(st): State<Arc<JobsStore>>, Path((session_id, 
     if st.store.get_session(&session_id).ok().flatten().is_none() { return json_error(StatusCode::NOT_FOUND, "session not found"); }
     let limit = q.limit.clamp(1, 100);
     let events = load_all_events_asc(&st.store, &session_id).unwrap_or_default();
-    let matched: Vec<Event> = events.into_iter().rev()
+    let all_for_job: Vec<Event> = events.into_iter().rev()
         .filter(|ev| ev.extra.get("job_id").and_then(|v| v.as_str()) == Some(job_id.as_str()))
-        .filter(|ev| q.before_seq.map(|b| ev.seq < b).unwrap_or(true))
+        .filter(|ev| q.timeline_group_id.as_deref().map_or(true, |gid| ev.extra.get("job_timeline_group_id").and_then(|v| v.as_str()) == Some(gid)))
         .map(|ev| client_safe_event(&ev))
+        .collect();
+    let total = all_for_job.len();
+    let matched: Vec<Event> = all_for_job.into_iter()
+        .filter(|ev| q.before_seq.map(|b| ev.seq < b).unwrap_or(true))
         .collect();
     let has_more = matched.len() > limit;
     let runs: Vec<Event> = matched.into_iter().take(limit).collect();
-    Json(serde_json::json!({ "job_id": job_id, "runs": runs, "has_more": has_more })).into_response()
+    let next_before = if has_more { runs.last().map(|ev| ev.seq) } else { None };
+    Json(serde_json::json!({
+        "job_id": job_id,
+        "runs": runs,
+        "total": total,
+        "has_more": has_more,
+        "next_before": next_before,
+        "timeline_group_id": q.timeline_group_id,
+    })).into_response()
 }
 
 async fn get_run_trace_route(State(st): State<Arc<JobsStore>>, Path((session_id, run_id)): Path<(String, String)>, Query(q): Query<RunTraceQuery>, headers: HeaderMap) -> Response {
     if let Err(r) = check_auth(&st.store, &headers) { return r; }
     if st.store.get_session(&session_id).ok().flatten().is_none() { return json_error(StatusCode::NOT_FOUND, "session not found"); }
     let limit = q.limit.clamp(1, 1000);
-    let events: Vec<Event> = load_all_events_asc(&st.store, &session_id).unwrap_or_default().into_iter()
-        .filter(|ev| ev.run_id.as_deref() == Some(run_id.as_str()) && ev.seq > q.after_seq)
+    let run_events: Vec<Event> = load_all_events_asc(&st.store, &session_id).unwrap_or_default().into_iter()
+        .filter(|ev| ev.run_id.as_deref() == Some(run_id.as_str()))
         .map(|ev| client_safe_event(&ev))
+        .collect();
+    let events: Vec<Event> = crate::http_compat::sanitize_session_events_for_read(run_events).into_iter()
+        .filter(|ev| ev.seq > q.after_seq)
         .collect();
     let has_more = events.len() > limit;
     let page: Vec<Event> = events.into_iter().take(limit).collect();
-    Json(serde_json::json!({ "session_id": session_id, "run_id": run_id, "events": page, "has_more": has_more })).into_response()
+    let next_after = if has_more {
+        page.last().map(|ev| ev.extra.get("merged_through_seq").and_then(|v| v.as_i64()).unwrap_or(ev.seq))
+    } else {
+        None
+    };
+    Json(serde_json::json!({
+        "session_id": session_id,
+        "run_id": run_id,
+        "events": page,
+        "has_more": has_more,
+        "next_after": next_after,
+    })).into_response()
 }
 
 async fn agent_list_jobs_route(State(st): State<Arc<JobsStore>>, Path(session_id): Path<String>, headers: HeaderMap) -> Response {

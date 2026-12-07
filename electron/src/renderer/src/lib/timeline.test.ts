@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { createHash } from 'node:crypto'
 import type { AgentFile, Event } from '@shared/types'
-import { extractStructuredToolDiff, extractUnifiedDiff, importedCrossChatDelivery, isAgentVisibleEvent, isTimelineError, jobDisplayEvents, jobDisplaySelection, jobResultPresentation, messageItemText, messageText, projectTimeline, reconcileRenderTimelineItems, reconcileTimelineItems, renderTimelineItems, settleInactiveTimelineItems, summarizeStructuredToolDiff, TimelineProjector, type MessageItem, type RenderTimelineItem, type TimelineItem } from './timeline'
+import { extractStructuredToolDiff, extractUnifiedDiff, importedCrossChatDelivery, isAgentVisibleEvent, isTimelineError, jobDisplayEvents, jobDisplaySelection, jobResultPresentation, messageItemText, messageText, normalizeTraceReasoningEvents, projectTimeline, reconcileRenderTimelineItems, reconcileTimelineItems, renderTimelineItems, settleInactiveTimelineItems, summarizeStructuredToolDiff, TimelineProjector, type MessageItem, type RenderTimelineItem, type TimelineItem } from './timeline'
 import { parseReviewableDiff, parseUnifiedDiff } from './unified-diff'
 import { cachedTimelineProjection, clearTimelineProjectionCache } from './timeline-projection-cache'
 
@@ -4123,4 +4123,126 @@ it('skips cached Gemini delta chunks already covered by merged_through_seq and s
   ]
   const texts = renderTimelineItems(projectTimeline(events, [])).flatMap(row => row.kind === 'message' && row.role === 'assistant' ? [messageItemText(row)] : [])
   expect(texts).toEqual(['Hello world!'])
+})
+
+it('coalesces Codex delta assistant_text chunks sharing item_id (including whitespace tokens) into one message', () => {
+  const codex = { backend: 'codex' as const, run_id: 'codex-delta-run' }
+  const chunk = (seq: number, text: string, item_id = 'msg_1') => event(seq, 'assistant_text', { ...codex, delta: true, text, item_id })
+  const stream = [
+    event(1, 'turn_started', { ...codex, prompt: 'Save' }),
+    chunk(2, '恢'),
+    chunk(3, '复'),
+    chunk(4, '后的'),
+    chunk(5, ' '),
+    chunk(6, '首次'),
+    chunk(7, '\n'),
+    chunk(8, '保存')
+  ]
+  const assistantMessages = (items: TimelineItem[]) => renderTimelineItems(items).flatMap(row => row.kind === 'message' && row.role === 'assistant' ? [row] : [])
+
+  const projector = new TimelineProjector([])
+  for (const entry of stream) projector.append([entry])
+  const liveRows = assistantMessages(projector.items)
+  expect(liveRows).toHaveLength(1)
+  expect(liveRows[0].events).toHaveLength(1)
+  expect(messageItemText(liveRows[0])).toBe('恢复后的 首次\n保存')
+
+  for (const terminal of [{}, { result_text: '恢复后的 首次\n保存' }]) {
+    const doneRows = assistantMessages(projectTimeline([...stream, event(9, 'turn_finished', { ...codex, ...terminal })], []))
+    expect(doneRows).toHaveLength(1)
+    expect(doneRows[0].events).toHaveLength(1)
+    expect(messageItemText(doneRows[0])).toBe('恢复后的 首次\n保存')
+  }
+
+  // Truncated replay reconciles against the terminal turn_finished snapshot for non-Gemini backends too.
+  const truncatedRows = assistantMessages(projectTimeline([
+    chunk(6, '首次'),
+    chunk(8, '保存'),
+    event(9, 'turn_finished', { ...codex, result_text: '恢复后的 首次\n保存' })
+  ], []))
+  expect(truncatedRows).toHaveLength(1)
+  expect(messageItemText(truncatedRows[0])).toBe('恢复后的 首次\n保存')
+})
+
+describe('legacy persisted reasoning_delta and reasoning_done', () => {
+  it('hides reasoning_done and coalesces orphan reasoning_delta into reasoning_summary inside turn.trace without leaking system rows', () => {
+    expect(projectTimeline([event(1, 'reasoning_done', { run_id: 'run-done', item_id: 'th-1' })], [])).toEqual([])
+
+    const events = [
+      event(1, 'turn_started', { backend: 'gemini', run_id: 'run-delta', prompt: 'Audit' }),
+      event(2, 'reasoning_delta', { backend: 'gemini', run_id: 'run-delta', item_id: 'th-1', text: '**Inspecting**\n', reasoning_after_seq: 1 }),
+      event(3, 'reasoning_delta', { backend: 'gemini', run_id: 'run-delta', item_id: 'th-1', text: 'Checking `timeline.ts`.', reasoning_after_seq: 1 }),
+      event(4, 'reasoning_done', { backend: 'gemini', run_id: 'run-delta', item_id: 'th-1', reasoning_after_seq: 1 }),
+      event(5, 'turn_finished', { backend: 'gemini', run_id: 'run-delta', result_text: 'Done.' }),
+      // Late/orphan reasoning_delta after turn_finished (activeTurn === null) must still never become a system row.
+      event(6, 'reasoning_delta', { backend: 'gemini', run_id: 'run-after', item_id: 'th-2', text: 'Orphan ' }),
+      event(7, 'reasoning_delta', { backend: 'gemini', run_id: 'run-after', item_id: 'th-2', text: 'note' }),
+      event(8, 'reasoning_done', { backend: 'gemini', run_id: 'run-after', item_id: 'th-2' })
+    ]
+
+    const cold = projectTimeline(events, [])
+    const incremental = new TimelineProjector([])
+    for (const ev of events) incremental.append([ev])
+
+    for (const projected of [cold, incremental.items]) {
+      expect(projected.some(item => item.kind === 'system')).toBe(false)
+      const firstTurn = projected.find(item => item.kind === 'turn' && item.runId === 'run-delta')
+      expect(firstTurn?.kind === 'turn' && firstTurn.trace).toHaveLength(1)
+      expect(firstTurn?.kind === 'turn' && firstTurn.trace[0]).toMatchObject({
+        type: 'reasoning_summary',
+        phase: 'summary',
+        item_id: 'th-1',
+        text: '**Inspecting**\nChecking `timeline.ts`.',
+        reasoning_after_seq: 1
+      })
+      const secondTurn = projected.find(item => item.kind === 'turn' && item.runId === 'run-after')
+      expect(secondTurn?.kind === 'turn' && secondTurn.trace).toHaveLength(1)
+      expect(secondTurn?.kind === 'turn' && secondTurn.trace[0]).toMatchObject({
+        type: 'reasoning_summary',
+        phase: 'summary',
+        item_id: 'th-2',
+        text: 'Orphan note'
+      })
+    }
+  })
+
+  it('replaces coalesced reasoning_delta cleanly when durable reasoning_summary arrives and ignores late deltas', () => {
+    const events = [
+      event(1, 'turn_started', { backend: 'gemini', run_id: 'run-dedupe', prompt: 'Check' }),
+      event(2, 'reasoning_delta', { backend: 'gemini', run_id: 'run-dedupe', item_id: 'th-1', text: 'Part A ' }),
+      event(3, 'reasoning_delta', { backend: 'gemini', run_id: 'run-dedupe', item_id: 'th-1', text: 'Part B' }),
+      event(4, 'reasoning_summary', { backend: 'gemini', run_id: 'run-dedupe', item_id: 'th-1', phase: 'summary', text: 'Part A Part B' }),
+      event(5, 'reasoning_delta', { backend: 'gemini', run_id: 'run-dedupe', item_id: 'th-1', text: 'stale duplicate' }),
+      event(6, 'reasoning_done', { backend: 'gemini', run_id: 'run-dedupe', item_id: 'th-1' })
+    ]
+
+    const incremental = new TimelineProjector([])
+    for (const ev of events) incremental.append([ev])
+    const cold = projectTimeline(events, [])
+
+    for (const projected of [cold, incremental.items]) {
+      expect(projected.some(item => item.kind === 'system')).toBe(false)
+      const turn = projected.find(item => item.kind === 'turn' && item.runId === 'run-dedupe')
+      expect(turn?.kind === 'turn' && turn.trace).toHaveLength(1)
+      expect(turn?.kind === 'turn' && turn.trace[0]).toMatchObject({
+        id: 'event-4',
+        type: 'reasoning_summary',
+        text: 'Part A Part B'
+      })
+    }
+  })
+
+  it('normalizes remotely fetched trace pages with reasoning_delta and reasoning_done', () => {
+    const normalized = normalizeTraceReasoningEvents([
+      event(1, 'reasoning_delta', { run_id: 'r1', item_id: 'i1', text: 'dup ' }),
+      event(2, 'reasoning_summary', { run_id: 'r1', item_id: 'i1', phase: 'summary', text: 'Authoritative' }),
+      event(3, 'reasoning_done', { run_id: 'r1', item_id: 'i1' }),
+      event(4, 'reasoning_delta', { run_id: 'r1', item_id: 'i2', text: '**Bold** ' }),
+      event(5, 'reasoning_delta', { run_id: 'r1', item_id: 'i2', text: '`code`' }),
+      event(6, 'reasoning_done', { run_id: 'r1', item_id: 'i2' })
+    ])
+    expect(normalized).toHaveLength(2)
+    expect(normalized[0]).toMatchObject({ id: 'event-2', type: 'reasoning_summary', text: 'Authoritative' })
+    expect(normalized[1]).toMatchObject({ id: 'event-4', type: 'reasoning_summary', phase: 'summary', text: '**Bold** `code`' })
+  })
 })

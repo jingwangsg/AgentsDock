@@ -306,9 +306,29 @@ impl ServerLifecycleManager {
         let active_runs = self.store.health().map(|h| h.active.len()).unwrap_or(0);
         let active_mutations = self.mutation_gate.active_lease_count();
         let active_terminals = 0usize;
+        let total = active_runs + active_terminals + active_mutations;
         let rev = sha256_hex(format!("{active_runs}:{active_terminals}:{active_mutations}").as_bytes());
-        json!({ "active_runs": active_runs, "active_terminals": active_terminals, "active_mutations": active_mutations,
-            "total": active_runs + active_terminals + active_mutations, "revision": rev })
+        json!({
+            "version": 2,
+            "active_runs": active_runs,
+            "active_terminals": active_terminals,
+            "active_mutations": active_mutations,
+            "total": total,
+            "revision": rev,
+            "active_count": active_runs,
+            "restart_blocking_queued_count": 0,
+            "provider_background_count": 0,
+            "tmux_server_in_service_cgroup": false,
+            "tmux_server_cgroup_unknown": false,
+            "server_maintenance_count": 0,
+            "mutation_count": active_mutations,
+            "deleting_session_count": 0,
+            "codex_goals_reconfiguring": false,
+            "has_forceable_blockers": active_runs > 0,
+            "has_safety_blockers": active_mutations > 0,
+            "has_blockers": total > 0,
+            "force_restart_available": true,
+        })
     }
     fn persist_restart(&self, j: &RestartJournal) -> Result<(), ApiError> {
         write_private_json(&self.state_dir.join("admin/server-restart.json"), &serde_json::to_value(j).unwrap())
@@ -330,11 +350,42 @@ impl ServerLifecycleManager {
         obj
     }
     fn public_update(&self, u: &UpdateStatusRecord) -> Value {
+        let active_runs = self.store.health().map(|h| h.active.len()).unwrap_or(0);
+        let active_mutations = self.mutation_gate.active_lease_count();
+        let latest_version = u
+            .available_version
+            .clone()
+            .or_else(|| u.target_version.clone())
+            .unwrap_or_else(|| u.current_version.clone());
+        let update_available = u
+            .available_version
+            .as_deref()
+            .is_some_and(|v| !v.is_empty() && v != u.current_version);
+        let when_idle = u.phase == "pending";
+        let cancelable = when_idle && u.schedule_id.is_some();
         json!({
-            "phase": u.phase, "current_version": u.current_version, "channel": u.channel, "target_version": u.target_version,
-            "available_version": u.available_version, "schedule_id": u.schedule_id, "update_id": u.update_id,
-            "message": u.message, "updated_at": u.updated_at,
-            "server_identity": self.store.server_identity(), "server_instance_id": self.server_instance_id(),
+            "phase": u.phase,
+            "current_version": u.current_version,
+            "channel": u.channel,
+            "track": u.channel,
+            "latest_version": latest_version,
+            "target_version": u.target_version,
+            "available_version": u.available_version,
+            "update_available": update_available,
+            "schedule_id": u.schedule_id,
+            "update_id": u.update_id,
+            "when_idle": when_idle,
+            "cancelable": cancelable,
+            "blocker_counts": {
+                "active_runs": active_runs,
+                "queued_turns": 0,
+                "provider_background_tasks": 0,
+                "in_flight_server_changes": active_mutations,
+            },
+            "message": u.message,
+            "updated_at": u.updated_at,
+            "server_identity": self.store.server_identity(),
+            "server_instance_id": self.server_instance_id(),
         })
     }
     fn verify_target(&self, exp_id: Option<&str>, exp_inst: Option<&str>) -> Result<(), ApiError> {

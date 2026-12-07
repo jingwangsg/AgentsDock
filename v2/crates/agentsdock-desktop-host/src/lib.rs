@@ -8,8 +8,8 @@ pub mod team_hub;
 pub mod updater;
 
 use axum::body::Body;
-use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
+use axum::http::{header, HeaderMap, HeaderValue, Method as AxumMethod, StatusCode, Uri};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -66,9 +66,15 @@ impl RunningDesktopHost {
 
 pub fn build_router(state: Arc<DesktopHostState>) -> Router {
     Router::new()
-        .route("/__bridge/ipc", post(handle_ipc))
+        .route(
+            "/__bridge/ipc",
+            post(handle_ipc).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
         .route("/__bridge/events", get(handle_sse_events))
-        .route("/__bridge/media/*rest", get(handle_media_proxy))
+        .route(
+            "/__bridge/media/*rest",
+            get(handle_media_proxy).head(handle_media_proxy),
+        )
         .route("/__bridge/canvas/:profile_id/:session_id/:name", get(handle_canvas_page))
         .route("/__bridge/browser-proxy/:surface_id", get(handle_browser_proxy_http))
         .route("/", get(serve_index))
@@ -177,48 +183,75 @@ async fn handle_sse_events(
         .into_response()
 }
 
-/// Proxies `agentsdock-media://{file|workspace|absolute|team}/...` with full HTTP 206 Range support.
+/// Proxies `agentsdock-media://{file|workspace|absolute|team}/...` with raw-URI single percent
+/// decoding, HEAD support, and full HTTP 206 Range support.
 async fn handle_media_proxy(
     State(state): State<Arc<DesktopHostState>>,
+    method: AxumMethod,
+    uri: Uri,
     headers: HeaderMap,
     Query(q): Query<BridgeQuery>,
-    AxumPath(rest): AxumPath<String>,
 ) -> Response {
     if !verify_bridge_token(&state, &headers, q.bridge_token.as_deref()) {
         return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
     }
-    let segs: Vec<&str> = rest.split('/').collect();
-    if segs.len() < 5 {
+    let Some(raw_rest) = uri.path().strip_prefix("/__bridge/media/") else {
+        return (StatusCode::NOT_FOUND, "Invalid media path").into_response();
+    };
+    let raw_segs: Vec<&str> = raw_rest.split('/').collect();
+    let Some(&raw_kind) = raw_segs.first() else {
+        return (StatusCode::NOT_FOUND, "Invalid media path").into_response();
+    };
+    let kind = pct_decode(raw_kind);
+    let is_head = method == AxumMethod::HEAD;
+    if kind == "team" {
+        let (profile_id, team_id, att_id) = if raw_segs.len() == 3 {
+            (None, pct_decode(raw_segs[1]), pct_decode(raw_segs[2]))
+        } else if raw_segs.len() >= 7 {
+            // Electron format: team/<profileId>/<profileGen>/<hubGen>/<authCacheEpoch>/<teamId>/<attachmentId>
+            (
+                Some(pct_decode(raw_segs[1])),
+                pct_decode(raw_segs[5]),
+                pct_decode(raw_segs[6]),
+            )
+        } else {
+            return (StatusCode::NOT_FOUND, "Invalid team media path").into_response();
+        };
+        let Some((path, sidecar_ct)) = state
+            .team_hub
+            .resolve_cached_attachment(profile_id.as_deref(), &team_id, &att_id)
+        else {
+            return (StatusCode::NOT_FOUND, "Team attachment not cached").into_response();
+        };
+        let Ok(bytes) = std::fs::read(&path) else {
+            return (StatusCode::NOT_FOUND, "Team attachment not cached").into_response();
+        };
+        let content_type = sidecar_ct
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| sniff_media_content_type(&path, &bytes).to_string());
+        let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+        return serve_bytes_with_range(&bytes, &content_type, range, is_head);
+    }
+    if raw_segs.len() < 5 {
         return (StatusCode::NOT_FOUND, "Invalid media path").into_response();
     }
-    let kind = segs[0];
-    if kind == "team" && segs.len() >= 3 {
-        let team_id = pct_decode(segs[1]);
-        let att_id = pct_decode(segs[2]);
-        let safe_t: String = team_id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
-        let safe_a: String = att_id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
-        let path = state.user_data_dir.join("team-attachments").join(safe_t).join(safe_a);
-        return match std::fs::read(&path) {
-            Ok(bytes) => (
-                StatusCode::OK,
-                [(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"))],
-                bytes,
-            )
-                .into_response(),
-            Err(_) => (StatusCode::NOT_FOUND, "Team attachment not cached").into_response(),
-        };
-    }
-    let profile_id = pct_decode(segs[1]);
-    let session_id = pct_decode(segs[3]);
-    let item = pct_decode(&segs[4..].join("/"));
-    let hub_path = match kind {
+    let profile_id = pct_decode(raw_segs[1]);
+    let session_id = pct_decode(raw_segs[3]);
+    let item = raw_segs[4..]
+        .iter()
+        .map(|seg| pct_decode(seg))
+        .collect::<Vec<_>>()
+        .join("/");
+    let hub_path = match kind.as_str() {
         "file" => format!("/api/sessions/{}/files/{}", pct_encode(&session_id), pct_encode(&item)),
         "workspace" => format!("/api/sessions/{}/workspace/preview?path={}", pct_encode(&session_id), pct_encode(&item)),
         "absolute" => format!("/api/sessions/{}/workspace/absolute-preview?path={}", pct_encode(&session_id), pct_encode(&item)),
         _ => return (StatusCode::NOT_FOUND, "Unknown media kind").into_response(),
     };
     let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
-    match state.hub_raw_media(&profile_id, &hub_path, range).await {
+    let req_method = if is_head { reqwest::Method::HEAD } else { reqwest::Method::GET };
+    match state.hub_raw_media_request(&profile_id, req_method, &hub_path, range).await {
         Ok((status, out_headers, bytes)) => {
             let mut builder = Response::builder().status(status);
             if let Some(hm) = builder.headers_mut() {
@@ -226,10 +259,122 @@ async fn handle_media_proxy(
                     hm.insert(k.clone(), v.clone());
                 }
             }
-            builder.body(Body::from(bytes)).unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+            let body = if is_head { Body::empty() } else { Body::from(bytes) };
+            builder.body(body).unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
         Err(_) => (StatusCode::BAD_GATEWAY, "Media unavailable").into_response(),
     }
+}
+
+fn sniff_media_content_type(path: &Path, bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return "image/png";
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return "image/jpeg";
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return "image/gif";
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return "image/webp";
+    }
+    if bytes.starts_with(b"%PDF-") {
+        return "application/pdf";
+    }
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        return "video/mp4";
+    }
+    if bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        return "video/webm";
+    }
+    guess_mime(path)
+}
+
+fn parse_byte_range(header: &str, total: usize) -> Option<Result<(usize, usize), ()>> {
+    let trimmed = header.trim();
+    let spec = trimmed.strip_prefix("bytes=")?;
+    if spec.contains(',') {
+        return None;
+    }
+    let (start_s, end_s) = spec.split_once('-')?;
+    if total == 0 {
+        return Some(Err(()));
+    }
+    if start_s.is_empty() {
+        let suffix: usize = end_s.trim().parse().ok()?;
+        if suffix == 0 {
+            return Some(Err(()));
+        }
+        let start = total.saturating_sub(suffix);
+        return Some(Ok((start, total - 1)));
+    }
+    let start: usize = start_s.trim().parse().ok()?;
+    if start >= total {
+        return Some(Err(()));
+    }
+    let end = if end_s.trim().is_empty() {
+        total - 1
+    } else {
+        let parsed_end: usize = end_s.trim().parse().ok()?;
+        if parsed_end < start {
+            return Some(Err(()));
+        }
+        parsed_end.min(total - 1)
+    };
+    Some(Ok((start, end)))
+}
+
+fn serve_bytes_with_range(bytes: &[u8], content_type: &str, range: Option<&str>, is_head: bool) -> Response {
+    let total = bytes.len();
+    let ct_val = HeaderValue::from_str(content_type)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    if let Some(range_hdr) = range {
+        match parse_byte_range(range_hdr, total) {
+            Some(Ok((start, end))) => {
+                let slice = &bytes[start..=end];
+                let mut builder = Response::builder()
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header(header::CONTENT_TYPE, ct_val)
+                    .header(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"))
+                    .header(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+                if let Ok(cr) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total}")) {
+                    builder = builder.header(header::CONTENT_RANGE, cr);
+                }
+                if let Ok(cl) = HeaderValue::from_str(&slice.len().to_string()) {
+                    builder = builder.header(header::CONTENT_LENGTH, cl);
+                }
+                let body = if is_head { Body::empty() } else { Body::from(slice.to_vec()) };
+                return builder
+                    .body(body)
+                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+            }
+            Some(Err(())) => {
+                let mut builder = Response::builder()
+                    .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                    .header(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+                if let Ok(cr) = HeaderValue::from_str(&format!("bytes */{total}")) {
+                    builder = builder.header(header::CONTENT_RANGE, cr);
+                }
+                return builder
+                    .body(Body::empty())
+                    .unwrap_or_else(|_| StatusCode::RANGE_NOT_SATISFIABLE.into_response());
+            }
+            None => {}
+        }
+    }
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, ct_val)
+        .header(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"))
+        .header(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    if let Ok(cl) = HeaderValue::from_str(&total.to_string()) {
+        builder = builder.header(header::CONTENT_LENGTH, cl);
+    }
+    let body = if is_head { Body::empty() } else { Body::from(bytes.to_vec()) };
+    builder
+        .body(body)
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 async fn handle_canvas_page(
@@ -319,6 +464,13 @@ async fn handle_browser_proxy_http(
             if let Some(ct) = upstream.headers().get(header::CONTENT_TYPE) {
                 resp_headers.insert(header::CONTENT_TYPE, ct.clone());
             }
+            // load-bearing: state.http never follows redirects; pass upstream 3xx + Location
+            // straight through to the browser surface rather than redirecting server-side.
+            if status.is_redirection() {
+                if let Some(loc) = upstream.headers().get(header::LOCATION) {
+                    resp_headers.insert(header::LOCATION, loc.clone());
+                }
+            }
             (status, resp_headers, Body::from_stream(upstream.bytes_stream())).into_response()
         }
         Err(_) => (StatusCode::BAD_GATEWAY, "Failed to proxy through remote browser tunnel").into_response(),
@@ -350,9 +502,20 @@ fn serve_static_file(root: &Path, rel: &str) -> Response {
         }
     }
     let full = root.join(&clean);
-    let Ok(bytes) = std::fs::read(&full) else {
+    let Ok(mut bytes) = std::fs::read(&full) else {
         return (StatusCode::NOT_FOUND, "Not found").into_response();
     };
+    if clean == Path::new("index.html") {
+        if let Ok(html) = String::from_utf8(bytes.clone()) {
+            // load-bearing: allow `<webview>` iframe polyfill to load per-surface loopback tunnel
+            // origins (`http://127.0.0.1:<port>`) and https URLs under the WebKit shell CSP.
+            if html.contains("frame-src 'self'") && !html.contains("http://127.0.0.1:*") {
+                bytes = html
+                    .replacen("frame-src 'self'", "frame-src 'self' http://127.0.0.1:* https:", 1)
+                    .into_bytes();
+            }
+        }
+    }
     let mime = guess_mime(&full);
     let cache = if rel.starts_with("assets/") {
         "public, max-age=31536000, immutable"
@@ -505,6 +668,57 @@ pub unsafe extern "C" fn agentsdock_desktop_host_push_event(
     })) {
         Ok(v) => v,
         Err(_) => 0,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn agentsdock_desktop_host_admit_upload_path(
+    handle: u64,
+    path: *const c_char,
+) -> i32 {
+    match catch_unwind(AssertUnwindSafe(|| -> i32 {
+        let Some(p) = cstr_opt(path) else { return 0 };
+        let guard = hosts().lock();
+        if let Some(running) = guard.get(&handle) {
+            running.state.admit_upload_path(PathBuf::from(p));
+            1
+        } else {
+            0
+        }
+    })) {
+        Ok(v) => v,
+        Err(_) => 0,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn agentsdock_desktop_host_store_ephemeral_secret(
+    handle: u64,
+    purpose: *const c_char,
+    secret: *const c_char,
+) -> *mut c_char {
+    match catch_unwind(AssertUnwindSafe(|| -> *mut c_char {
+        let Some(purp) = cstr_opt(purpose) else {
+            return std::ptr::null_mut();
+        };
+        if secret.is_null() {
+            return std::ptr::null_mut();
+        }
+        let Ok(sec) = CStr::from_ptr(secret).to_str() else {
+            return std::ptr::null_mut();
+        };
+        let guard = hosts().lock();
+        if let Some(running) = guard.get(&handle) {
+            let tok = running.state.store_ephemeral_secret(&purp, sec);
+            CString::new(tok)
+                .map(CString::into_raw)
+                .unwrap_or(std::ptr::null_mut())
+        } else {
+            std::ptr::null_mut()
+        }
+    })) {
+        Ok(ptr) => ptr,
+        Err(_) => std::ptr::null_mut(),
     }
 }
 
@@ -1269,5 +1483,2100 @@ mod tests {
         );
 
         server.shutdown();
+    }
+
+    #[tokio::test]
+    async fn contract_domain_a_servers_updates_hub_mirror_preferences_and_remotes() {
+        use axum::extract::RawQuery;
+        use axum::routing::{patch, put};
+        use std::sync::atomic::{AtomicUsize, Ordering as AOrd};
+
+        let captured = Arc::new(Mutex::new(Vec::<(String, String, Option<String>, Option<String>, Value)>::new()));
+        let health_calls = Arc::new(AtomicUsize::new(0));
+        let active_runs = Arc::new(AtomicUsize::new(0));
+        let handover_404 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let cap_c = Arc::clone(&captured);
+        let hc_c = Arc::clone(&health_calls);
+        let ar_c = Arc::clone(&active_runs);
+        let h404_c = Arc::clone(&handover_404);
+
+        let mock = Router::new()
+            .route("/api/health", get(move |headers: HeaderMap| {
+                let hc = Arc::clone(&hc_c);
+                let ar = Arc::clone(&ar_c);
+                async move {
+                    let tok = headers
+                        .get("x-agentsdock-token")
+                        .or_else(|| headers.get("authorization"))
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if tok != "good-tok" && tok != "Bearer good-tok" {
+                        return (StatusCode::UNAUTHORIZED, Json(json!({ "detail": "Unauthorized" }))).into_response();
+                    }
+                    let n = hc.fetch_add(1, AOrd::SeqCst);
+                    let inst = if n >= 2 { "inst-2" } else { "inst-1" };
+                    let runs: Vec<Value> = (0..ar.load(AOrd::SeqCst)).map(|i| json!(format!("s-{i}"))).collect();
+                    (StatusCode::OK, Json(json!({
+                        "ok": true,
+                        "server_version": "2.4.0-beta.3",
+                        "server_identity": "ident-a",
+                        "server_instance_id": inst,
+                        "active": runs,
+                        "capabilities": {
+                            "browser_tunnel_hosts_v1": { "available": true }
+                        }
+                    }))).into_response()
+                }
+            }))
+            .route("/api/sessions", get(|| async { Json(json!({ "sessions": [] })) }))
+            .route("/api/jobs", get(|| async { Json(json!({ "jobs": [] })) }))
+            .route("/api/folders/order", get(|| async { Json(json!({ "order": [], "shared": false })) }))
+            .route("/api/runtime/catalog", get(|| async { Json(json!({ "backends": {} })) }))
+            .route("/api/admin/restart", post({
+                let cap = Arc::clone(&cap_c);
+                move |headers: HeaderMap, Json(body): Json<Value>| {
+                    let cap = Arc::clone(&cap);
+                    async move {
+                        let auth = headers.get("x-agentsdock-token").and_then(|v| v.to_str().ok()).map(String::from);
+                        cap.lock().push(("POST".into(), "/api/admin/restart".into(), None, auth, body.clone()));
+                        Json(json!({ "phase": "accepted", "request_id": body["request_id"], "forced": body["force"] }))
+                    }
+                }
+            }))
+            .route("/api/admin/update", get({
+                let cap = Arc::clone(&cap_c);
+                move |RawQuery(q): RawQuery, headers: HeaderMap| {
+                    let cap = Arc::clone(&cap);
+                    async move {
+                        let auth = headers.get("x-agentsdock-token").and_then(|v| v.to_str().ok()).map(String::from);
+                        cap.lock().push(("GET".into(), "/api/admin/update".into(), q, auth, Value::Null));
+                        Json(json!({ "phase": "current", "update_available": true, "current_version": "2.4.0" }))
+                    }
+                }
+            }))
+            .route("/api/admin/update/check", post({
+                let cap = Arc::clone(&cap_c);
+                move |Json(body): Json<Value>| {
+                    let cap = Arc::clone(&cap);
+                    async move {
+                        cap.lock().push(("POST".into(), "/api/admin/update/check".into(), None, None, body));
+                        Json(json!({ "phase": "complete", "update_available": true, "current_version": "2.4.0", "installed_version": "2.4.0" }))
+                    }
+                }
+            }))
+            .route("/api/admin/update/start", post({
+                let cap = Arc::clone(&cap_c);
+                move |Json(body): Json<Value>| {
+                    let cap = Arc::clone(&cap);
+                    async move {
+                        cap.lock().push(("POST".into(), "/api/admin/update/start".into(), None, None, body));
+                        Json(json!({ "phase": "starting", "update_available": true }))
+                    }
+                }
+            }))
+            .route("/api/admin/runtimes/:backend/update", post({
+                let cap = Arc::clone(&cap_c);
+                move |AxumPath(b): AxumPath<String>| {
+                    let cap = Arc::clone(&cap);
+                    async move {
+                        cap.lock().push(("POST".into(), format!("/api/admin/runtimes/{b}/update"), None, None, Value::Null));
+                        Json(json!({ "ok": true, "backend": b }))
+                    }
+                }
+            }))
+            .route("/api/admin/remote-servers", get(|| async {
+                Json(json!({
+                    "servers": [{
+                        "id": "rem-1",
+                        "name": "GPU Box",
+                        "ssh_host": "gpu@box",
+                        "proxy_path": "/api/remote/rem-1",
+                        "hidden": false,
+                        "transport": "ssh"
+                    }]
+                }))
+            }))
+            .route("/api/admin/remote-servers/order", put({
+                let cap = Arc::clone(&cap_c);
+                move |Json(body): Json<Value>| {
+                    let cap = Arc::clone(&cap);
+                    async move {
+                        cap.lock().push(("PUT".into(), "/api/admin/remote-servers/order".into(), None, None, body));
+                        StatusCode::NO_CONTENT
+                    }
+                }
+            }))
+            .route("/api/admin/remote-servers/deploy", post({
+                let cap = Arc::clone(&cap_c);
+                move |Json(body): Json<Value>| {
+                    let cap = Arc::clone(&cap);
+                    async move {
+                        cap.lock().push(("POST".into(), "/api/admin/remote-servers/deploy".into(), None, None, body));
+                        Json(json!({ "job_id": "job-dep-1" }))
+                    }
+                }
+            }))
+            .route("/api/admin/remote-servers/deploy/:jid", get(|AxumPath(_jid): AxumPath<String>| async {
+                Json(json!({
+                    "done": true,
+                    "log": [{ "phase": "install", "message": "done" }],
+                    "server": { "id": "rem-1", "name": "GPU Box", "ssh_host": "gpu@box", "proxy_path": "/api/remote/rem-1" },
+                    "cli_failures": ["cursor: skipped"]
+                }))
+            }))
+            .route("/api/admin/remote-servers/:rid", patch({
+                let cap = Arc::clone(&cap_c);
+                move |AxumPath(rid): AxumPath<String>, Json(body): Json<Value>| {
+                    let cap = Arc::clone(&cap);
+                    async move {
+                        cap.lock().push(("PATCH".into(), format!("/api/admin/remote-servers/{rid}"), None, None, body.clone()));
+                        if body.get("ssh_host").is_some() {
+                            Json(json!({ "job_id": "job-move-1" }))
+                        } else {
+                            Json(json!({ "server": { "id": rid } }))
+                        }
+                    }
+                }
+            }).delete({
+                let cap = Arc::clone(&cap_c);
+                move |AxumPath(rid): AxumPath<String>| {
+                    let cap = Arc::clone(&cap);
+                    async move {
+                        cap.lock().push(("DELETE".into(), format!("/api/admin/remote-servers/{rid}"), None, None, Value::Null));
+                        StatusCode::NO_CONTENT
+                    }
+                }
+            }))
+            .route("/api/admin/remote-servers/:rid/status", get(|| async {
+                Json(json!({ "health": { "active": ["run-1"] }, "deploy_waits": true }))
+            }))
+            .route("/api/admin/remote-servers/:rid/redeploy", post({
+                let cap = Arc::clone(&cap_c);
+                move |AxumPath(rid): AxumPath<String>, Json(body): Json<Value>| {
+                    let cap = Arc::clone(&cap);
+                    async move {
+                        cap.lock().push(("POST".into(), format!("/api/admin/remote-servers/{rid}/redeploy"), None, None, body));
+                        Json(json!({ "job_id": "job-red-1" }))
+                    }
+                }
+            }))
+            .route("/api/admin/remote-servers/update-all", post(|| async {
+                Json(json!({ "running": [{ "id": null, "running": 2 }] }))
+            }))
+            .route("/api/admin/remote-servers/delegated-hub", put({
+                let cap = Arc::clone(&cap_c);
+                move |Json(body): Json<Value>| {
+                    let cap = Arc::clone(&cap);
+                    async move {
+                        cap.lock().push(("PUT".into(), "/api/admin/remote-servers/delegated-hub".into(), None, None, body));
+                        Json(json!({ "delegated_hub": { "enabled": true, "remote_id": "rem-1" } }))
+                    }
+                }
+            }).delete(|| async {
+                Json(json!({ "delegated_hub": { "enabled": false } }))
+            }))
+            .route("/api/admin/remote-servers/delegated-hub/sync-auth", post({
+                let cap = Arc::clone(&cap_c);
+                move |Json(body): Json<Value>| {
+                    let cap = Arc::clone(&cap);
+                    async move {
+                        cap.lock().push(("POST".into(), "/api/admin/remote-servers/delegated-hub/sync-auth".into(), None, None, body));
+                        Json(json!({ "synced": true }))
+                    }
+                }
+            }))
+            .route("/api/preferences/handover-template", get(move || {
+                let is_404 = h404_c.load(AOrd::SeqCst);
+                async move {
+                    if is_404 {
+                        (StatusCode::NOT_FOUND, Json(json!({ "detail": "Not Found" }))).into_response()
+                    } else {
+                        (StatusCode::OK, Json(json!({ "template": "custom", "default_template": "def", "placeholders": ["{{chat}}"], "updated_at": "2026-01-01" }))).into_response()
+                    }
+                }
+            }).put(|Json(body): Json<Value>| async move {
+                Json(json!({ "template": body["template"], "default_template": "def", "placeholders": ["{{chat}}"], "updated_at": "2026-01-02" }))
+            }));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_task = tokio::spawn(async move { let _ = axum::serve(listener, mock).await; });
+        let hub_url = format!("http://{addr}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let ren_dir = dir.path().join("ren");
+        std::fs::create_dir_all(&ren_dir).unwrap();
+        std::fs::write(ren_dir.join("index.html"), "<html></html>").unwrap();
+
+        let state = DesktopHostState::new(
+            dir.path().join("user"),
+            ren_dir,
+            "btok".into(),
+            Some(hub_url.clone()),
+            Some("good-tok".into()),
+        ).unwrap();
+        let pid = state.active_profile_id();
+
+        // 1. Bootstrap extracts server_version + browser_tunnel_hosts_v1 {available: true} + scoped collapsedFolders
+        ipc::dispatch_ipc(&state, "preferences:set", &[json!("collapsedFolders"), json!(["Work"])]).await.unwrap();
+        let boot = ipc::dispatch_ipc(&state, "app:bootstrap", &[]).await.unwrap();
+        assert_eq!(boot["profiles"][0]["serverVersion"], "2.4.0-beta.3");
+        assert_eq!(boot["collapsedFolders"], json!(["Work"]));
+        assert!(state.server_supports_browser_tunnel_hosts(&pid));
+        assert_eq!(
+            ipc::dispatch_ipc(&state, "preferences:get-scoped", &[json!({ "profileId": pid }), json!("collapsedFolders"), json!([])]).await.unwrap(),
+            json!(["Work"])
+        );
+
+        // 2. server-setup:diagnostics & server-setup:run shapes
+        let diag = ipc::dispatch_ipc(&state, "server-setup:diagnostics", &[]).await.unwrap();
+        assert_eq!(diag["state"], "idle");
+        assert_eq!(diag["tail"], json!([]));
+        assert!(diag["logPath"].is_string());
+
+        let srun = ipc::dispatch_ipc(&state, "server-setup:run", &[]).await.unwrap();
+        assert_eq!(srun["serverUrl"], hub_url);
+        assert_eq!(srun["accessToken"], "");
+        assert_eq!(srun["service"], "local");
+        assert!(srun["tailscaleIP"].is_null());
+        assert_eq!(srun["serverVersion"], "2.4.0-beta.3");
+
+        // 3. hub:adopt-local-token probes before saving & never wipes with empty string
+        let bad_adopt = ipc::dispatch_ipc(&state, "hub:adopt-local-token", &[json!("wrong-tok")]).await.unwrap();
+        assert_eq!(bad_adopt, json!(false));
+        assert_eq!(state.active_profile().unwrap().access_token, "good-tok");
+        let ok_adopt = ipc::dispatch_ipc(&state, "hub:adopt-local-token", &[json!("good-tok")]).await.unwrap();
+        assert_eq!(ok_adopt, json!(true));
+
+        // 4. read_token_file parses AGENTSDOCK_AGENT_TOKEN
+        let env_file = dir.path().join("env");
+        std::fs::write(&env_file, "export AGENTSDOCK_AGENT_TOKEN=\"tok-from-agentsdock-env\"\n").unwrap();
+        assert_eq!(state::read_token_file(&env_file).as_deref(), Some("tok-from-agentsdock-env"));
+
+        // 5. hub:restart-local-server returns {restarted: false, running: 2} when active runs > 0 and !force
+        active_runs.store(2, AOrd::SeqCst);
+        let blocked = ipc::dispatch_ipc(&state, "hub:restart-local-server", &[json!(false)]).await.unwrap();
+        assert_eq!(blocked, json!({ "restarted": false, "running": 2 }));
+        active_runs.store(0, AOrd::SeqCst);
+
+        // 6. servers:restart builds full ServerRestartRequest (with force confirmation object) and returns ProfileBootstrapPayload
+        let restarted = ipc::dispatch_ipc(
+            &state,
+            "servers:restart",
+            &[
+                json!({ "profileId": pid }),
+                json!("inst-1"),
+                json!({
+                    "force": true,
+                    "forceConfirmed": true,
+                    "expectedBlockerRevision": "rev-abc",
+                    "expectedUpdateScheduleId": "sched-123"
+                }),
+            ],
+        ).await.unwrap();
+        assert!(restarted["profiles"].is_array());
+        assert!(restarted["sessions"].is_array());
+        {
+            let cap = captured.lock();
+            let (_, _, _, auth, body) = cap.iter().find(|r| r.1 == "/api/admin/restart").unwrap();
+            assert_eq!(auth.as_deref(), Some("good-tok"));
+            assert_eq!(body["confirmed"], true);
+            assert_eq!(body["expected_server_identity"], "ident-a");
+            assert_eq!(body["expected_server_instance_id"], "inst-1");
+            assert_eq!(body["force"], true);
+            assert_eq!(body["force_confirmed"], true);
+            assert_eq!(body["expected_blocker_revision"], "rev-abc");
+            assert_eq!(body["expected_update_schedule_id"], "sched-123");
+            assert!(body["request_id"].as_str().is_some_and(|s| s.len() >= 32));
+        }
+
+        // 7. server-updates:* attaches expected_server_identity & instance_id, omits when_idle=false, normalizes update_available
+        let su_st = ipc::dispatch_ipc(&state, "server-updates:status", &[]).await.unwrap();
+        assert_eq!(su_st["update_available"], false);
+        let su_chk = ipc::dispatch_ipc(&state, "server-updates:check", &[json!("beta")]).await.unwrap();
+        assert_eq!(su_chk["update_available"], false);
+        let _ = ipc::dispatch_ipc(&state, "server-updates:start", &[json!("2.5.0"), json!("beta"), json!(false)]).await.unwrap();
+        let _ = ipc::dispatch_ipc(&state, "server-updates:start", &[json!("2.5.0"), json!("beta"), json!(true)]).await.unwrap();
+        {
+            let cap = captured.lock();
+            let (_, _, q, _, _) = cap.iter().find(|r| r.1 == "/api/admin/update").unwrap();
+            let qs = q.as_deref().unwrap_or("");
+            assert!(qs.contains("expected_server_identity=ident-a"), "missing identity in query: {qs}");
+            assert!(qs.contains("expected_server_instance_id="), "missing instance in query: {qs}");
+            let starts: Vec<&Value> = cap.iter().filter(|r| r.1 == "/api/admin/update/start").map(|r| &r.4).collect();
+            assert!(starts[0].get("when_idle").is_none(), "when_idle must be omitted when false: {}", starts[0]);
+            assert_eq!(starts[1]["when_idle"], true);
+            assert_eq!(starts[1]["expected_server_identity"], "ident-a");
+        }
+
+        // 8. servers:update-cli requires explicit non-empty profileId
+        assert!(ipc::dispatch_ipc(&state, "servers:update-cli", &[json!(""), json!("codex")]).await.is_err());
+        let cli_ok = ipc::dispatch_ipc(&state, "servers:update-cli", &[json!(pid), json!("codex")]).await.unwrap();
+        assert_eq!(cli_ok["ok"], true);
+
+        // 9. servers:update ignores "__KEEP__" token sentinel; servers:remove blocks active & last profile
+        let _ = ipc::dispatch_ipc(&state, "servers:update", &[json!(pid), json!({ "name": "Renamed", "accessToken": "__KEEP__" })]).await.unwrap();
+        assert_eq!(state.active_profile().unwrap().access_token, "good-tok");
+        assert!(ipc::dispatch_ipc(&state, "servers:remove", &[json!(pid)]).await.is_err());
+
+        // 10. remote-servers:* deploy, move, redeploy, update-all, delegated-hub, reorder sync
+        let dep = ipc::dispatch_ipc(&state, "remote-servers:deploy", &[json!({ "sshHost": "gpu@box", "installDir": "/opt/ad", "name": "GPU Box" })]).await.unwrap();
+        assert!(dep["profile"].is_object());
+        assert_eq!(dep["cliFailures"], json!(["cursor: skipped"]));
+        let rem_pid = dep["profile"]["id"].as_str().unwrap().to_string();
+
+        let _ = ipc::dispatch_ipc(&state, "servers:reorder", &[json!([pid, rem_pid])]).await.unwrap();
+        assert!(captured.lock().iter().any(|r| r.1 == "/api/admin/remote-servers/order" && r.4["ids"] == json!(["rem-1"])));
+
+        let mv = ipc::dispatch_ipc(&state, "remote-servers:move", &[json!(rem_pid), json!({ "sshHost": "gpu@box2", "installDir": "/opt/ad2" })]).await.unwrap();
+        assert_eq!(mv, json!(["cursor: skipped"]));
+
+        let red_busy = ipc::dispatch_ipc(&state, "remote-servers:redeploy", &[json!(rem_pid), json!(false)]).await.unwrap();
+        assert_eq!(red_busy, json!({ "redeployed": false, "running": 1 }));
+        let red_force = ipc::dispatch_ipc(&state, "remote-servers:redeploy", &[json!(rem_pid), json!(true)]).await.unwrap();
+        assert_eq!(red_force["redeployed"], true);
+        assert_eq!(red_force["running"], 0);
+
+        let upd_all = ipc::dispatch_ipc(&state, "remote-servers:update-all", &[json!(false)]).await.unwrap();
+        assert!(upd_all.is_array());
+        assert_eq!(upd_all[0]["running"], 2);
+
+        let _ = ipc::dispatch_ipc(&state, "remote-servers:delegated-hub:set", &[json!(rem_pid), json!({ "syncAuth": true })]).await.unwrap();
+        assert!(captured.lock().iter().any(|r| r.1 == "/api/admin/remote-servers/delegated-hub" && r.4["remote_id"] == "rem-1" && r.4["sync_auth"] == true));
+        let cleared = ipc::dispatch_ipc(&state, "remote-servers:delegated-hub:clear", &[]).await.unwrap();
+        assert_eq!(cleared["enabled"], false);
+        let _ = ipc::dispatch_ipc(&state, "remote-servers:delegated-hub:sync-auth", &[json!(rem_pid)]).await.unwrap();
+        assert!(captured.lock().iter().any(|r| r.1 == "/api/admin/remote-servers/delegated-hub/sync-auth" && r.4["remote_id"] == "rem-1" && r.4["promote_standalone_hub"] == true));
+
+        // 11. preferences:handover-template:get/set supported flag + 404 fallback
+        let ht_ok = ipc::dispatch_ipc(&state, "preferences:handover-template:get", &[]).await.unwrap();
+        assert_eq!(ht_ok["supported"], true);
+        handover_404.store(true, AOrd::SeqCst);
+        let ht_404 = ipc::dispatch_ipc(&state, "preferences:handover-template:get", &[]).await.unwrap();
+        assert_eq!(ht_404["supported"], false);
+        assert_eq!(ht_404["placeholders"], json!(["{{chat}}", "{{session_id}}"]));
+
+        // 12. hub:start-mirror rejects self-mirroring & unverified hubs BEFORE persisting;
+        //     valid reachable mirror hub persists mirrorHubUrl & emits app:relaunch-requested
+        assert!(ipc::dispatch_ipc(&state, "hub:start-mirror", &[json!({ "hubUrl": "http://127.0.0.1:7850", "accessToken": "m-tok" })]).await.is_err());
+        assert!(ipc::dispatch_ipc(&state, "hub:start-mirror", &[json!({ "hubUrl": "http://mac-b.tailnet.ts.net:7850", "accessToken": "  " })]).await.is_err());
+        assert!(state.public_settings()["mirrorHubUrl"].is_null());
+
+        let mirror_mock = Router::new()
+            .route("/api/health", get(|headers: HeaderMap| async move {
+                let tok = headers.get("x-agentsdock-token").and_then(|v| v.to_str().ok()).unwrap_or("");
+                if tok != "m-tok" {
+                    return (StatusCode::UNAUTHORIZED, Json(json!({ "detail": "bad token" }))).into_response();
+                }
+                (StatusCode::OK, Json(json!({ "ok": true, "server_identity": "ident-mac-b", "server_version": "2.4.0" }))).into_response()
+            }))
+            .route("/api/sessions", get(|| async { Json(json!({ "sessions": [] })) }))
+            .route("/api/jobs", get(|| async { Json(json!({ "jobs": [] })) }))
+            .route("/api/folders/order", get(|| async { Json(json!({ "order": [], "shared": false })) }))
+            .route("/api/runtime/catalog", get(|| async { Json(json!({ "backends": {} })) }));
+        let ml = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let maddr = ml.local_addr().unwrap();
+        let mtask = tokio::spawn(async move { let _ = axum::serve(ml, mirror_mock).await; });
+        let mirror_http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .resolve("mac-b.tailnet.ts.net", maddr)
+            .build()
+            .unwrap();
+        let mdir = tempfile::tempdir().unwrap();
+        let mren = mdir.path().join("ren");
+        std::fs::create_dir_all(&mren).unwrap();
+        std::fs::write(mren.join("index.html"), "<html></html>").unwrap();
+        let mstate = DesktopHostState::new_with_http(
+            mdir.path().join("user"),
+            mren,
+            "btok-m".into(),
+            Some(hub_url.clone()),
+            Some("good-tok".into()),
+            mirror_http,
+        ).unwrap();
+        let mpid = mstate.active_profile_id();
+        let mirror_url = format!("http://mac-b.tailnet.ts.net:{}", maddr.port());
+        // Wrong token must fail and NOT persist mirrorHubUrl
+        assert!(ipc::dispatch_ipc(&mstate, "hub:start-mirror", &[json!({ "hubUrl": mirror_url, "accessToken": "wrong" })]).await.is_err());
+        assert!(mstate.public_settings()["mirrorHubUrl"].is_null());
+
+        let mut mirror_ev_rx = mstate.event_tx.subscribe();
+        let _ = ipc::dispatch_ipc(&mstate, "hub:start-mirror", &[json!({ "hubUrl": mirror_url, "accessToken": "m-tok" })]).await.unwrap();
+        assert_eq!(mstate.public_settings()["mirrorHubUrl"], mirror_url);
+        let persisted_raw = std::fs::read_to_string(mdir.path().join("user").join("profiles.json")).unwrap();
+        assert!(persisted_raw.contains("mirror_hub_url"));
+        let mut saw_relaunch_start = false;
+        while let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(100), mirror_ev_rx.recv()).await {
+            if ev.name == "app:relaunch-requested" && ev.payload["reason"] == "mirror-start" {
+                saw_relaunch_start = true;
+                break;
+            }
+        }
+        assert!(saw_relaunch_start, "expected app:relaunch-requested on start-mirror");
+
+        let _ = ipc::dispatch_ipc(&mstate, "hub:stop-mirror", &[]).await.unwrap();
+        assert!(mstate.public_settings()["mirrorHubUrl"].is_null());
+        assert_eq!(mstate.active_profile_id(), mpid);
+        mstate.shutdown();
+        mtask.abort();
+
+        // 13. updates:* emits "app:update", fixes SemVer prerelease, sets not-available & install=false when up-to-date
+        assert!(updater::is_newer_version("2.0.0-beta.2", "2.0.0-beta.1"));
+        assert!(!updater::is_newer_version("2.0.0-beta.1", "2.0.0-beta.2"));
+        assert!(updater::is_newer_version("2.0.0", "2.0.0-beta.2"));
+        let mut ev_rx = state.event_tx.subscribe();
+        let _ = ipc::dispatch_ipc(&state, "updates:set-track", &[json!("stable")]).await.unwrap();
+        let ev = tokio::time::timeout(Duration::from_secs(1), ev_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(ev.name, "app:update", "must emit app:update, not updates:status");
+
+        let up_to_date_feed = r#"<feed><entry><link href="https://github.com/ZhengyiLuo/AgentsDock/releases/tag/v1.9.0"/></entry></feed>"#;
+        let feed_app = Router::new().route("/feed.atom", get(move || async move { up_to_date_feed }));
+        let fl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let faddr = fl.local_addr().unwrap();
+        let ftask = tokio::spawn(async move { let _ = axum::serve(fl, feed_app).await; });
+        let up_dir = tempfile::tempdir().unwrap();
+        let up = updater::AppUpdater::new(up_dir.path().to_path_buf(), reqwest::Client::new());
+        let st = up.check(Some(&format!("http://{faddr}/feed.atom"))).await;
+        assert_eq!(st["state"], "not-available");
+        assert!(st.get("availableVersion").is_none() || st["availableVersion"].is_null());
+        assert_eq!(up.install().unwrap(), false);
+        assert_ne!(st["channel"], "direct");
+        ftask.abort();
+
+        // 14. zed_workspace_folders does not leak session cwds
+        let zed_folders = ipc::dispatch_ipc(&state, "native:zed-workspace-folders", &[json!({ "sshHost": "nonexistent-host-xyz" })]).await.unwrap();
+        assert_eq!(zed_folders, json!([]));
+
+        srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn contract_domain_b_pins_sessions_files_workspace_timeline_jobs_folders_ports_and_terminal() {
+        use axum::extract::ws::{Message as AxMsg, WebSocketUpgrade};
+        use axum::extract::RawQuery;
+        use axum::routing::{delete, head, patch, put};
+        use std::sync::atomic::{AtomicU64, Ordering as AOrd};
+
+        let pin_rev = Arc::new(AtomicU64::new(3));
+        let last_pin_if_match = Arc::new(Mutex::new(Option::<String>::None));
+        let captured = Arc::new(Mutex::new(Vec::<(String, String, Option<String>, Value)>::new()));
+        let term_seen = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let pr_c = Arc::clone(&pin_rev);
+        let pim_c = Arc::clone(&last_pin_if_match);
+        let cap_c = Arc::clone(&captured);
+        let ts_c = Arc::clone(&term_seen);
+
+        let mock = Router::new()
+            .route("/api/sessions", get(|| async {
+                Json(json!({ "sessions": [{ "id": "s1", "title": "Alpha Rocket", "backend": "codex" }] }))
+            }).post({
+                let cap = Arc::clone(&cap_c);
+                move |Json(body): Json<Value>| {
+                    let cap = Arc::clone(&cap);
+                    async move {
+                        cap.lock().push(("POST".into(), "/api/sessions".into(), None, body));
+                        Json(json!({ "session": { "id": "s-resumed", "title": "Resumed" } }))
+                    }
+                }
+            }))
+            .route("/api/sessions/search", get(|| async {
+                Json(json!({ "results": [{ "session_id": "s1", "event_id": "e9", "seq": 9, "snippet": "matched content" }] }))
+            }))
+            .route("/api/local-sessions", get(|| async {
+                Json(json!({ "sessions": [{ "provider_session_id": "p1", "backend": "codex" }] }))
+            }))
+            .route("/api/sessions/bulk-import", post(|| async {
+                Json(json!({ "results": [{ "provider_session_id": "p1", "ok": true }] }))
+            }))
+            .route("/api/sessions/:sid", get(|RawQuery(q): RawQuery| async move {
+                let qs = q.unwrap_or_default();
+                if qs.contains("before=50") {
+                    Json(json!({
+                        "session": { "id": "s1" },
+                        "events": [{ "id": "e48", "seq": 48 }, { "id": "e49", "seq": 49 }],
+                        "events_omitted_before": 5,
+                        "next_before": 48,
+                        "latest_seq": 60
+                    }))
+                } else if qs.contains("after=49") {
+                    Json(json!({
+                        "session": { "id": "s1" },
+                        "events": [{ "id": "e50", "seq": 50 }, { "id": "e51", "seq": 51 }],
+                        "events_omitted_after": 2,
+                        "latest_seq": 60
+                    }))
+                } else {
+                    Json(json!({
+                        "session": { "id": "s1" },
+                        "events": [{ "id": "e1", "seq": 1 }],
+                        "events_omitted_before": 3,
+                        "latest_seq": 10
+                    }))
+                }
+            }).delete(|| async { Json(json!({ "deleted": true })) }))
+            .route("/api/sessions/:sid/order", post({
+                let cap = Arc::clone(&cap_c);
+                move |Json(body): Json<Value>| {
+                    let cap = Arc::clone(&cap);
+                    async move {
+                        cap.lock().push(("POST".into(), "/api/sessions/s1/order".into(), None, body));
+                        Json(json!({ "sessions": [{ "id": "s1" }] }))
+                    }
+                }
+            }))
+            .route("/api/sessions/:sid/fork", post(|| async { Json(json!({ "session": { "id": "s1-fork" } })) }))
+            .route("/api/sessions/:sid/read", post({
+                let cap = Arc::clone(&cap_c);
+                move |Json(body): Json<Value>| {
+                    let cap = Arc::clone(&cap);
+                    async move {
+                        cap.lock().push(("POST".into(), "/api/sessions/s1/read".into(), None, body));
+                        Json(json!({ "session": { "id": "s1", "unread_count": 0 } }))
+                    }
+                }
+            }))
+            .route("/api/sessions/:sid/emergency/acknowledge", post({
+                let cap = Arc::clone(&cap_c);
+                move |Json(body): Json<Value>| {
+                    let cap = Arc::clone(&cap);
+                    async move {
+                        cap.lock().push(("POST".into(), "/api/sessions/s1/emergency/acknowledge".into(), None, body));
+                        Json(json!({ "session": { "id": "s1", "emergency_alert": null } }))
+                    }
+                }
+            }))
+            .route("/api/sessions/:sid/import-history", post(|| async { Json(json!({ "imported": 2 })) }))
+            .route("/api/sessions/:sid/history/reload", post(|| async { Json(json!({ "reloaded": true })) }))
+            .route("/api/sessions/:sid/runs/:rid/trace", get({
+                let cap = Arc::clone(&cap_c);
+                move |RawQuery(q): RawQuery| {
+                    let cap = Arc::clone(&cap);
+                    async move {
+                        cap.lock().push(("GET".into(), "/trace".into(), q, Value::Null));
+                        Json(json!({ "events": [{ "id": "te1", "seq": 42 }], "has_more": false }))
+                    }
+                }
+            }))
+            .route("/api/sessions/:sid/pins", get({
+                let pr = Arc::clone(&pr_c);
+                move || {
+                    let pr = Arc::clone(&pr);
+                    async move {
+                        Json(json!({ "pins": [{ "id": "message:e1", "title": "Pin 1" }], "revision": pr.load(AOrd::SeqCst) }))
+                    }
+                }
+            }))
+            .route("/api/sessions/:sid/pins/:pid", put({
+                let pr = Arc::clone(&pr_c);
+                let pim = Arc::clone(&pim_c);
+                move |headers: HeaderMap, Json(body): Json<Value>| {
+                    let pr = Arc::clone(&pr);
+                    let pim = Arc::clone(&pim);
+                    async move {
+                        let im = headers.get("if-match").and_then(|v| v.to_str().ok()).map(String::from);
+                        *pim.lock() = im.clone();
+                        let want = format!("\"{}\"", pr.load(AOrd::SeqCst));
+                        if im.as_deref() != Some(want.as_str()) {
+                            return (StatusCode::PRECONDITION_REQUIRED, Json(json!({ "detail": "If-Match required" }))).into_response();
+                        }
+                        let next = pr.fetch_add(1, AOrd::SeqCst) + 1;
+                        (StatusCode::OK, Json(json!({ "pins": [body], "revision": next }))).into_response()
+                    }
+                }
+            }).delete({
+                let pr = Arc::clone(&pr_c);
+                let pim = Arc::clone(&pim_c);
+                move |headers: HeaderMap| {
+                    let pr = Arc::clone(&pr);
+                    let pim = Arc::clone(&pim);
+                    async move {
+                        let im = headers.get("if-match").and_then(|v| v.to_str().ok()).map(String::from);
+                        *pim.lock() = im.clone();
+                        let want = format!("\"{}\"", pr.load(AOrd::SeqCst));
+                        if im.as_deref() != Some(want.as_str()) {
+                            return (StatusCode::PRECONDITION_REQUIRED, Json(json!({ "detail": "If-Match required" }))).into_response();
+                        }
+                        let next = pr.fetch_add(1, AOrd::SeqCst) + 1;
+                        (StatusCode::OK, Json(json!({ "pins": [], "revision": next }))).into_response()
+                    }
+                }
+            }))
+            .route("/api/sessions/:sid/files", post(|headers: HeaderMap, body: bytes::Bytes| async move {
+                let ct = headers.get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("");
+                if !ct.starts_with("multipart/form-data; boundary=") {
+                    return (StatusCode::BAD_REQUEST, Json(json!({ "detail": "Expected multipart" }))).into_response();
+                }
+                let text = String::from_utf8_lossy(&body);
+                if !text.contains("name=\"file\"") {
+                    return (StatusCode::BAD_REQUEST, Json(json!({ "detail": "Missing file field" }))).into_response();
+                }
+                (StatusCode::OK, Json(json!({ "file": { "id": "f-up-1", "filename": "hello.txt", "size": 5 } }))).into_response()
+            }))
+            .route("/api/sessions/:sid/files/:fid", get(|| async {
+                ([(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"))], "hello world")
+            }))
+            .route("/api/sessions/:sid/files/:fid/event", get(|| async {
+                (StatusCode::NOT_FOUND, Json(json!({ "detail": "Not found" })))
+            }))
+            .route("/api/sessions/:sid/workspace/file", get(|| async {
+                Json(json!({ "path": "a.txt", "content": "old", "revision": "rev-disk-1" }))
+            }).put({
+                let cap = Arc::clone(&cap_c);
+                move |Json(body): Json<Value>| {
+                    let cap = Arc::clone(&cap);
+                    async move {
+                        cap.lock().push(("PUT".into(), "/workspace/file".into(), None, body.clone()));
+                        Json(json!({ "path": body["path"], "content": body["content"], "revision": "rev-disk-2" }))
+                    }
+                }
+            }))
+            .route("/api/sessions/:sid/workspace/absolute-file", get(|| async {
+                Json(json!({ "path": "/tmp/a.txt", "content": "old", "revision": "rev-abs-1" }))
+            }).put({
+                let cap = Arc::clone(&cap_c);
+                move |Json(body): Json<Value>| {
+                    let cap = Arc::clone(&cap);
+                    async move {
+                        cap.lock().push(("PUT".into(), "/workspace/absolute-file".into(), None, body.clone()));
+                        Json(json!({ "path": body["path"], "content": body["content"], "revision": "rev-abs-2" }))
+                    }
+                }
+            }))
+            .route("/api/sessions/:sid/workspace/preview", head(|RawQuery(q): RawQuery| async move {
+                if q.unwrap_or_default().contains("exists.png") {
+                    StatusCode::OK
+                } else {
+                    StatusCode::NOT_FOUND
+                }
+            }))
+            .route("/api/surfaces/:id", delete(|| async { StatusCode::NO_CONTENT }))
+            .route("/api/jobs", get(|| async {
+                Json(json!({ "jobs": [{ "id": "j1", "title": "Nightly" }] }))
+            }).post(|| async {
+                Json(json!({ "job": { "id": "j1", "title": "Nightly" } }))
+            }))
+            .route("/api/jobs/:jid", patch(|| async {
+                Json(json!({ "job": { "id": "j1", "title": "Updated" } }))
+            }).delete(|| async {
+                Json(json!({ "deleted": true }))
+            }))
+            .route("/api/sessions/:sid/jobs/:jid/runs", get(|AxumPath((_s, jid)): AxumPath<(String, String)>| async move {
+                if jid == "missing" {
+                    (StatusCode::NOT_FOUND, Json(json!({ "detail": "Not found" }))).into_response()
+                } else {
+                    (StatusCode::OK, Json(json!({ "runs": [{ "id": "r1" }], "total": 1, "has_more": false, "next_before": null }))).into_response()
+                }
+            }))
+            .route("/api/folders/order", put(|Json(body): Json<Value>| async move {
+                if body["order"].as_array().and_then(|a| a.first()).and_then(|v| v.as_str()) == Some("FAIL") {
+                    (StatusCode::BAD_REQUEST, Json(json!({ "detail": "bad folder" }))).into_response()
+                } else {
+                    (StatusCode::OK, Json(json!({ "order": body["order"], "revision": 2 }))).into_response()
+                }
+            }))
+            .route("/api/sessions/:sid/terminal/ws", get({
+                let ts = Arc::clone(&ts_c);
+                move |headers: HeaderMap, RawQuery(q): RawQuery, ws: WebSocketUpgrade| {
+                    let ts = Arc::clone(&ts);
+                    async move {
+                        let proto = headers.get("sec-websocket-protocol").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+                        ts.lock().push(format!("proto={proto}"));
+                        ts.lock().push(format!("query={}", q.unwrap_or_default()));
+                        ws.protocols(["agentsdock-terminal-v1"]).on_upgrade(move |mut socket| async move {
+                            let _ = socket.send(AxMsg::Text(json!({ "type": "ready", "name": "zsh", "replay_bytes": 5 }).to_string())).await;
+                            let _ = socket.send(AxMsg::Binary(b"hello".to_vec())).await;
+                            for _ in 0..3 {
+                                if let Some(Ok(AxMsg::Text(t))) = socket.recv().await {
+                                    ts.lock().push(format!("rx={t}"));
+                                }
+                            }
+                        })
+                    }
+                }
+            }));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_task = tokio::spawn(async move { let _ = axum::serve(listener, mock).await; });
+
+        let dir = tempfile::tempdir().unwrap();
+        let ren_dir = dir.path().join("ren");
+        std::fs::create_dir_all(&ren_dir).unwrap();
+        std::fs::write(ren_dir.join("index.html"), "<html></html>").unwrap();
+        let state = DesktopHostState::new(
+            dir.path().join("user"),
+            ren_dir,
+            "btok".into(),
+            Some(format!("http://{addr}")),
+            Some("tok-b".into()),
+        ).unwrap();
+        let pid = state.active_profile_id();
+
+        // 1. pins:* unwraps .pins & sends If-Match: "<rev>"
+        let pins = ipc::dispatch_ipc(&state, "pins:list", &[json!({ "profileId": pid }), json!("s1")]).await.unwrap();
+        assert!(pins.is_array());
+        let after_put = ipc::dispatch_ipc(&state, "pins:put", &[json!({ "profileId": pid }), json!({ "id": "message:e2", "sessionId": "s1", "title": "Pin 2" })]).await.unwrap();
+        assert!(after_put.is_array());
+        assert_eq!(last_pin_if_match.lock().as_deref(), Some("\"3\""));
+        let after_del = ipc::dispatch_ipc(&state, "pins:remove", &[json!({ "profileId": pid }), json!("s1"), json!("message:e2")]).await.unwrap();
+        assert_eq!(after_del, json!([]));
+        assert_eq!(last_pin_if_match.lock().as_deref(), Some("\"4\""));
+
+        // 2. sessions:search-all-profiles returns ProfileSessionSearchResult[]
+        let all_res = ipc::dispatch_ipc(&state, "sessions:search-all-profiles", &[json!("Alpha"), json!(20)]).await.unwrap();
+        assert!(all_res.is_array());
+        assert_eq!(all_res[0]["profileId"], pid);
+        assert_eq!(all_res[0]["source"], "title");
+        assert_eq!(all_res[0]["session"]["id"], "s1");
+
+        let content_res = ipc::dispatch_ipc(&state, "sessions:search-all-profiles", &[json!("matched"), json!(20)]).await.unwrap();
+        assert_eq!(content_res[0]["source"], "content");
+        assert_eq!(content_res[0]["history"]["event_id"], "e9");
+
+        // 3. sessions:list-local, bulk-import, import-history, reload-history, reorder, emergency, fork, resume, read, remove
+        assert!(ipc::dispatch_ipc(&state, "sessions:list-local", &[]).await.unwrap().is_array());
+        assert!(ipc::dispatch_ipc(&state, "sessions:bulk-import", &[json!([])]).await.unwrap().is_array());
+        let imp = ipc::dispatch_ipc(&state, "sessions:import-history", &[json!("s1"), json!(true)]).await.unwrap();
+        assert_eq!(imp["has_more"], true);
+        assert!(imp["events"].is_array());
+        let rel = ipc::dispatch_ipc(&state, "sessions:reload-history", &[json!("s1")]).await.unwrap();
+        assert_eq!(rel["removed"], json!([]));
+
+        let reord = ipc::dispatch_ipc(&state, "sessions:reorder", &[json!("s1"), json!("s2"), json!("before"), Value::Null]).await.unwrap();
+        assert!(reord.is_array());
+        {
+            let cap = captured.lock();
+            let (_, _, _, b) = cap.iter().find(|r| r.1 == "/api/sessions/s1/order").unwrap();
+            assert_eq!(b["target_id"], "s2");
+            assert!(b.get("target_folder").is_none());
+        }
+
+        let ack = ipc::dispatch_ipc(&state, "sessions:emergency:acknowledge", &[json!("s1"), json!("alert-1")]).await.unwrap();
+        assert_eq!(ack["id"], "s1");
+        assert!(captured.lock().iter().any(|r| r.1 == "/api/sessions/s1/emergency/acknowledge" && r.3["expected_alert_id"] == "alert-1"));
+
+        let forked = ipc::dispatch_ipc(&state, "sessions:fork", &[json!("s1")]).await.unwrap();
+        assert_eq!(forked["id"], "s1-fork");
+        let _ = ipc::dispatch_ipc(&state, "sessions:resume", &[json!({ "backend": "codex", "providerId": "prov-1" })]).await.unwrap();
+        let _ = ipc::dispatch_ipc(&state, "sessions:resume", &[json!({ "backend": "cursor", "providerId": "prov-2" })]).await.unwrap();
+        {
+            let cap = captured.lock();
+            let resumes: Vec<&Value> = cap.iter().filter(|r| r.1 == "/api/sessions").map(|r| &r.3).collect();
+            assert_eq!(resumes[0]["provider_session_id"], "prov-1");
+            assert_eq!(resumes[0]["import_history"], true);
+            assert_eq!(resumes[1]["provider_session_id"], "prov-2");
+            assert_eq!(resumes[1]["import_history"], false);
+        }
+        let _ = ipc::dispatch_ipc(&state, "sessions:read", &[json!("s1"), json!(12)]).await.unwrap();
+        assert!(captured.lock().iter().any(|r| r.1 == "/api/sessions/s1/read" && r.3["last_read_agent_event_seq"] == 12));
+        let removed = ipc::dispatch_ipc(&state, "sessions:remove", &[json!("s1")]).await.unwrap();
+        assert_eq!(removed, json!(true));
+
+        // 4. files:read-text, files:upload (multipart), files:stage-clipboard & stage-text, files:event (404 -> null)
+        let txt = ipc::dispatch_ipc(&state, "files:read-text", &[json!("s1"), json!({ "id": "f1", "filename": "note.txt" })]).await.unwrap();
+        assert_eq!(txt["id"], "f1");
+        assert_eq!(txt["filename"], "note.txt");
+        assert_eq!(txt["content"], "hello world");
+        assert_eq!(txt["content_type"], "text/plain");
+        assert_eq!(txt["size"], 11);
+        assert_eq!(txt["truncated"], false);
+        assert!(txt["revision"].as_str().is_some_and(|s| s.len() == 64));
+
+        let staged_txt = ipc::dispatch_ipc(&state, "files:stage-text", &[json!("hello"), json!("snippet.txt")]).await.unwrap();
+        assert_eq!(staged_txt["type"], "text/markdown");
+        assert!(staged_txt["name"].as_str().unwrap().ends_with(".md"));
+        let staged_clip = ipc::dispatch_ipc(&state, "files:stage-clipboard", &[json!([1, 2, 3]), json!("shot.png"), json!("image/png")]).await.unwrap();
+        assert_eq!(staged_clip["type"], "image/png");
+
+        let up_res = ipc::dispatch_ipc(&state, "files:upload", &[json!("s1"), json!([staged_txt["path"]])]).await.unwrap();
+        assert_eq!(up_res[0]["id"], "f-up-1");
+        let fev = ipc::dispatch_ipc(&state, "files:event", &[json!("s1"), json!("f1")]).await.unwrap();
+        assert!(fev.is_null());
+
+        // 5. workspace:overwrite & overwrite-absolute (GET revision -> PUT without force), preview-available HEAD
+        let _ = ipc::dispatch_ipc(&state, "workspace:overwrite", &[json!("s1"), json!("a.txt"), json!("new")]).await.unwrap();
+        let _ = ipc::dispatch_ipc(&state, "workspace:overwrite-absolute", &[json!("s1"), json!("/tmp/a.txt"), json!("new-abs")]).await.unwrap();
+        {
+            let cap = captured.lock();
+            let wf = cap.iter().find(|r| r.1 == "/workspace/file").unwrap();
+            assert_eq!(wf.3["expected_revision"], "rev-disk-1");
+            assert!(wf.3.get("force").is_none());
+            let af = cap.iter().find(|r| r.1 == "/workspace/absolute-file").unwrap();
+            assert_eq!(af.3["expected_revision"], "rev-abs-1");
+            assert!(af.3.get("force").is_none());
+        }
+        assert_eq!(ipc::dispatch_ipc(&state, "workspace:preview-available", &[json!({ "profileId": pid }), json!("s1"), json!("exists.png")]).await.unwrap(), json!(true));
+        assert_eq!(ipc::dispatch_ipc(&state, "workspace:preview-available", &[json!({ "profileId": pid }), json!("s1"), json!("nope.png")]).await.unwrap(), json!(false));
+        assert_eq!(ipc::dispatch_ipc(&state, "surfaces:remove", &[json!("surf-1"), json!({ "profileId": pid })]).await.unwrap(), Value::Null);
+
+        // 6. timeline:around, timeline:trace, timeline:older has_more derivation
+        let around = ipc::dispatch_ipc(&state, "timeline:around", &[json!("s1"), json!(50), json!(60)]).await.unwrap();
+        let seqs: Vec<u64> = around["events"].as_array().unwrap().iter().map(|e| e["seq"].as_u64().unwrap()).collect();
+        assert_eq!(seqs, vec![48, 49, 50, 51]);
+        assert_eq!(around["has_more"], true);
+
+        let trace = ipc::dispatch_ipc(&state, "timeline:trace", &[json!("s1"), json!("run-1"), json!(0), json!(10), json!(50)]).await.unwrap();
+        assert_eq!(trace["next_after"], 42);
+        {
+            let cap = captured.lock();
+            let tr = cap.iter().find(|r| r.1 == "/trace").unwrap();
+            let qs = tr.2.as_deref().unwrap_or("");
+            assert!(qs.contains("after_seq=10"), "expected after_seq in {qs}");
+            assert!(!qs.contains("anchor_seq="), "anchor_seq<=0 must be omitted: {qs}");
+        }
+        let older = ipc::dispatch_ipc(&state, "timeline:older", &[json!("s1"), json!(20), json!(50)]).await.unwrap();
+        assert_eq!(older["has_more"], true);
+        assert_eq!(older["hasMoreEvents"], true);
+
+        // 7. jobs:create/update/remove unwrap + server:jobs emit, jobs:runs supported flag
+        let mut ev_rx = state.event_tx.subscribe();
+        let j_created = ipc::dispatch_ipc(&state, "jobs:create", &[json!({ "title": "Nightly" })]).await.unwrap();
+        assert_eq!(j_created["id"], "j1");
+        let j_ev = tokio::time::timeout(Duration::from_secs(1), ev_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(j_ev.name, "server:jobs");
+        let j_del = ipc::dispatch_ipc(&state, "jobs:remove", &[json!("j1")]).await.unwrap();
+        assert_eq!(j_del, json!(true));
+        let jruns_ok = ipc::dispatch_ipc(&state, "jobs:runs", &[json!("s1"), json!("j1")]).await.unwrap();
+        assert_eq!(jruns_ok["supported"], true);
+        let jruns_404 = ipc::dispatch_ipc(&state, "jobs:runs", &[json!("s1"), json!("missing")]).await.unwrap();
+        assert_eq!(jruns_404["supported"], false);
+        assert_eq!(jruns_404["runs"], json!([]));
+
+        // 8. folders:set-order emits server:folder-order & returns null; re-emits old order on failure
+        let fo_res = ipc::dispatch_ipc(&state, "folders:set-order", &[json!({ "profileId": pid }), json!(["A", "B"])]).await.unwrap();
+        assert!(fo_res.is_null());
+        assert!(ipc::dispatch_ipc(&state, "folders:set-order", &[json!({ "profileId": pid }), json!(["FAIL"])]).await.is_err());
+
+        // 9. ports:list filters by profileId & ports:changed includes serverIdentity
+        let p_started = ipc::dispatch_ipc(&state, "ports:start", &[json!(pid), json!(1), json!("s1"), json!(8080)]).await.unwrap();
+        assert!(p_started["localUrl"].as_str().unwrap().starts_with("http://127.0.0.1:"));
+        assert_eq!(ipc::dispatch_ipc(&state, "ports:list", &[json!(pid)]).await.unwrap().as_array().unwrap().len(), 1);
+        assert_eq!(ipc::dispatch_ipc(&state, "ports:list", &[json!("other-profile")]).await.unwrap().as_array().unwrap().len(), 0);
+        let _ = ipc::dispatch_ipc(&state, "ports:stop", &[json!(pid), json!(1), json!("s1"), json!(8080)]).await.unwrap();
+
+        // 10. terminal:connect subprotocol, query, ready, replay, ack, resize ("columns")
+        let mut t_rx = state.event_tx.subscribe();
+        let _ = ipc::dispatch_ipc(&state, "terminal:connect", &[json!(pid), json!(1), json!("term_abc"), json!({ "columns": 100, "rows": 30, "cwd": "/tmp" })]).await.unwrap();
+        let mut saw_ready = false;
+        let mut saw_replay = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline && !(saw_ready && saw_replay) {
+            if let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(250), t_rx.recv()).await {
+                if env.name == "terminal:state" && env.payload["state"] == "connected" && env.payload["name"] == "zsh" && env.payload["replayBytes"] == 5 {
+                    saw_ready = true;
+                }
+                if env.name == "terminal:data" && env.payload["replay"] == true && env.payload["data"] == "hello" {
+                    saw_replay = true;
+                }
+            }
+        }
+        assert!(saw_ready, "expected ready terminal:state event");
+        assert!(saw_replay, "expected replay terminal:data event");
+        // Resize with empty args[0] falls back to active profile
+        let _ = ipc::dispatch_ipc(&state, "terminal:resize", &[json!(""), json!(1), json!("term_abc"), json!(132), json!(40)]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let seen = term_seen.lock().clone();
+        assert!(seen.iter().any(|s| s.starts_with("proto=agentsdock-terminal-v1, agentsdock-token.")), "missing terminal subprotocol: {seen:?}");
+        assert!(seen.iter().any(|s| s.contains("columns=100") && s.contains("rows=30") && s.contains("flow_control=true") && s.contains("passive=true")), "bad terminal query: {seen:?}");
+        assert!(seen.iter().any(|s| s.contains("\"type\":\"ack\"") && s.contains("\"bytes\":5")), "missing ack frame: {seen:?}");
+        assert!(seen.iter().any(|s| s.contains("\"type\":\"resize\"") && s.contains("\"columns\":132") && s.contains("\"rows\":40")), "bad resize frame: {seen:?}");
+        let _ = ipc::dispatch_ipc(&state, "terminal:disconnect", &[json!(""), json!(1), json!("term_abc")]).await.unwrap();
+
+        srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn contract_domain_c_group_chats_side_chat_shares_routes_digest_codex_media_and_ws() {
+        use axum::extract::ws::{Message as AxMsg, WebSocketUpgrade};
+        use axum::extract::RawQuery;
+        use axum::routing::{delete, patch, put};
+
+        let captured = Arc::new(Mutex::new(Vec::<(String, String, Option<String>, Option<String>, Option<String>, Value)>::new()));
+        let cap_c = Arc::clone(&captured);
+
+        let mock = Router::new()
+            .route("/api/group-chats", post(|| async { Json(json!({ "group": { "id": "g1", "title": "Team" } })) }))
+            .route("/api/group-chats/:gid", get({
+                let cap = Arc::clone(&cap_c);
+                move |RawQuery(q): RawQuery| {
+                    let cap = Arc::clone(&cap);
+                    async move {
+                        cap.lock().push(("GET".into(), "/api/group-chats/g1".into(), q, None, None, Value::Null));
+                        Json(json!({ "group": { "id": "g1" }, "events": [] }))
+                    }
+                }
+            }).patch(|| async { Json(json!({ "group": { "id": "g1", "title": "Updated" } })) }))
+            .route("/api/group-chats/:gid/members/remove", post({
+                let cap = Arc::clone(&cap_c);
+                move |Json(body): Json<Value>| {
+                    let cap = Arc::clone(&cap);
+                    async move {
+                        cap.lock().push(("POST".into(), "/api/group-chats/g1/members/remove".into(), None, None, None, body));
+                        Json(json!({ "group": { "id": "g1" } }))
+                    }
+                }
+            }))
+            .route("/api/group-chats/:gid/read", post({
+                let cap = Arc::clone(&cap_c);
+                move |Json(body): Json<Value>| {
+                    let cap = Arc::clone(&cap);
+                    async move {
+                        cap.lock().push(("POST".into(), "/api/group-chats/g1/read".into(), None, None, None, body));
+                        Json(json!({ "group": { "id": "g1", "unread_count": 0 } }))
+                    }
+                }
+            }))
+            .route("/api/group-chats/:gid/events", get({
+                let cap = Arc::clone(&cap_c);
+                move |RawQuery(q): RawQuery, ws: WebSocketUpgrade| {
+                    let cap = Arc::clone(&cap);
+                    async move {
+                        cap.lock().push(("WS".into(), "/api/group-chats/g1/events".into(), q, None, None, Value::Null));
+                        ws.protocols(["agentsdock-events-v1"]).on_upgrade(|mut s| async move {
+                            let _ = s.send(AxMsg::Text(json!({ "type": "group_event", "group_id": "g1", "group": { "id": "g1" }, "event": { "seq": 1 } }).to_string())).await;
+                            tokio::time::sleep(Duration::from_millis(300)).await;
+                        })
+                    }
+                }
+            }))
+            .route("/api/sessions/:sid/side-chat", get({
+                let cap = Arc::clone(&cap_c);
+                move |headers: HeaderMap| {
+                    let cap = Arc::clone(&cap);
+                    async move {
+                        let xtok = headers.get("x-agentsdock-token").and_then(|v| v.to_str().ok()).map(String::from);
+                        let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).map(String::from);
+                        cap.lock().push(("GET".into(), "/side-chat".into(), None, xtok, auth, Value::Null));
+                        Json(json!({ "messages": [] }))
+                    }
+                }
+            }))
+            .route("/api/sessions/:sid/side-chats/:scid", delete({
+                let cap = Arc::clone(&cap_c);
+                move |headers: HeaderMap| {
+                    let cap = Arc::clone(&cap);
+                    async move {
+                        let xtok = headers.get("x-agentsdock-token").and_then(|v| v.to_str().ok()).map(String::from);
+                        let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).map(String::from);
+                        cap.lock().push(("DELETE".into(), "/side-chats".into(), None, xtok, auth, Value::Null));
+                        Json(json!({ "side_chat_id": "sc1", "status": "closed" }))
+                    }
+                }
+            }))
+            .route("/api/admin/chat-shares/:sid/preview", post({
+                let cap = Arc::clone(&cap_c);
+                move |headers: HeaderMap| {
+                    let cap = Arc::clone(&cap);
+                    async move {
+                        let xtok = headers.get("x-agentsdock-token").and_then(|v| v.to_str().ok()).map(String::from);
+                        cap.lock().push(("POST".into(), "/api/admin/chat-shares/s1/preview".into(), None, xtok, None, Value::Null));
+                        Json(json!({ "messages": [], "through_bytes": 0, "digest": "a".repeat(64), "warning": "" }))
+                    }
+                }
+            }))
+            .route("/api/admin/chat-shares/:sid", get(|| async {
+                Json(json!({ "shares": [{ "share_id": "share_1", "title": "T", "created_at": 1, "expires_at": null, "revoked_at": null }] }))
+            }).post({
+                let cap = Arc::clone(&cap_c);
+                move |Json(body): Json<Value>| {
+                    let cap = Arc::clone(&cap);
+                    async move {
+                        cap.lock().push(("POST".into(), "/api/admin/chat-shares/s1".into(), None, None, None, body));
+                        (StatusCode::CREATED, Json(json!({ "share_id": "share_2", "title": "New", "created_at": 2, "expires_at": null, "revoked_at": null })))
+                    }
+                }
+            }))
+            .route("/api/sessions/:sid/canvases", get(|| async {
+                Json(json!({ "canvases": [{ "name": "budget", "path": "budget.canvas.tsx" }] }))
+            }))
+            .route("/api/sessions/:sid/digest", post({
+                let cap = Arc::clone(&cap_c);
+                move |Json(body): Json<Value>| {
+                    let cap = Arc::clone(&cap);
+                    async move {
+                        cap.lock().push(("POST".into(), "/api/sessions/s1/digest".into(), None, None, None, body));
+                        Json(json!({ "digest": "Summary text" }))
+                    }
+                }
+            }))
+            .route("/api/sessions/:sid/digest/send", post(|| async { Json(json!({ "ok": true })) }))
+            .route("/api/sessions/:sid/agent-handoff-routes", get({
+                let cap = Arc::clone(&cap_c);
+                move |RawQuery(q): RawQuery| {
+                    let cap = Arc::clone(&cap);
+                    async move {
+                        cap.lock().push(("GET".into(), "/agent-handoff-routes".into(), q, None, None, Value::Null));
+                        Json(json!({ "routes": [] }))
+                    }
+                }
+            }).post(|| async { Json(json!({ "route": { "id": "r1" } })) }))
+            .route("/api/sessions/:sid/agent-handoff-routes/:rid", patch(|| async {
+                Json(json!({ "route": { "id": "r1", "enabled": false } }))
+            }).delete({
+                let cap = Arc::clone(&cap_c);
+                move |RawQuery(q): RawQuery| {
+                    let cap = Arc::clone(&cap);
+                    async move {
+                        cap.lock().push(("DELETE".into(), "/agent-handoff-routes/r1".into(), q, None, None, Value::Null));
+                        Json(json!({ "deleted": true }))
+                    }
+                }
+            }))
+            .route("/api/chats/search", get(|| async { Json(json!({ "chats": [{ "id": "s2" }] })) }))
+            .route("/api/sessions/:sid/agent-team-mail-routes", get(|| async { Json(json!({ "routes": [] })) }))
+            .route("/api/sessions/:sid/agent-team-mail-routes/:rid", delete({
+                let cap = Arc::clone(&cap_c);
+                move |RawQuery(q): RawQuery| {
+                    let cap = Arc::clone(&cap);
+                    async move {
+                        cap.lock().push(("DELETE".into(), "/agent-team-mail-routes/r1".into(), q, None, None, Value::Null));
+                        Json(json!({ "deleted": true }))
+                    }
+                }
+            }))
+            .route("/api/cross-server/chats", post(|| async { Json(json!({ "session": { "id": "xs1" } })) }))
+            .route("/api/cross-chat/handoffs/:id", get(|| async { Json(json!({ "handoff": { "id": "h1" } })) }))
+            .route("/api/cross-chat/handoffs/:id/cancel", post(|| async { Json(json!({ "handoff": { "id": "h1", "status": "cancelled" } })) }))
+            .route("/api/cross-chat/exchanges/:id", get(|| async { Json(json!({ "exchange": { "id": "ex1" } })) }))
+            .route("/api/cross-chat/exchanges/:id/cancel", post(|| async { Json(json!({ "exchange": { "id": "ex1", "status": "cancelled" } })) }))
+            .route("/api/admin/codex/provider/test", post({
+                let cap = Arc::clone(&cap_c);
+                move |Json(body): Json<Value>| {
+                    let cap = Arc::clone(&cap);
+                    async move {
+                        cap.lock().push(("POST".into(), "/api/admin/codex/provider/test".into(), None, None, None, body));
+                        Json(json!({ "ok": true }))
+                    }
+                }
+            }))
+            .route("/api/admin/codex/subagents", put({
+                let cap = Arc::clone(&cap_c);
+                move |Json(body): Json<Value>| {
+                    let cap = Arc::clone(&cap);
+                    async move {
+                        cap.lock().push(("PUT".into(), "/api/admin/codex/subagents".into(), None, None, None, body));
+                        Json(json!({ "max_concurrent_threads_per_session": 4 }))
+                    }
+                }
+            }))
+            .route("/api/sessions/:sid/codex/interactions/:iid/resolve", post({
+                let cap = Arc::clone(&cap_c);
+                move |Json(body): Json<Value>| {
+                    let cap = Arc::clone(&cap);
+                    async move {
+                        cap.lock().push(("POST".into(), "/codex/resolve".into(), None, None, None, body));
+                        Json(json!({ "interaction": { "id": "i1", "status": "resolved" } }))
+                    }
+                }
+            }))
+            .route("/api/sessions/:sid/claude/interactions/:iid/resolve", post({
+                let cap = Arc::clone(&cap_c);
+                move |Json(body): Json<Value>| {
+                    let cap = Arc::clone(&cap);
+                    async move {
+                        cap.lock().push(("POST".into(), "/claude/resolve".into(), None, None, None, body));
+                        Json(json!({ "interaction": { "id": "i2", "status": "resolved" } }))
+                    }
+                }
+            }))
+            .route("/api/sessions/:sid/codex/background-terminals/terminate", post(|| async { Json(json!({ "terminated": true })) }))
+            .route("/api/sessions/:sid/codex/background-terminals/clean", post(|| async { Json(json!({ "cleaned": true })) }))
+            .route("/api/sessions/:sid/turns", post({
+                let cap = Arc::clone(&cap_c);
+                move |Json(body): Json<Value>| {
+                    let cap = Arc::clone(&cap);
+                    async move {
+                        cap.lock().push(("POST".into(), "/turns".into(), None, None, None, body));
+                        Json(json!({ "session": { "id": "s1" } }))
+                    }
+                }
+            }))
+            .route("/api/sessions/:sid/stop", post(|| async { Json(json!({ "ok": true })) }))
+            .route("/api/sessions/:sid/pins", get(|| async { Json(json!({ "pins": [{ "id": "message:e1" }], "revision": 7 })) }))
+            .route("/api/sessions/:sid/events", get({
+                let cap = Arc::clone(&cap_c);
+                move |RawQuery(q): RawQuery, ws: WebSocketUpgrade| {
+                    let cap = Arc::clone(&cap);
+                    async move {
+                        cap.lock().push(("WS".into(), "/api/sessions/s1/events".into(), q, None, None, Value::Null));
+                        ws.protocols(["agentsdock-events-v1"]).on_upgrade(|mut s| async move {
+                            let _ = s.send(AxMsg::Text(json!({ "type": "reasoning_summary_stream", "session_id": "s1", "revision": 1 }).to_string())).await;
+                            let _ = s.send(AxMsg::Text(json!({ "type": "provider_runtime_changed", "session_id": "s1" }).to_string())).await;
+                            let _ = s.send(AxMsg::Text(json!({ "type": "side_chat_updated", "session_id": "s1", "revision": 3 }).to_string())).await;
+                            let _ = s.send(AxMsg::Text(json!({ "type": "provider_usage_changed", "session_id": "s1", "backend": "codex" }).to_string())).await;
+                            let _ = s.send(AxMsg::Text(json!({ "type": "canvas_comments_updated", "session_id": "s1" }).to_string())).await;
+                            let _ = s.send(AxMsg::Text(json!({ "type": "timeline_pins_changed", "session_id": "s1", "revision": 7 }).to_string())).await;
+                            let _ = s.send(AxMsg::Text(json!({ "id": "ev1", "seq": 10, "type": "turn_started", "run_id": "r1" }).to_string())).await;
+                            tokio::time::sleep(Duration::from_millis(300)).await;
+                        })
+                    }
+                }
+            }))
+            .route("/api/session-summaries/events", get({
+                let cap = Arc::clone(&cap_c);
+                move |headers: HeaderMap, ws: WebSocketUpgrade| {
+                    let cap = Arc::clone(&cap);
+                    async move {
+                        let proto = headers.get("sec-websocket-protocol").and_then(|v| v.to_str().ok()).map(String::from);
+                        cap.lock().push(("WS".into(), "/api/session-summaries/events".into(), proto, None, None, Value::Null));
+                        ws.protocols(["agentsdock-session-summaries-v3"]).on_upgrade(|mut s| async move {
+                            let _ = s.send(AxMsg::Text(json!({ "type": "session_summary", "session": { "id": "s-live", "title": "Live" } }).to_string())).await;
+                            let _ = s.send(AxMsg::Text(json!({ "type": "group_chat_summary", "group": { "id": "g1", "title": "G" } }).to_string())).await;
+                            let _ = s.send(AxMsg::Text(json!({ "type": "group_chat_deleted", "group_id": "g2" }).to_string())).await;
+                            tokio::time::sleep(Duration::from_millis(300)).await;
+                        })
+                    }
+                }
+            }));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_task = tokio::spawn(async move { let _ = axum::serve(listener, mock).await; });
+
+        let dir = tempfile::tempdir().unwrap();
+        let ren_dir = dir.path().join("ren");
+        std::fs::create_dir_all(&ren_dir).unwrap();
+        std::fs::write(ren_dir.join("index.html"), "<html></html>").unwrap();
+
+        let (host_port, bridge_token, state, host_tx) = start_async(
+            dir.path().join("user"),
+            ren_dir,
+            Some(format!("http://{addr}")),
+            Some("tok-c".into()),
+        ).await.unwrap();
+        let pid = state.active_profile_id();
+
+        // 1. group-chats:* contracts + WS event envelope { profileId, profileGeneration, serverIdentity, packet }
+        let gc = ipc::dispatch_ipc(&state, "group-chats:create", &[json!({ "profileId": pid }), json!({ "title": "Team" })]).await.unwrap();
+        assert_eq!(gc["id"], "g1");
+        let _ = ipc::dispatch_ipc(&state, "group-chats:get", &[json!({ "profileId": pid }), json!("g1"), json!({ "after": 2, "before": 10, "limit": 20 })]).await.unwrap();
+        assert!(captured.lock().iter().any(|r| r.1 == "/api/group-chats/g1" && r.2.as_deref() == Some("after=2&before=10&limit=20")));
+        let gupd = ipc::dispatch_ipc(&state, "group-chats:update", &[json!({ "profileId": pid }), json!("g1"), json!({ "title": "Updated" })]).await.unwrap();
+        assert_eq!(gupd["title"], "Updated");
+        let _ = ipc::dispatch_ipc(&state, "group-chats:members:remove", &[json!({ "profileId": pid }), json!("g1"), json!({ "session_id": "s1" })]).await.unwrap();
+        assert!(captured.lock().iter().any(|r| r.0 == "POST" && r.1 == "/api/group-chats/g1/members/remove"));
+        let gr = ipc::dispatch_ipc(&state, "group-chats:read", &[json!({ "profileId": pid }), json!("g1"), Value::Null]).await.unwrap();
+        assert_eq!(gr["id"], "g1");
+        assert!(captured.lock().iter().any(|r| r.1 == "/api/group-chats/g1/read" && r.5.get("seq").is_none()));
+
+        let mut ev_rx = state.event_tx.subscribe();
+        let _ = ipc::dispatch_ipc(&state, "group-chats:subscribe", &[json!({ "profileId": pid }), json!("g1"), json!(5)]).await.unwrap();
+        let mut saw_group_pkt = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(250), ev_rx.recv()).await {
+                if env.name == "group-chats:event" && env.payload["packet"]["type"] == "group_event" && env.payload.get("groupId").is_none() {
+                    saw_group_pkt = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_group_pkt, "expected group-chats:event with packet envelope");
+        assert!(captured.lock().iter().any(|r| r.1 == "/api/group-chats/g1/events" && r.2.as_deref() == Some("after=5")));
+        let _ = ipc::dispatch_ipc(&state, "group-chats:unsubscribe", &[json!("")]).await.unwrap();
+
+        // 2. side-chat:* & side-questions:close use NativeAdmin (X-AgentsDock-Token, no Bearer)
+        let _ = ipc::dispatch_ipc(&state, "side-chat:read", &[json!({ "profileId": pid }), json!("s1")]).await.unwrap();
+        let _ = ipc::dispatch_ipc(&state, "side-questions:close", &[json!({ "profileId": pid }), json!("s1"), json!("sc1")]).await.unwrap();
+        {
+            let cap = captured.lock();
+            let sc = cap.iter().find(|r| r.1 == "/side-chat").unwrap();
+            assert_eq!(sc.3.as_deref(), Some("tok-c"));
+            assert!(sc.4.is_none());
+            let close = cap.iter().find(|r| r.1 == "/side-chats").unwrap();
+            assert_eq!(close.3.as_deref(), Some("tok-c"));
+            assert!(close.4.is_none());
+        }
+
+        // 3. chat-shares:* admin routes, NativeAdmin, POST preview, .shares unwrap, share_id->id, strip mode
+        let _ = ipc::dispatch_ipc(&state, "chat-shares:preview", &[json!({ "profileId": pid }), json!("s1")]).await.unwrap();
+        let shares = ipc::dispatch_ipc(&state, "chat-shares:list", &[json!({ "profileId": pid }), json!("s1"), json!("snapshot")]).await.unwrap();
+        assert_eq!(shares[0]["id"], "share_1");
+        let created_sh = ipc::dispatch_ipc(&state, "chat-shares:create", &[json!({ "profileId": pid }), json!("s1"), json!({ "mode": "snapshot", "confirmed_public": true })]).await.unwrap();
+        assert_eq!(created_sh["id"], "share_2");
+        assert!(captured.lock().iter().any(|r| r.1 == "/api/admin/chat-shares/s1" && r.5.get("mode").is_none()));
+
+        // 4. chat:outputs
+        let outputs = ipc::dispatch_ipc(&state, "chat:outputs", &[json!("s1")]).await.unwrap();
+        assert_eq!(outputs["outputs"][0]["kind"], "canvas");
+        assert!(outputs["sources"].is_array());
+
+        // 5. digest:preview & digest:send
+        let dp = ipc::dispatch_ipc(&state, "digest:preview", &[json!({ "sourceSessionId": "s1", "targetSessionId": "s2", "detail": "brief", "userPrompt": "hi" })]).await.unwrap();
+        assert_eq!(dp, json!("Summary text"));
+        let ds = ipc::dispatch_ipc(&state, "digest:send", &[json!({ "sourceSessionId": "s1", "targetSessionId": "s2", "detail": "brief" })]).await.unwrap();
+        assert_eq!(ds, json!(true));
+
+        // 6. agent-routes:* & agent-team-mail-routes:* & cross-server & handoffs & exchanges
+        let _ = ipc::dispatch_ipc(&state, "agent-routes:list", &[json!({ "profileId": pid }), json!("s1")]).await.unwrap();
+        assert!(captured.lock().iter().any(|r| r.1 == "/agent-handoff-routes" && r.2.as_deref() == Some("unlimited_routes=true")));
+        let r_created = ipc::dispatch_ipc(&state, "agent-routes:create", &[json!({ "profileId": pid }), json!("s1"), json!({ "target_session_id": "s2" })]).await.unwrap();
+        assert_eq!(r_created["id"], "r1");
+        let _ = ipc::dispatch_ipc(&state, "agent-routes:remove", &[json!({ "profileId": pid }), json!("s1"), json!("r1"), json!("rev-str-1")]).await.unwrap();
+        assert!(captured.lock().iter().any(|r| r.1 == "/agent-handoff-routes/r1" && r.2.as_deref() == Some("expected_revision=rev-str-1")));
+        let search_r = ipc::dispatch_ipc(&state, "agent-routes:search", &[json!({ "profileId": pid }), json!("foo"), json!("s1"), json!(10)]).await.unwrap();
+        assert_eq!(search_r["chats"][0]["id"], "s2");
+        let _ = ipc::dispatch_ipc(&state, "agent-team-mail-routes:list", &[json!({ "profileId": pid }), json!("s1")]).await.unwrap();
+        let _ = ipc::dispatch_ipc(&state, "agent-team-mail-routes:remove", &[json!({ "profileId": pid }), json!("s1"), json!("r1"), json!("tm-rev")]).await.unwrap();
+        assert!(captured.lock().iter().any(|r| r.1 == "/agent-team-mail-routes/r1" && r.2.as_deref() == Some("expected_revision=tm-rev")));
+
+        assert_eq!(ipc::dispatch_ipc(&state, "cross-server:create-chat", &[json!({ "profileId": pid }), json!({})]).await.unwrap()["id"], "xs1");
+        assert_eq!(ipc::dispatch_ipc(&state, "handoffs:get", &[json!("h1")]).await.unwrap()["id"], "h1");
+        assert_eq!(ipc::dispatch_ipc(&state, "handoffs:cancel", &[json!("h1")]).await.unwrap()["status"], "cancelled");
+        assert_eq!(ipc::dispatch_ipc(&state, "exchanges:get", &[json!("ex1")]).await.unwrap()["id"], "ex1");
+        assert_eq!(ipc::dispatch_ipc(&state, "exchanges:cancel", &[json!("ex1")]).await.unwrap()["status"], "cancelled");
+
+        // 7. codex/claude providers & turns:send / turns:stop
+        let _ = ipc::dispatch_ipc(&state, "codex:provider:test-model", &[json!({ "profileId": pid }), json!({ "model": "o3" })]).await.unwrap();
+        assert!(captured.lock().iter().any(|r| r.1 == "/api/admin/codex/provider/test" && r.5["model"] == "o3"));
+        let _ = ipc::dispatch_ipc(&state, "codex:server-subagents:set", &[json!({ "profileId": pid }), json!(4)]).await.unwrap();
+        let _ = ipc::dispatch_ipc(&state, "codex:server-subagents:set", &[json!(6)]).await.unwrap();
+        {
+            let cap = captured.lock();
+            let subs: Vec<&Value> = cap.iter().filter(|r| r.1 == "/api/admin/codex/subagents").map(|r| &r.5).collect();
+            assert_eq!(subs[0]["max_concurrent_threads_per_session"], 4);
+            assert_eq!(subs[1]["max_concurrent_threads_per_session"], 6);
+        }
+        assert_eq!(ipc::dispatch_ipc(&state, "codex:interaction:resolve", &[json!("s1"), json!("i1"), json!({ "approved": true })]).await.unwrap()["status"], "resolved");
+        assert_eq!(ipc::dispatch_ipc(&state, "claude:interaction:resolve", &[json!("s1"), json!("i2"), json!({ "approved": true })]).await.unwrap()["status"], "resolved");
+        assert!(captured.lock().iter().any(|r| r.1 == "/codex/resolve" && r.5["response"]["approved"] == true));
+        assert!(captured.lock().iter().any(|r| r.1 == "/claude/resolve" && r.5["response"]["approved"] == true));
+        assert_eq!(ipc::dispatch_ipc(&state, "codex:background-terminal:terminate", &[json!("s1"), json!({})]).await.unwrap(), json!(true));
+        assert_eq!(ipc::dispatch_ipc(&state, "codex:background-terminals:clean", &[json!("s1"), json!({})]).await.unwrap(), json!(true));
+
+        let _ = ipc::dispatch_ipc(&state, "turns:send", &[json!({ "sessionId": "s1", "prompt": "hi", "sharedChatRequestId": "scr-1" })]).await.unwrap();
+        assert!(captured.lock().iter().any(|r| r.1 == "/turns" && r.5["shared_chat_request_id"] == "scr-1" && r.5["client_capabilities"] == json!(["codex_interactive_v1"])));
+        let stopped = ipc::dispatch_ipc(&state, "turns:stop", &[json!("s1")]).await.unwrap();
+        assert_eq!(stopped["stopped"], true);
+
+        // 8. agentsdock-media://team/... both 3-segment and 7-segment formats
+        let att_dir = dir.path().join("user").join("team-attachments").join("team-9");
+        std::fs::create_dir_all(&att_dir).unwrap();
+        std::fs::write(att_dir.join("att-42"), b"TEAM-PAYLOAD").unwrap();
+        let http = reqwest::Client::new();
+        let r3 = http
+            .get(format!("http://127.0.0.1:{host_port}/__bridge/media/team/team-9/att-42"))
+            .header("X-AgentsDock-Bridge-Token", &bridge_token)
+            .send().await.unwrap();
+        assert_eq!(r3.status(), 200);
+        assert_eq!(r3.bytes().await.unwrap().as_ref(), b"TEAM-PAYLOAD");
+        let r7 = http
+            .get(format!("http://127.0.0.1:{host_port}/__bridge/media/team/{pid}/1/2/epoch-1/team-9/att-42"))
+            .header("X-AgentsDock-Bridge-Token", &bridge_token)
+            .send().await.unwrap();
+        assert_eq!(r7.status(), 200);
+        assert_eq!(r7.bytes().await.unwrap().as_ref(), b"TEAM-PAYLOAD");
+
+        // 9. Global WS fallback (/api/session-summaries/events) + Session WS (6 ephemeral events + activeSession)
+        let mut ws_rx = state.event_tx.subscribe();
+        state.spawn_hub_event_stream();
+        state.subscribe_session_ws("s1".to_string(), Some(0));
+        let mut seen_events = std::collections::HashSet::new();
+        let mut saw_active_session = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline && !(seen_events.len() >= 9 && saw_active_session) {
+            if let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(250), ws_rx.recv()).await {
+                if env.name == "server:event" && env.payload["activeSession"] == true {
+                    saw_active_session = true;
+                }
+                if matches!(
+                    env.name.as_str(),
+                    "server:reasoning-stream"
+                        | "server:provider-runtime"
+                        | "side-chat:changed"
+                        | "provider-usage:changed"
+                        | "canvas-comments:changed"
+                        | "server:pins"
+                        | "server:sessions"
+                        | "group-chats:summary"
+                        | "group-chats:deleted"
+                ) {
+                    seen_events.insert(env.name);
+                }
+            }
+        }
+        assert!(saw_active_session, "expected activeSession=true on server:event");
+        for req_ev in [
+            "server:reasoning-stream",
+            "server:provider-runtime",
+            "side-chat:changed",
+            "provider-usage:changed",
+            "canvas-comments:changed",
+            "server:pins",
+            "server:sessions",
+            "group-chats:summary",
+            "group-chats:deleted",
+        ] {
+            assert!(seen_events.contains(req_ev), "missing WS event {req_ev}; got {seen_events:?}");
+        }
+        assert!(captured.lock().iter().any(|r| r.1 == "/api/session-summaries/events" && r.2.as_deref().unwrap_or("").contains("agentsdock-session-summaries-v3")));
+        assert!(captured.lock().iter().any(|r| r.1 == "/api/sessions/s1/events" && r.2.as_deref().unwrap_or("").contains("visible=true&reasoning_stream=true&reasoning_text=true")));
+
+        state.shutdown();
+        let _ = host_tx.send(());
+        srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn wave2_security_upload_admission_download_safety_ephemeral_secrets_and_no_redirects() {
+        use axum::routing::get;
+        use std::sync::atomic::{AtomicBool, Ordering as AOrd};
+
+        let secret_sink_hit = Arc::new(AtomicBool::new(false));
+        let sink_c = Arc::clone(&secret_sink_hit);
+        let sink_app = Router::new().route("/leak", get(move |headers: HeaderMap| {
+            let sink = Arc::clone(&sink_c);
+            async move {
+                if headers.contains_key("x-agentsdock-token") || headers.contains_key("authorization") {
+                    sink.store(true, AOrd::SeqCst);
+                }
+                "leaked"
+            }
+        }));
+        let sink_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sink_addr = sink_listener.local_addr().unwrap();
+        let sink_task = tokio::spawn(async move { let _ = axum::serve(sink_listener, sink_app).await; });
+
+        let redirect_target = format!("http://{sink_addr}/leak");
+        let redir_c = redirect_target.clone();
+        let mock = Router::new()
+            .route("/api/redirect-test", get(move || {
+                let loc = redir_c.clone();
+                async move {
+                    (
+                        StatusCode::FOUND,
+                        [(header::LOCATION, HeaderValue::from_str(&loc).unwrap())],
+                        "",
+                    )
+                }
+            }))
+            .route("/api/sessions/:sid/files", post(|| async {
+                Json(json!({ "file": { "id": "f-adm-1", "filename": "allowed.txt" } }))
+            }))
+            .route("/api/sessions/:sid/files/:fid", get(|| async {
+                ([(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"))], "safe-payload")
+            }))
+            .route("/api/sessions/:sid/links/file", get(|axum::extract::RawQuery(q): axum::extract::RawQuery| async move {
+                let qs = q.unwrap_or_default();
+                if qs == "target=reports%2Fsummary.csv" || qs == "target=reports/summary.csv" {
+                    (
+                        StatusCode::OK,
+                        [
+                            (header::CONTENT_TYPE, HeaderValue::from_static("text/csv; charset=utf-8")),
+                            (header::CONTENT_DISPOSITION, HeaderValue::from_static("inline; filename=\"summary.csv\"")),
+                        ],
+                        "a,b\n1,2\n",
+                    )
+                        .into_response()
+                } else {
+                    (StatusCode::NOT_FOUND, Json(json!({ "detail": "not found" }))).into_response()
+                }
+            }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_task = tokio::spawn(async move { let _ = axum::serve(listener, mock).await; });
+
+        let dir = tempfile::tempdir().unwrap();
+        let ren_dir = dir.path().join("ren");
+        std::fs::create_dir_all(&ren_dir).unwrap();
+        std::fs::write(
+            ren_dir.join("index.html"),
+            r#"<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="default-src 'self'; frame-src 'self' agentsdock-media: agentsdock-canvas:;" /></head><body></body></html>"#,
+        )
+        .unwrap();
+
+        let (port, bridge_token, state, tx) = start_async(
+            dir.path().join("user"),
+            ren_dir,
+            Some(format!("http://{addr}")),
+            Some("super-secret-token".into()),
+        )
+        .await
+        .unwrap();
+
+        // 1. Redirect disabled: hub request returns 302 and NEVER follows to sink_addr with token.
+        let (redir_status, _) = state
+            .hub_json_with_status(None, reqwest::Method::GET, "/api/redirect-test", None, state::HubAuthMode::NativeAdmin)
+            .await
+            .unwrap();
+        assert_eq!(redir_status, 302);
+        assert!(!secret_sink_hit.load(AOrd::SeqCst), "state.http must never follow redirects and leak tokens");
+
+        // 2. Upload admission: un-admitted file rejected by both files:upload & files:stage-native-batch.
+        let un_admitted = dir.path().join("private_key.pem");
+        std::fs::write(&un_admitted, b"SECRET").unwrap();
+        assert!(ipc::dispatch_ipc(&state, "files:upload", &[json!("s1"), json!([un_admitted.to_string_lossy()])]).await.is_err());
+        assert!(ipc::dispatch_ipc(&state, "files:stage-native-batch", &[json!([un_admitted.to_string_lossy()])]).await.is_err());
+
+        // Admitted path succeeds on both stage-native-batch and files:upload.
+        let admitted_file = dir.path().join("allowed.txt");
+        std::fs::write(&admitted_file, b"hello").unwrap();
+        state.admit_upload_path(admitted_file.clone());
+        let staged_native = ipc::dispatch_ipc(&state, "files:stage-native-batch", &[json!([admitted_file.to_string_lossy()])]).await.unwrap();
+        assert_eq!(staged_native.as_array().unwrap().len(), 1);
+        let uploaded = ipc::dispatch_ipc(&state, "files:upload", &[json!("s1"), json!([admitted_file.to_string_lossy()])]).await.unwrap();
+        assert_eq!(uploaded[0]["id"], "f-adm-1");
+
+        // files:stage-clipboard accepts base64 string AND auto-admits for upload.
+        let clip_b64 = ipc::dispatch_ipc(&state, "files:stage-clipboard", &[json!("aGVsbG8="), json!("clip.png"), json!("image/png")]).await.unwrap();
+        let clip_path = PathBuf::from(clip_b64["path"].as_str().unwrap());
+        assert_eq!(std::fs::read(&clip_path).unwrap(), b"hello");
+        assert!(state.resolve_admitted_upload_path(clip_b64["path"].as_str().unwrap()).is_ok());
+
+        // 3. Download path safety: arbitrary caller dest_path outside managed temp dir is rejected.
+        let outside_dest = dir.path().join("do_not_overwrite.txt");
+        assert!(ipc::dispatch_ipc(
+            &state,
+            "files:download-to-path",
+            &[json!("s1"), json!({ "id": "f1", "filename": "ok.txt" }), json!(outside_dest.to_string_lossy())],
+        )
+        .await
+        .is_err());
+        assert!(!outside_dest.exists());
+        let safe_dl = ipc::dispatch_ipc(
+            &state,
+            "files:download-to-path",
+            &[json!("s1"), json!({ "id": "f1", "filename": "../../evil.txt" })],
+        )
+        .await
+        .unwrap();
+        let safe_dl_path = PathBuf::from(safe_dl.as_str().unwrap());
+        assert!(safe_dl_path.starts_with(std::env::temp_dir().join("AgentsDockFiles")));
+        assert_eq!(std::fs::read(&safe_dl_path).unwrap(), b"safe-payload");
+
+        // 4. files:download-linked returns { path, filename, content_type } and 404 -> "Linked file failed: 404".
+        let linked = ipc::dispatch_ipc(&state, "files:download-linked", &[json!("s1"), json!("reports/summary.csv")]).await.unwrap();
+        assert_eq!(linked["filename"], "summary.csv");
+        assert_eq!(linked["content_type"], "text/csv");
+        let linked_path = PathBuf::from(linked["path"].as_str().unwrap());
+        assert!(linked_path.starts_with(std::env::temp_dir().join("AgentsDockFiles")));
+        assert_eq!(std::fs::read_to_string(&linked_path).unwrap(), "a,b\n1,2\n");
+        let missing = ipc::dispatch_ipc(&state, "files:download-linked", &[json!("s1"), json!("nope.txt")]).await.unwrap_err();
+        assert_eq!(missing.to_string(), "Linked file failed: 404");
+
+        // 5. Ephemeral secret one-time pop + purpose check.
+        let sec_handle = state.store_ephemeral_secret("ssh-pass", "top-secret-42");
+        assert!(state.take_ephemeral_secret("wrong-purpose", &sec_handle).is_none());
+        assert_eq!(state.take_ephemeral_secret("ssh-pass", &sec_handle).as_deref(), Some("top-secret-42"));
+        assert!(state.take_ephemeral_secret("ssh-pass", &sec_handle).is_none());
+
+        // 6. index.html CSP relaxes frame-src 'self' to allow loopback tunnel origins & https:.
+        let client = reqwest::Client::new();
+        let idx_html = client
+            .get(format!("http://127.0.0.1:{port}/"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(
+            idx_html.contains("frame-src 'self' http://127.0.0.1:* https:"),
+            "index.html CSP must relax frame-src: {idx_html}"
+        );
+
+        // 7. C-ABI admit_upload_path + store_ephemeral_secret round-trip.
+        let handle = NEXT_HANDLE.fetch_add(1, Ordering::SeqCst);
+        hosts().lock().insert(
+            handle,
+            RunningDesktopHost {
+                port,
+                bridge_token,
+                state: Arc::clone(&state),
+                shutdown_tx: None,
+                _runtime: None,
+            },
+        );
+        let c_file = dir.path().join("cabi_ok.txt");
+        std::fs::write(&c_file, b"ok").unwrap();
+        let c_path = CString::new(c_file.to_string_lossy().as_ref()).unwrap();
+        let c_purpose = CString::new("deploy-pw").unwrap();
+        let c_secret = CString::new("s3cr3t").unwrap();
+        unsafe {
+            assert_eq!(agentsdock_desktop_host_admit_upload_path(handle, c_path.as_ptr()), 1);
+            assert!(state.resolve_admitted_upload_path(&c_file.to_string_lossy()).is_ok());
+            let ptr = agentsdock_desktop_host_store_ephemeral_secret(handle, c_purpose.as_ptr(), c_secret.as_ptr());
+            assert!(!ptr.is_null());
+            let tok = CStr::from_ptr(ptr).to_str().unwrap().to_string();
+            agentsdock_desktop_host_free_string(ptr);
+            assert_eq!(state.take_ephemeral_secret("deploy-pw", &tok).as_deref(), Some("s3cr3t"));
+        }
+        hosts().lock().remove(&handle);
+
+        state.shutdown();
+        let _ = tx.send(());
+        srv_task.abort();
+        sink_task.abort();
+    }
+
+    #[tokio::test]
+    async fn wave2_media_proxy_raw_uri_single_decode_head_and_team_range_206() {
+        let seen_paths = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let seen_c = Arc::clone(&seen_paths);
+        let mock = Router::new().route(
+            "/api/sessions/:sid/workspace/preview",
+            get({
+                let seen = Arc::clone(&seen_c);
+                move |method: AxumMethod, axum::extract::RawQuery(q): axum::extract::RawQuery| {
+                    let seen = Arc::clone(&seen);
+                    async move {
+                        seen.lock().push((method.to_string(), q.unwrap_or_default()));
+                        ([(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"))], "media-ok")
+                    }
+                }
+            })
+            .head({
+                let seen = Arc::clone(&seen_c);
+                move |method: AxumMethod, axum::extract::RawQuery(q): axum::extract::RawQuery| {
+                    let seen = Arc::clone(&seen);
+                    async move {
+                        seen.lock().push((method.to_string(), q.unwrap_or_default()));
+                        (
+                            StatusCode::OK,
+                            [
+                                (header::CONTENT_TYPE, HeaderValue::from_static("text/plain")),
+                                (header::CONTENT_LENGTH, HeaderValue::from_static("8")),
+                            ],
+                            Body::empty(),
+                        )
+                    }
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_task = tokio::spawn(async move { let _ = axum::serve(listener, mock).await; });
+
+        let dir = tempfile::tempdir().unwrap();
+        let ren_dir = dir.path().join("ren");
+        std::fs::create_dir_all(&ren_dir).unwrap();
+        std::fs::write(ren_dir.join("index.html"), "<html></html>").unwrap();
+
+        let (port, bridge_token, state, tx) = start_async(
+            dir.path().join("user"),
+            ren_dir,
+            Some(format!("http://{addr}")),
+            Some("tok-m".into()),
+        )
+        .await
+        .unwrap();
+        let pid = state.active_profile_id();
+        let http = reqwest::Client::new();
+
+        // 1. Filename literally containing `%20` arrives percent-encoded as `%2520`: must decode ONCE!
+        let resp = http
+            .get(format!("http://127.0.0.1:{port}/__bridge/media/workspace/{pid}/1/s1/dir/file%2520name.txt"))
+            .header("X-AgentsDock-Bridge-Token", &bridge_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert!(
+            seen_paths
+                .lock()
+                .iter()
+                .any(|(m, q)| m == "GET" && q == "path=dir%2Ffile%2520name.txt"),
+            "double-decode bug detected: {:?}",
+            *seen_paths.lock()
+        );
+
+        // 2. HEAD on /__bridge/media/... works without returning body.
+        let head_resp = http
+            .head(format!("http://127.0.0.1:{port}/__bridge/media/workspace/{pid}/1/s1/dir/file%2520name.txt"))
+            .header("X-AgentsDock-Bridge-Token", &bridge_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(head_resp.status(), 200);
+        assert!(head_resp.bytes().await.unwrap().is_empty());
+
+        // 3. Team attachment with PNG magic bytes supports HEAD, Accept-Ranges, and 206 Partial Content!
+        let att_dir = dir.path().join("user").join("team-attachments").join("team-7");
+        std::fs::create_dir_all(&att_dir).unwrap();
+        let mut png_bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        png_bytes.extend_from_slice(b"0123456789ABCDEF");
+        std::fs::write(att_dir.join("att-png"), &png_bytes).unwrap();
+
+        let r206 = http
+            .get(format!("http://127.0.0.1:{port}/__bridge/media/team/team-7/att-png"))
+            .header("X-AgentsDock-Bridge-Token", &bridge_token)
+            .header("Range", "bytes=8-15")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r206.status(), 206);
+        assert_eq!(r206.headers().get("accept-ranges").and_then(|v| v.to_str().ok()), Some("bytes"));
+        assert_eq!(r206.headers().get("content-type").and_then(|v| v.to_str().ok()), Some("image/png"));
+        assert_eq!(
+            r206.headers().get("content-range").and_then(|v| v.to_str().ok()),
+            Some(&*format!("bytes 8-15/{}", png_bytes.len()))
+        );
+        assert_eq!(r206.bytes().await.unwrap().as_ref(), b"01234567");
+
+        let r_head = http
+            .head(format!("http://127.0.0.1:{port}/__bridge/media/team/team-7/att-png"))
+            .header("X-AgentsDock-Bridge-Token", &bridge_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_head.status(), 200);
+        assert_eq!(r_head.headers().get("accept-ranges").and_then(|v| v.to_str().ok()), Some("bytes"));
+        assert!(r_head.bytes().await.unwrap().is_empty());
+
+        state.shutdown();
+        let _ = tx.send(());
+        srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn wave2_canvas_queue_processes_tmux_routes_409_remote_group_and_utf8_terminal() {
+        use axum::extract::ws::{Message as AxMsg, WebSocketUpgrade};
+        use axum::extract::RawQuery;
+        use axum::routing::{delete, patch};
+        use std::sync::atomic::{AtomicUsize, Ordering as AOrd};
+
+        let captured = Arc::new(Mutex::new(Vec::<(String, String, Option<String>, Value)>::new()));
+        let cap_c = Arc::clone(&captured);
+        let session_gets = Arc::new(AtomicUsize::new(0));
+        let sg_c = Arc::clone(&session_gets);
+        let canvas_gets = Arc::new(AtomicUsize::new(0));
+        let cg_c = Arc::clone(&canvas_gets);
+        let deploy_polls = Arc::new(AtomicUsize::new(0));
+        let dp_c = Arc::clone(&deploy_polls);
+        let non_standalone_rx = Arc::new(Mutex::new(Vec::<String>::new()));
+        let ns_c = Arc::clone(&non_standalone_rx);
+
+        let mock = Router::new()
+            .route("/api/sessions/:sid", get({
+                let cap = Arc::clone(&cap_c);
+                let sg = Arc::clone(&sg_c);
+                move |RawQuery(q): RawQuery| {
+                    let cap = Arc::clone(&cap);
+                    let sg = Arc::clone(&sg);
+                    async move {
+                        sg.fetch_add(1, AOrd::SeqCst);
+                        cap.lock().push(("GET".into(), "/api/sessions/s1".into(), q, Value::Null));
+                        Json(json!({
+                            "session": { "id": "s1" },
+                            "events": [{ "id": "e1", "seq": 1 }],
+                            "queued_turns": [{ "id": "q1", "prompt": "queued hello" }],
+                            "latest_seq": 1
+                        }))
+                    }
+                }
+            }))
+            .route("/api/sessions/:sid/queue/:qid/move", post({
+                let cap = Arc::clone(&cap_c);
+                move |Json(body): Json<Value>| {
+                    let cap = Arc::clone(&cap);
+                    async move {
+                        cap.lock().push(("POST".into(), "/queue/move".into(), None, body));
+                        Json(json!({ "ok": true }))
+                    }
+                }
+            }))
+            .route("/api/sessions/:sid/queue/:qid/run-now", post({
+                let cap = Arc::clone(&cap_c);
+                move |Json(body): Json<Value>| {
+                    let cap = Arc::clone(&cap);
+                    async move {
+                        cap.lock().push(("POST".into(), "/queue/run-now".into(), None, body));
+                        Json(json!({ "accepted": true, "deferred": true }))
+                    }
+                }
+            }))
+            .route("/api/sessions/:sid/queue/:qid", delete(|| async { Json(json!({ "deleted": true })) }))
+            .route("/api/sessions/:sid/queue/:qid/skip-cross-chat-delivery", post(|| async { Json(json!({ "ok": true })) }))
+            .route("/api/sessions/:sid/processes/log", get(|| async { Json(json!({ "text": "line1\nline2" })) }))
+            .route("/api/sessions/:sid/tmux", get(|| async { Json(json!({ "panes": [{ "pane_id": "%0" }] })) }))
+            .route("/api/sessions/:sid/tmux/capture", get(|| async { Json(json!({ "output": "pane output" })) }))
+            .route("/api/sessions/:sid/canvases/:name", get({
+                let cg = Arc::clone(&cg_c);
+                move || {
+                    let cg = Arc::clone(&cg);
+                    async move {
+                        cg.fetch_add(1, AOrd::SeqCst);
+                        Json(json!({ "name": "demo", "javascript": "console.log('hi');", "state": { "x": 1 } }))
+                    }
+                }
+            }))
+            .route("/api/canvas-runtime/shell.html", get(|| async { "<!doctype html><html><body><div id=\"root\"></div><!--CANVAS_SCRIPTS--></body></html>" }))
+            .route("/api/canvas-runtime/vendor.js", get(|| async { "globalThis.__zedCanvasHost={mount(){}};" }))
+            .route("/api/sessions/:sid/agent-handoff-routes/:rid", patch(|AxumPath((_s, rid)): AxumPath<(String, String)>| async move {
+                if rid == "conflict" {
+                    (StatusCode::CONFLICT, Json(json!({ "detail": { "code": "route_revision_conflict" } }))).into_response()
+                } else {
+                    (StatusCode::OK, Json(json!({ "route": { "id": rid, "alias": "peer" } }))).into_response()
+                }
+            }).delete(|AxumPath((_s, rid)): AxumPath<(String, String)>| async move {
+                if rid == "conflict" {
+                    (StatusCode::CONFLICT, Json(json!({ "detail": { "code": "route_revision_conflict" } }))).into_response()
+                } else {
+                    (StatusCode::OK, Json(json!({ "deleted": true, "route_id": rid }))).into_response()
+                }
+            }))
+            .route("/api/sessions/:sid/agent-team-mail-routes/:rid", delete(|AxumPath((_s, rid)): AxumPath<(String, String)>| async move {
+                if rid == "conflict" {
+                    (StatusCode::CONFLICT, Json(json!({ "detail": { "code": "route_revision_conflict" } }))).into_response()
+                } else {
+                    (StatusCode::OK, Json(json!({ "deleted": true, "route_id": rid }))).into_response()
+                }
+            }))
+            .route("/api/cross-server/chats", get({
+                let cap = Arc::clone(&cap_c);
+                move || {
+                    let cap = Arc::clone(&cap);
+                    async move {
+                        cap.lock().push(("GET".into(), "/api/cross-server/chats".into(), None, Value::Null));
+                        Json(json!({ "servers": [] }))
+                    }
+                }
+            }))
+            .route("/api/group-chats", get({
+                let cap = Arc::clone(&cap_c);
+                move || {
+                    let cap = Arc::clone(&cap);
+                    async move {
+                        cap.lock().push(("GET".into(), "/api/group-chats".into(), None, Value::Null));
+                        Json(json!({ "groups": [] }))
+                    }
+                }
+            }))
+            .route("/api/group-chats/:gid/events", get(|ws: WebSocketUpgrade| async move {
+                ws.protocols(["agentsdock-events-v1"]).on_upgrade(|mut s| async move {
+                    let _ = s.send(AxMsg::Ping(vec![1, 2, 3])).await;
+                    let _ = s.send(AxMsg::Text(json!({ "type": "connected" }).to_string())).await;
+                    let _ = s.send(AxMsg::Text(json!({ "type": "group_event", "group": Value::Null }).to_string())).await;
+                    let _ = s.send(AxMsg::Text(json!({ "type": "group_state", "group": { "id": "g-rem" } }).to_string())).await;
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                })
+            }))
+            .route("/api/admin/remote-servers/update-all", post(|| async { Json(json!({ "job_id": "job-upd-1" })) }))
+            .route("/api/admin/remote-servers/deploy/:jid", get({
+                let dp = Arc::clone(&dp_c);
+                move || {
+                    let dp = Arc::clone(&dp);
+                    async move {
+                        let n = dp.fetch_add(1, AOrd::SeqCst);
+                        if n == 0 {
+                            (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "detail": "restarting" }))).into_response()
+                        } else {
+                            (StatusCode::OK, Json(json!({
+                                "done": true,
+                                "status": "failed",
+                                "error": "remote host unreachable",
+                                "log": [{ "phase": "deploy", "server": "hub", "message": "Restarting hub" }],
+                                "results": { "hub": ["remote host unreachable"] }
+                            }))).into_response()
+                        }
+                    }
+                }
+            }))
+            .route("/api/admin/remote-servers/deploy/:jid/cancel", post({
+                let cap = Arc::clone(&cap_c);
+                move |AxumPath(jid): AxumPath<String>| {
+                    let cap = Arc::clone(&cap);
+                    async move {
+                        cap.lock().push(("POST".into(), format!("/api/admin/remote-servers/deploy/{jid}/cancel"), None, Value::Null));
+                        Json(json!({ "cancelled": true }))
+                    }
+                }
+            }))
+            .route("/api/admin/remote-servers", get(|| async {
+                Json(json!({ "servers": [], "running_job_id": Value::Null }))
+            }))
+            .route("/api/admin/update/check", post(|| async {
+                Json(json!({ "phase": "current", "current_version": "2.4.0", "update_available": false }))
+            }))
+            .route("/api/sessions/:sid/terminal/ws", get({
+                let ns = Arc::clone(&ns_c);
+                move |ws: WebSocketUpgrade| {
+                    let ns = Arc::clone(&ns);
+                    async move {
+                        ws.protocols(["agentsdock-terminal-v1"]).on_upgrade(move |mut s| async move {
+                            let _ = s.send(AxMsg::Text(json!({ "type": "ready", "name": "bash", "replay_bytes": 0 }).to_string())).await;
+                            // Split a 3-byte UTF-8 CJK character '中' (E4 B8 AD) across two frames
+                            let _ = s.send(AxMsg::Binary(vec![0xE4, 0xB8])).await;
+                            let _ = s.send(AxMsg::Binary(vec![0xAD])).await;
+                            if let Ok(Some(Ok(AxMsg::Text(t)))) = tokio::time::timeout(Duration::from_millis(120), s.recv()).await {
+                                ns.lock().push(t);
+                            }
+                            let _ = s.send(AxMsg::Close(None)).await;
+                        })
+                    }
+                }
+            }));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_task = tokio::spawn(async move { let _ = axum::serve(listener, mock).await; });
+
+        let dir = tempfile::tempdir().unwrap();
+        let ren_dir = dir.path().join("ren");
+        std::fs::create_dir_all(&ren_dir).unwrap();
+        std::fs::write(ren_dir.join("index.html"), "<html></html>").unwrap();
+        let state = DesktopHostState::new(
+            dir.path().join("user"),
+            ren_dir,
+            "btok-w2".into(),
+            Some(format!("http://{addr}")),
+            Some("tok-w2".into()),
+        )
+        .unwrap();
+        let pid = state.active_profile_id();
+
+        // 1. queue:list / move / run-now / remove / skip-cross-chat-delivery
+        let qlist = ipc::dispatch_ipc(&state, "queue:list", &[json!("s1")]).await.unwrap();
+        assert!(qlist.is_array() && qlist[0]["id"] == "q1");
+        let qmoved = ipc::dispatch_ipc(&state, "queue:move", &[json!("s1"), json!("q1"), json!("up")]).await.unwrap();
+        assert!(qmoved.is_array() && qmoved[0]["id"] == "q1");
+        let _ = ipc::dispatch_ipc(&state, "queue:run-now", &[json!("s1"), json!("q1")]).await.unwrap();
+        assert!(captured.lock().iter().any(|r| r.1 == "/queue/run-now" && r.3["accept_deferred_queue_response"] == true));
+        assert_eq!(ipc::dispatch_ipc(&state, "queue:remove", &[json!("s1"), json!("q1")]).await.unwrap(), json!(true));
+        assert_eq!(ipc::dispatch_ipc(&state, "queue:skip-cross-chat-delivery", &[json!("s1"), json!("q1"), json!({})]).await.unwrap(), json!(true));
+
+        // 2. processes:tail, tmux:list, tmux:capture unwrap
+        assert_eq!(ipc::dispatch_ipc(&state, "processes:tail", &[json!("s1"), json!("/tmp/a.log"), json!(50)]).await.unwrap(), json!("line1\nline2"));
+        assert_eq!(ipc::dispatch_ipc(&state, "tmux:list", &[json!("s1"), json!(false)]).await.unwrap(), json!([{ "pane_id": "%0" }]));
+        assert_eq!(ipc::dispatch_ipc(&state, "tmux:capture", &[json!("s1"), json!("%0"), json!(50)]).await.unwrap(), json!("pane output"));
+
+        // 3. timeline:cached & canvas:cached do NOT fire HTTP when uncached; timeline:open passes visible=true&tail=true
+        let before_sg = session_gets.load(AOrd::SeqCst);
+        assert!(ipc::dispatch_ipc(&state, "timeline:cached", &[json!("s1")]).await.unwrap().is_null());
+        assert_eq!(session_gets.load(AOrd::SeqCst), before_sg);
+        let _ = ipc::dispatch_ipc(&state, "timeline:open", &[json!("s1")]).await.unwrap();
+        assert!(captured.lock().iter().any(|r| r.1 == "/api/sessions/s1" && r.2.as_deref().unwrap_or("").contains("visible=true") && r.2.as_deref().unwrap_or("").contains("tail=true")));
+        let cached_tl = ipc::dispatch_ipc(&state, "timeline:cached", &[json!("s1")]).await.unwrap();
+        assert_eq!(cached_tl["historyVerified"], false);
+
+        assert!(ipc::dispatch_ipc(&state, "canvas:cached", &[json!("s1"), json!("demo")]).await.unwrap().is_null());
+        assert_eq!(canvas_gets.load(AOrd::SeqCst), 0);
+        let _ = ipc::dispatch_ipc(&state, "canvas:get", &[json!("s1"), json!("demo")]).await.unwrap();
+        assert_eq!(canvas_gets.load(AOrd::SeqCst), 1);
+        assert_eq!(ipc::dispatch_ipc(&state, "canvas:cached", &[json!("s1"), json!("demo")]).await.unwrap()["name"], "demo");
+        assert_eq!(canvas_gets.load(AOrd::SeqCst), 1);
+
+        // 4. build_canvas_html protocol shim + JSON CanvasHostTheme
+        let theme_json = r##"{"background":"#101112","foreground":"#eeeeee","muted":"#888888","border":"#333333","accent":"#ff8800","kind":"dark"}"##;
+        let html = state.build_canvas_html(&pid, "s1", "demo", theme_json).await.unwrap();
+        let mut decoded_scripts = String::new();
+        for part in html.split("data:application/javascript;base64,").skip(1) {
+            if let Some(b64) = part.split('"').next() {
+                if let Ok(raw) = state::base64_decode(b64) {
+                    decoded_scripts.push_str(&String::from_utf8_lossy(&raw));
+                    decoded_scripts.push('\n');
+                }
+            }
+        }
+        assert!(decoded_scripts.contains("window.webkit = { messageHandlers: { zedCanvas:"));
+        assert!(decoded_scripts.contains("agentsdock-canvas-host"));
+        assert!(decoded_scripts.contains("window.__agentsdockComments"));
+        assert!(decoded_scripts.contains("#101112"));
+        assert!(decoded_scripts.contains("__zedCanvasHost.mount"));
+
+        // 5. agent-routes:update / remove & agent-team-mail-routes:remove + 409 revision_conflict
+        let upd_ok = ipc::dispatch_ipc(&state, "agent-routes:update", &[json!({ "profileId": pid }), json!("s1"), json!("r1"), json!({})]).await.unwrap();
+        assert_eq!(upd_ok["status"], "updated");
+        assert_eq!(upd_ok["route"]["id"], "r1");
+        let upd_409 = ipc::dispatch_ipc(&state, "agent-routes:update", &[json!({ "profileId": pid }), json!("s1"), json!("conflict"), json!({})]).await.unwrap();
+        assert_eq!(upd_409, json!({ "status": "revision_conflict" }));
+        let del_409 = ipc::dispatch_ipc(&state, "agent-routes:remove", &[json!({ "profileId": pid }), json!("s1"), json!("conflict"), json!("rev1")]).await.unwrap();
+        assert_eq!(del_409, json!({ "status": "revision_conflict" }));
+        let tm_409 = ipc::dispatch_ipc(&state, "agent-team-mail-routes:remove", &[json!({ "profileId": pid }), json!("s1"), json!("conflict"), json!("rev1")]).await.unwrap();
+        assert_eq!(tm_409, json!({ "status": "revision_conflict" }));
+        let del_ok = ipc::dispatch_ipc(&state, "agent-routes:remove", &[json!({ "profileId": pid }), json!("s1"), json!("r1"), json!("rev1")]).await.unwrap();
+        assert_eq!(del_ok, json!({ "status": "deleted", "deleted": true, "route_id": "r1" }));
+
+        // 6. cross-server:* & group-chats:* on remote profile strip /api/remote/<id> AND subscribe_group_ws filters control frames
+        let _ = state.upsert_profile(
+            Some("remote-box"),
+            &json!({ "name": "Box", "serverUrl": format!("http://{addr}/api/remote/rem-99"), "accessToken": "" }),
+            false,
+        ).unwrap();
+        let _ = ipc::dispatch_ipc(&state, "cross-server:chats", &[json!({ "profileId": "remote-box" })]).await.unwrap();
+        let _ = ipc::dispatch_ipc(&state, "group-chats:list", &[json!({ "profileId": "remote-box" })]).await.unwrap();
+        assert!(captured.lock().iter().any(|r| r.1 == "/api/cross-server/chats"));
+        assert!(captured.lock().iter().any(|r| r.1 == "/api/group-chats"));
+
+        let mut g_rx = state.event_tx.subscribe();
+        let _ = ipc::dispatch_ipc(&state, "group-chats:subscribe", &[json!({ "profileId": "remote-box" }), json!("g-rem"), json!(0)]).await.unwrap();
+        let mut group_pkts = Vec::new();
+        let g_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while tokio::time::Instant::now() < g_deadline {
+            if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(120), g_rx.recv()).await {
+                if ev.name == "group-chats:event" {
+                    group_pkts.push(ev.payload["packet"].clone());
+                    break;
+                }
+            }
+        }
+        assert_eq!(group_pkts.len(), 1);
+        assert_eq!(group_pkts[0]["type"], "group_state");
+        assert_eq!(group_pkts[0]["group"]["id"], "g-rem");
+
+        // 7. remote-servers:update-all tolerates 503 restart, translates ServerUpdateAllProgress, and returns Err on job failure
+        let mut u_rx = state.event_tx.subscribe();
+        let upd_err = ipc::dispatch_ipc(&state, "remote-servers:update-all", &[json!(true)]).await.unwrap_err();
+        assert!(upd_err.to_string().contains("remote host unreachable"));
+        let mut saw_step = false;
+        while let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(80), u_rx.recv()).await {
+            if ev.name == "remote-servers:update-all-progress" && ev.payload["profileId"] == pid && ev.payload["step"].is_string() {
+                saw_step = true;
+            }
+        }
+        assert!(saw_step, "expected translated ServerUpdateAllProgress event");
+        let _ = ipc::dispatch_ipc(&state, "remote-servers:cancel", &[json!("job-upd-1")]).await.unwrap();
+        assert!(captured.lock().iter().any(|r| r.1 == "/api/admin/remote-servers/deploy/job-upd-1/cancel"));
+        assert!(ipc::dispatch_ipc(&state, "remote-servers:follow-running-job", &[]).await.unwrap().is_null());
+
+        // 8. updates:retry-servers populates serverUpdates instead of clearing to [], download_package resets to error
+        let retry_st = ipc::dispatch_ipc(&state, "updates:retry-servers", &[json!(pid)]).await.unwrap();
+        assert_eq!(retry_st["serverUpdates"].as_array().unwrap().len(), 1);
+        assert_eq!(retry_st["serverUpdates"][0]["profileId"], pid);
+        let dl_fail = state.updater.download_package(&format!("http://{addr}/nonexistent.pkg"), None).await;
+        assert!(dl_fail.is_err());
+        assert_eq!(state.updater.status_json()["state"], "error");
+
+        // 9. Streaming UTF-8 decoder + non-standalone terminal (no ack) + natural exit cleanup
+        let mut dec = state::Utf8StreamDecoder::default();
+        let emoji = "中🚀".as_bytes(); // 3 + 4 = 7 bytes
+        let mut assembled = String::new();
+        for b in emoji {
+            assembled.push_str(&dec.push(&[*b]));
+        }
+        assembled.push_str(&dec.flush());
+        assert_eq!(assembled, "中🚀");
+
+        let mut t_rx = state.event_tx.subscribe();
+        let _ = ipc::dispatch_ipc(&state, "terminal:connect", &[json!(pid), json!(1), json!("chat_sess_1"), json!({})]).await.unwrap();
+        let mut saw_cjk = false;
+        let t_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while tokio::time::Instant::now() < t_deadline {
+            if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(120), t_rx.recv()).await {
+                if ev.name == "terminal:data" && ev.payload["data"] == "中" {
+                    saw_cjk = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_cjk, "split multi-byte UTF-8 must decode cleanly without replacement char");
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        assert!(
+            !non_standalone_rx.lock().iter().any(|m| m.contains("\"type\":\"ack\"")),
+            "non-standalone terminal must not send flow_control ack"
+        );
+
+        // 10. BrowserProxyManager::dispose_surface keeps sibling surfaces alive
+        let mgr = browser_proxy::BrowserProxyManager::new();
+        for sid in ["surf-a", "surf-b"] {
+            mgr.prepare_surface(
+                sid,
+                browser_proxy::BrowserProxyTarget {
+                    profile_id: "p1".into(),
+                    hub_base_url: "http://127.0.0.1:1".into(),
+                    access_token: "t".into(),
+                    surface_id: sid.into(),
+                    all_hosts: false,
+                    quic_addr: None,
+                    cert_fingerprint_sha256: None,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        mgr.dispose_surface("surf-a");
+        assert!(mgr.lookup_target("surf-a").is_none());
+        assert!(mgr.lookup_target("surf-b").is_some());
+        mgr.dispose_all();
+
+        state.shutdown();
+        srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn bootstrap_auto_adopts_local_env_token_on_loopback_401() {
+        use axum::{http::HeaderMap, routing::get, Json, Router};
+        use tokio::net::TcpListener;
+
+        let expected_tok = "tok_live_local_7850_auto_adopted_64chars_0123456789abcdef0123456";
+        let expected_tok_clone = expected_tok.to_string();
+        let app = Router::new()
+            .route(
+                "/api/health",
+                get(move |headers: HeaderMap| {
+                    let expected = expected_tok_clone.clone();
+                    async move {
+                        let auth = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        let xtok = headers
+                            .get("x-agentsdock-token")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        if auth == format!("Bearer {expected}") || xtok == expected {
+                            (
+                                axum::http::StatusCode::OK,
+                                Json(json!({
+                                    "ok": true,
+                                    "server_identity": "srv-local-7850",
+                                    "server_version": "2.0.0"
+                                })),
+                            )
+                        } else {
+                            (
+                                axum::http::StatusCode::UNAUTHORIZED,
+                                Json(json!({ "detail": "Unauthorized" })),
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/sessions",
+                get(|| async { Json(json!({ "sessions": [], "folder_order": [] })) }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let env_dir = tmp.path().join("cfg");
+        std::fs::create_dir_all(&env_dir).unwrap();
+        std::fs::write(
+            env_dir.join("env"),
+            format!("export AGENTSDOCK_AGENT_TOKEN='{expected_tok}'\n"),
+        )
+        .unwrap();
+        let prev_cfg = std::env::var_os("AGENTS_SERVER_CONFIG_DIR");
+        std::env::set_var("AGENTS_SERVER_CONFIG_DIR", &env_dir);
+
+        let state = DesktopHostState::new(
+            tmp.path().join("userdata"),
+            tmp.path().join("renderer"),
+            "test-bridge-token".into(),
+            Some(format!("http://127.0.0.1:{}", addr.port())),
+            Some("stale_7851_token".into()),
+        )
+        .unwrap();
+
+        let boot = state.bootstrap_active().await.unwrap();
+
+        match prev_cfg {
+            Some(v) => std::env::set_var("AGENTS_SERVER_CONFIG_DIR", v),
+            None => std::env::remove_var("AGENTS_SERVER_CONFIG_DIR"),
+        }
+
+        assert_eq!(boot["profiles"][0]["connectionState"], "online");
+        assert_eq!(boot["health"]["ok"], true);
+        assert_eq!(state.active_profile().unwrap().access_token, expected_tok);
+
+        state.shutdown();
+        srv_task.abort();
     }
 }

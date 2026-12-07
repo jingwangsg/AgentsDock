@@ -10,6 +10,7 @@ import {
   isImportedSourceProvenNativeReplay,
   isImportedSourceProvenRepair,
 } from './provider-origin'
+import { normalizeTraceReasoningEvents } from './trace-detail'
 
 export type TimelineRow = MessageRow | TraceRow | ProgressRow | MediaRow | SystemRow | JobRow
 export interface MessageRow {
@@ -129,9 +130,11 @@ const hidden = new Set([
   'claude_background_task_reconciliation_consumed',
   // Restore target for its turn; the projector carries the commit, never a row.
   'turn_checkpoint',
+  // Ephemeral reasoning stream completion marker; durable reasoning_summary carries the text.
+  'reasoning_done',
 ])
 const traces = new Set([
-  'reasoning_summary', 'reasoning_text', 'tool_started', 'tool_finished', 'raw_event', 'process_started',
+  'reasoning_summary', 'reasoning_text', 'reasoning_delta', 'tool_started', 'tool_finished', 'raw_event', 'process_started',
   'provider_session', 'cwd_fallback', 'history_imported', 'backend_changed', 'artifact_error',
   'session_created', 'idle_warning', 'code_diff',
 ])
@@ -575,6 +578,13 @@ export function projectTimeline(events: Event[], knownFiles: AgentFile[], backen
       if (turn && commit) turn.checkpointCommit = commit
       continue
     }
+    if (event.type === 'reasoning_done') {
+      // Keep itemless delta runs separated without ever emitting a turn or row for reasoning_done.
+      const turn = event.run_id ? turns.get(event.run_id) : active
+      const last = turn?.trace.at(-1)
+      if (turn && last?.type === 'reasoning_delta' && !last.item_id?.trim()) turn.trace.push(event)
+      continue
+    }
     if (hidden.has(event.type)) continue
     const interactionKey = providerInteractionAuditKey(event)
     if (interactionKey) {
@@ -755,7 +765,7 @@ export function projectTimeline(events: Event[], knownFiles: AgentFile[], backen
     if (event.type === 'assistant_text' || event.type === 'turn_finished') {
       const turn = turnFor(event)
       const text = event.type === 'turn_finished' ? event.result_text : event.text
-      if (event.backend === 'gemini' && event.type === 'assistant_text' && event.delta === true && event.item_id && text) {
+      if (event.type === 'assistant_text' && event.delta === true && event.item_id && text) {
         const previous = turn.assistant.at(-1)
         if (previous?.delta === true && previous.item_id === event.item_id) {
           if (previous.merged_through_seq == null || event.seq > previous.merged_through_seq) {
@@ -767,7 +777,7 @@ export function projectTimeline(events: Event[], knownFiles: AgentFile[], backen
             }
           }
         } else if (text.trim()) turn.assistant.push(event)
-      } else if (event.backend === 'gemini' && event.type === 'turn_finished' && text && turn.assistant.some(part => part.delta === true)) {
+      } else if (event.type === 'turn_finished' && text && turn.assistant.some(part => part.delta === true)) {
         // A truncated replay can start halfway through a native item. The terminal snapshot restores its full answer.
         // Whitespace is not compared: an item never starts with a chunk of only whitespace.
         if (turn.assistant.map(part => part.text).join('').replace(/\s+/g, '') !== text.replace(/\s+/g, '')) turn.assistant.splice(0, turn.assistant.length, event)
@@ -927,13 +937,14 @@ export function projectTimeline(events: Event[], knownFiles: AgentFile[], backen
         })
       }
     }
-    if (item.assistant.some(event => event.backend === 'gemini' && event.delta === true)) {
+    const normalizedTrace = normalizeTraceReasoningEvents(item.trace)
+    if (item.assistant.some(event => event.delta === true)) {
       // Each native text item is a message, with the activity before it as its trace. As on the Mac, a message ends
       // its trace only when activity follows it: what comes after the answer alone, such as the turn's code diff,
       // joins the trace before the answer.
       const segments: Array<{ trace: Event[]; messages: Event[]; after?: Event }> = [{ trace: [], messages: [] }]
       let after: Event[] = []
-      for (const event of [...item.assistant, ...item.trace].sort((a, b) => activityEventSequence(a) - activityEventSequence(b) || a.seq - b.seq)) {
+      for (const event of [...item.assistant, ...normalizedTrace].sort((a, b) => activityEventSequence(a) - activityEventSequence(b) || a.seq - b.seq)) {
         const segment = segments.at(-1)!
         if (event.type === 'assistant_text') {
           segment.trace.push(...after)
@@ -984,7 +995,7 @@ export function projectTimeline(events: Event[], knownFiles: AgentFile[], backen
     // trace after completion unless it was promoted into durable output.
     // A durable summary sits where its first streamed section appeared.
     const traceEvents = [...omitTerminalClaudeFinalCommentary(
-      traceActive ? item.trace.filter(event => event.phase !== 'commentary') : item.trace,
+      traceActive ? normalizedTrace.filter(event => event.phase !== 'commentary') : normalizedTrace,
       item.assistant,
     )].sort((left, right) => activityEventSequence(left) - activityEventSequence(right) || left.seq - right.seq)
     const assistantRow: MessageRow | null = item.assistant.length ? {
@@ -1033,7 +1044,7 @@ export function projectTimeline(events: Event[], knownFiles: AgentFile[], backen
     }
     if (assistantRow && belowTrace) rows.push(assistantRow)
     if (traceActive && currentTurn?.key === item.key) {
-      const progress = activeTraceProgressEvents({ active: true, events: item.trace })
+      const progress = activeTraceProgressEvents({ active: true, events: normalizedTrace })
       if (progress.length) {
         const visibleProgress = progress.slice(-ACTIVE_TRACE_PROGRESS_VISIBLE_LIMIT)
         liveProgress = {
@@ -1176,7 +1187,7 @@ export function isHandoffDigestEvent(event: Event): boolean {
 }
 
 export function rowText(row: TimelineRow): string {
-  if (row.kind === 'message' && row.role === 'assistant' && row.events.every(event => event.backend === 'gemini' && event.delta === true)) return row.events.map(messageText).join('')
+  if (row.kind === 'message' && row.role === 'assistant' && row.events.every(event => event.delta === true)) return row.events.map(messageText).join('')
   if (row.kind === 'message') return row.events.map(messageText).map(value => value.trim()).filter(Boolean).join('\n\n')
   if (row.kind === 'trace') return row.events.map(messageText).filter(Boolean).join('\n')
   if (row.kind === 'progress') return row.events.map(messageText).map(value => value.trim()).filter(Boolean).join('\n\n')
@@ -1720,7 +1731,7 @@ export function cursorThoughtEvent(event: Event, backend: Backend | null | undef
 
 /** A completed summary keeps the place where its first live text appeared. */
 export function activityEventSequence(event: Event): number {
-  if ((event.type === 'reasoning_summary' || event.type === 'reasoning_text') && Number.isSafeInteger(event.reasoning_after_seq)
+  if ((event.type === 'reasoning_summary' || event.type === 'reasoning_text' || event.type === 'reasoning_delta') && Number.isSafeInteger(event.reasoning_after_seq)
     && event.reasoning_after_seq! >= 0 && event.reasoning_after_seq! < event.seq) return event.reasoning_after_seq! + 0.5
   return event.seq
 }

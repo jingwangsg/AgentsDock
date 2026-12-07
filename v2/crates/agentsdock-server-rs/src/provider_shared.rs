@@ -228,7 +228,18 @@ pub fn usage_unavailable(backend: &str, reason: &str, account_kind: &str) -> Val
 }
 
 pub fn build_provider_usage_changed_event(backend: &str, usage: &Value) -> Value {
-    json!({ "type": "provider_usage_changed", "ephemeral": true, "backend": backend, "usage": usage, "ts": Utc::now().to_rfc3339() })
+    build_provider_usage_changed_event_for_session(None, backend, usage)
+}
+
+pub fn build_provider_usage_changed_event_for_session(session_id: Option<&str>, backend: &str, usage: &Value) -> Value {
+    json!({
+        "type": "provider_usage_changed",
+        "session_id": session_id,
+        "ephemeral": true,
+        "backend": backend,
+        "usage": usage,
+        "ts": Utc::now().to_rfc3339(),
+    })
 }
 
 #[derive(Default)]
@@ -368,6 +379,7 @@ impl BackgroundActivityRegistry {
 /// Project live and historical subagents from session events for `GET /api/sessions/:id/subagents`.
 pub fn project_session_subagents(store: &ServerStore, session_id: &str, limit: usize) -> Result<Value> {
     let events = store.load_events_page(session_id, 0, None, 2000)?;
+    let latest_seq = events.iter().map(|e| e.seq).max().unwrap_or(0);
     let mut by_id: BTreeMap<String, Value> = BTreeMap::new();
     for ev in events {
         if ev.event_type == "subagent_state" {
@@ -403,7 +415,16 @@ pub fn project_session_subagents(store: &ServerStore, session_id: &str, limit: u
     let total_count = items.len();
     let active_count = items.iter().filter(|v| v.get("status").and_then(|s| s.as_str()) == Some("running")).count();
     items.truncate(limit.clamp(1, MAX_SUBAGENT_LIMIT));
-    Ok(json!({ "session_id": session_id, "items": items, "active_count": active_count, "total_count": total_count, "updated_at": Utc::now().to_rfc3339() }))
+    Ok(json!({
+        "session_id": session_id,
+        "subagents": items,
+        "items": items,
+        "count": total_count,
+        "active_count": active_count,
+        "total_count": total_count,
+        "latest_seq": latest_seq,
+        "updated_at": Utc::now().to_rfc3339(),
+    }))
 }
 
 pub struct ProviderSharedState {
@@ -428,7 +449,10 @@ impl ProviderSharedState {
         }
     }
     pub fn broadcast_usage_changed(&self, backend: &str, usage: &Value) {
-        let _ = self.usage_ws_tx.send(build_provider_usage_changed_event(backend, usage));
+        self.broadcast_usage_changed_for_session(None, backend, usage);
+    }
+    pub fn broadcast_usage_changed_for_session(&self, session_id: Option<&str>, backend: &str, usage: &Value) {
+        let _ = self.usage_ws_tx.send(build_provider_usage_changed_event_for_session(session_id, backend, usage));
     }
     pub fn subscribe_usage_ws(&self) -> broadcast::Receiver<Value> { self.usage_ws_tx.subscribe() }
 }
@@ -509,7 +533,7 @@ async fn get_runtime_usage(State(st): State<SharedRouterState>, headers: HeaderM
     } else {
         st.shared.usage.read_claude(q.session_id.as_deref().unwrap_or(""), None)
     };
-    if q.refresh { st.shared.broadcast_usage_changed(&backend, &result); }
+    if q.refresh { st.shared.broadcast_usage_changed_for_session(q.session_id.as_deref(), &backend, &result); }
     let mut resp = (StatusCode::OK, Json(result)).into_response();
     resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp

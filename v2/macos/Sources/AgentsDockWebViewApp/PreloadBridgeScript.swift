@@ -63,11 +63,67 @@ enum PreloadBridgeScript {
               },
               body: JSON.stringify({ channel, args }),
             });
+            if (!resp.ok) {
+              let errText = '';
+              try { errText = typeof resp.text === 'function' ? await resp.text() : ''; } catch (_) {}
+              let parsedErr = null;
+              if (errText) {
+                try {
+                  const parsed = JSON.parse(errText);
+                  if (parsed && typeof parsed.error === 'string' && parsed.error.trim()) {
+                    parsedErr = parsed.error.trim();
+                  }
+                } catch (_) {}
+              }
+              throw new Error(parsedErr || errText.trim() || (`IPC failed (${resp.status}): ` + channel));
+            }
             const data = await resp.json();
             if (!data || !data.ok) {
               throw new Error((data && data.error) || ('IPC failed: ' + channel));
             }
             return data.result;
+          }
+
+          function safeDecodeURIComponent(value) {
+            try {
+              return decodeURIComponent(value);
+            } catch (_) {
+              return value;
+            }
+          }
+
+          function bytesToBase64(input) {
+            const bytes = input instanceof Uint8Array
+              ? input
+              : input instanceof ArrayBuffer
+                ? new Uint8Array(input)
+                : ArrayBuffer.isView(input)
+                  ? new Uint8Array(input.buffer, input.byteOffset, input.byteLength)
+                  : new Uint8Array(input || []);
+            if (typeof btoa === 'function') {
+              const CHUNK = 0x8000;
+              let binary = '';
+              for (let i = 0; i < bytes.length; i += CHUNK) {
+                const slice = bytes.subarray(i, Math.min(i + CHUNK, bytes.length));
+                binary += String.fromCharCode.apply(null, slice);
+              }
+              return btoa(binary);
+            }
+            const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+            let out = '';
+            for (let i = 0; i < bytes.length; i += 3) {
+              const a = bytes[i];
+              const hasB = i + 1 < bytes.length;
+              const hasC = i + 2 < bytes.length;
+              const b = hasB ? bytes[i + 1] : 0;
+              const c = hasC ? bytes[i + 2] : 0;
+              const n = (a << 16) | (b << 8) | c;
+              out += alphabet[(n >> 18) & 63]
+                + alphabet[(n >> 12) & 63]
+                + (hasB ? alphabet[(n >> 6) & 63] : '=')
+                + (hasC ? alphabet[n & 63] : '=');
+            }
+            return out;
           }
 
           function send(channel, ...args) {
@@ -112,6 +168,21 @@ enum PreloadBridgeScript {
           const buildAbsoluteMediaURL = (profileId, profileGeneration, sessionId, path) =>
             `agentsdock-media://absolute/${enc(profileId)}/${profileGeneration}/${enc(sessionId)}/${enc(path)}`;
 
+          async function isActiveServerLocal() {
+            try {
+              const active = await invoke('servers:get-active');
+              const raw = active && active.serverUrl ? String(active.serverUrl).trim() : '';
+              if (!raw || active.sshHost) return false;
+              const u = new URL(raw);
+              const h = (u.hostname || '').toLowerCase();
+              const isLoop = h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '[::1]';
+              const pathname = (u.pathname || '/').replace(/\\/+$/, '');
+              return isLoop && pathname === '';
+            } catch (_) {
+              return false;
+            }
+          }
+
           // Polyfill Electron's <webview> tag cleanly in WebKit for BrowserSurface.tsx
           // without violating CustomElementRegistry's hyphen requirement. Remote URLs are
           // bound to a per-surface dedicated loopback origin (`127.0.0.1:<port>`) backed by
@@ -143,9 +214,33 @@ enum PreloadBridgeScript {
             } catch (_) {}
             return urlStr;
           }
+          function makeWebviewEvent(type, props) {
+            let ev;
+            if (typeof CustomEvent === 'function') {
+              ev = new CustomEvent(type, { detail: props || {} });
+            } else {
+              ev = { type, detail: props || {} };
+            }
+            if (props && typeof props === 'object') {
+              for (const k of Object.keys(props)) {
+                try {
+                  Object.defineProperty(ev, k, { value: props[k], enumerable: true, configurable: true });
+                } catch (_) {
+                  try { ev[k] = props[k]; } catch (_) {}
+                }
+              }
+            }
+            return ev;
+          }
+          function dispatchWebviewEvent(el, type, props) {
+            if (!el || typeof el.dispatchEvent !== 'function') return;
+            try { el.dispatchEvent(makeWebviewEvent(type, props)); } catch (_) {}
+          }
           function upgradeWebviewElement(el) {
             if (!el || el.__agentsDockWebviewUpgraded) return;
             el.__agentsDockWebviewUpgraded = true;
+            el.__url = el.getAttribute('src') || 'about:blank';
+            el.__loadSeq = 0;
             el.style.display = 'flex';
             el.style.width = '100%';
             el.style.height = '100%';
@@ -155,14 +250,37 @@ enum PreloadBridgeScript {
             f.style.height = '100%';
             f.style.flex = '1';
             f.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-popups');
+            const emitLoadLifecycle = () => {
+              const currentUrl = el.__url || 'about:blank';
+              dispatchWebviewEvent(el, 'did-stop-loading', {});
+              dispatchWebviewEvent(el, 'dom-ready', {});
+              dispatchWebviewEvent(el, 'did-navigate', { url: currentUrl, isMainFrame: true });
+              try {
+                const title = f.contentDocument && typeof f.contentDocument.title === 'string'
+                  ? f.contentDocument.title.trim()
+                  : '';
+                if (title) dispatchWebviewEvent(el, 'page-title-updated', { title });
+              } catch (_) {}
+            };
+            if (typeof f.addEventListener === 'function') {
+              f.addEventListener('load', emitLoadLifecycle);
+            }
             el.appendChild(f);
+            el.getURL = () => el.__url || el.getAttribute('src') || 'about:blank';
             el.loadURL = async (url) => {
-              el.__url = String(url || '');
+              const targetUrl = String(url || '').trim() || 'about:blank';
+              el.__url = targetUrl;
+              const seq = ++el.__loadSeq;
               const part = el.getAttribute('partition') || '';
-              f.src = await resolveProxiedUrl(part, el.__url);
+              dispatchWebviewEvent(el, 'did-start-loading', {});
+              const resolved = await resolveProxiedUrl(part, targetUrl);
+              if (el.__loadSeq !== seq) return;
+              f.src = resolved;
+              dispatchWebviewEvent(el, 'dom-ready', {});
+              dispatchWebviewEvent(el, 'did-navigate', { url: targetUrl, isMainFrame: true });
             };
             el.reload = () => { if (el.__url) void el.loadURL(el.__url); };
-            el.stop = () => {};
+            el.stop = () => { dispatchWebviewEvent(el, 'did-stop-loading', {}); };
             el.goBack = () => { try { f.contentWindow?.history.back(); } catch (_) {} };
             el.goForward = () => { try { f.contentWindow?.history.forward(); } catch (_) {} };
             el.canGoBack = () => false;
@@ -170,21 +288,31 @@ enum PreloadBridgeScript {
             const s = el.getAttribute('src');
             if (s) void el.loadURL(s);
           }
-          window.addEventListener('DOMContentLoaded', () => {
+          function installWebviewObserver() {
             try {
-              const obs = new MutationObserver((muts) => {
-                for (const m of muts) {
-                  for (const n of m.addedNodes) {
-                    if (n && n.nodeType === 1) {
-                      if (n.tagName === 'WEBVIEW') upgradeWebviewElement(n);
-                      else if (n.querySelectorAll) n.querySelectorAll('webview').forEach(upgradeWebviewElement);
+              if (document.querySelectorAll) {
+                document.querySelectorAll('webview').forEach(upgradeWebviewElement);
+              }
+              if (typeof MutationObserver === 'function') {
+                const obs = new MutationObserver((muts) => {
+                  for (const m of muts) {
+                    for (const n of m.addedNodes) {
+                      if (n && n.nodeType === 1) {
+                        if (n.tagName === 'WEBVIEW') upgradeWebviewElement(n);
+                        else if (n.querySelectorAll) n.querySelectorAll('webview').forEach(upgradeWebviewElement);
+                      }
                     }
                   }
-                }
-              });
-              obs.observe(document.documentElement, { childList: true, subtree: true });
+                });
+                obs.observe(document.documentElement, { childList: true, subtree: true });
+              }
             } catch (_) {}
-          });
+          }
+          if (document.readyState && document.readyState !== 'loading') {
+            installWebviewObserver();
+          } else {
+            window.addEventListener('DOMContentLoaded', installWebviewObserver);
+          }
 
           window.agentsDock = {
             workspaceGit: {
@@ -227,6 +355,75 @@ enum PreloadBridgeScript {
             },
             teamHub: new Proxy({}, {
               get(_target, prop) {
+                const key = String(prop);
+                const pickTeamSecret = async (purpose) => {
+                  const picked = await invokeNative('native:pick-team-secret', purpose);
+                  const handle = typeof picked === 'string'
+                    ? picked.trim()
+                    : (picked && typeof picked.secretHandle === 'string' ? picked.secretHandle.trim() : '');
+                  if (!handle) {
+                    throw new Error('Secret file selection was canceled.');
+                  }
+                  return handle;
+                };
+                if (key === 'join') {
+                  return async (input) => {
+                    const payload = (input && typeof input === 'object') ? Object.assign({}, input) : {};
+                    const hasSecret = Boolean(
+                      (typeof payload.token === 'string' && payload.token.trim())
+                      || (typeof payload.invitationToken === 'string' && payload.invitationToken.trim())
+                      || (typeof payload.invitation_token === 'string' && payload.invitation_token.trim())
+                      || (typeof payload.secretHandle === 'string' && payload.secretHandle.trim())
+                      || (typeof payload.secret_handle === 'string' && payload.secret_handle.trim())
+                    );
+                    if (!hasSecret) {
+                      payload.secretHandle = await pickTeamSecret('invitation_token');
+                    }
+                    return invoke('team-hub:join', payload);
+                  };
+                }
+                if (key === 'acceptInvitation') {
+                  return async (input, extra) => {
+                    const payload = (input && typeof input === 'object') ? Object.assign({}, input) : {};
+                    const extraObj = (extra && typeof extra === 'object') ? extra : null;
+                    const hasSecret = Boolean(
+                      (typeof payload.token === 'string' && payload.token.trim())
+                      || (typeof payload.invitationToken === 'string' && payload.invitationToken.trim())
+                      || (typeof payload.invitation_token === 'string' && payload.invitation_token.trim())
+                      || (typeof payload.secretHandle === 'string' && payload.secretHandle.trim())
+                      || (typeof payload.secret_handle === 'string' && payload.secret_handle.trim())
+                      || (extraObj && typeof extraObj.token === 'string' && extraObj.token.trim())
+                      || (extraObj && typeof extraObj.invitationToken === 'string' && extraObj.invitationToken.trim())
+                      || (extraObj && typeof extraObj.invitation_token === 'string' && extraObj.invitation_token.trim())
+                      || (extraObj && typeof extraObj.secretHandle === 'string' && extraObj.secretHandle.trim())
+                      || (extraObj && typeof extraObj.secret_handle === 'string' && extraObj.secret_handle.trim())
+                      || (typeof extra === 'string' && extra.trim())
+                    );
+                    if (!hasSecret) {
+                      payload.secretHandle = await pickTeamSecret('invitation_token');
+                    }
+                    return extra !== undefined
+                      ? invoke('team-hub:invitation:accept', payload, extra)
+                      : invoke('team-hub:invitation:accept', payload);
+                  };
+                }
+                if (key === 'recoverDevice') {
+                  return async (input) => {
+                    const payload = (input && typeof input === 'object') ? Object.assign({}, input) : {};
+                    const hasSecret = Boolean(
+                      (typeof payload.proof === 'string' && payload.proof.trim())
+                      || (typeof payload.recoveryProof === 'string' && payload.recoveryProof.trim())
+                      || (typeof payload.recovery_proof === 'string' && payload.recovery_proof.trim())
+                      || (typeof payload.deviceRecoveryProof === 'string' && payload.deviceRecoveryProof.trim())
+                      || (typeof payload.secretHandle === 'string' && payload.secretHandle.trim())
+                      || (typeof payload.secret_handle === 'string' && payload.secret_handle.trim())
+                    );
+                    if (!hasSecret) {
+                      payload.secretHandle = await pickTeamSecret('device_recovery_proof');
+                    }
+                    return invoke('team-hub:device-recover', payload);
+                  };
+                }
                 const map = {
                   status: 'team-hub:status',
                   connect: 'team-hub:connect',
@@ -331,8 +528,11 @@ enum PreloadBridgeScript {
               updateCli: (profileId, backend) => invoke('servers:update-cli', profileId, backend),
               refresh: (profileId, profileGeneration) => invoke('servers:refresh', profileId, profileGeneration),
               restartStatus: scope => invoke('servers:restart-status', scope),
-              restart: (scope, expectedServerInstanceId, forceConfirmation) =>
-                invoke('servers:restart', scope, expectedServerInstanceId, forceConfirmation),
+              restart: (scope, expectedServerInstanceId, forceConfirmation) => (
+                forceConfirmation !== undefined
+                  ? invoke('servers:restart', scope, expectedServerInstanceId, forceConfirmation)
+                  : invoke('servers:restart', scope, expectedServerInstanceId)
+              ),
             },
             serverUpdates: {
               status: () => invoke('server-updates:status'),
@@ -368,11 +568,7 @@ enum PreloadBridgeScript {
               pairingUrl: () => invoke('hub:pairing-url'),
               startLocalServer: () => invoke('hub:start-local-server'),
               restartLocalServer: force => invoke('hub:restart-local-server', force),
-              copyToken: async () => {
-                const tok = await invoke('hub:copy-token');
-                if (tok) await invokeNative('native:clipboard:write', String(tok));
-                return true;
-              },
+              copyToken: () => invoke('hub:copy-token').then(Boolean),
               startMirror: input => invoke('hub:start-mirror', input),
               stopMirror: () => invoke('hub:stop-mirror'),
             },
@@ -397,15 +593,33 @@ enum PreloadBridgeScript {
               listLocal: backend => invoke('sessions:list-local', backend),
               listWithProviderIds: () => invoke('sessions:list-with-provider-ids'),
               bulkImport: items => invoke('sessions:bulk-import', items),
-              export: (sessionId, format) => invoke('sessions:export', sessionId, format),
+              export: async (sessionId, format) => {
+                const fmt = String(format || 'markdown');
+                const res = await invoke('sessions:export', sessionId, fmt);
+                const content = typeof res === 'string'
+                  ? res
+                  : (res && typeof res.content === 'string' ? res.content : null);
+                if (content === null) {
+                  throw new Error('Conversation export returned empty content');
+                }
+                const extMap = { markdown: 'md', html: 'html', jsonl: 'jsonl' };
+                const ext = extMap[fmt] || 'txt';
+                const filename = (res && typeof res.filename === 'string' && res.filename.trim())
+                  ? res.filename.trim()
+                  : `conversation.${ext}`;
+                return invokeNative('native:save-text-file', content, filename, [ext]);
+              },
             },
             surfaces: {
               prepareBrowser: async (surfaceId, scope) => {
                 const res = await invoke('surfaces:browser:prepare', surfaceId, scope);
-                if (res && res.partition) {
-                  preparedBrowserSurfaces.set(res.partition, res);
+                const partition = (res && typeof res === 'object' && res.partition)
+                  ? String(res.partition)
+                  : String(res || '');
+                if (partition && res && typeof res === 'object') {
+                  preparedBrowserSurfaces.set(partition, res);
                 }
-                return res;
+                return partition;
               },
               list: scope => invoke('surfaces:list', scope),
               create: (input, scope) => invoke('surfaces:create', input, scope),
@@ -554,7 +768,12 @@ enum PreloadBridgeScript {
               pathForFile: () => '',
               stageNativeFile: async () => null,
               stageNativeFiles: async files => files.map(() => null),
-              stageClipboardImage: (data, name, type) => invoke('files:stage-clipboard', Array.from(data || []), name, type),
+              stageClipboardImage: (data, name, type) => invoke(
+                'files:stage-clipboard',
+                bytesToBase64(data),
+                name,
+                type
+              ),
               stageTextAttachment: (content, name) => invoke('files:stage-text', content, name),
               upload: (sessionId, paths) => invoke('files:upload', sessionId, paths),
               list: (sessionId, offset, limit, contentPrefix) => invoke('files:list', sessionId, offset, limit, contentPrefix),
@@ -571,14 +790,99 @@ enum PreloadBridgeScript {
                 if (localPath) await invokeNative('native:open-file-path', localPath);
                 return localPath;
               },
-              openLinked: (sessionId, target) => invokeNative('native:open-external', target),
-              openLocalPath: (_sessionId, target) => invokeNative('native:open-file-path', target),
+              openLinked: async (sessionId, target) => {
+                const cleanTarget = String(target || '').trim();
+                if (!cleanTarget) return;
+                if (/^(https?|mailto):/i.test(cleanTarget)) {
+                  await invokeNative('native:open-external', cleanTarget);
+                  return;
+                }
+                let normalized = cleanTarget;
+                if (/^file:\\/\\//i.test(normalized)) {
+                  try { normalized = safeDecodeURIComponent(new URL(normalized).pathname); }
+                  catch (_) { normalized = safeDecodeURIComponent(normalized.replace(/^file:\\/\\/(?:localhost)?/i, '')); }
+                } else {
+                  normalized = safeDecodeURIComponent(normalized);
+                }
+                const decodedPath = normalized.replace(/#L\\d+(?:C\\d+)?(?:-L?\\d+(?:C\\d+)?)?$/i, '');
+                const pathOnly = decodedPath.replace(/^\\.\\//, '');
+                const unwrapPath = (res) => (
+                  typeof res === 'string'
+                    ? (res || null)
+                    : (res && typeof res === 'object' && typeof res.path === 'string' ? (res.path || null) : null)
+                );
+                let localPath = null;
+                try {
+                  const res = await invoke('files:download-linked', sessionId, decodedPath);
+                  localPath = unwrapPath(res);
+                } catch (err) {
+                  const msg = String(err && err.message ? err.message : err);
+                  if (!/\\b404\\b|not found|Unsupported IPC channel/i.test(msg)) {
+                    throw err;
+                  }
+                }
+                if (!localPath && sessionId) {
+                  try {
+                    const listed = await invoke('files:list', sessionId, 0, 200);
+                    const items = Array.isArray(listed) ? listed : (listed && Array.isArray(listed.files) ? listed.files : []);
+                    const matches = (f) => f && (
+                      f.path === pathOnly
+                      || f.source_path === pathOnly
+                      || f.filename === pathOnly
+                      || (f.path && f.path.endsWith('/' + pathOnly))
+                      || (f.source_path && f.source_path.endsWith('/' + pathOnly))
+                    );
+                    const match = typeof items.findLast === 'function'
+                      ? items.findLast(matches)
+                      : [...items].reverse().find(matches);
+                    if (match) {
+                      localPath = unwrapPath(await invoke('files:download-to-path', sessionId, match));
+                    }
+                  } catch (_) {}
+                }
+                if (!localPath) {
+                  throw new Error('Linked file failed: 404');
+                }
+                await invokeNative('native:open-file-path', localPath);
+                return localPath;
+              },
+              openLocalPath: async (sessionId, target) => {
+                if (!(await isActiveServerLocal())) {
+                  throw new Error('Local file paths can only be opened for chats on this computer.');
+                }
+                let clean = String(target || '').trim();
+                if (!clean) return;
+                if (!clean.startsWith('/') && !clean.startsWith('~')) {
+                  if (!sessionId) {
+                    throw new Error('This chat has no working directory to resolve a relative path.');
+                  }
+                  let root = '';
+                  try {
+                    const info = await invoke('workspace:info', sessionId);
+                    root = info && typeof info.root === 'string' ? info.root.replace(/\\/+$/, '') : '';
+                  } catch (_) {
+                    root = '';
+                  }
+                  if (!root || (!root.startsWith('/') && !root.startsWith('~'))) {
+                    throw new Error('This chat has no working directory to resolve a relative path.');
+                  }
+                  clean = `${root}/${clean.replace(/^\\.\\//, '')}`;
+                }
+                return invokeNative('native:open-local-path', clean);
+              },
               reveal: async (sessionId, file) => {
-                const localPath = (file && file.path && String(file.path).startsWith('/'))
-                  ? String(file.path)
-                  : await invoke('files:download-to-path', sessionId, file);
-                if (localPath) await invokeNative('native:show-item', localPath);
-                return Boolean(localPath);
+                let localPath = null;
+                const candidate = file && file.path ? String(file.path) : '';
+                if (candidate.startsWith('/') && (await isActiveServerLocal())) {
+                  if (await invokeNative('native:file-exists', candidate)) {
+                    localPath = candidate;
+                  }
+                }
+                if (!localPath) {
+                  localPath = await invoke('files:download-to-path', sessionId, file);
+                }
+                if (!localPath) return false;
+                return Boolean(await invokeNative('native:show-item', localPath));
               },
               beginDrag: async (sessionId, file) => {
                 try {
@@ -596,7 +900,21 @@ enum PreloadBridgeScript {
               get: (sessionId, name) => invoke('canvas:get', sessionId, name),
               cached: (sessionId, name) => invoke('canvas:cached', sessionId, name),
               source: (sessionId, name) => invoke('canvas:source', sessionId, name),
-              exportHtml: (sessionId, name, theme) => invoke('canvas:export-html', sessionId, name, theme),
+              exportHtml: async (sessionId, name, theme) => {
+                const themeArg = typeof theme === 'string'
+                  ? theme
+                  : (theme && typeof theme === 'object' ? JSON.stringify(theme) : 'dark');
+                const res = await invoke('canvas:export-html', sessionId, name, themeArg);
+                const html = typeof res === 'string'
+                  ? res
+                  : (res && typeof res.html === 'string' ? res.html : (res && typeof res.content === 'string' ? res.content : null));
+                if (html === null) {
+                  throw new Error('Canvas export returned empty HTML');
+                }
+                const safeName = String(name || 'canvas').replace(/[^A-Za-z0-9._-]+/g, '_') || 'canvas';
+                const filename = safeName.endsWith('.html') ? safeName : `${safeName}.html`;
+                return invokeNative('native:save-text-file', html, filename, ['html']);
+              },
               putState: (sessionId, name, state) => invoke('canvas:put-state', sessionId, name, state),
               putSource: (sessionId, name, source, baseRevision) => invoke('canvas:put-source', sessionId, name, source, baseRevision),
               comments: (sessionId, name) => invoke('canvas:comments', sessionId, name),
@@ -683,7 +1001,30 @@ enum PreloadBridgeScript {
               analyticsDisabled: true,
               openExternal: url => invokeNative('native:open-external', url),
               showItemInFolder: path => invokeNative('native:show-item', path),
-              openInZed: input => invokeNative('native:open-in-zed', input),
+              openInZed: async input => {
+                if (!input || typeof input !== 'object') {
+                  return invokeNative('native:open-in-zed', input);
+                }
+                const payload = Object.assign({}, input);
+                const sshHost = typeof payload.sshHost === 'string' ? payload.sshHost.trim() : '';
+                const hostAlias = typeof payload.hostAlias === 'string' ? payload.hostAlias.trim() : '';
+                if (sshHost && hostAlias && !payload.tunnelPort && payload.sessionId) {
+                  try {
+                    const rec = await invoke(
+                      'ports:start',
+                      payload.profileId,
+                      payload.profileGeneration,
+                      payload.sessionId,
+                      22
+                    );
+                    const localPort = rec && (Number(rec.localPort) || Number(rec.local_port));
+                    if (Number.isInteger(localPort) && localPort > 0 && localPort <= 65535) {
+                      payload.tunnelPort = localPort;
+                    }
+                  } catch (_) {}
+                }
+                return invokeNative('native:open-in-zed', payload);
+              },
               zedWorkspaceFolders: input => invoke('native:zed-workspace-folders', input),
               setBadge: count => invokeNative('native:set-badge', count),
               notify: payload => invokeNative('native:notify', payload),
@@ -691,7 +1032,11 @@ enum PreloadBridgeScript {
               readClipboard: () => invokeNative('native:clipboard:read'),
               writeClipboard: text => invokeNative('native:clipboard:write', text),
               getGlobalHotkey: () => invokeNative('native:global-hotkey:get'),
-              setGlobalHotkey: accelerator => invokeNative('native:global-hotkey:set', accelerator),
+              setGlobalHotkey: accelerator => (
+                accelerator === undefined
+                  ? Promise.reject(new Error('accelerator must be a string or null'))
+                  : invokeNative('native:global-hotkey:set', accelerator)
+              ),
               readyForNotifications: () => invoke('native:notification:ready'),
               readyForSecurePeerInvite: () => invoke('native:secure-peer-invite:ready'),
               closeWindow: () => invokeNative('native:close-window'),

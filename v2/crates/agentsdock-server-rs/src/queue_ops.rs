@@ -233,6 +233,13 @@ impl QueueCoordinator {
         if let Some(ref sid) = req.shared_chat_id { ev_extra.insert("shared_chat_id".into(), Value::String(sid.clone())); }
         if let Some(ref djid) = req.digest_job_id { ev_extra.insert("digest_job_id".into(), Value::String(djid.clone())); }
         if let Some(ref sk) = req.skill_selection { ev_extra.insert("skill_selection".into(), sk.clone()); }
+        let provider_prompt = inject_attached_files_with_state_dir(
+            &self.store,
+            &self.state_dir,
+            &sess.id,
+            &req.prompt,
+            &req.file_ids,
+        );
         // Snapshot readers must see the dequeue at the same boundary as its durable start event.
         let mut queues = queued_id.as_ref().map(|_| self.queues.lock());
         let ev = self.store.append_event(&sess.id, Event {
@@ -251,7 +258,7 @@ impl QueueCoordinator {
         }
         drop(queues);
         let updated_sess = self.store.get_session(&sess.id).ok().flatten().unwrap_or_else(|| sess.clone());
-        (self.launcher)(self.store.clone(), updated_sess.clone(), run_id, req.prompt);
+        (self.launcher)(self.store.clone(), updated_sess.clone(), run_id, provider_prompt);
 
         let mut body = serde_json::json!({ "session": updated_sess, "event": ev, "queued": false });
         if let Some(cid) = req_id { body.as_object_mut().unwrap().insert("client_request_id".into(), Value::String(cid)); }
@@ -392,7 +399,20 @@ impl QueueCoordinator {
 
         if sess.running {
             if let Some(hook) = self.steer_hook.lock().clone() {
-                match hook(session_id, &item) {
+                let mut hook_item = item.clone();
+                if !hook_item.file_ids.is_empty() {
+                    if hook_item.display_prompt.is_none() {
+                        hook_item.display_prompt = Some(item.prompt.clone());
+                    }
+                    hook_item.prompt = inject_attached_files_with_state_dir(
+                        &self.store,
+                        &self.state_dir,
+                        session_id,
+                        &item.prompt,
+                        &item.file_ids,
+                    );
+                }
+                match hook(session_id, &hook_item) {
                     Ok(steer_res) => {
                         let ev = self.store.append_event(session_id, Event {
                             event_type: "turn_steered".into(), queued_id: Some(queued_id.to_string()),
@@ -486,7 +506,7 @@ impl QueueCoordinator {
                 for item in list.iter_mut() {
                     if !item.paused.unwrap_or(false) {
                         item.paused = Some(true);
-                        item.pause_reason = Some("stopped_by_user".into());
+                        item.pause_reason = Some("stopped".into());
                         count += 1;
                     }
                 }
@@ -543,6 +563,76 @@ pub async fn stop_session_fenced(store: &Arc<ServerStore>, session_id: &str) -> 
     let owner = store.queue_owner.read().upgrade();
     if let Some(owner) = owner { return owner.stop_session_fenced(session_id).await; }
     QueueCoordinator::from_store(store.clone()).stop_session_fenced(session_id).await
+}
+
+pub fn inject_attached_files_into_prompt(
+    store: &ServerStore,
+    session_id: &str,
+    prompt: &str,
+    file_ids: &[String],
+) -> String {
+    let state_dir = default_state_dir(store);
+    inject_attached_files_with_state_dir(store, &state_dir, session_id, prompt, file_ids)
+}
+
+fn inject_attached_files_with_state_dir(
+    store: &ServerStore,
+    state_dir: &std::path::Path,
+    session_id: &str,
+    prompt: &str,
+    file_ids: &[String],
+) -> String {
+    if file_ids.is_empty() || prompt.contains("[Attached files]") {
+        return prompt.to_string();
+    }
+    let mut by_id: HashMap<String, agentsdock_proto::AgentFile> = HashMap::new();
+    for f in store.list_files(session_id).unwrap_or_default() {
+        if !f.id.is_empty() && (f.session_id.is_empty() || f.session_id == session_id) {
+            by_id.insert(f.id.clone(), f);
+        }
+    }
+    let files_dir = state_dir.join("files").join(sanitize_segment(session_id));
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut lines: Vec<String> = Vec::new();
+    for raw_id in file_ids {
+        let fid = raw_id.trim();
+        if fid.is_empty() || !seen.insert(fid.to_string()) {
+            continue;
+        }
+        let rec = by_id.get(fid).cloned().or_else(|| {
+            let meta_path = files_dir.join(sanitize_segment(fid)).join("meta.json");
+            std::fs::read_to_string(meta_path)
+                .ok()
+                .and_then(|s| serde_json::from_str::<agentsdock_proto::AgentFile>(&s).ok())
+                .filter(|f| f.session_id.is_empty() || f.session_id == session_id)
+        });
+        let Some(rec) = rec else {
+            continue;
+        };
+        let path = rec
+            .path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| rec.source_path.as_deref().map(str::trim).filter(|s| !s.is_empty()));
+        let Some(path) = path else {
+            continue;
+        };
+        let filename = if rec.name.trim().is_empty() { "file" } else { rec.name.trim() };
+        let content_type = if rec.mime_type.trim().is_empty() {
+            "application/octet-stream"
+        } else {
+            rec.mime_type.trim()
+        };
+        lines.push(format!("- {path} ({filename}, {content_type})"));
+    }
+    if lines.is_empty() {
+        return prompt.to_string();
+    }
+    format!(
+        "{prompt}\n\n[Attached files]\n{}\nUse these local paths directly when needed.",
+        lines.join("\n")
+    )
 }
 
 fn queued_turn_to_request(item: QueuedTurn) -> TurnRequest {

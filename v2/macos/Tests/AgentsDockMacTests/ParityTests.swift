@@ -124,12 +124,16 @@ final class AgentsDockMacParityTests: XCTestCase {
             "cron_expression": "0 * * * *",
             "context_mode": "standalone",
         ])
-        _ = try core.dispatchRaw([
+        // Offline optimistic turns have no synced server event_id yet; AddPin must fail closed
+        // instead of fabricating a synthetic `seq_1` id that triggers HTTP 404/422 on servers.
+        XCTAssertThrowsError(try core.dispatchRaw([
             "type": "add_pin",
             "session_id": sid,
             "event_seq": 1,
             "label": "Initial prompt",
-        ])
+        ])) { err in
+            XCTAssertTrue(String(describing: err).contains("no synced event_id"))
+        }
         _ = try core.dispatchRaw([
             "type": "create_side_chat",
             "parent_session_id": sid,
@@ -154,7 +158,7 @@ final class AgentsDockMacParityTests: XCTestCase {
         XCTAssertEqual(snapFull.theme, "light")
         XCTAssertEqual(snapFull.bandwidth_mode, "extreme")
         XCTAssertEqual(snapFull.jobs.count, 1)
-        XCTAssertEqual(snapFull.pins.count, 1)
+        XCTAssertEqual(snapFull.pins.count, 0)
         XCTAssertEqual(snapFull.side_chats.count, 1)
         XCTAssertEqual(snapFull.secure_peers.count, 1)
         XCTAssertEqual(snapFull.team_mail.count, 1)

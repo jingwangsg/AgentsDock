@@ -1629,6 +1629,18 @@ impl AcpTurnProjector {
                                 }
                             }
                         }
+                        if output_str.is_empty() {
+                            if let Some(raw_val) = raw_out {
+                                let non_empty_structured = match raw_val {
+                                    serde_json::Value::Object(map) => !map.is_empty(),
+                                    serde_json::Value::Array(arr) => !arr.is_empty(),
+                                    _ => false,
+                                };
+                                if non_empty_structured {
+                                    output_str = raw_val.to_string();
+                                }
+                            }
+                        }
                         let exit_code = raw_out
                             .and_then(|v| v.get("exit_code"))
                             .and_then(|v| v.as_i64())
@@ -2313,7 +2325,7 @@ pub async fn run_gemini_acp_turn(
                                                 );
                                             }
                                             for ev in projector.flush(false) {
-                                                let _ = store.append_event(session_id, ev, 4096);
+                                                let _ = store.emit_runner_event(session_id, ev, 4096);
                                             }
                                             let mut steered_ev = Event {
                                                 event_type: "turn_steered".into(),
@@ -2410,7 +2422,7 @@ pub async fn run_gemini_acp_turn(
                                                 match projector.handle_update(upd, cur_seq) {
                                                     Ok(events) => {
                                                         for ev in events {
-                                                            let _ = store.append_event(session_id, ev, 4096);
+                                                            let _ = store.emit_runner_event(session_id, ev, 4096);
                                                         }
                                                     }
                                                     Err(limit_err) => return Err(limit_err),
@@ -2694,10 +2706,10 @@ pub async fn run_gemini_acp_turn(
 
             let keep_partial = stopped || attempt_error.is_some();
             for ev in projector.flush(keep_partial) {
-                let _ = store.append_event(&session_id, ev, 4096);
+                let _ = store.emit_runner_event(&session_id, ev, 4096);
             }
             for ev in projector.close_open_tools() {
-                let _ = store.append_event(&session_id, ev, 4096);
+                let _ = store.emit_runner_event(&session_id, ev, 4096);
             }
             drop(child_in);
         }
@@ -2891,7 +2903,7 @@ pub async fn run_gemini_acp_turn(
     if let Some(sr) = last_stop_reason {
         finished_ev.extra.insert("stopReason".into(), serde_json::json!(sr));
     }
-    let _ = store.append_event(&session_id, finished_ev, 4096);
+    let _ = store.emit_runner_event(&session_id, finished_ev, 4096);
     store.finish_active_run(&session_id, &run_id);
 }
 
@@ -3494,5 +3506,39 @@ for raw in sys.stdin:
         assert_eq!(fin.result_text.as_deref(), Some("STEERED_DONE"));
         assert_eq!(fin.extra.get("stopReason").and_then(|v| v.as_str()), Some("end_turn"));
         assert_eq!(fin.extra.get("usage").and_then(|u| u.get("inputTokens")).and_then(|v| v.as_u64()), Some(7));
+    }
+
+    #[test]
+    fn tool_call_update_preserves_structured_raw_output_for_invoke_subagent() {
+        let mut proj = AcpTurnProjector::new("run_sub_1".into(), Vec::new(), 0);
+        let start_evs = proj
+            .handle_update(
+                &serde_json::json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call_sub_1",
+                    "name": "invoke_subagent",
+                    "rawInput": { "TypeName": "research", "Role": "Auditor", "Prompt": "Check" }
+                }),
+                1,
+            )
+            .unwrap();
+        assert_eq!(start_evs.len(), 1);
+        assert_eq!(start_evs[0].event_type, "tool_started");
+
+        let fin_evs = proj
+            .handle_update(
+                &serde_json::json!({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call_sub_1",
+                    "status": "completed",
+                    "rawOutput": { "conversationId": "conv-abc-123" }
+                }),
+                2,
+            )
+            .unwrap();
+        assert_eq!(fin_evs.len(), 1);
+        assert_eq!(fin_evs[0].event_type, "tool_finished");
+        let out = fin_evs[0].output.as_deref().unwrap_or("");
+        assert!(out.contains("\"conversationId\":\"conv-abc-123\""), "got: {out}");
     }
 }

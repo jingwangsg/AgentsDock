@@ -24,15 +24,17 @@ use chrono::Utc;
 use ed25519_dalek::{Signer, SigningKey};
 use parking_lot::Mutex;
 use rand::rngs::OsRng;
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::net::SocketAddr;
 use std::path::{Component, Path};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use uuid::Uuid;
 use x25519_dalek::{PublicKey as X25519Public, StaticSecret as X25519Secret};
 
@@ -431,6 +433,10 @@ pub enum EngineCommand {
         session_id: String,
         ch: String,
     },
+    SelectTerminalSurface {
+        #[serde(default)]
+        surface_id: Option<String>,
+    },
     GitSnapshot {
         repo_path: String,
     },
@@ -533,6 +539,28 @@ pub struct EngineCommandResult {
     pub revision: u64,
 }
 
+fn serialize_snapshot_sessions<S>(
+    sessions: &[Session],
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    use serde::ser::SerializeSeq;
+    let mut seq = serializer.serialize_seq(Some(sessions.len()))?;
+    for sess in sessions {
+        let mut val = serde_json::to_value(sess).map_err(serde::ser::Error::custom)?;
+        if let Some(obj) = val.as_object_mut() {
+            // load-bearing: agentsdock-proto::Session skips false `needs_user_action` for wire
+            // compactness, while Swift's `SessionModel` decodes `needs_user_action: Bool` strictly.
+            obj.entry("needs_user_action")
+                .or_insert(serde_json::Value::Bool(sess.needs_user_action));
+        }
+        seq.serialize_element(&val)?;
+    }
+    seq.end()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineSnapshot {
     pub revision: u64,
@@ -543,6 +571,7 @@ pub struct EngineSnapshot {
     pub active_session_id: Option<String>,
     pub secondary_session_id: Option<String>,
     pub profiles: Vec<ServerProfile>,
+    #[serde(serialize_with = "serialize_snapshot_sessions")]
     pub sessions: Vec<Session>,
     pub folder_order: Vec<String>,
     pub timeline: SemanticTimeline,
@@ -569,19 +598,557 @@ pub struct EngineSnapshot {
     pub last_error: Option<String>,
 }
 
+/// Computes a lowercase hex SHA-256 digest (used for cache keying without storing raw secrets).
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+const B64_STD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const B64_URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+const MAX_WS_FRAME_BYTES: usize = 4 * 1024 * 1024;
+const TERMINAL_WS_PROTOCOL: &str = "agentsdock-terminal-v1";
+
+fn encode_b64_with_alphabet(input: &[u8], alphabet: &[u8; 64], pad: bool) -> String {
+    let mut out = String::with_capacity(((input.len() + 2) / 3) * 4);
+    let mut i = 0;
+    while i < input.len() {
+        let b0 = input[i] as u32;
+        let b1 = if i + 1 < input.len() { input[i + 1] as u32 } else { 0 };
+        let b2 = if i + 2 < input.len() { input[i + 2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(alphabet[((n >> 18) & 0x3f) as usize] as char);
+        out.push(alphabet[((n >> 12) & 0x3f) as usize] as char);
+        if i + 1 < input.len() {
+            out.push(alphabet[((n >> 6) & 0x3f) as usize] as char);
+        } else if pad {
+            out.push('=');
+        }
+        if i + 2 < input.len() {
+            out.push(alphabet[(n & 0x3f) as usize] as char);
+        } else if pad {
+            out.push('=');
+        }
+        i += 3;
+    }
+    out
+}
+
+fn encode_b64_standard(input: &[u8]) -> String {
+    encode_b64_with_alphabet(input, B64_STD, true)
+}
+
+fn encode_b64url_nopad(input: &[u8]) -> String {
+    encode_b64_with_alphabet(input, B64_URL, false)
+}
+
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn is_valid_side_chat_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedSecurePeerEndpoint {
+    host: String,
+    port: u16,
+    expected_ca_fingerprint: Option<String>,
+    display_name: Option<String>,
+}
+
+fn parse_secure_peer_endpoint(raw: &str) -> Result<ParsedSecurePeerEndpoint> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("secure peer endpoint is empty");
+    }
+    // Support deep link: agentsdock://secure-peer/join?host=...&port=...&fingerprint=...
+    if let Some((_, query)) = trimmed.split_once('?') {
+        if trimmed.to_ascii_lowercase().starts_with("agentsdock://") {
+            let mut host = String::new();
+            let mut port: u16 = 7851;
+            let mut fp: Option<String> = None;
+            let mut display_name: Option<String> = None;
+            for pair in query.split('&') {
+                let Some((k, v)) = pair.split_once('=') else {
+                    continue;
+                };
+                let val = percent_decode(v).trim().to_string();
+                if val.is_empty() {
+                    continue;
+                }
+                match k.trim().to_ascii_lowercase().as_str() {
+                    "host" => host = val,
+                    "port" => {
+                        port = val
+                            .parse::<u16>()
+                            .map_err(|_| anyhow!("invalid secure peer port: {}", val))?;
+                    }
+                    "fingerprint" | "expected_ca_fingerprint" | "ca_fingerprint" => {
+                        fp = Some(val);
+                    }
+                    "display_name" | "name" => {
+                        display_name = Some(val);
+                    }
+                    _ => {}
+                }
+            }
+            if host.is_empty() {
+                anyhow::bail!("secure peer pairing link missing host");
+            }
+            if port < 1024 {
+                anyhow::bail!("secure peer port must be between 1024 and 65535");
+            }
+            return Ok(ParsedSecurePeerEndpoint {
+                host,
+                port,
+                expected_ca_fingerprint: fp,
+                display_name,
+            });
+        }
+    }
+
+    // Strip optional transport scheme (quic://, https://, http://, ws://, wss://).
+    let authority = if let Some(idx) = trimmed.find("://") {
+        let rest = &trimmed[idx + 3..];
+        rest.split('/').next().unwrap_or("")
+    } else {
+        trimmed.split('/').next().unwrap_or("")
+    }
+    .trim();
+
+    if authority.is_empty() {
+        anyhow::bail!("secure peer endpoint missing host");
+    }
+
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let Some((h, tail)) = rest.split_once(']') else {
+            anyhow::bail!("invalid bracketed secure peer endpoint");
+        };
+        let p = if let Some(p_str) = tail.strip_prefix(':') {
+            p_str
+                .parse::<u16>()
+                .map_err(|_| anyhow!("invalid secure peer port: {}", p_str))?
+        } else if tail.is_empty() {
+            7851
+        } else {
+            anyhow::bail!("invalid secure peer endpoint suffix");
+        };
+        (h.trim().to_string(), p)
+    } else if let Some((h, p_str)) = authority.rsplit_once(':') {
+        let p = p_str
+            .parse::<u16>()
+            .map_err(|_| anyhow!("invalid secure peer port: {}", p_str))?;
+        (h.trim().to_string(), p)
+    } else {
+        (authority.to_string(), 7851)
+    };
+
+    if host.is_empty() {
+        anyhow::bail!("secure peer endpoint missing host");
+    }
+    if port < 1024 {
+        anyhow::bail!("secure peer port must be between 1024 and 65535");
+    }
+    Ok(ParsedSecurePeerEndpoint {
+        host,
+        port,
+        expected_ca_fingerprint: None,
+        display_name: None,
+    })
+}
+
+fn parse_single_team_recipient(raw: &str) -> serde_json::Value {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("@@all")
+        || trimmed.eq_ignore_ascii_case("all")
+        || trimmed.eq_ignore_ascii_case("@@bulletin")
+        || trimmed.eq_ignore_ascii_case("bulletin")
+    {
+        return serde_json::json!({ "kind": "all" });
+    }
+    if trimmed.eq_ignore_ascii_case("@@all_servers")
+        || trimmed.eq_ignore_ascii_case("all_servers")
+    {
+        return serde_json::json!({ "kind": "all_servers" });
+    }
+    if let Some(id) = trimmed.strip_prefix("human:").map(str::trim).filter(|s| !s.is_empty()) {
+        return serde_json::json!({ "kind": "human", "id": id });
+    }
+    if let Some(id) = trimmed.strip_prefix("server:").map(str::trim).filter(|s| !s.is_empty()) {
+        return serde_json::json!({ "kind": "server", "id": id });
+    }
+    let clean = trimmed.trim_start_matches("@@").trim();
+    if clean.is_empty() {
+        serde_json::json!({ "kind": "all" })
+    } else {
+        serde_json::json!({ "kind": "server", "id": clean })
+    }
+}
+
+fn parse_team_mail_recipients(body: &serde_json::Value) -> Vec<serde_json::Value> {
+    if let Some(arr) = body.get("recipients").and_then(|v| v.as_array()) {
+        let mut out = Vec::new();
+        for entry in arr {
+            if let Some(s) = entry.as_str() {
+                out.push(parse_single_team_recipient(s));
+            } else if let Some(obj) = entry.as_object() {
+                if let Some(kind) = obj.get("kind").and_then(|v| v.as_str()).map(str::trim) {
+                    match kind {
+                        "all" | "all_servers" => out.push(serde_json::json!({ "kind": kind })),
+                        "server" | "human" => {
+                            if let Some(id) = obj
+                                .get("id")
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                out.push(serde_json::json!({ "kind": kind, "id": id }));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    let single = body
+        .get("recipient")
+        .and_then(|v| v.as_str())
+        .unwrap_or("@@all");
+    vec![parse_single_team_recipient(single)]
+}
+
+enum SurfaceWsOutbound {
+    Input(Vec<u8>),
+    Resize { cols: u16, rows: u16 },
+    Pong(Vec<u8>),
+}
+
+struct SurfaceTerminalWsHandle {
+    server_url: String,
+    token_hash: String,
+    tx: tokio::sync::mpsc::UnboundedSender<SurfaceWsOutbound>,
+    alive: Arc<AtomicBool>,
+    tasks: [tokio::task::JoinHandle<()>; 2],
+}
+
+impl SurfaceTerminalWsHandle {
+    fn abort(&self) {
+        self.alive.store(false, Ordering::Release);
+        self.tasks[0].abort();
+        self.tasks[1].abort();
+    }
+}
+
+enum WsIncoming {
+    Binary(Vec<u8>),
+    Text,
+    Ping(Vec<u8>),
+    Close,
+}
+
+struct WsReader {
+    reader: tokio::net::tcp::OwnedReadHalf,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl WsReader {
+    fn new(reader: tokio::net::tcp::OwnedReadHalf, leftover: Vec<u8>) -> Self {
+        Self {
+            reader,
+            buf: leftover,
+            pos: 0,
+        }
+    }
+
+    async fn read_exact_bytes(&mut self, len: usize) -> Result<Vec<u8>> {
+        let mut out = vec![0u8; len];
+        let mut filled = 0usize;
+        if self.pos < self.buf.len() {
+            let take = (self.buf.len() - self.pos).min(len);
+            out[..take].copy_from_slice(&self.buf[self.pos..self.pos + take]);
+            self.pos += take;
+            filled += take;
+            if self.pos >= self.buf.len() {
+                self.buf.clear();
+                self.pos = 0;
+            }
+        }
+        while filled < len {
+            let n = self.reader.read(&mut out[filled..]).await?;
+            if n == 0 {
+                anyhow::bail!("terminal websocket eof");
+            }
+            filled += n;
+        }
+        Ok(out)
+    }
+
+    async fn read_frame(&mut self) -> Result<(bool, u8, Vec<u8>)> {
+        let hdr = self.read_exact_bytes(2).await?;
+        let fin = (hdr[0] & 0x80) != 0;
+        let opcode = hdr[0] & 0x0f;
+        let masked = (hdr[1] & 0x80) != 0;
+        let len7 = (hdr[1] & 0x7f) as u64;
+        let payload_len = match len7 {
+            0..=125 => len7 as usize,
+            126 => {
+                let b = self.read_exact_bytes(2).await?;
+                u16::from_be_bytes([b[0], b[1]]) as usize
+            }
+            127 => {
+                let b = self.read_exact_bytes(8).await?;
+                let v = u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+                usize::try_from(v).map_err(|_| anyhow!("ws frame too large"))?
+            }
+            _ => unreachable!(),
+        };
+        if payload_len > MAX_WS_FRAME_BYTES {
+            anyhow::bail!("terminal websocket frame exceeds limit: {}", payload_len);
+        }
+        let mask_key = if masked {
+            let m = self.read_exact_bytes(4).await?;
+            Some([m[0], m[1], m[2], m[3]])
+        } else {
+            None
+        };
+        let mut payload = if payload_len > 0 {
+            self.read_exact_bytes(payload_len).await?
+        } else {
+            Vec::new()
+        };
+        if let Some(mask) = mask_key {
+            for (i, b) in payload.iter_mut().enumerate() {
+                *b ^= mask[i & 3];
+            }
+        }
+        Ok((fin, opcode, payload))
+    }
+
+    async fn read_message(&mut self) -> Result<Option<WsIncoming>> {
+        let mut frag_opcode: Option<u8> = None;
+        let mut frag_buf: Vec<u8> = Vec::new();
+        loop {
+            let (fin, opcode, payload) = self.read_frame().await?;
+            match opcode {
+                0x8 => return Ok(Some(WsIncoming::Close)),
+                0x9 => return Ok(Some(WsIncoming::Ping(payload))),
+                0xA => continue, // pong
+                0x1 | 0x2 => {
+                    if fin {
+                        return Ok(Some(if opcode == 0x1 {
+                            WsIncoming::Text
+                        } else {
+                            WsIncoming::Binary(payload)
+                        }));
+                    }
+                    frag_opcode = Some(opcode);
+                    frag_buf = payload;
+                }
+                0x0 => {
+                    if frag_buf.len().saturating_add(payload.len()) > MAX_WS_FRAME_BYTES {
+                        anyhow::bail!("fragmented websocket message exceeds limit");
+                    }
+                    frag_buf.extend_from_slice(&payload);
+                    if fin {
+                        let op = frag_opcode.take().unwrap_or(0x2);
+                        let data = std::mem::take(&mut frag_buf);
+                        return Ok(Some(if op == 0x1 {
+                            WsIncoming::Text
+                        } else {
+                            WsIncoming::Binary(data)
+                        }));
+                    }
+                }
+                _ => continue,
+            }
+        }
+    }
+}
+
+async fn ws_write_frame(
+    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    opcode: u8,
+    payload: &[u8],
+) -> Result<()> {
+    let mut header = Vec::with_capacity(14);
+    header.push(0x80 | (opcode & 0x0f));
+    let len = payload.len();
+    if len < 126 {
+        header.push(0x80 | (len as u8));
+    } else if len <= u16::MAX as usize {
+        header.push(0x80 | 126);
+        header.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        header.push(0x80 | 127);
+        header.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+    let mut mask = [0u8; 4];
+    OsRng.fill_bytes(&mut mask);
+    header.extend_from_slice(&mask);
+    let mut masked = Vec::with_capacity(len);
+    for (i, &b) in payload.iter().enumerate() {
+        masked.push(b ^ mask[i & 3]);
+    }
+    writer.write_all(&header).await?;
+    if !masked.is_empty() {
+        writer.write_all(&masked).await?;
+    }
+    writer.flush().await?;
+    Ok(())
+}
+
+fn parse_ws_authority(server_url: &str) -> Result<(String, u16, String, String)> {
+    let trimmed = server_url.trim().trim_end_matches('/');
+    let (default_port, rest) = if let Some(r) = trimmed.strip_prefix("http://") {
+        (80u16, r)
+    } else if let Some(r) = trimmed.strip_prefix("ws://") {
+        (80u16, r)
+    } else if trimmed.starts_with("https://") || trimmed.starts_with("wss://") {
+        anyhow::bail!("standalone terminal websocket requires ws:// or http:// server_url");
+    } else {
+        anyhow::bail!("unsupported server_url scheme for terminal websocket");
+    };
+    let (authority, base_path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], rest[idx..].trim_end_matches('/').to_string()),
+        None => (rest, String::new()),
+    };
+    if authority.is_empty() {
+        anyhow::bail!("missing host in server_url");
+    }
+    let (connect_host, port) = if let Some(r) = authority.strip_prefix('[') {
+        let Some((h, tail)) = r.split_once(']') else {
+            anyhow::bail!("invalid IPv6 host in server_url");
+        };
+        let p = if let Some(p_str) = tail.strip_prefix(':') {
+            p_str.parse::<u16>()?
+        } else {
+            default_port
+        };
+        (h.to_string(), p)
+    } else if let Some((h, p_str)) = authority.rsplit_once(':') {
+        (h.to_string(), p_str.parse::<u16>()?)
+    } else {
+        (authority.to_string(), default_port)
+    };
+    let host_header = authority.to_string();
+    Ok((connect_host, port, host_header, base_path))
+}
+
+async fn ws_connect_once(
+    connect_host: &str,
+    port: u16,
+    host_header: &str,
+    request_target: &str,
+    access_token: &str,
+) -> Result<(u16, Option<(tokio::net::TcpStream, Vec<u8>)>)> {
+    let mut stream = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::net::TcpStream::connect((connect_host, port)),
+    )
+    .await
+    .map_err(|_| anyhow!("terminal websocket connect timeout"))??;
+    let _ = stream.set_nodelay(true);
+
+    let mut key_raw = [0u8; 16];
+    OsRng.fill_bytes(&mut key_raw);
+    let ws_key = encode_b64_standard(&key_raw);
+    let mut protocols = String::from(TERMINAL_WS_PROTOCOL);
+    if !access_token.is_empty() {
+        protocols.push_str(", agentsdock-token.");
+        protocols.push_str(&encode_b64url_nopad(access_token.as_bytes()));
+    }
+    let req = format!(
+        "GET {request_target} HTTP/1.1\r\n\
+         Host: {host_header}\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Key: {ws_key}\r\n\
+         Sec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Protocol: {protocols}\r\n\
+         \r\n"
+    );
+    tokio::time::timeout(Duration::from_secs(5), stream.write_all(req.as_bytes()))
+        .await
+        .map_err(|_| anyhow!("terminal websocket handshake write timeout"))??;
+
+    let mut buf = Vec::with_capacity(1024);
+    let mut tmp = [0u8; 1024];
+    let header_end = loop {
+        let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut tmp))
+            .await
+            .map_err(|_| anyhow!("terminal websocket handshake read timeout"))??;
+        if n == 0 {
+            anyhow::bail!("terminal websocket closed during handshake");
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if buf.len() > 16 * 1024 {
+            anyhow::bail!("terminal websocket handshake header too large");
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..header_end]);
+    let status_code = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    if status_code != 101 {
+        return Ok((status_code, None));
+    }
+    let leftover = buf[header_end..].to_vec();
+    Ok((101, Some((stream, leftover))))
+}
+
 /// Unified local-first client engine shared identically by macOS (Swift C-ABI) and Android (Kotlin JNI).
 pub struct AgentsDockEngine {
     rt: tokio::runtime::Runtime,
     store: Arc<LocalStore>,
     transport: Arc<DualTransportClient>,
+    http_client: reqwest::Client,
     is_ephemeral_db: bool,
-    revision: AtomicU64,
+    revision: Arc<AtomicU64>,
     state: Mutex<EngineInnerState>,
     notifications: Mutex<VecDeque<serde_json::Value>>,
     /// Scoped by `(profile_id, cache_key)` so profile switches & rewinds never leak stale ASTs.
     md_caches: Mutex<HashMap<(String, String), IncrementalMarkdownCache>>,
     /// Scoped by `(profile_id, session_id)` so terminals never collide across profiles.
-    terminals: Mutex<HashMap<(String, String), VirtualTerminal>>,
+    terminals: Arc<Mutex<HashMap<(String, String), VirtualTerminal>>>,
+    /// Active standalone terminal surface WebSocket streams keyed by `(profile_id, surface_id)`.
+    surface_ws_terminals: Mutex<HashMap<(String, String), SurfaceTerminalWsHandle>>,
     /// Pending optimistic events held strictly in memory (never written as synthetic positive-seq rows
     /// into `LocalStore.events`, preventing `max_local_event_seq()` poisoning).
     pending_optimistic: Mutex<HashMap<(String, String), Vec<PendingOptimisticEvent>>>,
@@ -590,11 +1157,20 @@ pub struct AgentsDockEngine {
     peer_identity: Mutex<DurablePeerIdentity>,
 }
 
+impl Drop for AgentsDockEngine {
+    fn drop(&mut self) {
+        for (_, h) in self.surface_ws_terminals.lock().drain() {
+            h.abort();
+        }
+    }
+}
+
 struct EngineInnerState {
     theme: String,
     scope: ProfileScopeFence,
     active_session_id: Option<String>,
     secondary_session_id: Option<String>,
+    active_terminal_id: Option<String>,
     connection_state: ConnectionState,
     health: Option<Health>,
     runtime_catalog: Option<RuntimeCatalogSnapshot>,
@@ -615,6 +1191,12 @@ impl AgentsDockEngine {
             .build()?;
         let store = Arc::new(LocalStore::open(db_path)?);
         let transport = Arc::new(DualTransportClient::new()?);
+        let http_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .pool_idle_timeout(Duration::from_secs(30))
+            .build()?;
         let is_ephemeral_db = db_path == ":memory:";
 
         let mut profiles = store.list_profiles()?;
@@ -674,8 +1256,9 @@ impl AgentsDockEngine {
             rt,
             store,
             transport,
+            http_client,
             is_ephemeral_db,
-            revision: AtomicU64::new(1),
+            revision: Arc::new(AtomicU64::new(1)),
             state: Mutex::new(EngineInnerState {
                 theme,
                 scope: ProfileScopeFence {
@@ -685,6 +1268,7 @@ impl AgentsDockEngine {
                 },
                 active_session_id: None,
                 secondary_session_id: None,
+                active_terminal_id: None,
                 connection_state: ConnectionState::Cached,
                 health: None,
                 runtime_catalog: cached_catalog,
@@ -697,7 +1281,8 @@ impl AgentsDockEngine {
             }),
             notifications: Mutex::new(VecDeque::new()),
             md_caches: Mutex::new(HashMap::new()),
-            terminals: Mutex::new(HashMap::new()),
+            terminals: Arc::new(Mutex::new(HashMap::new())),
+            surface_ws_terminals: Mutex::new(HashMap::new()),
             pending_optimistic: Mutex::new(HashMap::new()),
             outbox_backoff: Mutex::new(HashMap::new()),
             peer_identity: Mutex::new(peer_identity),
@@ -810,8 +1395,195 @@ impl AgentsDockEngine {
     fn prune_profile_caches(&self, pid: &str, ns: &str) {
         self.md_caches.lock().retain(|(p, _), _| p != pid);
         self.terminals.lock().retain(|(p, _), _| p != pid);
+        self.surface_ws_terminals.lock().retain(|(p, _), h| {
+            if p == pid {
+                h.abort();
+                false
+            } else {
+                true
+            }
+        });
         self.pending_optimistic.lock().retain(|(n, _), _| n != ns);
         self.transport.clear_profile_etags(pid);
+    }
+
+    fn is_browser_surface_target(&self, ns: &str, target_id: &str) -> bool {
+        if target_id.starts_with("browser_") {
+            return true;
+        }
+        if ns.is_empty() {
+            return false;
+        }
+        self.store
+            .list_surfaces(ns)
+            .map(|surfs| surfs.iter().any(|s| s.id == target_id && s.kind == "browser"))
+            .unwrap_or(false)
+    }
+
+    fn is_standalone_terminal_target(&self, ns: &str, target_id: &str) -> bool {
+        if target_id.starts_with("term_") {
+            return true;
+        }
+        if ns.is_empty() {
+            return false;
+        }
+        self.store
+            .list_surfaces(ns)
+            .map(|surfs| surfs.iter().any(|s| s.id == target_id && s.kind == "terminal"))
+            .unwrap_or(false)
+    }
+
+    fn close_surface_terminal_ws(&self, pid: &str, surface_id: &str) {
+        if let Some(h) = self
+            .surface_ws_terminals
+            .lock()
+            .remove(&(pid.to_string(), surface_id.to_string()))
+        {
+            h.abort();
+        }
+    }
+
+    fn ensure_surface_terminal_ws(
+        &self,
+        pid: &str,
+        profile: &ServerProfile,
+        surface_id: &str,
+        cols: u16,
+        rows: u16,
+    ) -> Result<tokio::sync::mpsc::UnboundedSender<SurfaceWsOutbound>> {
+        let key = (pid.to_string(), surface_id.to_string());
+        let tok_hash = sha256_hex(profile.access_token.as_bytes());
+        {
+            let map = self.surface_ws_terminals.lock();
+            if let Some(h) = map.get(&key) {
+                if h.alive.load(Ordering::Acquire)
+                    && h.server_url == profile.server_url
+                    && h.token_hash == tok_hash
+                    && !h.tx.is_closed()
+                {
+                    return Ok(h.tx.clone());
+                }
+            }
+        }
+        let (connect_host, port, host_header, base_path) = parse_ws_authority(&profile.server_url)?;
+        let sid_enc = encode_path_segment(surface_id);
+        let cols_clamped = cols.clamp(20, 400);
+        let rows_clamped = rows.clamp(6, 160);
+        let surface_target = format!(
+            "{base_path}/api/surfaces/{sid_enc}/terminal/ws?columns={cols_clamped}&rows={rows_clamped}"
+        );
+        let fallback_target = format!(
+            "{base_path}/api/sessions/{sid_enc}/terminal/ws?columns={cols_clamped}&rows={rows_clamped}"
+        );
+
+        let (stream, leftover) = self.rt.block_on(async {
+            let (status, maybe) = ws_connect_once(
+                &connect_host,
+                port,
+                &host_header,
+                &surface_target,
+                &profile.access_token,
+            )
+            .await?;
+            if let Some(conn) = maybe {
+                return Ok(conn);
+            }
+            if status == 404 {
+                let (fb_status, fb_maybe) = ws_connect_once(
+                    &connect_host,
+                    port,
+                    &host_header,
+                    &fallback_target,
+                    &profile.access_token,
+                )
+                .await?;
+                if let Some(conn) = fb_maybe {
+                    return Ok(conn);
+                }
+                anyhow::bail!(
+                    "standalone terminal websocket rejected: HTTP {} (fallback HTTP {})",
+                    status,
+                    fb_status
+                );
+            }
+            anyhow::bail!("standalone terminal websocket rejected: HTTP {}", status);
+        })?;
+
+        let (read_half, mut write_half) = stream.into_split();
+        let mut ws_reader = WsReader::new(read_half, leftover);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<SurfaceWsOutbound>();
+        let alive = Arc::new(AtomicBool::new(true));
+
+        let alive_r = Arc::clone(&alive);
+        let tx_pong = tx.clone();
+        let terminals_r = Arc::clone(&self.terminals);
+        let revision_r = Arc::clone(&self.revision);
+        let pid_r = pid.to_string();
+        let sid_r = surface_id.to_string();
+        let reader_task = self.rt.spawn(async move {
+            while let Ok(Some(msg)) = ws_reader.read_message().await {
+                match msg {
+                    WsIncoming::Binary(bytes) => {
+                        if !bytes.is_empty() {
+                            let mut terms = terminals_r.lock();
+                            let vt = terms
+                                .entry((pid_r.clone(), sid_r.clone()))
+                                .or_insert_with(|| {
+                                    VirtualTerminal::new(sid_r.clone(), cols_clamped, rows_clamped)
+                                });
+                            vt.process_bytes(&bytes);
+                            drop(terms);
+                            revision_r.fetch_add(1, Ordering::AcqRel);
+                        }
+                    }
+                    WsIncoming::Text => {}
+                    WsIncoming::Ping(payload) => {
+                        let _ = tx_pong.send(SurfaceWsOutbound::Pong(payload));
+                    }
+                    WsIncoming::Close => break,
+                }
+            }
+            alive_r.store(false, Ordering::Release);
+        });
+
+        let alive_w = Arc::clone(&alive);
+        let writer_task = self.rt.spawn(async move {
+            while let Some(cmd) = rx.recv().await {
+                let res = match cmd {
+                    SurfaceWsOutbound::Input(bytes) => {
+                        ws_write_frame(&mut write_half, 0x2, &bytes).await
+                    }
+                    SurfaceWsOutbound::Resize { cols, rows } => {
+                        let body = serde_json::json!({
+                            "type": "resize",
+                            "columns": cols.clamp(20, 400),
+                            "rows": rows.clamp(6, 160),
+                        })
+                        .to_string();
+                        ws_write_frame(&mut write_half, 0x1, body.as_bytes()).await
+                    }
+                    SurfaceWsOutbound::Pong(payload) => {
+                        ws_write_frame(&mut write_half, 0xA, &payload).await
+                    }
+                };
+                if res.is_err() {
+                    break;
+                }
+            }
+            alive_w.store(false, Ordering::Release);
+        });
+
+        let handle = SurfaceTerminalWsHandle {
+            server_url: profile.server_url.clone(),
+            token_hash: tok_hash,
+            tx: tx.clone(),
+            alive,
+            tasks: [reader_task, writer_task],
+        };
+        if let Some(old) = self.surface_ws_terminals.lock().insert(key, handle) {
+            old.abort();
+        }
+        Ok(tx)
     }
 
     fn clear_namespace_if_unshared(&self, ns: &str, exclude_profile_id: &str) -> Result<()> {
@@ -921,6 +1693,7 @@ impl AgentsDockEngine {
                     st.scope.switch_epoch += 1;
                     st.active_session_id = None;
                     st.secondary_session_id = None;
+                    st.active_terminal_id = None;
                     st.health = None;
                     st.runtime_catalog = cached_catalog;
                     st.server_instance_id = None;
@@ -1003,6 +1776,7 @@ impl AgentsDockEngine {
                         st.scope.switch_epoch += 1;
                         st.active_session_id = next_sess;
                         st.secondary_session_id = None;
+                        st.active_terminal_id = None;
                         st.health = None;
                         st.runtime_catalog = next_catalog;
                         st.server_instance_id = next_instance_id;
@@ -1047,6 +1821,7 @@ impl AgentsDockEngine {
                     st.scope.switch_epoch += 1;
                     st.active_session_id = first_sess;
                     st.secondary_session_id = None;
+                    st.active_terminal_id = None;
                     st.folder_order = folder_order;
                     st.health = None;
                     st.runtime_catalog = cached_catalog;
@@ -1076,6 +1851,7 @@ impl AgentsDockEngine {
                         st.secondary_session_id = session_id.clone();
                     } else {
                         st.active_session_id = session_id.clone();
+                        st.active_terminal_id = None;
                     }
                     (st.scope.clone(), st.connection_state == ConnectionState::Online)
                 };
@@ -1149,7 +1925,11 @@ impl AgentsDockEngine {
                 };
                 self.store.upsert_session(&ns, &sess)?;
                 self.enqueue_action(&ns, &id, "create_session", serde_json::to_value(&sess)?)?;
-                self.state.lock().active_session_id = Some(id);
+                {
+                    let mut st = self.state.lock();
+                    st.active_session_id = Some(id);
+                    st.active_terminal_id = None;
+                }
                 self.bump();
                 Ok(serde_json::to_value(sess)?)
             }
@@ -1579,7 +2359,11 @@ impl AgentsDockEngine {
                         "title": forked.title
                     }),
                 )?;
-                self.state.lock().active_session_id = Some(forked.id.clone());
+                {
+                    let mut st = self.state.lock();
+                    st.active_session_id = Some(forked.id.clone());
+                    st.active_terminal_id = None;
+                }
                 self.bump();
                 Ok(serde_json::to_value(forked)?)
             }
@@ -1674,9 +2458,23 @@ impl AgentsDockEngine {
                     .store
                     .get_session(&ns, &session_id)?
                     .ok_or_else(|| anyhow!("session not found"))?;
+                if sess.backend == Backend::OpenCode {
+                    anyhow::bail!("goals are not supported for backend 'opencode'");
+                }
+                let clean_obj = objective.trim().to_string();
+                if clean_obj.is_empty() {
+                    anyhow::bail!("goal objective must not be blank");
+                }
+                if matches!(
+                    sess.backend,
+                    Backend::Claude | Backend::Gemini | Backend::Cursor
+                ) && clean_obj.eq_ignore_ascii_case("clear")
+                {
+                    anyhow::bail!("enter a non-'clear' goal objective");
+                }
                 let goal = GoalState {
                     backend: sess.backend,
-                    objective: objective.clone(),
+                    objective: clean_obj.clone(),
                     status: "active".into(),
                     token_budget,
                     tokens_used: 0,
@@ -1693,7 +2491,7 @@ impl AgentsDockEngine {
                     "set_goal",
                     serde_json::json!({
                         "backend": sess.backend.as_str(),
-                        "objective": objective,
+                        "objective": clean_obj,
                         "token_budget": token_budget,
                         "time_budget_seconds": time_budget_seconds
                     }),
@@ -1705,6 +2503,9 @@ impl AgentsDockEngine {
                 let ns = self.active_cache_namespace()?;
                 let mut backend_str = "codex".to_string();
                 if let Some(mut sess) = self.store.get_session(&ns, &session_id)? {
+                    if sess.backend == Backend::OpenCode {
+                        anyhow::bail!("goals are not supported for backend 'opencode'");
+                    }
                     backend_str = sess.backend.as_str().to_string();
                     if let Some(ref mut g) = sess.goal {
                         g.status = "cleared".into();
@@ -1727,16 +2528,52 @@ impl AgentsDockEngine {
                 label,
             } => {
                 let ns = self.active_cache_namespace()?;
+                let resolved_event_id = self
+                    .store
+                    .load_events_by_seqs(&ns, &session_id, &[event_seq])?
+                    .into_iter()
+                    .find(|e| e.seq == event_seq && !e.id.trim().is_empty())
+                    .map(|e| e.id.trim().to_string())
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "cannot pin event seq {}: no synced event_id found in local store",
+                            event_seq
+                        )
+                    })?;
+                let collapsed_title: String =
+                    label.split_whitespace().collect::<Vec<_>>().join(" ");
+                let title = if collapsed_title.is_empty() {
+                    "Pinned message".to_string()
+                } else {
+                    collapsed_title
+                };
+                let now_ms = Utc::now().timestamp_millis().max(0);
+                let pin_id = format!("message:{}", resolved_event_id);
                 let pin = PinnedItem {
-                    id: format!("pin_{}", &Uuid::new_v4().simple().to_string()[..10]),
+                    id: pin_id.clone(),
                     session_id: session_id.clone(),
+                    kind: Some("message".into()),
+                    event_id: Some(resolved_event_id.clone()),
                     event_seq,
-                    label,
-                    created_at: Utc::now().to_rfc3339(),
+                    title: Some(title.clone()),
+                    label: String::new(),
+                    created_at: now_ms.to_string(),
                     ..Default::default()
                 };
                 self.store.upsert_pin(&ns, &pin)?;
-                self.enqueue_action(&ns, &session_id, "add_pin", serde_json::to_value(&pin)?)?;
+                self.enqueue_action(
+                    &ns,
+                    &session_id,
+                    "add_pin",
+                    serde_json::json!({
+                        "id": pin_id,
+                        "sessionId": session_id,
+                        "kind": "message",
+                        "eventId": resolved_event_id,
+                        "title": title,
+                        "createdAt": now_ms,
+                    }),
+                )?;
                 self.bump();
                 Ok(serde_json::to_value(pin)?)
             }
@@ -1995,8 +2832,9 @@ impl AgentsDockEngine {
             } => {
                 let ns = self.active_cache_namespace()?;
                 let now = Utc::now().to_rfc3339();
+                let prefix = if kind == "terminal" { "term_" } else { "browser_" };
                 let surface = Surface {
-                    id: format!("surf_{}", &Uuid::new_v4().simple().to_string()[..10]),
+                    id: format!("{}{}", prefix, &Uuid::new_v4().simple().to_string()[..10]),
                     kind,
                     name,
                     folder,
@@ -2012,7 +2850,18 @@ impl AgentsDockEngine {
                 Ok(serde_json::to_value(surface)?)
             }
             EngineCommand::DeleteSurface { surface_id } => {
-                let ns = self.active_cache_namespace()?;
+                let (pid, ns, _) = self.active_profile_and_ns()?;
+                if ns.is_empty() {
+                    anyhow::bail!("no active profile selected");
+                }
+                self.close_surface_terminal_ws(&pid, &surface_id);
+                self.terminals.lock().remove(&(pid, surface_id.clone()));
+                {
+                    let mut st = self.state.lock();
+                    if st.active_terminal_id.as_deref() == Some(surface_id.as_str()) {
+                        st.active_terminal_id = None;
+                    }
+                }
                 self.store.delete_surface(&ns, &surface_id)?;
                 self.enqueue_action(
                     &ns,
@@ -2024,7 +2873,15 @@ impl AgentsDockEngine {
                 Ok(serde_json::json!({ "deleted": surface_id }))
             }
             EngineCommand::CreateGroupChat { title, session_ids } => {
-                let ns = self.active_cache_namespace()?;
+                let (_pid, ns, prof) = self.active_profile_and_ns()?;
+                if ns.is_empty() {
+                    anyhow::bail!("no active profile selected");
+                }
+                let server_identity = prof
+                    .as_ref()
+                    .and_then(|p| p.server_identity.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| ns.strip_prefix("srv:").unwrap_or(&ns).to_string());
                 let now = Utc::now().to_rfc3339();
                 let mut members = Vec::new();
                 for sid in &session_ids {
@@ -2034,11 +2891,22 @@ impl AgentsDockEngine {
                         .map(|s| s.title)
                         .unwrap_or_else(|| sid.clone());
                     members.push(agentsdock_proto::GroupChatMember {
-                        server_id: ns.clone(),
+                        server_id: server_identity.clone(),
                         session_id: sid.clone(),
                         title: s_title,
                     });
                 }
+                let wire_members: Vec<serde_json::Value> = members
+                    .iter()
+                    .map(|m| {
+                        serde_json::json!({
+                            "server_id": m.server_id,
+                            "server_identity": m.server_id,
+                            "session_id": m.session_id,
+                            "title": m.title
+                        })
+                    })
+                    .collect();
                 let gc = GroupChat {
                     id: format!("grp_{}", &Uuid::new_v4().simple().to_string()[..10]),
                     title: title.clone(),
@@ -2056,7 +2924,7 @@ impl AgentsDockEngine {
                         "id": gc.id,
                         "title": title,
                         "session_ids": session_ids,
-                        "members": gc.members
+                        "members": wire_members
                     }),
                 )?;
                 self.bump();
@@ -2069,6 +2937,9 @@ impl AgentsDockEngine {
                 canvas_id,
             } => {
                 let ns = self.active_cache_namespace()?;
+                if question.trim().is_empty() {
+                    anyhow::bail!("side chat question must not be blank");
+                }
                 let thread = SideChatThread {
                     id: format!("side_{}", &Uuid::new_v4().simple().to_string()[..10]),
                     parent_session_id: parent_session_id.clone(),
@@ -2085,10 +2956,9 @@ impl AgentsDockEngine {
                     &parent_session_id,
                     "create_side_chat",
                     serde_json::json!({
-                        "id": thread.id,
+                        "request_id": Uuid::new_v4().to_string(),
                         "question": question,
-                        "anchor_event_seq": anchor_event_seq,
-                        "canvas_id": canvas_id
+                        "side_chat_id": thread.id,
                     }),
                 )?;
                 self.bump();
@@ -2313,33 +3183,92 @@ impl AgentsDockEngine {
                 session_id,
                 data_utf8,
             } => {
-                let (pid, _ns, maybe_profile) = self.active_profile_and_ns()?;
+                let (pid, ns, maybe_profile) = self.active_profile_and_ns()?;
+                if self.is_browser_surface_target(&ns, &session_id) {
+                    anyhow::bail!("cannot send terminal input to browser surface '{}'", session_id);
+                }
+                let is_standalone = self.is_standalone_terminal_target(&ns, &session_id);
                 let is_online = self.state.lock().connection_state == ConnectionState::Online;
                 let mut remote_bytes: Option<String> = None;
+                let mut sent_via_ws = false;
                 if is_online {
                     if let Some(profile) = maybe_profile {
-                        let path = format!(
-                            "/api/sessions/{}/terminal/input",
-                            encode_path_segment(&session_id)
-                        );
-                        if let Ok(resp) = self.rt.block_on(self.transport.post_json(
-                            &profile,
-                            &path,
-                            &serde_json::json!({ "data": data_utf8 }),
-                        )) {
-                            if let Some(txt) = resp.get("text").and_then(|v| v.as_str()) {
-                                remote_bytes = Some(txt.to_string());
+                        if is_standalone {
+                            let (cols, rows) = {
+                                let mut terms = self.terminals.lock();
+                                let vt = terms
+                                    .entry((pid.clone(), session_id.clone()))
+                                    .or_insert_with(|| {
+                                        VirtualTerminal::new(session_id.clone(), 120, 36)
+                                    });
+                                let snap = vt.take_diff(false);
+                                (snap.cols, snap.rows)
+                            };
+                            if let Ok(tx) = self.ensure_surface_terminal_ws(
+                                &pid,
+                                &profile,
+                                &session_id,
+                                cols,
+                                rows,
+                            ) {
+                                if tx
+                                    .send(SurfaceWsOutbound::Input(data_utf8.as_bytes().to_vec()))
+                                    .is_ok()
+                                {
+                                    sent_via_ws = true;
+                                }
+                            }
+                        } else {
+                            let path = format!(
+                                "/api/sessions/{}/terminal/input",
+                                encode_path_segment(&session_id)
+                            );
+                            let input_body =
+                                serde_json::json!({ "text": data_utf8, "enter": false });
+                            let resp = match self
+                                .rt
+                                .block_on(self.transport.post_json(&profile, &path, &input_body))
+                            {
+                                Ok(v) => Ok(v),
+                                Err(err)
+                                    if matches!(
+                                        err.downcast_ref::<HttpStatusError>().map(|e| e.status),
+                                        Some(404 | 409)
+                                    ) =>
+                                {
+                                    let open_path = format!(
+                                        "/api/sessions/{}/terminal/open",
+                                        encode_path_segment(&session_id)
+                                    );
+                                    let _ = self.rt.block_on(self.transport.post_json(
+                                        &profile,
+                                        &open_path,
+                                        &serde_json::json!({}),
+                                    ));
+                                    self.rt.block_on(self.transport.post_json(
+                                        &profile,
+                                        &path,
+                                        &input_body,
+                                    ))
+                                }
+                                Err(err) => Err(err),
+                            };
+                            if let Ok(resp) = resp {
+                                if let Some(txt) = resp.get("text").and_then(|v| v.as_str()) {
+                                    remote_bytes = Some(txt.to_string());
+                                }
                             }
                         }
                     }
                 }
+                self.state.lock().active_terminal_id = Some(session_id.clone());
                 let mut terms = self.terminals.lock();
                 let vt = terms
                     .entry((pid, session_id.clone()))
                     .or_insert_with(|| VirtualTerminal::new(session_id.clone(), 120, 36));
                 if let Some(ref txt) = remote_bytes {
                     vt.process_bytes(txt.as_bytes());
-                } else {
+                } else if !sent_via_ws {
                     vt.process_bytes(data_utf8.as_bytes());
                 }
                 let diff = vt.take_diff(false);
@@ -2352,21 +3281,59 @@ impl AgentsDockEngine {
                 cols,
                 rows,
             } => {
-                let (pid, _ns, maybe_profile) = self.active_profile_and_ns()?;
+                let (pid, ns, maybe_profile) = self.active_profile_and_ns()?;
+                if self.is_browser_surface_target(&ns, &session_id) {
+                    anyhow::bail!("cannot resize browser surface '{}' as terminal", session_id);
+                }
+                let is_standalone = self.is_standalone_terminal_target(&ns, &session_id);
                 let is_online = self.state.lock().connection_state == ConnectionState::Online;
                 if is_online {
                     if let Some(profile) = maybe_profile {
-                        let path = format!(
-                            "/api/sessions/{}/terminal/resize",
-                            encode_path_segment(&session_id)
-                        );
-                        let _ = self.rt.block_on(self.transport.post_json(
-                            &profile,
-                            &path,
-                            &serde_json::json!({ "cols": cols, "rows": rows }),
-                        ));
+                        if is_standalone {
+                            if let Ok(tx) = self.ensure_surface_terminal_ws(
+                                &pid,
+                                &profile,
+                                &session_id,
+                                cols,
+                                rows,
+                            ) {
+                                let _ = tx.send(SurfaceWsOutbound::Resize { cols, rows });
+                            }
+                        } else {
+                            let path = format!(
+                                "/api/sessions/{}/terminal/resize",
+                                encode_path_segment(&session_id)
+                            );
+                            let resize_body = serde_json::json!({ "columns": cols, "rows": rows });
+                            if let Err(err) = self.rt.block_on(self.transport.post_json(
+                                &profile,
+                                &path,
+                                &resize_body,
+                            )) {
+                                if matches!(
+                                    err.downcast_ref::<HttpStatusError>().map(|e| e.status),
+                                    Some(404 | 409)
+                                ) {
+                                    let open_path = format!(
+                                        "/api/sessions/{}/terminal/open",
+                                        encode_path_segment(&session_id)
+                                    );
+                                    let _ = self.rt.block_on(self.transport.post_json(
+                                        &profile,
+                                        &open_path,
+                                        &serde_json::json!({}),
+                                    ));
+                                    let _ = self.rt.block_on(self.transport.post_json(
+                                        &profile,
+                                        &path,
+                                        &resize_body,
+                                    ));
+                                }
+                            }
+                        }
                     }
                 }
+                self.state.lock().active_terminal_id = Some(session_id.clone());
                 let mut terms = self.terminals.lock();
                 let vt = terms
                     .entry((pid, session_id.clone()))
@@ -2378,7 +3345,11 @@ impl AgentsDockEngine {
                 Ok(serde_json::to_value(diff)?)
             }
             EngineCommand::TerminalLocalEcho { session_id, ch } => {
-                let pid = self.active_profile_id();
+                let (pid, ns, _) = self.active_profile_and_ns()?;
+                if self.is_browser_surface_target(&ns, &session_id) {
+                    anyhow::bail!("cannot echo terminal input to browser surface '{}'", session_id);
+                }
+                self.state.lock().active_terminal_id = Some(session_id.clone());
                 let mut terms = self.terminals.lock();
                 let vt = terms
                     .entry((pid, session_id.clone()))
@@ -2389,6 +3360,42 @@ impl AgentsDockEngine {
                 let pred = vt.predicted_echo().to_string();
                 drop(terms);
                 Ok(serde_json::json!({ "predicted_echo": pred }))
+            }
+            EngineCommand::SelectTerminalSurface { surface_id } => {
+                let (pid, ns, maybe_profile) = self.active_profile_and_ns()?;
+                let next_id = surface_id
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                if let Some(ref tid) = next_id {
+                    if self.is_browser_surface_target(&ns, tid) {
+                        anyhow::bail!("cannot select browser surface '{}' as terminal", tid);
+                    }
+                }
+                self.state.lock().active_terminal_id = next_id.clone();
+                let diff = if let Some(ref tid) = next_id {
+                    let (cols, rows, d) = {
+                        let mut terms = self.terminals.lock();
+                        let vt = terms
+                            .entry((pid.clone(), tid.clone()))
+                            .or_insert_with(|| VirtualTerminal::new(tid.clone(), 120, 36));
+                        let snap = vt.take_diff(true);
+                        (snap.cols, snap.rows, snap)
+                    };
+                    let is_online = self.state.lock().connection_state == ConnectionState::Online;
+                    if is_online && self.is_standalone_terminal_target(&ns, tid) {
+                        if let Some(profile) = maybe_profile {
+                            let _ = self.ensure_surface_terminal_ws(&pid, &profile, tid, cols, rows);
+                        }
+                    }
+                    Some(d)
+                } else {
+                    None
+                };
+                self.bump();
+                Ok(serde_json::json!({
+                    "active_terminal_id": next_id,
+                    "terminal": diff,
+                }))
             }
             EngineCommand::GitSnapshot { repo_path } => {
                 if let Some((profile, sid)) = self.remote_session_context_if_needed(&repo_path)? {
@@ -2622,9 +3629,16 @@ impl AgentsDockEngine {
                 body,
             } => {
                 let ns = self.active_cache_namespace()?;
+                let clean_team_id = team_id.trim().to_string();
+                if clean_team_id.is_empty() {
+                    anyhow::bail!("team_id is required to send team mail");
+                }
+                if body.trim().is_empty() {
+                    anyhow::bail!("team mail body must not be blank");
+                }
                 let mail = TeamMailMessage {
                     id: format!("mail_{}", &Uuid::new_v4().simple().to_string()[..12]),
-                    team_id,
+                    team_id: clean_team_id,
                     thread_id: format!("thr_{}", &Uuid::new_v4().simple().to_string()[..10]),
                     sender: "local".into(),
                     recipient,
@@ -3027,7 +4041,9 @@ impl AgentsDockEngine {
 
     async fn dispatch_outbox_item_http(
         &self,
+        ns: &str,
         profile: &ServerProfile,
+        health: Option<&Health>,
         item: &OutboxItem,
         effective_sid: &str,
     ) -> Result<serde_json::Value> {
@@ -3165,16 +4181,85 @@ impl AgentsDockEngine {
                 let backend = body
                     .get("backend")
                     .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                     .unwrap_or("codex");
+                let objective = body
+                    .get("objective")
+                    .or_else(|| body.get("condition"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                if objective.is_empty() {
+                    return Err(HttpStatusError {
+                        status: 400,
+                        method: "PUT".into(),
+                        path: format!(
+                            "/api/sessions/{}/{}/goal",
+                            sid_enc,
+                            encode_path_segment(backend)
+                        ),
+                        body: "goal objective must not be blank".into(),
+                    }
+                    .into());
+                }
+                let payload = match backend {
+                    "claude" => serde_json::json!({ "condition": objective }),
+                    "codex" => {
+                        let status = body
+                            .get("status")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("active");
+                        let mut m = serde_json::Map::new();
+                        m.insert("objective".into(), serde_json::json!(objective));
+                        m.insert("status".into(), serde_json::json!(status));
+                        if let Some(tb) = body
+                            .get("token_budget")
+                            .and_then(|v| v.as_u64())
+                            .filter(|&n| n >= 1)
+                        {
+                            m.insert("token_budget".into(), serde_json::json!(tb));
+                        }
+                        if let Some(secs) = body
+                            .get("time_budget_seconds")
+                            .and_then(|v| v.as_u64())
+                            .filter(|&n| n >= 1)
+                        {
+                            m.insert("time_budget_seconds".into(), serde_json::json!(secs));
+                        }
+                        serde_json::Value::Object(m)
+                    }
+                    "gemini" => serde_json::json!({ "objective": objective }),
+                    "cursor" => serde_json::json!({
+                        "action": "start",
+                        "objective": objective,
+                    }),
+                    other => {
+                        return Err(HttpStatusError {
+                            status: 400,
+                            method: "PUT".into(),
+                            path: format!(
+                                "/api/sessions/{}/{}/goal",
+                                sid_enc,
+                                encode_path_segment(other)
+                            ),
+                            body: format!("goals are not supported for backend '{}'", other),
+                        }
+                        .into());
+                    }
+                };
                 self.transport
-                    .post_json(
+                    .request_json_method(
                         profile,
+                        reqwest::Method::PUT,
                         &format!(
                             "/api/sessions/{}/{}/goal",
                             sid_enc,
                             encode_path_segment(backend)
                         ),
-                        &body,
+                        Some(&payload),
                     )
                     .await
             }
@@ -3182,7 +4267,22 @@ impl AgentsDockEngine {
                 let backend = body
                     .get("backend")
                     .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                     .unwrap_or("codex");
+                if !matches!(backend, "claude" | "codex" | "gemini" | "cursor") {
+                    return Err(HttpStatusError {
+                        status: 400,
+                        method: "DELETE".into(),
+                        path: format!(
+                            "/api/sessions/{}/{}/goal",
+                            sid_enc,
+                            encode_path_segment(backend)
+                        ),
+                        body: format!("goals are not supported for backend '{}'", backend),
+                    }
+                    .into());
+                }
                 self.transport
                     .request_json_method(
                         profile,
@@ -3197,8 +4297,162 @@ impl AgentsDockEngine {
                     .await
             }
             "add_pin" => {
+                let raw_id = body
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let kind = body
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| s == "message" || s == "file")
+                    .unwrap_or_else(|| {
+                        if raw_id.is_some_and(|id| id.starts_with("file:")) {
+                            "file".to_string()
+                        } else {
+                            "message".to_string()
+                        }
+                    });
+                let created_at_ms = body
+                    .get("createdAt")
+                    .or_else(|| body.get("created_at"))
+                    .and_then(|v| {
+                        v.as_i64().or_else(|| {
+                            v.as_str().and_then(|s| {
+                                let t = s.trim();
+                                t.parse::<i64>().ok().or_else(|| {
+                                    chrono::DateTime::parse_from_rfc3339(t)
+                                        .ok()
+                                        .map(|dt| dt.timestamp_millis())
+                                })
+                            })
+                        })
+                    })
+                    .filter(|&ms| ms >= 0)
+                    .unwrap_or_else(|| Utc::now().timestamp_millis().max(0));
+
+                let raw_title = body
+                    .get("title")
+                    .or_else(|| body.get("label"))
+                    .or_else(|| body.get("filename"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let collapsed_title: String =
+                    raw_title.split_whitespace().collect::<Vec<_>>().join(" ");
+                let title = if collapsed_title.is_empty() {
+                    if kind == "file" {
+                        "Pinned file".to_string()
+                    } else {
+                        "Pinned message".to_string()
+                    }
+                } else {
+                    collapsed_title
+                };
+
+                let mut m = serde_json::Map::new();
+                let pin_id = if kind == "file" {
+                    let file_id = body
+                        .get("fileId")
+                        .or_else(|| body.get("file_id"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| raw_id.and_then(|id| id.strip_prefix("file:")))
+                        .map(ToString::to_string)
+                        .ok_or_else(|| HttpStatusError {
+                            status: 400,
+                            method: "PUT".into(),
+                            path: format!("/api/sessions/{}/pins", sid_enc),
+                            body: "file pin requires fileId".into(),
+                        })?;
+                    let pid = format!("file:{}", file_id);
+                    m.insert("id".into(), serde_json::json!(pid));
+                    m.insert("sessionId".into(), serde_json::json!(effective_sid));
+                    m.insert("kind".into(), serde_json::json!("file"));
+                    m.insert("fileId".into(), serde_json::json!(file_id));
+                    m.insert("fileSessionId".into(), serde_json::json!(effective_sid));
+                    m.insert("title".into(), serde_json::json!(title));
+                    m.insert("createdAt".into(), serde_json::json!(created_at_ms));
+                    for opt_key in ["filename", "content_type", "path", "source_path"] {
+                        if let Some(val) = body
+                            .get(opt_key)
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            m.insert(opt_key.into(), serde_json::json!(val));
+                        }
+                    }
+                    pid
+                } else {
+                    let direct_event_id = body
+                        .get("eventId")
+                        .or_else(|| body.get("event_id"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| raw_id.and_then(|id| id.strip_prefix("message:")))
+                        .map(ToString::to_string);
+                    let event_seq = body.get("event_seq").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let looks_synthetic = direct_event_id.as_deref().is_some_and(|id| {
+                        event_seq > 0 && id == format!("seq_{}", event_seq)
+                    });
+                    let event_id = if !looks_synthetic {
+                        direct_event_id
+                    } else {
+                        None
+                    }
+                    .or_else(|| {
+                        if event_seq > 0 && !ns.is_empty() {
+                            self.store
+                                .load_events_by_seqs(ns, effective_sid, &[event_seq])
+                                .ok()
+                                .and_then(|evts| {
+                                    evts.into_iter()
+                                        .find(|e| e.seq == event_seq && !e.id.trim().is_empty())
+                                        .map(|e| e.id.trim().to_string())
+                                })
+                        } else {
+                            None
+                        }
+                    })
+                    .ok_or_else(|| HttpStatusError {
+                        status: 400,
+                        method: "PUT".into(),
+                        path: format!("/api/sessions/{}/pins", sid_enc),
+                        body: "message pin requires a real eventId".into(),
+                    })?;
+                    let pid = format!("message:{}", event_id);
+                    m.insert("id".into(), serde_json::json!(pid));
+                    m.insert("sessionId".into(), serde_json::json!(effective_sid));
+                    m.insert("kind".into(), serde_json::json!("message"));
+                    m.insert("eventId".into(), serde_json::json!(event_id));
+                    m.insert("title".into(), serde_json::json!(title));
+                    m.insert("createdAt".into(), serde_json::json!(created_at_ms));
+                    for opt_key in ["subtitle", "body"] {
+                        if let Some(val) = body
+                            .get(opt_key)
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            m.insert(opt_key.into(), serde_json::json!(val));
+                        }
+                    }
+                    pid
+                };
+                let payload = serde_json::Value::Object(m);
                 self.transport
-                    .post_json(profile, &format!("/api/sessions/{}/pins", sid_enc), &body)
+                    .request_json_method(
+                        profile,
+                        reqwest::Method::PUT,
+                        &format!(
+                            "/api/sessions/{}/pins/{}",
+                            sid_enc,
+                            encode_path_segment(&pin_id)
+                        ),
+                        Some(&payload),
+                    )
                     .await
             }
             "remove_pin" => {
@@ -3285,13 +4539,67 @@ impl AgentsDockEngine {
                     .await
             }
             "handover_session" => {
-                self.transport
+                let source_sid = if !effective_sid.trim().is_empty() {
+                    effective_sid.trim()
+                } else {
+                    body.get("source_session_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .unwrap_or("")
+                };
+                let target_sid = body
+                    .get("target_session_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                if source_sid.is_empty() || target_sid.is_empty() || source_sid == target_sid {
+                    return Err(HttpStatusError {
+                        status: 400,
+                        method: "POST".into(),
+                        path: format!("/api/sessions/{}/digest/send", encode_path_segment(source_sid)),
+                        body: "handover requires distinct source_session_id and target_session_id".into(),
+                    }
+                    .into());
+                }
+                let detail = body
+                    .get("detail")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("normal");
+                let user_prompt = body
+                    .get("user_prompt")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| serde_json::Value::String(s.to_string()))
+                    .unwrap_or(serde_json::Value::Null);
+                let payload = serde_json::json!({
+                    "target_session_id": target_sid,
+                    "detail": detail,
+                    "user_prompt": user_prompt,
+                });
+                let src_enc = encode_path_segment(source_sid);
+                let resp = self
+                    .transport
                     .post_json(
                         profile,
-                        &format!("/api/sessions/{}/handoff", sid_enc),
-                        &body,
+                        &format!("/api/sessions/{}/digest/send", src_enc),
+                        &payload,
                     )
-                    .await
+                    .await?;
+                if body.get("archive_source").and_then(|v| v.as_bool()) == Some(true) {
+                    let _ = self
+                        .transport
+                        .request_json_method(
+                            profile,
+                            reqwest::Method::PATCH,
+                            &format!("/api/sessions/{}", src_enc),
+                            Some(&serde_json::json!({ "archived": true })),
+                        )
+                        .await;
+                }
+                Ok(resp)
             }
             "upsert_file" => {
                 self.transport
@@ -3333,28 +4641,322 @@ impl AgentsDockEngine {
                     .await
             }
             "create_group_chat" => {
+                let mut payload = body.clone();
+                if let Some(members) = payload.get_mut("members").and_then(|v| v.as_array_mut()) {
+                    for m in members.iter_mut() {
+                        if let Some(obj) = m.as_object_mut() {
+                            if !obj.contains_key("server_identity") {
+                                if let Some(sid_val) = obj.get("server_id").cloned() {
+                                    obj.insert("server_identity".into(), sid_val);
+                                }
+                            }
+                        }
+                    }
+                }
                 self.transport
-                    .post_json(profile, "/api/group-chats", &body)
+                    .post_json(profile, "/api/group-chats", &payload)
                     .await
             }
             "create_side_chat" => {
+                let request_id = body
+                    .get("request_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| is_valid_side_chat_id(s))
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| Uuid::new_v4().to_string());
+                let side_chat_id = body
+                    .get("side_chat_id")
+                    .or_else(|| body.get("id"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| is_valid_side_chat_id(s))
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| {
+                        format!("side_{}", &Uuid::new_v4().simple().to_string()[..10])
+                    });
+                let question = body
+                    .get("question")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let file_ids: Option<Vec<String>> = body
+                    .get("file_ids")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::trim))
+                            .filter(|s| is_valid_side_chat_id(s))
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                    })
+                    .filter(|v| !v.is_empty());
+                if question.trim().is_empty() && file_ids.is_none() {
+                    return Err(HttpStatusError {
+                        status: 400,
+                        method: "POST".into(),
+                        path: format!("/api/sessions/{}/side-chat", sid_enc),
+                        body: "side chat question must not be blank".into(),
+                    }
+                    .into());
+                }
+                let mut m = serde_json::Map::new();
+                m.insert("request_id".into(), serde_json::json!(request_id));
+                m.insert("question".into(), serde_json::json!(question));
+                m.insert("side_chat_id".into(), serde_json::json!(side_chat_id));
+                if let Some(after_req) = body
+                    .get("after_request_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| is_valid_side_chat_id(s))
+                {
+                    m.insert("after_request_id".into(), serde_json::json!(after_req));
+                }
+                if let Some(fids) = file_ids {
+                    m.insert("file_ids".into(), serde_json::json!(fids));
+                }
+                let payload = serde_json::Value::Object(m);
                 self.transport
                     .post_json(
                         profile,
                         &format!("/api/sessions/{}/side-chat", sid_enc),
-                        &body,
+                        &payload,
                     )
                     .await
             }
             "secure_peer_generate_invite" => {
+                let raw_endpoint = body
+                    .get("endpoint")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let parsed = parse_secure_peer_endpoint(raw_endpoint).map_err(|e| {
+                    HttpStatusError {
+                        status: 400,
+                        method: "POST".into(),
+                        path: "/api/admin/secure-peers/v1/pairings".into(),
+                        body: e.to_string(),
+                    }
+                })?;
+                let (state_health_id, state_health_inst, state_saved_inst) = {
+                    let st = self.state.lock();
+                    (
+                        st.health.as_ref().and_then(|h| h.server_identity.clone()),
+                        st.health
+                            .as_ref()
+                            .and_then(|h| h.server_instance_id.clone()),
+                        st.server_instance_id.clone(),
+                    )
+                };
+                let expected_server_identity = body
+                    .get("expected_server_identity")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .or_else(|| {
+                        health
+                            .and_then(|h| h.server_identity.as_deref())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                    })
+                    .or_else(|| {
+                        state_health_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                    })
+                    .or_else(|| {
+                        profile
+                            .server_identity
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                    });
+                let expected_server_instance_id = body
+                    .get("expected_server_instance_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .or_else(|| {
+                        health
+                            .and_then(|h| h.server_instance_id.as_deref())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                    })
+                    .or_else(|| {
+                        state_health_inst
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                    })
+                    .or_else(|| {
+                        state_saved_inst
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                    });
+                let request_id = body
+                    .get("request_id")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| Uuid::parse_str(s.trim()).ok())
+                    .filter(|u| u.get_version_num() == 4)
+                    .map(|u| u.to_string())
+                    .unwrap_or_else(|| Uuid::new_v4().to_string());
+                let display_name: String = parsed
+                    .display_name
+                    .as_deref()
+                    .or_else(|| body.get("display_name").and_then(|v| v.as_str()))
+                    .or(Some(profile.name.as_str()))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Local Peer")
+                    .chars()
+                    .take(160)
+                    .collect();
+                let expected_ca_fingerprint = parsed
+                    .expected_ca_fingerprint
+                    .or_else(|| {
+                        body.get("expected_ca_fingerprint")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                    });
+
+                let mut m = serde_json::Map::new();
+                m.insert("request_id".into(), serde_json::json!(request_id));
+                if let Some(id) = expected_server_identity {
+                    m.insert("expected_server_identity".into(), serde_json::json!(id));
+                }
+                if let Some(inst) = expected_server_instance_id {
+                    m.insert("expected_server_instance_id".into(), serde_json::json!(inst));
+                }
+                m.insert("host".into(), serde_json::json!(parsed.host));
+                m.insert("port".into(), serde_json::json!(parsed.port));
+                m.insert("display_name".into(), serde_json::json!(display_name));
+                // Matches Python SECURE_PEER_SCOPES=("teamspace.read","teamspace.write") & Rust PairReq.
+                m.insert(
+                    "requested_scopes".into(),
+                    serde_json::json!(["teamspace.read", "teamspace.write"]),
+                );
+                if let Some(fp) = expected_ca_fingerprint {
+                    m.insert("expected_ca_fingerprint".into(), serde_json::json!(fp));
+                }
+                let payload = serde_json::Value::Object(m);
                 self.transport
-                    .post_json(profile, "/api/admin/secure-peers/v1/invites", &body)
+                    .post_json(profile, "/api/admin/secure-peers/v1/pairings", &payload)
                     .await
             }
             "send_team_mail" => {
-                self.transport
-                    .post_json(profile, "/api/team-hub/v1/messages", &body)
-                    .await
+                let Some(tid) = body
+                    .get("team_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return Err(HttpStatusError {
+                        status: 400,
+                        method: "POST".into(),
+                        path: "/api/team-hub/v1/teams/{team_id}/network/messages".into(),
+                        body: "team_id is required to send team mail".into(),
+                    }
+                    .into());
+                };
+                let msg_body = body
+                    .get("body")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if msg_body.trim().is_empty() {
+                    return Err(HttpStatusError {
+                        status: 400,
+                        method: "POST".into(),
+                        path: format!(
+                            "/api/team-hub/v1/teams/{}/network/messages",
+                            encode_path_segment(tid)
+                        ),
+                        body: "team mail body must not be blank".into(),
+                    }
+                    .into());
+                }
+                let recipients = parse_team_mail_recipients(&body);
+                let title = body
+                    .get("title")
+                    .or_else(|| body.get("subject"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+                    .filter(|s| !s.is_empty());
+                let idempotency_key = if item.client_request_id.len() >= 8 {
+                    item.client_request_id.clone()
+                } else {
+                    format!("req_{}", Uuid::new_v4().simple())
+                };
+                let mut m = serde_json::Map::new();
+                m.insert("kind".into(), serde_json::json!("message"));
+                if let Some(t) = title {
+                    m.insert("title".into(), serde_json::json!(t));
+                }
+                m.insert("body".into(), serde_json::json!(msg_body));
+                m.insert("body_format".into(), serde_json::json!("markdown"));
+                m.insert("recipients".into(), serde_json::Value::Array(recipients));
+                m.insert("attachment_ids".into(), serde_json::json!([]));
+                m.insert("idempotency_key".into(), serde_json::json!(idempotency_key));
+                let payload = serde_json::Value::Object(m);
+
+                let team_hub_jwt = body
+                    .get("team_hub_token")
+                    .or_else(|| body.get("bearer_token"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .or_else(|| {
+                        if ns.is_empty() {
+                            return None;
+                        }
+                        for key in ["team_hub_access_token", "team_hub_token", "team_hub_jwt"] {
+                            if let Ok(Some(v)) = self.store.get_pref(ns, key) {
+                                let t = v.trim();
+                                if !t.is_empty() {
+                                    return Some(t.to_string());
+                                }
+                            }
+                        }
+                        None
+                    });
+
+                let tid_enc = encode_path_segment(tid);
+                if let Some(jwt) = team_hub_jwt {
+                    let path = format!("/api/team-hub/v1/teams/{}/network/messages", tid_enc);
+                    let url = format!("{}{}", profile.server_url.trim_end_matches('/'), path);
+                    let resp = self
+                        .http_client
+                        .post(&url)
+                        .bearer_auth(&jwt)
+                        .json(&payload)
+                        .send()
+                        .await?;
+                    if !resp.status().is_success() {
+                        let status = resp.status().as_u16();
+                        let txt = resp.text().await.unwrap_or_default();
+                        return Err(HttpStatusError {
+                            status,
+                            method: "POST".into(),
+                            path,
+                            body: txt,
+                        }
+                        .into());
+                    }
+                    Ok(resp.json().await.unwrap_or(serde_json::json!({ "ok": true })))
+                } else {
+                    let path = format!("/api/team-hub-server/v1/teams/{}/network/messages", tid_enc);
+                    self.transport.post_json(profile, &path, &payload).await
+                }
             }
             unknown => Err(HttpStatusError {
                 status: 400,
@@ -3423,6 +5025,7 @@ impl AgentsDockEngine {
         pid: &str,
         ns: &str,
         profile: &ServerProfile,
+        health: Option<&Health>,
     ) -> Result<(usize, usize, Option<String>)> {
         let outbox = self.store.list_outbox(ns)?;
         let mut flushed = 0usize;
@@ -3442,7 +5045,7 @@ impl AgentsDockEngine {
                 .cloned()
                 .unwrap_or_else(|| item.session_id.clone());
             match self
-                .dispatch_outbox_item_http(profile, &item, &effective_sid)
+                .dispatch_outbox_item_http(ns, profile, health, &item, &effective_sid)
                 .await
             {
                 Ok(val) => {
@@ -3976,7 +5579,7 @@ impl AgentsDockEngine {
         secondary_sid: Option<String>,
     ) -> Result<serde_json::Value> {
         let (flushed, dead_lettered, last_outbox_error) =
-            self.flush_outbox_http(pid, ns, profile).await?;
+            self.flush_outbox_http(pid, ns, profile, health.as_ref()).await?;
         if !fence.matches(&self.state.lock().scope) {
             return Ok(serde_json::json!({ "dropped_stale_scope": true }));
         }
@@ -4313,6 +5916,7 @@ impl AgentsDockEngine {
             pid,
             active_sid,
             secondary_sid,
+            active_term_id,
             conn_state,
             health,
             runtime_catalog,
@@ -4325,6 +5929,7 @@ impl AgentsDockEngine {
                 st.scope.profile_id.clone(),
                 st.active_session_id.clone(),
                 st.secondary_session_id.clone(),
+                st.active_terminal_id.clone(),
                 st.connection_state,
                 st.health.clone(),
                 st.runtime_catalog.clone(),
@@ -4390,6 +5995,16 @@ impl AgentsDockEngine {
                         rendered_markdown_by_seq.insert(*seq, cache.update(text));
                     }
                 }
+                for row in &timeline.rows {
+                    if let crate::timeline::TimelineRow::ReasoningTrace { seq, body, .. } = row {
+                        if !rendered_markdown_by_seq.contains_key(seq) {
+                            let cache = caches
+                                .entry((pid.clone(), format!("{}:reasoning:{}", sid, seq)))
+                                .or_default();
+                            rendered_markdown_by_seq.insert(*seq, cache.update(body));
+                        }
+                    }
+                }
                 drop(caches);
 
                 queued_turns = self.store.list_queued_turns(&ns, sid)?;
@@ -4401,9 +6016,11 @@ impl AgentsDockEngine {
                     .store
                     .get_pref(&ns, &format!("draft:{}", sid))?
                     .unwrap_or_default();
+            }
 
+            if let Some(tid) = active_term_id.as_ref().or(active_sid.as_ref()) {
                 let mut terms = self.terminals.lock();
-                if let Some(vt) = terms.get_mut(&(pid.clone(), sid.clone())) {
+                if let Some(vt) = terms.get_mut(&(pid.clone(), tid.clone())) {
                     terminal = Some(vt.take_diff(true));
                 }
             }
@@ -4424,6 +6041,16 @@ impl AgentsDockEngine {
                             .entry((pid.clone(), format!("{}:{}", sid2, seq)))
                             .or_default();
                         secondary_rendered_markdown_by_seq.insert(*seq, cache.update(text));
+                    }
+                }
+                for row in &secondary_timeline.rows {
+                    if let crate::timeline::TimelineRow::ReasoningTrace { seq, body, .. } = row {
+                        if !secondary_rendered_markdown_by_seq.contains_key(seq) {
+                            let cache = caches
+                                .entry((pid.clone(), format!("{}:reasoning:{}", sid2, seq)))
+                                .or_default();
+                            secondary_rendered_markdown_by_seq.insert(*seq, cache.update(body));
+                        }
                     }
                 }
             }
@@ -4905,6 +6532,7 @@ impl AgentsDockEngine {
             let mut st = self.state.lock();
             st.active_session_id = Some("019f7cf2-e41a".into());
             st.secondary_session_id = Some("sess_server_v2".into());
+            st.active_terminal_id = None;
             st.connection_state = ConnectionState::Online;
             st.last_error = None;
         }
@@ -5181,6 +6809,22 @@ mod tests {
                 context_mode: "standalone".into(),
             })
             .ok);
+        // Seed a real synced event at seq=1 so AddPin resolves a real event_id from SQLite.
+        let ns_default = engine.active_cache_namespace().unwrap();
+        engine
+            .store
+            .upsert_events(
+                &ns_default,
+                &[Event {
+                    seq: 1,
+                    id: "evt_local_1".into(),
+                    session_id: sid.clone(),
+                    event_type: "assistant_text".into(),
+                    text: Some("Pinned checkpoint event".into()),
+                    ..Default::default()
+                }],
+            )
+            .unwrap();
         assert!(engine
             .dispatch(EngineCommand::AddPin {
                 session_id: sid.clone(),
@@ -5286,6 +6930,7 @@ mod tests {
                         400 => "Bad Request",
                         401 => "Unauthorized",
                         404 => "Not Found",
+                        409 => "Conflict",
                         422 => "Unprocessable Entity",
                         503 => "Service Unavailable",
                         _ => "Status",
@@ -5810,5 +7455,1122 @@ mod tests {
         let snap_empty = engine.snapshot().unwrap();
         assert!(snap_empty.active_profile_id.is_none());
         assert!(snap_empty.sessions.is_empty());
+    }
+
+    #[test]
+    fn group_chat_deserializes_server_identity_members_and_optional_defaults() {
+        let server_payload = serde_json::json!({
+            "id": "grp_srv_1",
+            "title": "Cluster Ops",
+            "members": [
+                {
+                    "membership_id": "mem_1",
+                    "server_identity": "srv_alpha",
+                    "session_id": "sess_a",
+                    "title": "Planner",
+                    "backend": "codex"
+                },
+                {
+                    "server_identity": "srv_beta",
+                    "session_id": "sess_b"
+                }
+            ],
+            "latest_seq": 9
+        });
+        let gc: GroupChat = serde_json::from_value(server_payload)
+            .expect("GroupChat must deserialize server_identity members and missing optional fields");
+        assert_eq!(gc.id, "grp_srv_1");
+        assert_eq!(gc.title, "Cluster Ops");
+        assert_eq!(gc.latest_seq, 9);
+        assert_eq!(gc.members.len(), 2);
+        assert_eq!(gc.members[0].server_id, "srv_alpha");
+        assert_eq!(gc.members[0].session_id, "sess_a");
+        assert_eq!(gc.members[0].title, "Planner");
+        assert_eq!(gc.members[1].server_id, "srv_beta");
+        assert_eq!(gc.members[1].session_id, "sess_b");
+        assert_eq!(gc.members[1].title, "");
+
+        // Token hashing for equal-length tokens must never collide.
+        let h1 = sha256_hex(b"tok_aaaa");
+        let h2 = sha256_hex(b"tok_bbbb");
+        assert_eq!(h1.len(), 64);
+        assert_eq!(h2.len(), 64);
+        assert_ne!(h1, h2);
+    }
+
+    #[test]
+    fn terminal_wire_keys_reopen_on_409_and_outbox_routes_match_server() {
+        use std::sync::atomic::AtomicUsize;
+
+        let engine = AgentsDockEngine::new(":memory:").unwrap();
+        let recorded: Arc<Mutex<Vec<(String, String, serde_json::Value)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let term_input_attempts = Arc::new(AtomicUsize::new(0));
+        let rec_clone = recorded.clone();
+        let attempts_clone = term_input_attempts.clone();
+
+        let (base_url, srv_task) = engine.rt.block_on(spawn_mock_http_server(move |method, path, body| {
+            let parsed_body = serde_json::from_str::<serde_json::Value>(body)
+                .unwrap_or(serde_json::Value::Null);
+            rec_clone
+                .lock()
+                .push((method.to_string(), path.to_string(), parsed_body));
+
+            if method == "GET" && path == "/api/health" {
+                return (
+                    200,
+                    serde_json::json!({
+                        "ok": true,
+                        "server_identity": "srv-wire-1",
+                        "server_instance_id": "inst-wire-12345678"
+                    })
+                    .to_string(),
+                );
+            }
+            if method == "GET" && path == "/api/sessions" {
+                return (
+                    200,
+                    serde_json::json!({"sessions": [{
+                        "id": "s1",
+                        "title": "Main",
+                        "backend": "codex",
+                        "folder": "General"
+                    }, {
+                        "id": "s2",
+                        "title": "Peer",
+                        "backend": "claude",
+                        "folder": "General"
+                    }]})
+                    .to_string(),
+                );
+            }
+            if method == "GET" && path == "/api/group-chats" {
+                return (
+                    200,
+                    serde_json::json!({"groups": [{
+                        "id": "grp_live_1",
+                        "title": "Live Group",
+                        "members": [{"server_identity": "srv-wire-1", "session_id": "s1", "title": "Main"}],
+                        "created_at": "2026-12-06T00:00:00Z",
+                        "updated_at": "2026-12-06T00:00:00Z",
+                        "latest_seq": 3
+                    }]})
+                    .to_string(),
+                );
+            }
+            if method == "POST" && path == "/api/sessions/s1/terminal/input" {
+                let n = attempts_clone.fetch_add(1, Ordering::AcqRel);
+                if n == 0 {
+                    return (409, r#"{"detail":"terminal closed"}"#.into());
+                }
+                return (200, serde_json::json!({"text": "ok\r\n"}).to_string());
+            }
+            if method == "POST" && path == "/api/sessions/s1/terminal/open" {
+                return (200, serde_json::json!({"exists": true}).to_string());
+            }
+            if method == "POST" && path == "/api/sessions/s1/terminal/resize" {
+                return (200, serde_json::json!({"exists": true}).to_string());
+            }
+            if method == "GET" {
+                return (200, serde_json::json!({}).to_string());
+            }
+            (200, serde_json::json!({"ok": true}).to_string())
+        }));
+
+        let prof = ServerProfile {
+            id: "default".into(),
+            name: "Wire Mock".into(),
+            server_url: base_url,
+            quic_addr: None,
+            cert_fingerprint_sha256: None,
+            access_token: "tok_wire".into(),
+            server_identity: Some("srv-wire-1".into()),
+            ssh_host: None,
+            hidden: false,
+            preferred_transport: TransportKind::LegacyHttpWs,
+            bandwidth_mode: BandwidthMode::Auto,
+        };
+        assert!(engine.dispatch(EngineCommand::UpsertProfile { profile: prof }).ok);
+
+        // First SyncNow brings engine Online and syncs sessions + group chats with server_identity.
+        let sync1 = engine.dispatch(EngineCommand::SyncNow);
+        assert!(sync1.ok, "initial sync failed: {:?}", sync1.error);
+        let snap1 = engine.snapshot().unwrap();
+        assert_eq!(snap1.group_chats.len(), 1);
+        assert_eq!(snap1.group_chats[0].members[0].server_id, "srv-wire-1");
+
+        // TerminalFeed: sends {"text": ..., "enter": false}, opens on 409, retries once.
+        let feed = engine.dispatch(EngineCommand::TerminalFeed {
+            session_id: "s1".into(),
+            data_utf8: "pwd\n".into(),
+        });
+        assert!(feed.ok, "terminal feed failed: {:?}", feed.error);
+        assert_eq!(term_input_attempts.load(Ordering::Acquire), 2);
+
+        // TerminalResize: sends {"columns": 100, "rows": 40} (NOT "cols").
+        let rsz = engine.dispatch(EngineCommand::TerminalResize {
+            session_id: "s1".into(),
+            cols: 100,
+            rows: 40,
+        });
+        assert!(rsz.ok, "terminal resize failed: {:?}", rsz.error);
+
+        // Standalone terminal surface works even when active_session_id is None.
+        assert!(engine
+            .dispatch(EngineCommand::SelectSession {
+                session_id: None,
+                secondary_pane: false,
+            })
+            .ok);
+        assert!(engine
+            .dispatch(EngineCommand::TerminalFeed {
+                session_id: "surf_term_1".into(),
+                data_utf8: "echo hi".into(),
+            })
+            .ok);
+        let snap_surf = engine.snapshot().unwrap();
+        assert!(snap_surf.active_session_id.is_none());
+        assert_eq!(
+            snap_surf.terminal.as_ref().map(|t| t.session_id.as_str()),
+            Some("surf_term_1")
+        );
+
+        // Seed a real synced event at seq=42 so AddPin resolves real event_id (never fabricates seq_42).
+        engine
+            .store
+            .upsert_events(
+                "srv:srv-wire-1",
+                &[Event {
+                    seq: 42,
+                    id: "evt_real_42".into(),
+                    session_id: "s1".into(),
+                    event_type: "assistant_text".into(),
+                    text: Some("Key conclusion".into()),
+                    ..Default::default()
+                }],
+            )
+            .unwrap();
+
+        // Enqueue all outbox actions + group chat creation and flush via SyncNow.
+        assert!(engine
+            .dispatch(EngineCommand::SetGoal {
+                session_id: "s1".into(),
+                objective: "Ship v2".into(),
+                token_budget: None,
+                time_budget_seconds: None,
+            })
+            .ok);
+        assert!(engine
+            .dispatch(EngineCommand::AddPin {
+                session_id: "s1".into(),
+                event_seq: 42,
+                label: "Important".into(),
+            })
+            .ok);
+        assert!(engine
+            .dispatch(EngineCommand::HandoverSession {
+                source_session_id: "s1".into(),
+                target_session_id: "s2".into(),
+                archive_source: false,
+            })
+            .ok);
+        assert!(engine
+            .dispatch(EngineCommand::CreateSideChat {
+                parent_session_id: "s1".into(),
+                question: "Why?".into(),
+                anchor_event_seq: Some(1),
+                canvas_id: None,
+            })
+            .ok);
+        assert!(engine
+            .dispatch(EngineCommand::SecurePeerGenerateInvite {
+                endpoint: "10.0.0.2:8445".into(),
+            })
+            .ok);
+        assert!(engine
+            .dispatch(EngineCommand::SendTeamMail {
+                team_id: "team_alpha".into(),
+                recipient: "@@bulletin".into(),
+                subject: "Status".into(),
+                body: "Green".into(),
+            })
+            .ok);
+        // Empty team_id must fail cleanly at dispatch time (never fall back to /api/team-hub/v1/messages).
+        assert!(!engine
+            .dispatch(EngineCommand::SendTeamMail {
+                team_id: String::new(),
+                recipient: "@@ops".into(),
+                subject: "Fallback".into(),
+                body: "No team".into(),
+            })
+            .ok);
+        assert!(engine
+            .dispatch(EngineCommand::CreateGroupChat {
+                title: "Sync Team".into(),
+                session_ids: vec!["s1".into()],
+            })
+            .ok);
+
+        let sync2 = engine.dispatch(EngineCommand::SyncNow);
+        assert!(sync2.ok, "outbox flush sync failed: {:?}", sync2.error);
+
+        let reqs = recorded.lock().clone();
+
+        // Verify terminal input & reopen-on-409 & resize payloads.
+        let term_inputs: Vec<_> = reqs
+            .iter()
+            .filter(|(m, p, _)| m == "POST" && p == "/api/sessions/s1/terminal/input")
+            .collect();
+        assert_eq!(term_inputs.len(), 2);
+        assert_eq!(term_inputs[0].2["text"], "pwd\n");
+        assert_eq!(term_inputs[0].2["enter"], false);
+        assert!(term_inputs[0].2.get("data").is_none());
+        assert!(reqs
+            .iter()
+            .any(|(m, p, _)| m == "POST" && p == "/api/sessions/s1/terminal/open"));
+
+        let term_resize = reqs
+            .iter()
+            .find(|(m, p, _)| m == "POST" && p == "/api/sessions/s1/terminal/resize")
+            .expect("missing terminal resize request");
+        assert_eq!(term_resize.2["columns"], 100);
+        assert_eq!(term_resize.2["rows"], 40);
+        assert!(term_resize.2.get("cols").is_none());
+
+        // Verify outbox HTTP methods, paths, and strict server schemas.
+        let goal_req = reqs
+            .iter()
+            .find(|(m, p, _)| m == "PUT" && p == "/api/sessions/s1/codex/goal")
+            .expect("missing codex set_goal request");
+        assert_eq!(goal_req.2["objective"], "Ship v2");
+        assert_eq!(goal_req.2["status"], "active");
+        assert!(goal_req.2.get("backend").is_none());
+        assert!(goal_req.2.get("client_request_id").is_none());
+
+        let pin_req = reqs
+            .iter()
+            .find(|(m, p, _)| m == "PUT" && p == "/api/sessions/s1/pins/message%3Aevt_real_42")
+            .expect("missing add_pin request with real event_id");
+        assert_eq!(pin_req.2["id"], "message:evt_real_42");
+        assert_eq!(pin_req.2["sessionId"], "s1");
+        assert_eq!(pin_req.2["kind"], "message");
+        assert_eq!(pin_req.2["eventId"], "evt_real_42");
+        assert_eq!(pin_req.2["title"], "Important");
+        assert!(pin_req.2["createdAt"].is_i64());
+        assert!(pin_req.2.get("label").is_none());
+        assert!(pin_req.2.get("event_seq").is_none());
+        assert!(pin_req.2.get("client_request_id").is_none());
+
+        let handover_req = reqs
+            .iter()
+            .find(|(m, p, _)| m == "POST" && p == "/api/sessions/s1/digest/send")
+            .expect("missing handover digest/send request");
+        assert_eq!(handover_req.2["target_session_id"], "s2");
+        assert_eq!(handover_req.2["detail"], "normal");
+        assert!(handover_req.2["user_prompt"].is_null());
+        assert!(!reqs
+            .iter()
+            .any(|(_, p, _)| p == "/api/cross-chat/handoffs"));
+
+        let side_chat_req = reqs
+            .iter()
+            .find(|(m, p, _)| m == "POST" && p == "/api/sessions/s1/side-chat")
+            .expect("missing create_side_chat request");
+        assert!(Uuid::parse_str(
+            side_chat_req.2["request_id"].as_str().unwrap_or("")
+        )
+        .is_ok());
+        assert_eq!(side_chat_req.2["question"], "Why?");
+        assert!(side_chat_req.2["side_chat_id"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("side_")));
+        assert!(side_chat_req.2.get("id").is_none());
+        assert!(side_chat_req.2.get("anchor_event_seq").is_none());
+        assert!(side_chat_req.2.get("canvas_id").is_none());
+        assert!(side_chat_req.2.get("client_request_id").is_none());
+
+        let pair_req = reqs
+            .iter()
+            .find(|(m, p, _)| m == "POST" && p == "/api/admin/secure-peers/v1/pairings")
+            .expect("missing secure peer pairing request");
+        assert!(Uuid::parse_str(pair_req.2["request_id"].as_str().unwrap_or("")).is_ok());
+        assert_eq!(pair_req.2["expected_server_identity"], "srv-wire-1");
+        assert_eq!(pair_req.2["expected_server_instance_id"], "inst-wire-12345678");
+        assert_eq!(pair_req.2["host"], "10.0.0.2");
+        assert_eq!(pair_req.2["port"], 8445);
+        assert_eq!(pair_req.2["display_name"], "Wire Mock");
+        assert_eq!(
+            pair_req.2["requested_scopes"],
+            serde_json::json!(["teamspace.read", "teamspace.write"])
+        );
+        assert!(pair_req.2.get("endpoint").is_none());
+        assert!(pair_req.2.get("invite").is_none());
+        assert!(pair_req.2.get("client_request_id").is_none());
+
+        let team_mail_req = reqs
+            .iter()
+            .find(|(m, p, _)| {
+                m == "POST" && p == "/api/team-hub-server/v1/teams/team_alpha/network/messages"
+            })
+            .expect("missing server-scoped team mail request");
+        assert_eq!(
+            team_mail_req.2["recipients"],
+            serde_json::json!([{"kind": "all"}])
+        );
+        assert_eq!(team_mail_req.2["title"], "Status");
+        assert_eq!(team_mail_req.2["body"], "Green");
+        assert!(team_mail_req.2.get("recipient").is_none());
+        assert!(!reqs
+            .iter()
+            .any(|(_, p, _)| p == "/api/team-hub/v1/messages"));
+
+        let group_create = reqs
+            .iter()
+            .find(|(m, p, _)| m == "POST" && p == "/api/group-chats")
+            .expect("missing create_group_chat request");
+        let first_member = &group_create.2["members"][0];
+        assert_eq!(first_member["server_identity"], "srv-wire-1");
+        assert_eq!(first_member["server_id"], "srv-wire-1");
+
+        srv_task.abort();
+    }
+
+    #[test]
+    fn fix_wave2_outbox_payloads_auth_headers_and_error_guards() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let engine = AgentsDockEngine::new(":memory:").unwrap();
+        let recorded: Arc<Mutex<Vec<(String, String, HashMap<String, String>, serde_json::Value)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let rec_c = recorded.clone();
+
+        let (base_url, srv_task) = engine.rt.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let task = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let rec = rec_c.clone();
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 64 * 1024];
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                        let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+                        let mut lines = head.lines();
+                        let first = lines.next().unwrap_or("");
+                        let mut parts = first.split_whitespace();
+                        let method = parts.next().unwrap_or("GET").to_string();
+                        let path = parts.next().unwrap_or("/").to_string();
+                        let mut headers = HashMap::new();
+                        for line in lines {
+                            if let Some((k, v)) = line.split_once(':') {
+                                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                            }
+                        }
+                        let parsed = serde_json::from_str::<serde_json::Value>(body)
+                            .unwrap_or(serde_json::Value::Null);
+                        rec.lock().push((method.clone(), path.clone(), headers, parsed));
+
+                        let resp_body = if method == "GET" && path == "/api/health" {
+                            serde_json::json!({
+                                "ok": true,
+                                "server_identity": "srv-wave2-identity",
+                                "server_instance_id": "inst-wave2-abcdef01"
+                            })
+                            .to_string()
+                        } else if method == "GET" && path == "/api/sessions" {
+                            serde_json::json!({"sessions": [
+                                {"id": "s_claude", "title": "Claude", "backend": "claude", "folder": "General"},
+                                {"id": "s_codex", "title": "Codex", "backend": "codex", "folder": "General"},
+                                {"id": "s_gemini", "title": "Gemini", "backend": "gemini", "folder": "General"},
+                                {"id": "s_cursor", "title": "Cursor", "backend": "cursor", "folder": "General"},
+                                {"id": "s_opencode", "title": "OpenCode", "backend": "opencode", "folder": "General"}
+                            ]})
+                            .to_string()
+                        } else {
+                            serde_json::json!({"ok": true}).to_string()
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            resp_body.len(),
+                            resp_body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.shutdown().await;
+                    });
+                }
+            });
+            (format!("http://{}", addr), task)
+        });
+
+        let prof = ServerProfile {
+            id: "default".into(),
+            name: "Wave2 Hub".into(),
+            server_url: base_url,
+            quic_addr: None,
+            cert_fingerprint_sha256: None,
+            access_token: "tok_wave2".into(),
+            server_identity: Some("srv-wave2-identity".into()),
+            ssh_host: None,
+            hidden: false,
+            preferred_transport: TransportKind::LegacyHttpWs,
+            bandwidth_mode: BandwidthMode::Auto,
+        };
+        assert!(engine.dispatch(EngineCommand::UpsertProfile { profile: prof }).ok);
+        assert!(engine.dispatch(EngineCommand::SyncNow).ok);
+
+        let ns = "srv:srv-wave2-identity";
+
+        // 1) AddPin resolves event_id from SQLite even beyond the 200-event tail window,
+        //    and fails cleanly when no real event_id exists.
+        let mut many_events = Vec::new();
+        for seq in 1..=220i64 {
+            many_events.push(Event {
+                seq,
+                id: format!("evt_deep_{}", seq),
+                session_id: "s_claude".into(),
+                event_type: "assistant_text".into(),
+                text: Some(format!("msg {}", seq)),
+                ..Default::default()
+            });
+        }
+        engine.store.upsert_events(ns, &many_events).unwrap();
+        assert!(engine
+            .dispatch(EngineCommand::AddPin {
+                session_id: "s_claude".into(),
+                event_seq: 1,
+                label: "  Ancient   Pin  ".into(),
+            })
+            .ok);
+        let missing_pin = engine.dispatch(EngineCommand::AddPin {
+            session_id: "s_claude".into(),
+            event_seq: 999,
+            label: "Missing".into(),
+        });
+        assert!(!missing_pin.ok, "AddPin must fail cleanly when event_id is missing");
+
+        // Legacy outbox row with fabricated seq_999 must dead-letter cleanly (never sent to server).
+        engine
+            .enqueue_action(
+                ns,
+                "s_claude",
+                "add_pin",
+                serde_json::json!({
+                    "id": "message:seq_999",
+                    "kind": "message",
+                    "eventId": "seq_999",
+                    "event_seq": 999,
+                    "label": "Stale"
+                }),
+            )
+            .unwrap();
+
+        // 2) Handover with archive_source=true hits digest/send + PATCH archived=true.
+        assert!(engine
+            .dispatch(EngineCommand::HandoverSession {
+                source_session_id: "s_claude".into(),
+                target_session_id: "s_codex".into(),
+                archive_source: true,
+            })
+            .ok);
+
+        // 3) Secure peer deep-link with host, port, fingerprint, display_name.
+        let fp = format!("sha256:{}", "a".repeat(64));
+        let join_uri = format!(
+            "agentsdock://secure-peer/join?host=100.64.0.1&port=7851&fingerprint=sha256%3A{}&display_name=Studio%20Peer",
+            "a".repeat(64)
+        );
+        assert!(engine
+            .dispatch(EngineCommand::SecurePeerGenerateInvite { endpoint: join_uri })
+            .ok);
+
+        // 4) Team mail with Team Hub JWT -> Authorization: Bearer + plural recipients (direct mail!).
+        assert!(engine
+            .dispatch(EngineCommand::SetPref {
+                key: "team_hub_access_token".into(),
+                value: "jwt.header.sig".into(),
+            })
+            .ok);
+        assert!(engine
+            .dispatch(EngineCommand::SendTeamMail {
+                team_id: "team_net".into(),
+                recipient: "@@ops-node".into(),
+                subject: "Alert".into(),
+                body: "Check GPU 3".into(),
+            })
+            .ok);
+        // Legacy outbox row with empty team_id dead-letters cleanly without hitting /api/team-hub/v1/messages.
+        engine
+            .enqueue_action(
+                ns,
+                "",
+                "send_team_mail",
+                serde_json::json!({
+                    "team_id": "",
+                    "recipient": "@@ops",
+                    "subject": "Bad",
+                    "body": "Missing team"
+                }),
+            )
+            .unwrap();
+
+        // 5) Side chat with anchor_event_seq & canvas_id strips forbidden keys on the wire.
+        assert!(engine
+            .dispatch(EngineCommand::CreateSideChat {
+                parent_session_id: "s_claude".into(),
+                question: "Explain this trace".into(),
+                anchor_event_seq: Some(5),
+                canvas_id: Some("canvas_1".into()),
+            })
+            .ok);
+
+        // 6) Goals across claude, codex, gemini, cursor, and unsupported opencode.
+        assert!(engine
+            .dispatch(EngineCommand::SetGoal {
+                session_id: "s_claude".into(),
+                objective: "Finish audit".into(),
+                token_budget: None,
+                time_budget_seconds: None,
+            })
+            .ok);
+        assert!(engine
+            .dispatch(EngineCommand::SetGoal {
+                session_id: "s_codex".into(),
+                objective: "Ship rust".into(),
+                token_budget: Some(10_000),
+                time_budget_seconds: Some(600),
+            })
+            .ok);
+        assert!(engine
+            .dispatch(EngineCommand::SetGoal {
+                session_id: "s_gemini".into(),
+                objective: "Build graph".into(),
+                token_budget: None,
+                time_budget_seconds: None,
+            })
+            .ok);
+        assert!(engine
+            .dispatch(EngineCommand::SetGoal {
+                session_id: "s_cursor".into(),
+                objective: "Refactor".into(),
+                token_budget: None,
+                time_budget_seconds: None,
+            })
+            .ok);
+        let opencode_goal = engine.dispatch(EngineCommand::SetGoal {
+            session_id: "s_opencode".into(),
+            objective: "Should fail".into(),
+            token_budget: None,
+            time_budget_seconds: None,
+        });
+        assert!(!opencode_goal.ok, "SetGoal on opencode must fail cleanly");
+        // Legacy outbox row for opencode must dead-letter without hitting /opencode/goal.
+        engine
+            .enqueue_action(
+                ns,
+                "s_opencode",
+                "set_goal",
+                serde_json::json!({
+                    "backend": "opencode",
+                    "objective": "Legacy opencode goal"
+                }),
+            )
+            .unwrap();
+
+        let sync = engine.dispatch(EngineCommand::SyncNow);
+        assert!(sync.ok, "sync failed: {:?}", sync.error);
+        // All 3 invalid legacy outbox items were dead-lettered (zero stuck items remaining!).
+        assert_eq!(engine.store.list_outbox(ns).unwrap().len(), 0);
+
+        let reqs = recorded.lock().clone();
+
+        // Verify Bug #1: deep seq=1 pin resolved real event_id & exact TimelinePinRequest fields.
+        let (_, _, _, pin_body) = reqs
+            .iter()
+            .find(|(m, p, _, _)| m == "PUT" && p == "/api/sessions/s_claude/pins/message%3Aevt_deep_1")
+            .expect("missing deep add_pin request");
+        assert_eq!(pin_body["id"], "message:evt_deep_1");
+        assert_eq!(pin_body["sessionId"], "s_claude");
+        assert_eq!(pin_body["kind"], "message");
+        assert_eq!(pin_body["eventId"], "evt_deep_1");
+        assert_eq!(pin_body["title"], "Ancient Pin");
+        assert!(pin_body["createdAt"].is_i64());
+        assert_eq!(pin_body.as_object().unwrap().len(), 6);
+        assert!(!reqs.iter().any(|(_, p, _, _)| p.contains("seq_999")));
+
+        // Verify Bug #2: handover digest/send + archive PATCH.
+        assert!(reqs.iter().any(|(m, p, _, b)| {
+            m == "POST"
+                && p == "/api/sessions/s_claude/digest/send"
+                && b["target_session_id"] == "s_codex"
+                && b["detail"] == "normal"
+                && b["user_prompt"].is_null()
+        }));
+        assert!(reqs.iter().any(|(m, p, _, b)| {
+            m == "PATCH" && p == "/api/sessions/s_claude" && b["archived"] == true
+        }));
+        assert!(!reqs.iter().any(|(_, p, _, _)| p == "/api/cross-chat/handoffs"));
+
+        // Verify Bug #3: deep-link parsed into exact SecurePeerPairingRequest.
+        let (_, _, _, pair_body) = reqs
+            .iter()
+            .find(|(m, p, _, _)| m == "POST" && p == "/api/admin/secure-peers/v1/pairings")
+            .expect("missing secure peer pairing request");
+        assert_eq!(pair_body["host"], "100.64.0.1");
+        assert_eq!(pair_body["port"], 7851);
+        assert_eq!(pair_body["expected_ca_fingerprint"], fp);
+        assert_eq!(pair_body["display_name"], "Studio Peer");
+        assert_eq!(pair_body["expected_server_identity"], "srv-wave2-identity");
+        assert_eq!(pair_body["expected_server_instance_id"], "inst-wave2-abcdef01");
+        assert_eq!(
+            pair_body["requested_scopes"],
+            serde_json::json!(["teamspace.read", "teamspace.write"])
+        );
+        assert_eq!(pair_body.as_object().unwrap().len(), 8);
+
+        // Verify Bug #4: Bearer JWT + plural recipients for direct mail, zero /v1/messages 404s.
+        let (_, _, mail_hdrs, mail_body) = reqs
+            .iter()
+            .find(|(m, p, _, _)| m == "POST" && p == "/api/team-hub/v1/teams/team_net/network/messages")
+            .expect("missing JWT-authenticated team mail request");
+        assert_eq!(
+            mail_hdrs.get("authorization").map(String::as_str),
+            Some("Bearer jwt.header.sig")
+        );
+        assert!(mail_hdrs.get("x-agentsdock-token").is_none());
+        assert_eq!(
+            mail_body["recipients"],
+            serde_json::json!([{"kind": "server", "id": "ops-node"}])
+        );
+        assert_eq!(mail_body["kind"], "message");
+        assert_eq!(mail_body["title"], "Alert");
+        assert_eq!(mail_body["body"], "Check GPU 3");
+        assert!(mail_body.get("recipient").is_none());
+        assert!(!reqs.iter().any(|(_, p, _, _)| p == "/api/team-hub/v1/messages"));
+
+        // Verify Bug #5: side chat sends ONLY request_id, question, side_chat_id.
+        let (_, _, _, sc_body) = reqs
+            .iter()
+            .find(|(m, p, _, _)| m == "POST" && p == "/api/sessions/s_claude/side-chat")
+            .expect("missing side-chat request");
+        assert_eq!(sc_body.as_object().unwrap().len(), 3);
+        assert!(sc_body["request_id"].is_string());
+        assert_eq!(sc_body["question"], "Explain this trace");
+        assert!(sc_body["side_chat_id"].is_string());
+
+        // Verify Bug #6: per-backend goal payloads & zero opencode HTTP calls.
+        let (_, _, _, claude_goal) = reqs
+            .iter()
+            .find(|(m, p, _, _)| m == "PUT" && p == "/api/sessions/s_claude/claude/goal")
+            .expect("missing claude goal");
+        assert_eq!(claude_goal, &serde_json::json!({"condition": "Finish audit"}));
+
+        let (_, _, _, codex_goal) = reqs
+            .iter()
+            .find(|(m, p, _, _)| m == "PUT" && p == "/api/sessions/s_codex/codex/goal")
+            .expect("missing codex goal");
+        assert_eq!(
+            codex_goal,
+            &serde_json::json!({
+                "objective": "Ship rust",
+                "status": "active",
+                "token_budget": 10_000,
+                "time_budget_seconds": 600
+            })
+        );
+
+        let (_, _, _, gemini_goal) = reqs
+            .iter()
+            .find(|(m, p, _, _)| m == "PUT" && p == "/api/sessions/s_gemini/gemini/goal")
+            .expect("missing gemini goal");
+        assert_eq!(gemini_goal, &serde_json::json!({"objective": "Build graph"}));
+
+        let (_, _, _, cursor_goal) = reqs
+            .iter()
+            .find(|(m, p, _, _)| m == "PUT" && p == "/api/sessions/s_cursor/cursor/goal")
+            .expect("missing cursor goal");
+        assert_eq!(
+            cursor_goal,
+            &serde_json::json!({"action": "start", "objective": "Refactor"})
+        );
+
+        assert!(!reqs.iter().any(|(_, p, _, _)| p.contains("/opencode/goal")));
+
+        srv_task.abort();
+    }
+
+    #[test]
+    fn standalone_terminal_surface_uses_websocket_and_select_terminal_surface_switches_immediately() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn write_server_ws_frame(
+            stream: &mut tokio::net::tcp::OwnedWriteHalf,
+            opcode: u8,
+            payload: &[u8],
+        ) {
+            let mut hdr = vec![0x80 | (opcode & 0x0f)];
+            if payload.len() < 126 {
+                hdr.push(payload.len() as u8);
+            } else {
+                hdr.push(126);
+                hdr.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            }
+            let _ = stream.write_all(&hdr).await;
+            let _ = stream.write_all(payload).await;
+            let _ = stream.flush().await;
+        }
+
+        let engine = AgentsDockEngine::new(":memory:").unwrap();
+        let http_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let ws_handshakes: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let ws_received: Arc<Mutex<Vec<(String, u8, Vec<u8>)>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let http_p_c = http_paths.clone();
+        let ws_hs_c = ws_handshakes.clone();
+        let ws_rx_c = ws_received.clone();
+
+        let (base_url, srv_task) = engine.rt.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let task = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let http_p = http_p_c.clone();
+                    let ws_hs = ws_hs_c.clone();
+                    let ws_rx = ws_rx_c.clone();
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 4096];
+                        let header_end = loop {
+                            let n = stream.read(&mut tmp).await.unwrap_or(0);
+                            if n == 0 {
+                                return;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break pos + 4;
+                            }
+                        };
+                        let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                        let mut lines = head.lines();
+                        let first = lines.next().unwrap_or("");
+                        let mut parts = first.split_whitespace();
+                        let method = parts.next().unwrap_or("GET").to_string();
+                        let path = parts.next().unwrap_or("/").to_string();
+                        let mut headers = HashMap::new();
+                        for l in lines {
+                            if let Some((k, v)) = l.split_once(':') {
+                                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                            }
+                        }
+                        if headers
+                            .get("upgrade")
+                            .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
+                        {
+                            let proto = headers
+                                .get("sec-websocket-protocol")
+                                .cloned()
+                                .unwrap_or_default();
+                            ws_hs.lock().push((path.clone(), proto));
+                            let resp = "HTTP/1.1 101 Switching Protocols\r\n\
+                                        Upgrade: websocket\r\n\
+                                        Connection: Upgrade\r\n\
+                                        Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\
+                                        Sec-WebSocket-Protocol: agentsdock-terminal-v1\r\n\r\n";
+                            if stream.write_all(resp.as_bytes()).await.is_err() {
+                                return;
+                            }
+                            let leftover = buf[header_end..].to_vec();
+                            let (rh, mut wh) = stream.into_split();
+                            let mut reader = WsReader::new(rh, leftover);
+                            let banner = if path.contains("term_alpha") {
+                                b"alpha-ready\r\n".as_slice()
+                            } else {
+                                b"beta-ready\r\n".as_slice()
+                            };
+                            write_server_ws_frame(
+                                &mut wh,
+                                0x1,
+                                br#"{"type":"ready","columns":120,"rows":36}"#,
+                            )
+                            .await;
+                            write_server_ws_frame(&mut wh, 0x2, banner).await;
+
+                            while let Ok((_fin, op, payload)) = reader.read_frame().await {
+                                if op == 0x8 {
+                                    break;
+                                }
+                                ws_rx.lock().push((path.clone(), op, payload.clone()));
+                                if op == 0x2 {
+                                    // Echo PTY output back to client
+                                    let mut echoed = b"out:".to_vec();
+                                    echoed.extend_from_slice(&payload);
+                                    write_server_ws_frame(&mut wh, 0x2, &echoed).await;
+                                }
+                            }
+                            return;
+                        }
+
+                        http_p.lock().push(format!("{} {}", method, path));
+                        let resp_body = if method == "GET" && path == "/api/health" {
+                            serde_json::json!({"ok": true, "server_identity": "srv-ws-1"}).to_string()
+                        } else if method == "GET" && path == "/api/sessions" {
+                            serde_json::json!({"sessions": [{
+                                "id": "s1", "title": "Main", "backend": "claude", "folder": "General"
+                            }]})
+                            .to_string()
+                        } else if method == "GET" && path == "/api/surfaces" {
+                            serde_json::json!({"surfaces": [
+                                {"id": "term_alpha", "kind": "terminal", "name": "Alpha Shell", "folder": "General", "created_at": "2026-12-06T00:00:00Z", "updated_at": "2026-12-06T00:00:00Z"},
+                                {"id": "term_beta", "kind": "terminal", "name": "Beta Shell", "folder": "General", "created_at": "2026-12-06T00:00:00Z", "updated_at": "2026-12-06T00:00:00Z"},
+                                {"id": "browser_docs", "kind": "browser", "name": "Docs", "folder": "General", "url": "https://example.com", "created_at": "2026-12-06T00:00:00Z", "updated_at": "2026-12-06T00:00:00Z"}
+                            ]})
+                            .to_string()
+                        } else if method == "POST" && path == "/api/sessions/s1/terminal/input" {
+                            serde_json::json!({"text": "sess-ok\r\n"}).to_string()
+                        } else {
+                            serde_json::json!({"ok": true}).to_string()
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            resp_body.len(),
+                            resp_body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.shutdown().await;
+                    });
+                }
+            });
+            (format!("http://{}", addr), task)
+        });
+
+        let prof = ServerProfile {
+            id: "default".into(),
+            name: "WS Mock".into(),
+            server_url: base_url,
+            quic_addr: None,
+            cert_fingerprint_sha256: None,
+            access_token: "tok_ws_secret".into(),
+            server_identity: Some("srv-ws-1".into()),
+            ssh_host: None,
+            hidden: false,
+            preferred_transport: TransportKind::LegacyHttpWs,
+            bandwidth_mode: BandwidthMode::Auto,
+        };
+        assert!(engine.dispatch(EngineCommand::UpsertProfile { profile: prof }).ok);
+        assert!(engine.dispatch(EngineCommand::SyncNow).ok);
+
+        // Session terminal still uses HTTP /api/sessions/s1/terminal/input.
+        assert!(engine
+            .dispatch(EngineCommand::TerminalFeed {
+                session_id: "s1".into(),
+                data_utf8: "pwd\n".into(),
+            })
+            .ok);
+
+        // Browser surface MUST be rejected for terminal operations.
+        assert!(!engine
+            .dispatch(EngineCommand::SelectTerminalSurface {
+                surface_id: Some("browser_docs".into()),
+            })
+            .ok);
+        assert!(!engine
+            .dispatch(EngineCommand::TerminalFeed {
+                session_id: "browser_docs".into(),
+                data_utf8: "ls\n".into(),
+            })
+            .ok);
+        assert!(!engine
+            .dispatch(EngineCommand::TerminalResize {
+                session_id: "browser_docs".into(),
+                cols: 80,
+                rows: 24,
+            })
+            .ok);
+
+        // SelectTerminalSurface immediately switches snapshot().terminal to term_alpha & connects WS.
+        let sel_a = engine.dispatch(EngineCommand::SelectTerminalSurface {
+            surface_id: Some("term_alpha".into()),
+        });
+        assert!(sel_a.ok, "select term_alpha failed: {:?}", sel_a.error);
+        assert_eq!(
+            engine.snapshot().unwrap().terminal.as_ref().map(|t| t.session_id.as_str()),
+            Some("term_alpha")
+        );
+
+        // Feed input & resize on standalone terminal surface -> goes over WS (NEVER HTTP /api/sessions/term_alpha/terminal/*).
+        assert!(engine
+            .dispatch(EngineCommand::TerminalFeed {
+                session_id: "term_alpha".into(),
+                data_utf8: "uname\n".into(),
+            })
+            .ok);
+        assert!(engine
+            .dispatch(EngineCommand::TerminalResize {
+                session_id: "term_alpha".into(),
+                cols: 96,
+                rows: 28,
+            })
+            .ok);
+
+        // Wait briefly for mock WS server to process frames and echo PTY output.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_echo = false;
+        while Instant::now() < deadline {
+            if let Some(term) = engine.snapshot().unwrap().terminal {
+                if term.changed_rows.iter().any(|r| r.text.contains("out:uname")) {
+                    saw_echo = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(saw_echo, "expected standalone terminal WS echo in VirtualTerminal snapshot");
+
+        // Switch immediately to term_beta via SelectTerminalSurface -> snapshot().terminal updates right away.
+        let sel_b = engine.dispatch(EngineCommand::SelectTerminalSurface {
+            surface_id: Some("term_beta".into()),
+        });
+        assert!(sel_b.ok);
+        assert_eq!(
+            engine.snapshot().unwrap().terminal.as_ref().map(|t| t.session_id.as_str()),
+            Some("term_beta")
+        );
+
+        // Verify WS handshake path & subprotocol header with base64url-encoded token.
+        let expected_tok_proto = format!("agentsdock-token.{}", encode_b64url_nopad(b"tok_ws_secret"));
+        let hs = ws_handshakes.lock().clone();
+        assert!(hs.iter().any(|(p, proto)| {
+            p.starts_with("/api/surfaces/term_alpha/terminal/ws?columns=")
+                && proto.contains("agentsdock-terminal-v1")
+                && proto.contains(&expected_tok_proto)
+        }));
+        assert!(hs.iter().any(|(p, _)| p.starts_with("/api/surfaces/term_beta/terminal/ws?columns=")));
+
+        // Verify WS server received binary input AND JSON resize frame.
+        let rx_frames = ws_received.lock().clone();
+        assert!(rx_frames
+            .iter()
+            .any(|(p, op, data)| p.contains("term_alpha") && *op == 0x2 && data == b"uname\n"));
+        assert!(rx_frames.iter().any(|(p, op, data)| {
+            p.contains("term_alpha")
+                && *op == 0x1
+                && serde_json::from_slice::<serde_json::Value>(data)
+                    .ok()
+                    .is_some_and(|v| v["type"] == "resize" && v["columns"] == 96 && v["rows"] == 28)
+        }));
+
+        // Verify ZERO HTTP calls went to /api/sessions/term_*/terminal/* or /api/sessions/browser_*/terminal/*.
+        let paths = http_paths.lock().clone();
+        assert!(paths.iter().any(|p| p == "POST /api/sessions/s1/terminal/input"));
+        assert!(!paths.iter().any(|p| p.contains("/sessions/term_")));
+        assert!(!paths.iter().any(|p| p.contains("/sessions/browser_")));
+
+        srv_task.abort();
+    }
+
+    #[test]
+    fn snapshot_populates_rendered_markdown_for_reasoning_trace_rows() {
+        let engine = AgentsDockEngine::new(":memory:").unwrap();
+
+        let s1 = engine.dispatch(EngineCommand::CreateSession {
+            title: "Primary Session".into(),
+            backend: Backend::Codex,
+            folder: Some("General".into()),
+            cwd: Some("/workspace/repo".into()),
+            model: None,
+            effort: None,
+        });
+        assert!(s1.ok);
+        let sid1 = s1.data["id"].as_str().unwrap().to_string();
+
+        let s2 = engine.dispatch(EngineCommand::CreateSession {
+            title: "Secondary Session".into(),
+            backend: Backend::Gemini,
+            folder: Some("General".into()),
+            cwd: Some("/workspace/repo".into()),
+            model: None,
+            effort: None,
+        });
+        assert!(s2.ok);
+        let sid2 = s2.data["id"].as_str().unwrap().to_string();
+
+        let ns = engine.active_cache_namespace().unwrap();
+        engine
+            .store
+            .upsert_events(
+                &ns,
+                &[
+                    Event {
+                        seq: 1,
+                        id: "e_p1".into(),
+                        session_id: sid1.clone(),
+                        event_type: "reasoning_summary".into(),
+                        run_id: Some("r1".into()),
+                        backend: Some(Backend::Codex),
+                        text: Some("**Inspecting Timeline**\n\nCheck `timeline.rs`.".into()),
+                        ..Default::default()
+                    },
+                    Event {
+                        seq: 2,
+                        id: "e_s1".into(),
+                        session_id: sid2.clone(),
+                        event_type: "reasoning_summary".into(),
+                        run_id: Some("r2".into()),
+                        backend: Some(Backend::Gemini),
+                        text: Some("**Secondary Plan**\n\nCheck `engine.rs`.".into()),
+                        ..Default::default()
+                    },
+                ],
+            )
+            .unwrap();
+
+        {
+            let mut st = engine.state.lock();
+            st.active_session_id = Some(sid1);
+            st.secondary_session_id = Some(sid2);
+        }
+
+        let snap = engine.snapshot().unwrap();
+        let primary_blocks = snap
+            .rendered_markdown_by_seq
+            .get(&1)
+            .expect("primary reasoning_trace seq=1 must be pre-parsed into rendered_markdown_by_seq");
+        assert_eq!(primary_blocks.len(), 2);
+        assert!(matches!(
+            &primary_blocks[0].block,
+            crate::markdown::RenderBlock::Paragraph { inlines }
+                if matches!(inlines.as_slice(), [crate::markdown::RenderInline::Bold { text }] if text == "Inspecting Timeline")
+        ));
+        assert!(matches!(
+            &primary_blocks[1].block,
+            crate::markdown::RenderBlock::Paragraph { inlines }
+                if inlines.iter().any(|i| matches!(i, crate::markdown::RenderInline::Code { code } if code == "timeline.rs"))
+        ));
+
+        let secondary_blocks = snap
+            .secondary_rendered_markdown_by_seq
+            .get(&2)
+            .expect("secondary reasoning_trace seq=2 must be pre-parsed into secondary_rendered_markdown_by_seq");
+        assert_eq!(secondary_blocks.len(), 2);
+        assert!(matches!(
+            &secondary_blocks[0].block,
+            crate::markdown::RenderBlock::Paragraph { inlines }
+                if matches!(inlines.as_slice(), [crate::markdown::RenderInline::Bold { text }] if text == "Secondary Plan")
+        ));
+
+        // Verify FFI snapshot JSON always includes `needs_user_action` even when false (required by Swift SessionModel).
+        let snap_json = serde_json::to_value(&snap).unwrap();
+        assert_eq!(
+            snap_json["sessions"][0]["needs_user_action"],
+            serde_json::Value::Bool(false)
+        );
     }
 }

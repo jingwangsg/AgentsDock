@@ -63,7 +63,9 @@ impl AppUpdater {
         let track = read_track(&user_data_dir);
         let status = AppUpdateStatus {
             state: "idle".to_string(),
-            channel: "direct".to_string(),
+            // load-bearing: `check()` only queries the Atom feed and does not auto-download a `.pkg`,
+            // so defaulting to `development` prevents the UI from locking on `direct` + `available`.
+            channel: "development".to_string(),
             track: track.clone(),
             current_version: CURRENT_VERSION.to_string(),
             available_version: None,
@@ -86,24 +88,41 @@ impl AppUpdater {
 
     pub fn status_json(&self) -> Value {
         let mut s = self.status.lock().clone();
-        s.cancelable = matches!(
-            s.state.as_str(),
-            "checking" | "available" | "downloading" | "downloaded" | "installing"
-        );
+        s.cancelable = match s.state.as_str() {
+            "checking" | "downloading" | "downloaded" | "installing" => true,
+            "available" => s.channel == "direct",
+            _ => false,
+        };
         serde_json::to_value(s).unwrap_or_else(|_| json!({ "state": "idle" }))
+    }
+
+    pub fn track(&self) -> String {
+        self.status.lock().track.clone()
     }
 
     pub fn set_track(&self, track: &str) -> Result<Value> {
         if track != "stable" && track != "beta" {
             return Err(anyhow!("Unknown update channel."));
         }
-        write_track(&self.user_data_dir, track);
         {
             let mut s = self.status.lock();
-            s.track = track.to_string();
-            if s.state == "idle" {
-                s.message = Some(track_message(track));
+            if matches!(s.state.as_str(), "checking" | "downloading" | "installing") {
+                return Err(anyhow!(
+                    "Wait for the current update operation to finish before changing channels."
+                ));
             }
+            write_track(&self.user_data_dir, track);
+            if s.state == "downloaded" {
+                self.cancellation_epoch.fetch_add(1, Ordering::SeqCst);
+                *self.downloaded_pkg_path.lock() = None;
+            }
+            s.track = track.to_string();
+            s.state = "idle".to_string();
+            s.available_version = None;
+            s.progress = None;
+            s.downloaded_at = None;
+            s.checked_at = None;
+            s.message = Some(track_message(track));
         }
         Ok(self.status_json())
     }
@@ -125,6 +144,22 @@ impl AppUpdater {
     pub fn set_server_updates(&self, updates: Vec<Value>, error: Option<String>) {
         let mut s = self.status.lock();
         s.server_updates = updates;
+        s.server_update_message = error;
+    }
+
+    pub fn upsert_server_update(&self, record: Value, error: Option<String>) {
+        let mut s = self.status.lock();
+        if let Some(pid) = record.get("profileId").and_then(|v| v.as_str()) {
+            if let Some(slot) = s
+                .server_updates
+                .iter_mut()
+                .find(|entry| entry.get("profileId").and_then(|v| v.as_str()) == Some(pid))
+            {
+                *slot = record;
+            } else {
+                s.server_updates.push(record);
+            }
+        }
         s.server_update_message = error;
     }
 
@@ -160,6 +195,9 @@ impl AppUpdater {
                 s.checked_at = Some(now);
                 match candidate {
                     Some(rel) if is_newer_version(&rel.version, &s.current_version) => {
+                        if s.channel == "direct" {
+                            s.channel = "development".to_string();
+                        }
                         s.state = "available".to_string();
                         s.available_version = Some(rel.version.clone());
                         s.message = Some(format!(
@@ -168,15 +206,15 @@ impl AppUpdater {
                         ));
                     }
                     Some(rel) => {
-                        s.state = "idle".to_string();
-                        s.available_version = Some(rel.version.clone());
+                        s.state = "not-available".to_string();
+                        s.available_version = None;
                         s.message = Some(format!(
                             "AgentsDock {} is up to date (latest {}: {}).",
                             s.current_version, track, rel.version
                         ));
                     }
                     None => {
-                        s.state = "idle".to_string();
+                        s.state = "not-available".to_string();
                         s.available_version = None;
                         s.message = Some("No published releases found on the selected channel.".to_string());
                     }
@@ -198,10 +236,31 @@ impl AppUpdater {
         let epoch = self.cancellation_epoch.load(Ordering::SeqCst);
         {
             let mut s = self.status.lock();
+            s.channel = "direct".to_string();
             s.state = "downloading".to_string();
             s.progress = Some(0.0);
             s.message = Some("Downloading AgentsDock update…".to_string());
         }
+        match self.download_package_inner(url, expected_sha256, epoch).await {
+            Ok(target) => Ok(target),
+            Err(err) => {
+                if self.cancellation_epoch.load(Ordering::SeqCst) == epoch {
+                    let mut s = self.status.lock();
+                    s.state = "error".to_string();
+                    s.progress = None;
+                    s.message = Some(format!("Update download failed: {err}"));
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn download_package_inner(
+        &self,
+        url: &str,
+        expected_sha256: Option<&str>,
+        epoch: u64,
+    ) -> Result<PathBuf> {
         let resp = self.http.get(url).send().await.context("downloading update package")?;
         if !resp.status().is_success() {
             return Err(anyhow!("Update package download failed ({})", resp.status()));
@@ -240,6 +299,7 @@ impl AppUpdater {
         *self.downloaded_pkg_path.lock() = Some(target.clone());
         {
             let mut s = self.status.lock();
+            s.channel = "direct".to_string();
             s.state = "downloaded".to_string();
             s.progress = Some(100.0);
             s.downloaded_at = Some(Utc::now().to_rfc3339());
@@ -265,15 +325,20 @@ impl AppUpdater {
                 return Ok(true);
             }
         }
-        let available = self.status.lock().available_version.clone();
-        if let Some(ver) = available {
-            let url = format!("https://github.com/ZhengyiLuo/AgentsDock/releases/tag/v{ver}");
-            #[cfg(target_os = "macos")]
-            {
-                let _ = std::process::Command::new("/usr/bin/open").arg(&url).spawn();
+        let (state_str, available) = {
+            let s = self.status.lock();
+            (s.state.clone(), s.available_version.clone())
+        };
+        if matches!(state_str.as_str(), "available" | "downloaded") {
+            if let Some(ver) = available {
+                let url = format!("https://github.com/ZhengyiLuo/AgentsDock/releases/tag/v{ver}");
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = std::process::Command::new("/usr/bin/open").arg(&url).spawn();
+                }
+                let _ = url;
+                return Ok(true);
             }
-            let _ = url;
-            return Ok(true);
         }
         Ok(false)
     }
@@ -383,7 +448,15 @@ pub fn is_newer_version(candidate: &str, current: &str) -> bool {
     let Some(c) = parse_release_version(candidate) else {
         return false;
     };
-    let Some(cur) = parse_release_version(current.split('-').next().unwrap_or(current)) else {
+    let cur = if let Some(parsed) = parse_release_version(current) {
+        parsed
+    } else if let Some((core, _pre)) = current.split_once('-') {
+        // Non-beta prereleases (e.g. `2.0.0-alpha.1`) rank below `2.0.0-beta.1` and `2.0.0`.
+        let Some((maj, min, pat, _)) = parse_release_version(core) else {
+            return true;
+        };
+        (maj, min, pat, Some(0))
+    } else {
         return true;
     };
     cmp_release_versions(c, cur) == std::cmp::Ordering::Greater
