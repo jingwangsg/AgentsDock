@@ -1235,7 +1235,6 @@ function TimelineSession({ profileId, profileGeneration, serverIdentity, session
         increaseViewportBy={{ top: 260, bottom: 260 }}
         initialTopMostItemIndex={activeInitialLocation}
         scrollerRef={setScroller}
-        skipAnimationFrameInResizeObserver
         followOutput={false}
         totalListHeightChanged={settleLatestLayout}
         atBottomThreshold={80}

@@ -20,6 +20,7 @@ echo "[Step 2/6] Quantitative low-bandwidth & 1,000-agent benchmarks..."
 echo ""
 echo "[Step 3/6] Rust desktop host, React UI, macOS installer and Swift tests..."
 "$ROOT/scripts/build_macos.sh"
+python3 "$ROOT/scripts/test_macos_pkg_smoke.py" "$DIST/AgentsDock-2.0.0-mac-arm64.pkg"
 (cd "$ROOT" && cargo build --release -p agentsdock-core)
 (cd "$ROOT/macos" && swift test)
 

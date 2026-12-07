@@ -32,7 +32,7 @@ echo "==> [0/4] Building electron/out/renderer..."
 echo "==> [1/4] Building Rust agentsdock-desktop-host staticlib (--profile release-client)..."
 (
   cd "$V2_ROOT"
-  RUSTFLAGS="$REMAP" "${CARGO_CMD[@]}" build --profile release-client -p agentsdock-desktop-host
+  MACOSX_DEPLOYMENT_TARGET=14.0 RUSTFLAGS="$REMAP" "${CARGO_CMD[@]}" build --profile release-client -p agentsdock-desktop-host
 )
 ls -lh "$V2_ROOT/target/release-client/libagentsdock_desktop_host.a"
 

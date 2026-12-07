@@ -444,45 +444,55 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
     }
 
     private func scheduleSmokeCheck() {
-        var attempts = 0
+        // A pending bridge promise must fail the probe even after the startup polling stops.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 45) {
+            fputs("WEBVIEW_SMOKE_TIMEOUT: renderer or bridge did not finish\n", stderr)
+            exit(4)
+        }
         func poll() {
-            attempts += 1
             let js = """
             (function(){
               const root = document.getElementById('root');
               const htmlLen = root ? root.innerHTML.length : 0;
               const textLen = root ? (root.innerText || '').trim().length : 0;
               const errors = Array.isArray(window.__agentsDockErrors) ? window.__agentsDockErrors : [];
+              const pane = root?.querySelector('main.app-shell .conversation-pane');
+              const ready = Boolean(pane?.getBoundingClientRect().height && pane.getBoundingClientRect().width);
               const hasBridge = Boolean(window.agentsDock && typeof window.agentsDock.bootstrap === 'function');
               const isSecure = Boolean(window.isSecureContext);
-              return JSON.stringify({ htmlLen, textLen, errorCount: errors.length, errors: errors.slice(0, 5), hasBridge, isSecure, title: document.title });
+              return JSON.stringify({ htmlLen, textLen, ready, crashed: Boolean(root?.querySelector('.app-crash')), errors: errors.slice(0, 5), hasBridge, isSecure });
             })()
             """
-            webView.evaluateJavaScript(js) { [weak self] value, err in
+            guard let smokeWebView = self.webView else { return }
+            smokeWebView.evaluateJavaScript(js) { [weak self] value, err in
                 guard let self else { return }
                 if let str = value as? String,
                    let data = str.data(using: .utf8),
                    let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
                     let htmlLen = obj["htmlLen"] as? Int ?? 0
                     let textLen = obj["textLen"] as? Int ?? 0
-                    let errorCount = obj["errorCount"] as? Int ?? 0
+                    let errors = obj["errors"] as? [String] ?? []
+                    if obj["crashed"] as? Bool == true || !errors.isEmpty {
+                        fputs("WEBVIEW_SMOKE_FAILED: renderer \(errors)\n", stderr)
+                        exit(3)
+                    }
                     let hasBridge = obj["hasBridge"] as? Bool ?? false
                     let isSecure = obj["isSecure"] as? Bool ?? false
-                    if htmlLen > 1000 && textLen > 20 && hasBridge {
+                    if obj["ready"] as? Bool == true && textLen > 0 && hasBridge && isSecure {
                         let verifyJs = """
                         (async function(){
                           const sessions = await window.agentsDock.sessions.list();
+                          if (!Array.isArray(sessions)) throw Error('sessions.list did not return an array');
                           const first = sessions[0];
                           const tl = first ? await window.agentsDock.timeline.open(first.id) : null;
+                          if (first && (!tl || !Array.isArray(tl.events) || tl.session?.id !== first.id)) throw Error('timeline.open returned an invalid snapshot');
                           const catalog = await window.agentsDock.runtime.catalog(false, false);
-                          const gitTarget = sessions.find(s => s.cwd && s.cwd.includes('AgentsDock')) || first;
+                          const gitTarget = sessions.find(s => s.cwd);
                           let gitBranch = null;
-                          try {
-                            if (gitTarget) {
-                              const g = await window.agentsDock.workspaceGit.status({}, gitTarget.id);
-                              gitBranch = g && (g.branch || (g.is_git_repo ? 'repo' : 'none'));
-                            }
-                          } catch (_) {}
+                          if (gitTarget) {
+                            const g = await window.agentsDock.workspaceGit.status({}, gitTarget.id);
+                            gitBranch = g.branch || (g.is_git_repo ? 'repo' : 'none');
+                          }
                           const hk0 = await window.agentsDock.native.getGlobalHotkey();
                           const hk1 = await window.agentsDock.native.setGlobalHotkey('CommandOrControl+Shift+Option+K');
                           await window.agentsDock.native.setGlobalHotkey(hk0 ? hk0.accelerator : null);
@@ -491,6 +501,16 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
                           const th = await window.agentsDock.teamHub.status();
                           const sp = await window.agentsDock.teamHub.securePeerStatus({});
                           const zedFolders = await window.agentsDock.native.zedWorkspaceFolders({});
+                          if (!catalog?.backends || typeof catalog.backends !== 'object' || Array.isArray(catalog.backends)) throw Error('invalid runtime catalog');
+                          if (!Array.isArray(zedFolders)) throw Error('invalid workspace folder list');
+                          if (!bp?.startsWith('persist:agentsdock-browser-')) throw Error('invalid browser partition');
+                          if (!th?.connectionState || !sp) throw Error('invalid team/peer status');
+                          if (!upd?.track) throw Error('missing update track');
+                          if (hk1?.error || hk1?.accelerator !== 'CommandOrControl+Shift+Option+K') throw Error('global hotkey did not round-trip');
+                          if (!document.querySelector('main.app-shell .conversation-pane') ||
+                              document.querySelector('.app-crash') || window.__agentsDockErrors?.length) {
+                            throw Error('renderer failed during bridge probe: ' + (window.__agentsDockErrors || []).join('; '));
+                          }
                           return JSON.stringify({
                             sessionCount: Array.isArray(sessions) ? sessions.length : 0,
                             timelineEvents: tl && Array.isArray(tl.events) ? tl.events.length : 0,
@@ -498,7 +518,7 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
                             gitBranch,
                             hotkeyOk: Boolean(hk1 && hk1.accelerator === 'CommandOrControl+Shift+Option+K' && !hk1.error),
                             updaterTrack: upd && upd.track,
-                            browserProxyOk: Boolean(bp && typeof bp.proxyUrl === 'string' && bp.proxyUrl.startsWith('socks5://127.0.0.1:')),
+                            browserProxyOk: Boolean(typeof bp === 'string' && bp.startsWith('persist:agentsdock-browser-')),
                             teamHubState: th && th.connectionState,
                             securePeerOk: Boolean(sp),
                             zedFoldersCount: Array.isArray(zedFolders) ? zedFolders.length : 0,
@@ -508,11 +528,19 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
                         // Also exercise real multi-window creation & teardown in smoke test.
                         self.openNewWindow()
                         let multiWindowCount = 1 + self.secondaryWindows.count
-                        for w in self.secondaryWindows { w.close() }
-                        self.webView.callAsyncJavaScript("return await " + verifyJs, arguments: [:], in: nil, in: .page) { result in
-                            var liveExtra = " windows=\(multiWindowCount)"
-                            if case .success(let val) = result, let s = val as? String {
-                                liveExtra += " live=" + s
+                        let extras = self.secondaryWindows
+                        for w in extras { w.close() }
+                        smokeWebView.callAsyncJavaScript("return await " + verifyJs, arguments: [:], in: nil, in: .page) { result in
+                            let live: String
+                            switch result {
+                            case .success(let value as String): live = value
+                            case .failure(let error):
+                                let e = error as NSError
+                                fputs("WEBVIEW_SMOKE_FAILED: bridge \(e.userInfo["WKJavaScriptExceptionMessage"] ?? e.localizedDescription)\n", stderr)
+                                exit(5)
+                            default:
+                                fputs("WEBVIEW_SMOKE_FAILED: missing bridge result\n", stderr)
+                                exit(5)
                             }
                             let pid = ProcessInfo.processInfo.processIdentifier
                             let rssProc = Process()
@@ -524,23 +552,14 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
                             rssProc.waitUntilExit()
                             let rssKb = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
                                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? "?"
-                            print("WEBVIEW_SMOKE_OK: htmlLen=\(htmlLen) textLen=\(textLen) isSecure=\(isSecure) errors=\(errorCount) pid=\(pid) hostRssKB=\(rssKb)\(liveExtra)")
-                            if errorCount > 0, let errs = obj["errors"] {
-                                print("WEBVIEW_SMOKE_ERRORS: \(errs)")
-                            }
+                            print("WEBVIEW_SMOKE_OK: htmlLen=\(htmlLen) textLen=\(textLen) isSecure=\(isSecure) errors=0 pid=\(pid) hostRssKB=\(rssKb) windows=\(multiWindowCount) live=\(live)")
                             fflush(stdout)
                             agentsdock_desktop_host_stop(self.hostHandle)
                             self.hostHandle = 0
-                            exit(errorCount == 0 ? 0 : 3)
+                            exit(0)
                         }
                         return
                     }
-                }
-                if attempts >= 40 {
-                    fputs("WEBVIEW_SMOKE_TIMEOUT: value=\(String(describing: value)) err=\(String(describing: err))\n", stderr)
-                    agentsdock_desktop_host_stop(self.hostHandle)
-                    self.hostHandle = 0
-                    exit(4)
                 }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
                     poll()
