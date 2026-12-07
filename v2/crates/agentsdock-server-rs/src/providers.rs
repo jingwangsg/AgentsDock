@@ -11,8 +11,10 @@ use crate::codex_app_server::{
     set_active_codex_manager, CodexAppServerSupervisor, CodexEventProjector, ThreadStartOptions,
 };
 use crate::cursor_runner::{
-    build_cursor_command, build_cursor_subprocess_env, CursorCommandOptions, CursorRecoveryAction,
-    CursorRecoveryController, CursorStreamNormalizer,
+    build_cursor_command, build_cursor_subprocess_env, cursor_approval_request_text,
+    cursor_retriable_stream_error, CursorCommandOptions, CursorRecoveryAction,
+    CursorRecoveryController, CursorStreamNormalizer, CURSOR_DEFAULT_IDLE_TIMEOUT_SECONDS,
+    CURSOR_DEFAULT_IDLE_WARN_SECONDS, CURSOR_DEFAULT_STARTUP_TIMEOUT_SECONDS,
 };
 use crate::opencode_runner::{
     build_opencode_command, build_opencode_subprocess_env, is_opencode_resume_failure,
@@ -936,11 +938,23 @@ pub fn parse_provider_ndjson_line(
                             }
                             "agent_message" if typ == "item.completed" => {
                                 if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
-                                    if !t.is_empty() {
-                                        let mut ev = mk_event("assistant_text");
-                                        ev.text = Some(t.to_string());
-                                        out.events.push(ev);
-                                        out.final_result_text = Some(t.to_string());
+                                    let trimmed = t.trim();
+                                    if !trimmed.is_empty() {
+                                        let phase = item.get("phase").and_then(|v| v.as_str()).unwrap_or("");
+                                        if phase == "commentary" {
+                                            let mut ev = mk_event("reasoning_summary");
+                                            ev.phase = Some("commentary".into());
+                                            ev.text = Some(trimmed.to_string());
+                                            out.events.push(ev);
+                                        } else {
+                                            let mut ev = mk_event("assistant_text");
+                                            if phase == "final_answer" {
+                                                ev.phase = Some("final_answer".into());
+                                            }
+                                            ev.text = Some(trimmed.to_string());
+                                            out.events.push(ev);
+                                            out.final_result_text = Some(trimmed.to_string());
+                                        }
                                     }
                                 }
                             }
@@ -1409,7 +1423,7 @@ async fn run_codex_app_server_turn(
     let mut watchdog = IdleWatchdog::new(IDLE_WARN_SECONDS, IDLE_KILL_SECONDS);
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
     let mut stopped = false;
-    let mut acc_text = String::new();
+    let mut final_text_parts: Vec<String> = Vec::new();
     let mut had_error = false;
 
     loop {
@@ -1428,7 +1442,7 @@ async fn run_codex_app_server_turn(
                     }
                     IdleAction::Kill { idle_seconds } => {
                         let _ = manager.interrupt_turn(&thread_id, &handle.turn_id).await;
-                        let _ = store.append_event(&sess.id, Event {
+                        let _ = store.emit_runner_event(&sess.id, Event {
                             event_type: "error".into(),
                             run_id: Some(run_id.to_string()),
                             backend: Some(Backend::Codex),
@@ -1457,11 +1471,11 @@ async fn run_codex_app_server_turn(
                                 }
                             }
                             if ev.event_type == "assistant_text" {
-                                if let Some(ref t) = ev.text {
-                                    acc_text.push_str(t);
+                                if let Some(t) = ev.text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                                    final_text_parts.push(t.to_string());
                                 }
                             }
-                            let _ = store.append_event(&sess.id, ev, 4096);
+                            let _ = store.emit_runner_event(&sess.id, ev, 4096);
                         }
                         if matches!(n.method.as_str(), "turn/completed" | "turn/failed") {
                             stopped = n.params.pointer("/turn/status").and_then(|s| s.as_str()) == Some("interrupted");
@@ -1474,6 +1488,9 @@ async fn run_codex_app_server_turn(
             }
         }
     }
+    for ev in projector.flush_interrupted() {
+        let _ = store.emit_runner_event(&sess.id, ev, 4096);
+    }
     manager.release_turn(&thread_id);
     let mut turn_extra = BTreeMap::new();
     if !handle.turn_id.trim().is_empty() {
@@ -1481,7 +1498,7 @@ async fn run_codex_app_server_turn(
     }
     turn_extra.insert("provider_thread_id".into(), serde_json::json!(thread_id));
     if stopped {
-        let _ = store.append_event(&sess.id, Event {
+        let _ = store.emit_runner_event(&sess.id, Event {
             event_type: "turn_stopped".into(),
             run_id: Some(run_id.to_string()),
             backend: Some(Backend::Codex),
@@ -1495,7 +1512,8 @@ async fn run_codex_app_server_turn(
         } else {
             record_runtime_success("codex");
         }
-        let _ = store.append_event(&sess.id, Event {
+        let acc_text = final_text_parts.join("\n\n");
+        let _ = store.emit_runner_event(&sess.id, Event {
             event_type: "turn_finished".into(),
             run_id: Some(run_id.to_string()),
             backend: Some(Backend::Codex),
@@ -1859,9 +1877,10 @@ fn spawn_provider_turn_inner(
         let mut final_stderr = String::new();
         let mut final_exit_ok = false;
         let mut final_exit_code: Option<i32> = None;
-        let mut claude_turn_finished_emitted = false;
+        let mut provider_turn_finished_emitted = false;
         let mut cursor_recovery = CursorRecoveryController::default();
         let mut cursor_single_turn = false;
+        let mut cursor_startup_retries: usize = 0;
         let mut codex_rollover_attempted = false;
         let mut opencode_resume_quarantined = false;
 
@@ -2070,13 +2089,33 @@ fn spawn_provider_turn_inner(
             let mut attempt_error_text: Option<String> = None;
             let mut attempt_had_error = false;
             let mut timed_out = false;
+            let mut cursor_startup_timed_out = false;
+            let mut cursor_retriable_err: Option<&'static str> = None;
+            let mut cursor_raw_diag_emitted = false;
             let mut idle_killed = false;
             let mut stream_ceiling_hit = false;
             let mut claude_norm = ClaudeStreamNormalizer::default();
             let mut claude_interruption = ClaudeInterruptionTracker::default();
             let mut cursor_norm = CursorStreamNormalizer::default();
             let mut opencode_usage = OpenCodeUsage::default();
-            let mut watchdog = IdleWatchdog::new(IDLE_WARN_SECONDS, IDLE_KILL_SECONDS);
+            let cursor_startup_secs = std::env::var("CURSOR_STARTUP_TIMEOUT_SECONDS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .map(|s| s.max(10))
+                .unwrap_or(CURSOR_DEFAULT_STARTUP_TIMEOUT_SECONDS);
+            let cursor_idle_secs = std::env::var("CURSOR_IDLE_TIMEOUT_SECONDS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .map(|s| s.max(30))
+                .unwrap_or(CURSOR_DEFAULT_IDLE_TIMEOUT_SECONDS);
+            let cursor_warn_secs = (cursor_idle_secs / 2).min(CURSOR_DEFAULT_IDLE_WARN_SECONDS).max(15);
+            let cursor_startup_deadline = (backend == Backend::Cursor)
+                .then(|| tokio::time::Instant::now() + std::time::Duration::from_secs(cursor_startup_secs));
+            let mut watchdog = if backend == Backend::Cursor {
+                IdleWatchdog::new(cursor_warn_secs, cursor_idle_secs)
+            } else {
+                IdleWatchdog::new(IDLE_WARN_SECONDS, IDLE_KILL_SECONDS)
+            };
             let mut idle_tick = tokio::time::interval(std::time::Duration::from_secs(10));
 
             if let Some(so) = stdout {
@@ -2119,6 +2158,21 @@ fn spawn_provider_turn_inner(
                             break;
                         }
                         _ = idle_tick.tick() => {
+                            if backend == Backend::Cursor && !cursor_norm.provider_started {
+                                if cursor_startup_deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                                    cursor_startup_timed_out = true;
+                                    if child_pid > 0 {
+                                        let _ = terminate_process_tree(child_pid, 500).await;
+                                    } else {
+                                        let _ = child.kill().await;
+                                    }
+                                    break;
+                                }
+                            }
+                            if backend == Backend::Cursor && cursor_norm.has_open_work() {
+                                watchdog.record_activity(std::time::Instant::now());
+                                continue;
+                            }
                             match watchdog.poll(std::time::Instant::now()) {
                                 IdleAction::Active => {}
                                 IdleAction::Warn { idle_seconds } => {
@@ -2131,14 +2185,16 @@ fn spawn_provider_turn_inner(
                                     } else {
                                         let _ = child.kill().await;
                                     }
-                                    let _ = store.append_event(&session_id, Event {
-                                        event_type: "error".into(),
-                                        run_id: Some(run_id.clone()),
-                                        backend: Some(backend),
-                                        message: Some(format!("Provider turn killed after {idle_seconds}s idle")),
-                                        ..Default::default()
-                                    }, 4096);
-                                    had_error = true;
+                                    if backend != Backend::Cursor {
+                                        let _ = store.append_event(&session_id, Event {
+                                            event_type: "error".into(),
+                                            run_id: Some(run_id.clone()),
+                                            backend: Some(backend),
+                                            message: Some(format!("Provider turn killed after {idle_seconds}s idle")),
+                                            ..Default::default()
+                                        }, 4096);
+                                        had_error = true;
+                                    }
                                     break;
                                 }
                             }
@@ -2159,13 +2215,14 @@ fn spawn_provider_turn_inner(
                                     continue;
                                 }
                                 Ok(StreamLineOutcome::Line(raw_bytes)) => {
-                                    watchdog.record_activity(std::time::Instant::now());
                                     let line = String::from_utf8_lossy(&raw_bytes);
                                     if attempt_stdout_acc.len() < 8192 {
                                         if !attempt_stdout_acc.is_empty() { attempt_stdout_acc.push('\n'); }
                                         attempt_stdout_acc.push_str(&line[..line.len().min(512)]);
                                     }
                                     let mut saw_terminal_result = false;
+                                    let mut record_watchdog = true;
+                                    let mut abort_cursor_stream = false;
                                     let mut batch_events: Vec<Event> = Vec::new();
                                     match backend {
                                         Backend::Claude => {
@@ -2187,7 +2244,7 @@ fn spawn_provider_turn_inner(
                                             }
                                             if claude_norm.terminal_result_received {
                                                 saw_terminal_result = true;
-                                                claude_turn_finished_emitted = true;
+                                                provider_turn_finished_emitted = true;
                                             }
                                             if !claude_norm.final_text.is_empty() {
                                                 last_result_text = Some(claude_norm.final_text.clone());
@@ -2199,22 +2256,66 @@ fn spawn_provider_turn_inner(
                                             batch_events.extend(evs);
                                         }
                                         Backend::Cursor => {
-                                            if let Ok(evs) = cursor_norm.normalize_line(&session_id, &run_id, &line) {
-                                                if let Some(ref pid) = cursor_norm.provider_session_id {
-                                                    let _ = store.record_provider_session_id(&session_id, Backend::Cursor, pid);
-                                                }
-                                                for ev in evs {
-                                                    if ev.event_type == "result" {
+                                            match cursor_norm.normalize_line(&session_id, &run_id, &line) {
+                                                Ok(evs) => {
+                                                    if let Some(ref pid) = cursor_norm.provider_session_id {
+                                                        let _ = store.record_provider_session_id(&session_id, Backend::Cursor, pid);
+                                                    }
+                                                    if !cursor_norm.final_text.is_empty() {
+                                                        last_result_text = Some(cursor_norm.final_text.clone());
+                                                    }
+                                                    if cursor_norm.result_error.is_some() {
+                                                        attempt_had_error = true;
+                                                        had_error = true;
+                                                    }
+                                                    if cursor_norm.terminal_result_received {
                                                         saw_terminal_result = true;
-                                                        if ev.is_error == Some(true) {
+                                                        provider_turn_finished_emitted = true;
+                                                    }
+                                                    batch_events.extend(evs);
+                                                }
+                                                Err(parse_err) => {
+                                                    record_watchdog = false;
+                                                    let trimmed = line.trim();
+                                                    if !trimmed.is_empty() {
+                                                        if cursor_approval_request_text(trimmed) {
+                                                            let msg = "Cursor requested interactive approval, which is not supported by the headless backend.".to_string();
+                                                            attempt_error_text = Some(msg.clone());
                                                             attempt_had_error = true;
                                                             had_error = true;
-                                                        }
-                                                        if let Some(ref rt) = ev.result_text {
-                                                            last_result_text = Some(rt.clone());
+                                                            batch_events.push(Event {
+                                                                event_type: "error".into(),
+                                                                run_id: Some(run_id.clone()),
+                                                                backend: Some(Backend::Cursor),
+                                                                message: Some(msg),
+                                                                ..Default::default()
+                                                            });
+                                                            abort_cursor_stream = true;
+                                                        } else {
+                                                            if let Some(label) = cursor_retriable_stream_error(trimmed) {
+                                                                cursor_retriable_err = Some(label);
+                                                                attempt_error_text = Some(trimmed.chars().take(320).collect());
+                                                            }
+                                                            tracing::warn!(
+                                                                %session_id, %run_id, error = %parse_err,
+                                                                "Unrecognized Cursor stream-json line"
+                                                            );
+                                                            if !cursor_raw_diag_emitted {
+                                                                cursor_raw_diag_emitted = true;
+                                                                let mut raw_ev = Event {
+                                                                    event_type: "raw_event".into(),
+                                                                    run_id: Some(run_id.clone()),
+                                                                    backend: Some(Backend::Cursor),
+                                                                    ..Default::default()
+                                                                };
+                                                                raw_ev.extra.insert(
+                                                                    "diagnostic".into(),
+                                                                    serde_json::json!(parse_err.to_string()),
+                                                                );
+                                                                batch_events.push(raw_ev);
+                                                            }
                                                         }
                                                     }
-                                                    batch_events.push(ev);
                                                 }
                                             }
                                         }
@@ -2263,6 +2364,9 @@ fn spawn_provider_turn_inner(
                                             }
                                         }
                                     }
+                                    if record_watchdog {
+                                        watchdog.record_activity(std::time::Instant::now());
+                                    }
                                     for ev in batch_events {
                                         if ev.event_type == "assistant_text" || ev.event_type == "assistant_message" {
                                             if let Some(ref t) = ev.text {
@@ -2287,7 +2391,15 @@ fn spawn_provider_turn_inner(
                                                 attempt_error_text = Some(msg.clone());
                                             }
                                         }
-                                        let _ = store.append_event(&session_id, ev, 4096);
+                                        let _ = store.emit_runner_event(&session_id, ev, 4096);
+                                    }
+                                    if abort_cursor_stream {
+                                        if child_pid > 0 {
+                                            let _ = terminate_process_tree(child_pid, 500).await;
+                                        } else {
+                                            let _ = child.kill().await;
+                                        }
+                                        break;
                                     }
                                     if saw_terminal_result {
                                         break;
@@ -2406,7 +2518,15 @@ fn spawn_provider_turn_inner(
                 }
             }
 
-            if idle_killed {
+            if backend == Backend::Cursor {
+                let mut trailing = Vec::new();
+                cursor_norm.flush_thinking(&session_id, &run_id, &mut trailing);
+                for ev in trailing {
+                    let _ = store.emit_runner_event(&session_id, ev, 4096);
+                }
+            }
+
+            if idle_killed && backend != Backend::Cursor {
                 break;
             }
 
@@ -2441,17 +2561,82 @@ fn spawn_provider_turn_inner(
                 }
             }
 
-            // Cursor multi-pass recovery on stream ceiling / timeout
+            // Cursor multi-pass recovery on startup stall, idle stall, retriable HTTP/2 error, or stream ceiling.
             if backend == Backend::Cursor {
-                let clean = exit_ok && !attempt_had_error;
-                match cursor_recovery.on_pass_outcome(clean, stream_ceiling_hit, timed_out, &stderr_text) {
-                    CursorRecoveryAction::ContinuePass { prompt: next_p, single_turn, .. } => {
+                if cursor_startup_timed_out {
+                    if cursor_startup_retries < 2 {
+                        cursor_startup_retries += 1;
+                        let _ = store.emit_runner_event(
+                            &session_id,
+                            Event {
+                                event_type: "reasoning_summary".into(),
+                                run_id: Some(run_id.clone()),
+                                backend: Some(Backend::Cursor),
+                                text: Some(format!(
+                                    "Cursor did not initialize within {cursor_startup_secs}s; retrying automatically ({cursor_startup_retries}/2)."
+                                )),
+                                ..Default::default()
+                            },
+                            4096,
+                        );
                         if let Ok(Some(refreshed)) = store.get_session(&session_id) {
                             current_sess = refreshed;
                         }
-                        current_prompt = next_p;
+                        had_error = false;
+                        continue;
+                    } else {
+                        let msg = format!("Cursor did not initialize within {cursor_startup_secs} seconds.");
+                        let _ = store.append_event(
+                            &session_id,
+                            Event {
+                                event_type: "error".into(),
+                                run_id: Some(run_id.clone()),
+                                backend: Some(Backend::Cursor),
+                                message: Some(msg),
+                                ..Default::default()
+                            },
+                            4096,
+                        );
+                        had_error = true;
+                        break;
+                    }
+                }
+                let retriable_label = cursor_retriable_err
+                    .or_else(|| (!exit_ok || attempt_had_error).then(|| cursor_retriable_stream_error(&stderr_text)).flatten());
+                let recoverable_stall = idle_killed || (retriable_label.is_some() && !provider_turn_finished_emitted);
+                let clean = exit_ok && !attempt_had_error && !recoverable_stall;
+                let stall_reason = if idle_killed {
+                    format!("Cursor produced no output for {cursor_idle_secs} seconds.")
+                } else if let Some(lbl) = retriable_label {
+                    format!("Cursor interrupted by {lbl}.")
+                } else {
+                    stderr_text.clone()
+                };
+                match cursor_recovery.on_pass_outcome(clean, stream_ceiling_hit, timed_out || recoverable_stall, &stall_reason) {
+                    CursorRecoveryAction::ContinuePass { prompt: next_p, single_turn, pass } => {
+                        let _ = store.emit_runner_event(
+                            &session_id,
+                            Event {
+                                event_type: "reasoning_summary".into(),
+                                run_id: Some(run_id.clone()),
+                                backend: Some(Backend::Cursor),
+                                text: Some(format!(
+                                    "{stall_reason} Continuing automatically (pass {pass}/{}).",
+                                    cursor_recovery.max_passes
+                                )),
+                                ..Default::default()
+                            },
+                            4096,
+                        );
+                        if let Ok(Some(refreshed)) = store.get_session(&session_id) {
+                            current_sess = refreshed;
+                        }
+                        if existing_resume_id(&current_sess).is_some() {
+                            current_prompt = next_p;
+                        }
                         cursor_single_turn = single_turn;
                         had_error = false;
+                        provider_turn_finished_emitted = false;
                         continue;
                     }
                     CursorRecoveryAction::EscalateCutoff { reason } | CursorRecoveryAction::Fail { reason } if !reason.trim().is_empty() && !had_error => {
@@ -2568,7 +2753,7 @@ fn spawn_provider_turn_inner(
             } else {
                 record_runtime_success(backend.as_str());
             }
-            if !claude_turn_finished_emitted {
+            if !provider_turn_finished_emitted {
                 let _ = store.append_event(
                     &session_id,
                     Event {
@@ -3046,5 +3231,84 @@ mod tests {
         let auth_path = PathBuf::from(kv.get("AUTH").unwrap());
         assert!(!auth_path.exists(), "AuthorityLease must clean up authority file on turn end");
         assert_eq!(crate::agent_authority::registry_for_store(&store).active_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn cursor_streams_live_thinking_emits_single_turn_finished_and_does_not_hang_on_open_stdout() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("cursor_stream.sqlite3");
+        let store = Arc::new(ServerStore::open(db.to_str().unwrap(), "test".into(), "".into()).unwrap());
+        let sess = store
+            .create_session(
+                Some("s_cur_stream".into()),
+                "Cursor Stream".into(),
+                Backend::Cursor,
+                None,
+                Some(dir.path().to_string_lossy().to_string()),
+                None,
+                None,
+            )
+            .unwrap();
+
+        // Fake cursor-agent that emits init, thinking delta, tool_call (without thinking/completed!),
+        // assistant text, result/success, and then sleeps 30s keeping stdout open.
+        let fake_cursor = dir.path().join("fake_cursor_agent");
+        let script = r#"#!/bin/sh
+cat >/dev/null
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"cur-live-1","model":"gemini-4-neon-xhigh"}'
+printf '%s\n' '{"type":"thinking","subtype":"delta","session_id":"cur-live-1","text":"Analyzing problem... "}'
+printf '%s\n' '{"type":"tool_call","subtype":"started","call_id":"call_1","session_id":"cur-live-1","tool_call":{"shellToolCall":{"args":{"command":"echo ok"}}}}'
+printf '%s\n' '{"type":"tool_call","subtype":"completed","call_id":"call_1","session_id":"cur-live-1","tool_call":{"shellToolCall":{"args":{"command":"echo ok"},"result":{"success":{"exitCode":0,"stdout":"ok\n"}}}}}'
+printf '%s\n' '{"type":"assistant","session_id":"cur-live-1","message":{"content":[{"type":"text","text":"All checked."}]}}'
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"All checked.","session_id":"cur-live-1","usage":{"inputTokens":12,"outputTokens":4}}'
+sleep 30
+"#;
+        std::fs::write(&fake_cursor, script).unwrap();
+        std::fs::set_permissions(&fake_cursor, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut rx = store.subscribe_session(&sess.id);
+        let run_id = "run_cur_1".to_string();
+        let t0 = tokio::time::Instant::now();
+        spawn_provider_turn_inner(
+            store.clone(),
+            sess.clone(),
+            run_id.clone(),
+            "check status".into(),
+            Some(fake_cursor.to_string_lossy().into_owned()),
+            None,
+        );
+
+        let mut saw_live_reasoning_snapshot = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
+        loop {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let ev = tokio::time::timeout(rem, rx.recv()).await.expect("cursor turn must not hang on lingering stdout").unwrap();
+            if ev.event_type == "reasoning_summary_stream" {
+                if let Some(items) = ev.extra.get("items").and_then(|v| v.as_array()) {
+                    if items.iter().any(|it| it.get("text").and_then(|v| v.as_str()).is_some_and(|t| t.contains("Analyzing problem"))) {
+                        saw_live_reasoning_snapshot = true;
+                    }
+                }
+            }
+            if ev.event_type == "turn_finished" {
+                break;
+            }
+        }
+        // Wait briefly for post-loop teardown to verify NO duplicate turn_finished is appended.
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        assert!(t0.elapsed() < std::time::Duration::from_secs(8), "must break on result without waiting for 30s sleep");
+        assert!(saw_live_reasoning_snapshot, "Cursor thinking/delta must stream live reasoning snapshots");
+        let events = store.load_all_events_asc(&sess.id).unwrap();
+        let finished_count = events.iter().filter(|e| e.event_type == "turn_finished").count();
+        assert_eq!(finished_count, 1, "must emit exactly one turn_finished, got: {events:?}");
+        assert!(
+            events.iter().any(|e| e.event_type == "reasoning_summary" && e.text.as_deref() == Some("Analyzing problem...")),
+            "thinking buffer must flush on tool_call even without thinking/completed"
+        );
+        assert!(
+            events.iter().any(|e| e.event_type == "assistant_text" && e.text.as_deref() == Some("All checked.")),
+            "expected assistant_text"
+        );
     }
 }

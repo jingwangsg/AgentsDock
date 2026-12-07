@@ -246,6 +246,8 @@ pub struct ServerStore {
     deleted_sessions: Mutex<Vec<(u64, String)>>,
     /// Live subprocess cancellation channels keyed by session_id.
     active_runs: Mutex<HashMap<String, ActiveRunEntry>>,
+    /// Sessions explicitly stopped by the user; automatic scheduled jobs wait until user acts.
+    scheduled_job_stop_holds: Mutex<HashSet<String>>,
     pub(crate) queue_owner: RwLock<Weak<crate::queue_ops::QueueCoordinator>>,
     /// Active port tunnel counters enforcing global (64) & per-session (16) caps.
     active_tunnels_total: AtomicUsize,
@@ -500,6 +502,7 @@ impl ServerStore {
             deleting_sessions: Mutex::new(HashSet::new()),
             deleted_sessions: Mutex::new(Vec::new()),
             active_runs: Mutex::new(HashMap::new()),
+            scheduled_job_stop_holds: Mutex::new(HashSet::new()),
             queue_owner: RwLock::new(Weak::new()),
             active_tunnels_total: AtomicUsize::new(0),
             active_tunnels_per_session: Mutex::new(HashMap::new()),
@@ -1715,7 +1718,7 @@ impl ServerStore {
             "opencode_permission_mode", "codex_sandbox_mode", "codex_approval_policy",
             "claude_session_id", "codex_thread_id", "cursor_session_id",
             "gemini_session_id", "opencode_session_id", "provider_jobs_access",
-            "auto_title_enabled", "gemini_goal", "codex_goal",
+            "auto_title_enabled", "gemini_goal_cancel_pending",
             "_fork_initializing", "_group_chat_internal", "_reconfiguring", "_server_maintenance",
         ] {
             if let Some(val) = patch.get(key) {
@@ -1736,9 +1739,12 @@ impl ServerStore {
             }
         }
         if let Some(gg) = patch.get("gemini_goal") {
+            // Typed Session field; never duplicate into `extra` or serde JSON fails on readback.
+            sess.extra.remove("gemini_goal");
             sess.gemini_goal = if gg.is_null() { None } else { Some(gg.clone()) };
         }
         if let Some(cg) = patch.get("codex_goal") {
+            sess.extra.remove("codex_goal");
             sess.codex_goal = if cg.is_null() { None } else { Some(cg.clone()) };
         }
         if let Some(sp) = patch.get("system_prompt") {
@@ -2011,6 +2017,18 @@ impl ServerStore {
     /// `ephemeral: true` event (e.g. `provider_runtime_changed`) strictly ephemeral over WS
     /// without persisting to SQLite, clears in-memory reasoning streams on final summary/done/turn
     /// completion, and persists durable events via `append_event_persisted`.
+    pub fn set_scheduled_job_stop_hold(&self, session_id: &str) {
+        self.scheduled_job_stop_holds.lock().insert(session_id.to_string());
+    }
+
+    pub fn clear_scheduled_job_stop_hold(&self, session_id: &str) {
+        self.scheduled_job_stop_holds.lock().remove(session_id);
+    }
+
+    pub fn is_scheduled_job_stop_held(&self, session_id: &str) -> bool {
+        self.scheduled_job_stop_holds.lock().contains(session_id)
+    }
+
     pub fn emit_runner_event(
         &self,
         session_id: &str,
@@ -2023,10 +2041,7 @@ impl ServerStore {
             }
             let (run_id, item_id) = reasoning_stream_key(&ev);
             let delta = ev.text.as_deref().unwrap_or("");
-            let backend_str = match ev.backend {
-                Some(Backend::Gemini) => "gemini",
-                _ => "codex",
-            };
+            let backend_str = ev.backend.unwrap_or(Backend::Codex).as_str();
             let phase_str = if ev.phase.as_deref() == Some("reasoning") {
                 "reasoning"
             } else {

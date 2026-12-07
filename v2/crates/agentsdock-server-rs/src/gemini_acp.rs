@@ -2134,18 +2134,13 @@ pub async fn run_gemini_acp_turn(
 
     let additional_dirs = collect_additional_directories(&state_dir, &session_id, &extra_dirs);
     let goal_objective = gemini_history::gemini_goal_objective(&prompt);
-    if let Some(ref obj) = goal_objective {
-        let _ = gemini_history::set_goal(
-            &store,
-            &session_id,
-            Some(gemini_history::GeminiGoalRecord {
-                objective: obj.clone(),
-                status: "active".into(),
-                set_at: chrono::Utc::now().to_rfc3339(),
-                ended_at: None,
-            }),
-        );
-    }
+    let trimmed_prompt_lower = prompt.trim().to_ascii_lowercase();
+    let is_goal_clear = trimmed_prompt_lower == "/goal clear"
+        || trimmed_prompt_lower.starts_with("/goal clear ");
+    let mut goal_before: Option<gemini_history::GeminiGoalRecord> = None;
+    let mut goal_replaced = false;
+    let mut goal_set_this_turn = false;
+    let mut goal_cleared_this_turn = false;
 
     let mut attempt_prompt = initial_prompt;
     let mut consecutive_retries = 0usize;
@@ -2154,6 +2149,7 @@ pub async fn run_gemini_acp_turn(
     let mut last_usage: Option<serde_json::Value> = None;
     let mut last_stop_reason: Option<String> = None;
     let mut final_goal_status: Option<&'static str> = None;
+    let mut last_attempt_had_error = false;
     let mut stopped = false;
 
     loop {
@@ -2874,6 +2870,75 @@ pub async fn run_gemini_acp_turn(
 
                 startup_phase = false;
 
+                // Clear an inherited active goal on a forked/rewound copy before sending the user prompt.
+                let cancel_pending = current_resume.is_some()
+                    && !goal_cleared_this_turn
+                    && store
+                        .get_session(&session_id)
+                        .ok()
+                        .flatten()
+                        .and_then(|s| s.extra.get("gemini_goal_cancel_pending").and_then(|v| v.as_bool()))
+                        .unwrap_or(false);
+                if cancel_pending {
+                    let mut clear_proj = AcpTurnProjector::new(
+                        format!("{run_id}_goal_clear"),
+                        turn_secrets.clone(),
+                        0,
+                    );
+                    let _ = rpc_call(
+                        &mut child_in,
+                        &mut lines,
+                        &mut next_rpc_id,
+                        "session/prompt",
+                        serde_json::json!({
+                            "sessionId": open_id,
+                            "prompt": [{ "type": "text", "text": "/goal clear" }],
+                        }),
+                        Some(Duration::from_secs(600)),
+                        &mut cancel_watch_rx,
+                        Some(open_id.as_str()),
+                        &mut clear_proj,
+                        &store,
+                        &session_id,
+                        &mut stopped,
+                        None,
+                        &run_id,
+                        600,
+                    )
+                    .await?;
+                    if clear_proj.goal_status != Some("cleared") {
+                        return Err(
+                            "Antigravity CLI did not end the goal this chat's conversation copied. Send the message again."
+                                .to_string(),
+                        );
+                    }
+                    goal_cleared_this_turn = true;
+                    let _ = store.patch_session(
+                        &session_id,
+                        &serde_json::json!({ "gemini_goal_cancel_pending": serde_json::Value::Null }),
+                    );
+                    let _ = gemini_history::clear_goal(&store, &session_id);
+                }
+
+                // Publish the active goal only once the CLI has opened/resumed the conversation.
+                if let Some(ref obj) = goal_objective {
+                    if !goal_set_this_turn {
+                        goal_before = gemini_history::get_gemini_goal(&store, &session_id);
+                        goal_replaced = true;
+                        goal_set_this_turn = true;
+                        let _ = gemini_history::set_goal(
+                            &store,
+                            &session_id,
+                            Some(gemini_history::GeminiGoalRecord {
+                                objective: obj.clone(),
+                                status: "active".into(),
+                                set_at: chrono::Utc::now().to_rfc3339(),
+                                ended_at: None,
+                            }),
+                        );
+                    }
+                }
+
                 // 5. session/prompt with per-attempt timeout & live mid-turn steering
                 let (steer_tx, mut steer_rx) = mpsc::channel::<GeminiSteerRequest>(1);
                 let mut attempt_steers: Vec<String> = Vec::new();
@@ -3076,8 +3141,8 @@ pub async fn run_gemini_acp_turn(
             }
         }
 
-        if let Some(err_raw) = attempt_error {
-            let public_msg = map_public_acp_failure(&err_raw);
+        if let Some(ref err_raw) = attempt_error {
+            let public_msg = map_public_acp_failure(err_raw);
             let _ = store.append_event(
                 &session_id,
                 Event {
@@ -3102,17 +3167,39 @@ pub async fn run_gemini_acp_turn(
                 4096,
             );
         }
+        last_attempt_had_error = attempt_error.is_some() || !exit_ok;
         break;
     }
 
     if let Some(status) = final_goal_status {
-        if let Some(mut g) = gemini_history::get_cached_gemini_goal(&session_id) {
+        if let Some(mut g) = gemini_history::get_gemini_goal(&store, &session_id) {
             if g.status == "active" {
                 g.status = status.to_string();
                 g.ended_at = Some(chrono::Utc::now().to_rfc3339());
                 let _ = gemini_history::set_goal(&store, &session_id, Some(g));
             }
+        } else if status == "cleared" {
+            let _ = gemini_history::clear_goal(&store, &session_id);
         }
+    } else if is_goal_clear && !stopped && !last_attempt_had_error {
+        // Explicit `/goal clear` succeeded even if the CLI reported no active goal marker.
+        if let Some(mut g) = gemini_history::get_gemini_goal(&store, &session_id) {
+            if g.status == "active" {
+                g.status = "cleared".into();
+                g.ended_at = Some(chrono::Utc::now().to_rfc3339());
+                let _ = gemini_history::set_goal(&store, &session_id, Some(g));
+            }
+        }
+    }
+
+    let conversation_saved = initial_resume_id.is_some()
+        || current_resume
+            .as_deref()
+            .and_then(|rid| home.as_deref().and_then(|h| gemini_history::conversation_path(h, rid).ok()))
+            .is_some_and(|p| p.is_file());
+    if goal_replaced && initial_resume_id.is_none() && !conversation_saved {
+        // The CLI kept no conversation, so roll back any newly set goal badge.
+        let _ = gemini_history::set_goal(&store, &session_id, goal_before);
     }
 
     if stopped {

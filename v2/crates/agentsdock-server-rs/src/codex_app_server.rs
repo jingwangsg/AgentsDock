@@ -713,16 +713,88 @@ pub async fn drain_retired_codex_managers() -> usize {
     drained
 }
 
-pub struct CodexEventProjector { run_id: String, reasoning_after_seq: HashMap<String, i64>, reasoning_buf: HashMap<String, String>, open_tools: HashMap<String, serde_json::Value> }
+pub struct CodexEventProjector {
+    run_id: String,
+    reasoning_summary_after_seq: HashMap<String, i64>,
+    reasoning_summary_buf: HashMap<String, String>,
+    reasoning_plaintext_after_seq: HashMap<String, i64>,
+    reasoning_plaintext_buf: HashMap<String, String>,
+    assistant_deltas: HashMap<String, String>,
+    plan_buf: HashMap<String, String>,
+    pending_unknown_message: Option<(String, String)>,
+    open_tools: HashMap<String, serde_json::Value>,
+}
 impl CodexEventProjector {
-    pub fn new(run_id: String) -> Self { Self { run_id, reasoning_after_seq: HashMap::new(), reasoning_buf: HashMap::new(), open_tools: HashMap::new() } }
+    pub fn new(run_id: String) -> Self {
+        Self {
+            run_id,
+            reasoning_summary_after_seq: HashMap::new(),
+            reasoning_summary_buf: HashMap::new(),
+            reasoning_plaintext_after_seq: HashMap::new(),
+            reasoning_plaintext_buf: HashMap::new(),
+            assistant_deltas: HashMap::new(),
+            plan_buf: HashMap::new(),
+            pending_unknown_message: None,
+            open_tools: HashMap::new(),
+        }
+    }
+
+    fn flush_pending_unknown(&mut self, final_answer: bool, out: &mut Vec<Event>) {
+        let Some((item_id, text)) = self.pending_unknown_message.take() else {
+            return;
+        };
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let item_id_opt = (!item_id.is_empty()).then_some(item_id);
+        if final_answer {
+            out.push(Event {
+                event_type: "assistant_text".into(),
+                run_id: Some(self.run_id.clone()),
+                backend: Some(Backend::Codex),
+                phase: Some("final_answer".into()),
+                text: Some(trimmed.to_string()),
+                item_id: item_id_opt,
+                ..Default::default()
+            });
+        } else {
+            out.push(Event {
+                event_type: "reasoning_summary".into(),
+                run_id: Some(self.run_id.clone()),
+                backend: Some(Backend::Codex),
+                phase: Some("commentary".into()),
+                text: Some(trimmed.to_string()),
+                item_id: item_id_opt,
+                ..Default::default()
+            });
+        }
+    }
+
+    pub fn flush_interrupted(&mut self) -> Vec<Event> {
+        let mut out = Vec::new();
+        self.flush_pending_unknown(false, &mut out);
+        self.assistant_deltas.clear();
+        self.plan_buf.clear();
+        self.reasoning_summary_buf.clear();
+        self.reasoning_plaintext_buf.clear();
+        out
+    }
 
     pub fn project(&mut self, notif: &CodexNotification, current_seq: i64) -> Vec<Event> {
         let mut out = Vec::new();
         match notif.method.as_str() {
             "turn/completed" | "turn/failed" => {
                 let turn_error = notif.params.pointer("/turn/error").filter(|e| !e.is_null());
-                if notif.method == "turn/failed" || turn_error.is_some() || notif.params.pointer("/turn/status").and_then(|s| s.as_str()) == Some("failed") {
+                let status = notif.params.pointer("/turn/status").and_then(|s| s.as_str()).unwrap_or("");
+                let is_interrupted = status == "interrupted";
+                let is_failed = notif.method == "turn/failed" || turn_error.is_some() || status == "failed";
+                self.flush_pending_unknown(!is_failed && !is_interrupted, &mut out);
+                self.assistant_deltas.clear();
+                self.plan_buf.clear();
+                self.reasoning_summary_buf.clear();
+                self.reasoning_plaintext_buf.clear();
+                if is_failed {
                     let message = turn_error.or_else(|| notif.params.get("error"))
                         .and_then(|e| e.get("message").and_then(|s| s.as_str()).or_else(|| e.as_str()))
                         .or_else(|| notif.params.get("message").and_then(|s| s.as_str()))
@@ -731,26 +803,44 @@ impl CodexEventProjector {
                 }
             }
             "item/agentMessage/delta" => {
+                // Buffer per itemId instead of emitting durable per-token assistant_text rows:
+                // Codex phase (commentary vs final_answer) is authoritative on item/completed.
                 let delta = notif.params.get("delta").and_then(|v| v.as_str()).unwrap_or("");
-                if !delta.is_empty() {
-                    let item_id = notif.params.get("itemId").and_then(|v| v.as_str()).unwrap_or("codex-msg").to_string();
-                    out.push(Event { event_type: "assistant_text".into(), run_id: Some(self.run_id.clone()), backend: Some(Backend::Codex), text: Some(delta.to_string()), item_id: Some(item_id), delta: Some(true), ..Default::default() });
+                let item_id = notif.params.get("itemId").and_then(|v| v.as_str()).unwrap_or("");
+                if !delta.is_empty() && !item_id.is_empty() {
+                    self.assistant_deltas.entry(item_id.to_string()).or_default().push_str(delta);
                 }
             }
-            "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
+            "item/plan/delta" => {
+                let delta = notif.params.get("delta").and_then(|v| v.as_str()).unwrap_or("");
+                let item_id = notif.params.get("itemId").and_then(|v| v.as_str()).unwrap_or("");
+                if !delta.is_empty() && !item_id.is_empty() {
+                    self.plan_buf.entry(item_id.to_string()).or_default().push_str(delta);
+                }
+            }
+            "item/reasoning/summaryTextDelta" | "item/reasoning/summaryPartAdded" => {
                 let delta = notif.params.get("delta").and_then(|v| v.as_str()).unwrap_or("");
                 if !delta.is_empty() {
                     let item_id = notif.params.get("itemId").and_then(|v| v.as_str()).unwrap_or("codex-reason").to_string();
-                    let after = *self.reasoning_after_seq.entry(item_id.clone()).or_insert(current_seq);
-                    self.reasoning_buf.entry(item_id.clone()).or_default().push_str(delta);
-                    let phase = if notif.method == "item/reasoning/textDelta" { "reasoning" } else { "summary" };
-                    out.push(Event { event_type: "reasoning_delta".into(), run_id: Some(self.run_id.clone()), backend: Some(Backend::Codex), phase: Some(phase.into()), text: Some(delta.to_string()), item_id: Some(item_id), reasoning_after_seq: Some(after), ..Default::default() });
+                    let after = *self.reasoning_summary_after_seq.entry(item_id.clone()).or_insert(current_seq);
+                    self.reasoning_summary_buf.entry(item_id.clone()).or_default().push_str(delta);
+                    out.push(Event { event_type: "reasoning_delta".into(), run_id: Some(self.run_id.clone()), backend: Some(Backend::Codex), phase: Some("summary".into()), text: Some(delta.to_string()), item_id: Some(item_id), reasoning_after_seq: Some(after), ..Default::default() });
+                }
+            }
+            "item/reasoning/textDelta" => {
+                let delta = notif.params.get("delta").and_then(|v| v.as_str()).unwrap_or("");
+                if !delta.is_empty() {
+                    let item_id = notif.params.get("itemId").and_then(|v| v.as_str()).unwrap_or("codex-reason").to_string();
+                    let after = *self.reasoning_plaintext_after_seq.entry(item_id.clone()).or_insert(current_seq);
+                    self.reasoning_plaintext_buf.entry(item_id.clone()).or_default().push_str(delta);
+                    out.push(Event { event_type: "reasoning_delta".into(), run_id: Some(self.run_id.clone()), backend: Some(Backend::Codex), phase: Some("reasoning".into()), text: Some(delta.to_string()), item_id: Some(item_id), reasoning_after_seq: Some(after), ..Default::default() });
                 }
             }
             "item/started" => {
                 let item = notif.params.get("item").unwrap_or(&notif.params);
                 let kind = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
                 if matches!(kind, "commandExecution" | "fileChange" | "mcpToolCall" | "webSearch") {
+                    self.flush_pending_unknown(false, &mut out);
                     let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("tool").to_string();
                     let name = item.get("tool").or_else(|| item.get("name")).and_then(|v| v.as_str()).unwrap_or(kind).to_string();
                     let input = item.get("arguments").or_else(|| item.get("input")).cloned().unwrap_or_else(|| serde_json::json!({ "command": item.get("command").cloned().unwrap_or(serde_json::Value::Null) }));
@@ -763,15 +853,164 @@ impl CodexEventProjector {
                 let item = notif.params.get("item").unwrap_or(&notif.params);
                 let kind = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
                 let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                if kind == "reasoning" {
-                    let after = self.reasoning_after_seq.remove(&id).unwrap_or(current_seq);
-                    let text = self.reasoning_buf.remove(&id).unwrap_or_else(|| {
-                        item.get("summary").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|s| s.as_str()).collect::<Vec<_>>().join("\n")).unwrap_or_default()
-                    });
-                    if !text.trim().is_empty() {
-                        out.push(Event { event_type: "reasoning_summary".into(), run_id: Some(self.run_id.clone()), backend: Some(Backend::Codex), phase: Some("summary".into()), text: Some(text), item_id: Some(id.clone()), reasoning_after_seq: Some(after), ..Default::default() });
+                if kind == "agentMessage" {
+                    let buffered = self.assistant_deltas.remove(&id).unwrap_or_default();
+                    let raw_text = item
+                        .get("text")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .unwrap_or(buffered);
+                    let text = raw_text.trim().to_string();
+                    let phase = item.get("phase").and_then(|v| v.as_str()).unwrap_or("");
+                    if !text.is_empty() {
+                        let item_id_opt = (!id.is_empty()).then_some(id.clone());
+                        if phase == "commentary" {
+                            self.flush_pending_unknown(false, &mut out);
+                            out.push(Event {
+                                event_type: "reasoning_summary".into(),
+                                run_id: Some(self.run_id.clone()),
+                                backend: Some(Backend::Codex),
+                                phase: Some("commentary".into()),
+                                text: Some(text),
+                                item_id: item_id_opt,
+                                ..Default::default()
+                            });
+                        } else if phase == "final_answer" {
+                            self.flush_pending_unknown(false, &mut out);
+                            out.push(Event {
+                                event_type: "assistant_text".into(),
+                                run_id: Some(self.run_id.clone()),
+                                backend: Some(Backend::Codex),
+                                phase: Some("final_answer".into()),
+                                text: Some(text),
+                                item_id: item_id_opt,
+                                ..Default::default()
+                            });
+                        } else {
+                            self.flush_pending_unknown(false, &mut out);
+                            self.pending_unknown_message = Some((id, text));
+                        }
                     }
-                    out.push(Event { event_type: "reasoning_done".into(), run_id: Some(self.run_id.clone()), backend: Some(Backend::Codex), item_id: Some(id), reasoning_after_seq: Some(after), ..Default::default() });
+                } else if kind == "reasoning" {
+                    self.flush_pending_unknown(false, &mut out);
+                    let summary_after = self.reasoning_summary_after_seq.remove(&id);
+                    let plaintext_after = self.reasoning_plaintext_after_seq.remove(&id);
+                    let buffered_summary = self.reasoning_summary_buf.remove(&id).unwrap_or_default();
+                    let buffered_plaintext = self.reasoning_plaintext_buf.remove(&id).unwrap_or_default();
+
+                    let authoritative_summary = item
+                        .get("summary")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|entry| {
+                                    entry
+                                        .as_str()
+                                        .or_else(|| {
+                                            entry
+                                                .get("text")
+                                                .or_else(|| entry.get("summary_text"))
+                                                .and_then(|s| s.as_str())
+                                        })
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        })
+                        .unwrap_or_default();
+                    let summary_text = if !authoritative_summary.is_empty() {
+                        authoritative_summary
+                    } else {
+                        buffered_summary.trim().to_string()
+                    };
+
+                    // Never read encrypted_content; read only explicitly exposed plaintext fields.
+                    let authoritative_plaintext = if let Some(s) = item.get("text").and_then(|v| v.as_str()) {
+                        s.trim().to_string()
+                    } else if let Some(arr) = item.get("text").and_then(|v| v.as_array()) {
+                        arr.iter()
+                            .filter_map(|s| s.as_str().map(str::trim).filter(|t| !t.is_empty()))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    } else if let Some(arr) = item.get("content").and_then(|v| v.as_array()) {
+                        arr.iter()
+                            .filter_map(|entry| {
+                                entry
+                                    .as_str()
+                                    .or_else(|| {
+                                        (entry.get("type").and_then(|t| t.as_str()) == Some("reasoning_text"))
+                                            .then(|| entry.get("text").and_then(|s| s.as_str()))
+                                            .flatten()
+                                    })
+                                    .map(str::trim)
+                                    .filter(|t| !t.is_empty())
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    } else {
+                        String::new()
+                    };
+                    let plaintext_text = if !authoritative_plaintext.is_empty() {
+                        authoritative_plaintext
+                    } else {
+                        buffered_plaintext.trim().to_string()
+                    };
+
+                    if !plaintext_text.is_empty() {
+                        out.push(Event {
+                            event_type: "reasoning_summary".into(),
+                            run_id: Some(self.run_id.clone()),
+                            backend: Some(Backend::Codex),
+                            phase: Some("reasoning".into()),
+                            text: Some(plaintext_text),
+                            item_id: Some(id.clone()),
+                            reasoning_after_seq: Some(plaintext_after.unwrap_or(current_seq)),
+                            ..Default::default()
+                        });
+                    }
+                    if !summary_text.is_empty() {
+                        out.push(Event {
+                            event_type: "reasoning_summary".into(),
+                            run_id: Some(self.run_id.clone()),
+                            backend: Some(Backend::Codex),
+                            phase: Some("summary".into()),
+                            text: Some(summary_text),
+                            item_id: Some(id.clone()),
+                            reasoning_after_seq: Some(summary_after.unwrap_or(current_seq)),
+                            ..Default::default()
+                        });
+                    }
+                    out.push(Event {
+                        event_type: "reasoning_done".into(),
+                        run_id: Some(self.run_id.clone()),
+                        backend: Some(Backend::Codex),
+                        item_id: Some(id),
+                        reasoning_after_seq: Some(summary_after.or(plaintext_after).unwrap_or(current_seq)),
+                        ..Default::default()
+                    });
+                } else if kind == "plan" {
+                    self.flush_pending_unknown(false, &mut out);
+                    let buffered = self.plan_buf.remove(&id).unwrap_or_default();
+                    let text = item
+                        .get("text")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| buffered.trim().to_string());
+                    if !text.is_empty() {
+                        out.push(Event {
+                            event_type: "reasoning_summary".into(),
+                            run_id: Some(self.run_id.clone()),
+                            backend: Some(Backend::Codex),
+                            phase: Some("plan".into()),
+                            text: Some(text),
+                            item_id: (!id.is_empty()).then_some(id),
+                            ..Default::default()
+                        });
+                    }
                 } else if let Some(tool) = self.open_tools.remove(&id) {
                     let exit_code = item.get("exitCode").and_then(|v| v.as_i64()).map(|c| c as i32)
                         .or_else(|| Some(if item.get("status").and_then(|v| v.as_str()) == Some("failed") { 1 } else { 0 }));
@@ -957,6 +1196,221 @@ while True:
         assert!(!tr.observe(&serde_json::json!({"type":"token_usage_record","payload":{"response_id":"r1"}})));
         assert!(tr.observe(&serde_json::json!({"type":"compacted","payload":{"compaction_response_id":"r1","message":format!("{COMPACTION_PREFIX}summary"),"replacement_history":[{"internal_chat_message_metadata_passthrough":{"content_item_kinds":["compaction.summary"]}}]}})));
         assert_eq!(detect_exec_rollover_recovery("thread already has an active writer", ""), Some("active_writer_lock"));
+    }
+
+    #[test]
+    fn agent_message_deltas_buffer_until_completed_and_respect_phase() {
+        let mut proj = CodexEventProjector::new("run_1".into());
+        // Commentary streamed token-by-token must not emit durable per-token assistant_text rows.
+        for chunk in ["我", "查", "一下", " Ne", "ur", "IPS"] {
+            let evs = proj.project(
+                &CodexNotification {
+                    seq: 1,
+                    method: "item/agentMessage/delta".into(),
+                    params: serde_json::json!({ "itemId": "msg_commentary", "delta": chunk }),
+                },
+                1,
+            );
+            assert!(evs.is_empty(), "delta should buffer instead of emitting per-token row");
+        }
+        let completed_commentary = proj.project(
+            &CodexNotification {
+                seq: 2,
+                method: "item/completed".into(),
+                params: serde_json::json!({
+                    "item": { "id": "msg_commentary", "type": "agentMessage", "phase": "commentary" }
+                }),
+            },
+            1,
+        );
+        assert_eq!(completed_commentary.len(), 1);
+        assert_eq!(completed_commentary[0].event_type, "reasoning_summary");
+        assert_eq!(completed_commentary[0].phase.as_deref(), Some("commentary"));
+        assert_eq!(completed_commentary[0].text.as_deref(), Some("我查一下 NeurIPS"));
+        assert_eq!(completed_commentary[0].delta, None);
+
+        // Final answer streamed token-by-token emits one complete non-delta assistant_text row.
+        for chunk in ["ICC", " Sydney"] {
+            assert!(proj
+                .project(
+                    &CodexNotification {
+                        seq: 3,
+                        method: "item/agentMessage/delta".into(),
+                        params: serde_json::json!({ "itemId": "msg_final", "delta": chunk }),
+                    },
+                    2,
+                )
+                .is_empty());
+        }
+        let completed_final = proj.project(
+            &CodexNotification {
+                seq: 4,
+                method: "item/completed".into(),
+                params: serde_json::json!({
+                    "item": {
+                        "id": "msg_final",
+                        "type": "agentMessage",
+                        "phase": "final_answer",
+                        "text": "ICC Sydney at Darling Harbour."
+                    }
+                }),
+            },
+            2,
+        );
+        assert_eq!(completed_final.len(), 1);
+        assert_eq!(completed_final[0].event_type, "assistant_text");
+        assert_eq!(completed_final[0].phase.as_deref(), Some("final_answer"));
+        assert_eq!(completed_final[0].text.as_deref(), Some("ICC Sydney at Darling Harbour."));
+        assert_eq!(completed_final[0].delta, None);
+
+        // Uncompleted deltas must never leak as assistant_text on turn/completed.
+        assert!(proj
+            .project(
+                &CodexNotification {
+                    seq: 5,
+                    method: "item/agentMessage/delta".into(),
+                    params: serde_json::json!({ "itemId": "msg_unfinished", "delta": "orphan" }),
+                },
+                3,
+            )
+            .is_empty());
+        let done = proj.project(
+            &CodexNotification {
+                seq: 6,
+                method: "turn/completed".into(),
+                params: serde_json::json!({ "turn": { "status": "completed" } }),
+            },
+            3,
+        );
+        assert!(done.is_empty());
+    }
+
+    #[test]
+    fn unknown_phase_agent_message_flushes_commentary_before_tool_and_final_on_completion() {
+        let mut proj = CodexEventProjector::new("run_2".into());
+        // First unknown-phase item is followed by a tool -> flushed as commentary.
+        let first = proj.project(
+            &CodexNotification {
+                seq: 1,
+                method: "item/completed".into(),
+                params: serde_json::json!({
+                    "item": { "id": "u1", "type": "agentMessage", "text": "Checking files..." }
+                }),
+            },
+            1,
+        );
+        assert!(first.is_empty());
+
+        let tool = proj.project(
+            &CodexNotification {
+                seq: 2,
+                method: "item/started".into(),
+                params: serde_json::json!({
+                    "item": { "id": "t1", "type": "commandExecution", "command": "ls" }
+                }),
+            },
+            1,
+        );
+        assert_eq!(tool.len(), 2);
+        assert_eq!(tool[0].event_type, "reasoning_summary");
+        assert_eq!(tool[0].phase.as_deref(), Some("commentary"));
+        assert_eq!(tool[0].text.as_deref(), Some("Checking files..."));
+        assert_eq!(tool[1].event_type, "tool_started");
+
+        // Second unknown-phase item ends at turn/completed -> flushed as final assistant_text.
+        assert!(proj
+            .project(
+                &CodexNotification {
+                    seq: 3,
+                    method: "item/completed".into(),
+                    params: serde_json::json!({
+                        "item": { "id": "u2", "type": "agentMessage", "text": "All done." }
+                    }),
+                },
+                2,
+            )
+            .is_empty());
+        let done = proj.project(
+            &CodexNotification {
+                seq: 4,
+                method: "turn/completed".into(),
+                params: serde_json::json!({ "turn": { "status": "completed" } }),
+            },
+            2,
+        );
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].event_type, "assistant_text");
+        assert_eq!(done[0].text.as_deref(), Some("All done."));
+    }
+
+    #[test]
+    fn reasoning_channels_and_plan_remain_isolated() {
+        let mut proj = CodexEventProjector::new("run_3".into());
+        let _ = proj.project(
+            &CodexNotification {
+                seq: 1,
+                method: "item/plan/delta".into(),
+                params: serde_json::json!({ "itemId": "same", "delta": "Plan text" }),
+            },
+            1,
+        );
+        let _ = proj.project(
+            &CodexNotification {
+                seq: 2,
+                method: "item/reasoning/textDelta".into(),
+                params: serde_json::json!({ "itemId": "same", "delta": "Raw plaintext" }),
+            },
+            1,
+        );
+        let _ = proj.project(
+            &CodexNotification {
+                seq: 3,
+                method: "item/reasoning/summaryTextDelta".into(),
+                params: serde_json::json!({ "itemId": "same", "delta": "Old summary" }),
+            },
+            1,
+        );
+        let evs = proj.project(
+            &CodexNotification {
+                seq: 4,
+                method: "item/completed".into(),
+                params: serde_json::json!({
+                    "item": {
+                        "id": "same",
+                        "type": "reasoning",
+                        "summary": [{"text": "Authoritative summary"}],
+                        "content": [{"type": "reasoning_text", "text": "Typed plaintext"}]
+                    }
+                }),
+            },
+            1,
+        );
+        let summaries: Vec<_> = evs
+            .iter()
+            .filter(|e| e.event_type == "reasoning_summary")
+            .map(|e| (e.phase.as_deref(), e.text.as_deref()))
+            .collect();
+        assert_eq!(
+            summaries,
+            vec![
+                (Some("reasoning"), Some("Typed plaintext")),
+                (Some("summary"), Some("Authoritative summary")),
+            ]
+        );
+        assert!(evs.iter().any(|e| e.event_type == "reasoning_done"));
+
+        let plan_evs = proj.project(
+            &CodexNotification {
+                seq: 5,
+                method: "item/completed".into(),
+                params: serde_json::json!({ "item": { "id": "same", "type": "plan" } }),
+            },
+            2,
+        );
+        assert_eq!(plan_evs.len(), 1);
+        assert_eq!(plan_evs[0].event_type, "reasoning_summary");
+        assert_eq!(plan_evs[0].phase.as_deref(), Some("plan"));
+        assert_eq!(plan_evs[0].text.as_deref(), Some("Plan text"));
     }
 
     #[cfg(unix)]

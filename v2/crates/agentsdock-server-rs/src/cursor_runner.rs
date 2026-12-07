@@ -12,7 +12,7 @@ use parking_lot::RwLock;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path as StdPath, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,7 +23,46 @@ pub const CURSOR_PLUGIN_GIT_SSH_COMMAND: &str = "ssh -o ConnectTimeout=8 -o Conn
 pub const CURSOR_PLUGIN_GIT_HTTP_LOW_SPEED_LIMIT: u32 = 1000;
 pub const CURSOR_PLUGIN_GIT_HTTP_LOW_SPEED_TIME_SECONDS: u32 = 20;
 pub const CURSOR_DEFAULT_STARTUP_TIMEOUT_SECONDS: u64 = 120;
-pub const CURSOR_DEFAULT_IDLE_TIMEOUT_SECONDS: u64 = 1800;
+pub const CURSOR_DEFAULT_IDLE_WARN_SECONDS: u64 = 300;
+pub const CURSOR_DEFAULT_IDLE_TIMEOUT_SECONDS: u64 = 900;
+
+pub fn cursor_approval_request_text(value: &str) -> bool {
+    let mut compact = String::with_capacity(value.len());
+    let mut prev_space = true;
+    for ch in value.chars() {
+        if ch.is_ascii_alphabetic() {
+            compact.push(ch.to_ascii_lowercase());
+            prev_space = false;
+        } else if !prev_space {
+            compact.push(' ');
+            prev_space = true;
+        }
+    }
+    [
+        "request approval",
+        "approval required",
+        "waiting for approval",
+        "permission request",
+        "requires confirmation",
+        "approve this command",
+    ]
+    .iter()
+    .any(|m| compact.contains(m))
+}
+
+pub fn cursor_retriable_stream_error(value: &str) -> Option<&'static str> {
+    let lower = value.to_ascii_lowercase();
+    if lower.contains("http/2 stream closed") || lower.contains("error code cancel") || lower.contains("retriableerror") {
+        return Some("HTTP/2 stream cancellation");
+    }
+    if lower.contains("resource_exhausted") || lower.contains("rate limit") || lower.contains("429") {
+        return Some("provider capacity limit");
+    }
+    if lower.contains("econnreset") || lower.contains("etimedout") || lower.contains("goaway") {
+        return Some("transient connection reset");
+    }
+    None
+}
 
 const SUCCESS_OUTCOMES: &[&str] = &["success", "complete", "registered", "startSuccess", "saveSuccess", "discardSuccess"];
 const STATUS_OUTCOMES: &[&str] = &["approved", "async", "stillRunning"];
@@ -179,7 +218,7 @@ fn canonical_call_id(v: Option<&Value>) -> Result<String, CursorParseError> {
     Ok(s.clone())
 }
 
-fn extract_tool_outcome(result: &Value) -> Result<(&'static str, &serde_json::Map<String, Value>), CursorParseError> {
+fn extract_tool_outcome(result: &Value) -> Result<(String, &serde_json::Map<String, Value>), CursorParseError> {
     let Some(obj) = result.as_object() else { return Err(CursorParseError("completed tool_call result must be an object".into())); };
     let mut found: Option<&'static str> = None;
     for &k in SUCCESS_OUTCOMES.iter().chain(STATUS_OUTCOMES).chain(["needsConfirmation", "rejected"].iter()).chain(FAILURE_OUTCOMES) {
@@ -188,29 +227,58 @@ fn extract_tool_outcome(result: &Value) -> Result<(&'static str, &serde_json::Ma
             found = Some(k);
         }
     }
-    let key = found.ok_or_else(|| CursorParseError("completed tool_call result has no supported outcome".into()))?;
-    let payload = obj.get(key).and_then(|v| v.as_object()).ok_or_else(|| CursorParseError(format!("{key} outcome must be an object")))?;
-    Ok((key, payload))
+    if let Some(key) = found {
+        let payload = obj.get(key).and_then(|v| v.as_object()).ok_or_else(|| CursorParseError(format!("{key} outcome must be an object")))?;
+        return Ok((key.to_string(), payload));
+    }
+    // Forward-compatibility: tolerate a newer Cursor CLI's single-key object outcome rather than
+    // silently dropping the completed tool call.
+    if obj.len() == 1 {
+        if let Some((k, v)) = obj.iter().next() {
+            if let Some(payload) = v.as_object() {
+                return Ok((k.clone(), payload));
+            }
+        }
+    }
+    Err(CursorParseError("completed tool_call result has no supported outcome".into()))
 }
 
 #[derive(Debug, Default)]
 pub struct CursorStreamNormalizer {
     pub provider_session_id: Option<String>,
+    pub provider_started: bool,
+    pub terminal_result_received: bool,
+    pub result_error: Option<String>,
+    pub final_text: String,
     pub thinking_buf: String,
+    pub thinking_block: usize,
+    pub thinking_item_id: Option<String>,
     pub active_tools: HashMap<String, Value>,
+    pub background_tasks: HashSet<String>,
     pub usage: Value,
     pub last_exit_code: Option<i32>,
 }
 
 impl CursorStreamNormalizer {
-    fn flush_thinking(&mut self, session_id: &str, run_id: &str, out: &mut Vec<Event>) {
+    pub fn has_open_work(&self) -> bool {
+        !self.active_tools.is_empty() || !self.background_tasks.is_empty()
+    }
+
+    pub fn flush_thinking(&mut self, session_id: &str, run_id: &str, out: &mut Vec<Event>) {
         let text = self.thinking_buf.trim().to_string();
         self.thinking_buf.clear();
+        let item_id = self.thinking_item_id.take();
         if !text.is_empty() {
             out.push(Event {
                 session_id: session_id.into(), event_type: "reasoning_summary".into(),
                 run_id: Some(run_id.into()), backend: Some(Backend::Cursor),
-                text: Some(text), phase: Some("reasoning".into()), ..Default::default()
+                text: Some(text), item_id, phase: Some("reasoning".into()), ..Default::default()
+            });
+        } else if let Some(tid) = item_id {
+            out.push(Event {
+                session_id: session_id.into(), event_type: "reasoning_done".into(),
+                run_id: Some(run_id.into()), backend: Some(Backend::Cursor),
+                item_id: Some(tid), ..Default::default()
             });
         }
     }
@@ -229,6 +297,7 @@ impl CursorStreamNormalizer {
                 "init" => {
                     let sid = psid.ok_or_else(|| CursorParseError("system init missing session_id".into()))?;
                     self.provider_session_id = Some(sid.clone());
+                    self.provider_started = true;
                     let mut ev = base("provider_session");
                     ev.extra.insert("provider_session_id".into(), json!(sid));
                     if let Some(m) = obj.get("model") { ev.extra.insert("model".into(), m.clone()); }
@@ -237,13 +306,25 @@ impl CursorStreamNormalizer {
                 "task_notification" => {
                     let _ = psid.ok_or_else(|| CursorParseError("task_notification missing session_id".into()))?;
                     let mut ev = base("task_notification");
-                    if let Some(tid) = obj.get("task_id") { ev.extra.insert("task_id".into(), tid.clone()); }
+                    if let Some(tid) = obj.get("task_id") {
+                        if let Some(s) = tid.as_str() {
+                            self.background_tasks.remove(s);
+                        } else if let Some(n) = tid.as_i64() {
+                            self.background_tasks.remove(&n.to_string());
+                        }
+                        ev.extra.insert("task_id".into(), tid.clone());
+                    }
                     out.push(ev);
                 }
                 "background_shell_timeout" => {
                     let _ = psid.ok_or_else(|| CursorParseError("background_shell_timeout missing session_id".into()))?;
                     let mut ev = base("background_shell_timeout");
-                    if let Some(c) = obj.get("aborted_count") { ev.extra.insert("aborted_count".into(), c.clone()); }
+                    if let Some(c) = obj.get("aborted_count") {
+                        if c.as_u64().unwrap_or(0) > 0 {
+                            self.background_tasks.clear();
+                        }
+                        ev.extra.insert("aborted_count".into(), c.clone());
+                    }
                     if let Some(ms) = obj.get("timeout_ms") { ev.extra.insert("timeout_ms".into(), ms.clone()); }
                     out.push(ev);
                 }
@@ -277,7 +358,20 @@ impl CursorStreamNormalizer {
                 out.push(ev);
             }
             "thinking" => match obj.get("subtype").and_then(|x| x.as_str()).unwrap_or("") {
-                "delta" => if let Some(t) = obj.get("text").and_then(|x| x.as_str()) { self.thinking_buf.push_str(t); },
+                "delta" => {
+                    if let Some(t) = obj.get("text").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                        self.thinking_buf.push_str(t);
+                        if self.thinking_item_id.is_none() {
+                            self.thinking_block += 1;
+                            self.thinking_item_id = Some(format!("cursor-thought-{}", self.thinking_block));
+                        }
+                        let mut ev = base("reasoning_delta");
+                        ev.text = Some(t.to_string());
+                        ev.item_id = self.thinking_item_id.clone();
+                        ev.phase = Some("reasoning".into());
+                        out.push(ev);
+                    }
+                }
                 "completed" => self.flush_thinking(session_id, run_id, &mut out),
                 _ => return Err(CursorParseError("unrecognized thinking subtype".into())),
             },
@@ -287,11 +381,14 @@ impl CursorStreamNormalizer {
                     .ok_or_else(|| CursorParseError("assistant message.content must be a list".into()))?;
                 let text: String = blocks.iter().filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("text"))
                     .filter_map(|b| b.get("text").and_then(|t| t.as_str())).collect();
-                let mut ev = base("assistant_text");
-                ev.text = Some(text);
-                out.push(ev);
+                if !text.is_empty() {
+                    let mut ev = base("assistant_text");
+                    ev.text = Some(text);
+                    out.push(ev);
+                }
             }
             "tool_call" => {
+                self.flush_thinking(session_id, run_id, &mut out);
                 let sub = obj.get("subtype").and_then(|x| x.as_str()).unwrap_or("");
                 let tc = obj.get("tool_call").and_then(|x| x.as_object()).ok_or_else(|| CursorParseError("missing tool_call payload".into()))?;
                 let (name, body) = tc.iter().find_map(|(k, val)| k.strip_suffix("ToolCall").and_then(|n| val.as_object().map(|b| (n, b))))
@@ -309,28 +406,29 @@ impl CursorStreamNormalizer {
                     }
                     "completed" => {
                         let (outcome, payload) = extract_tool_outcome(body.get("result").unwrap_or(&Value::Null))?;
+                        let outcome_str = outcome.as_str();
                         let stored_tool = self.active_tools.remove(&cid).unwrap_or(tool_obj);
                         let code = payload.get("exitCode").or_else(|| payload.get("exit_code")).and_then(|x| x.as_i64()).map(|n| n as i32);
                         let mut ev = base("tool_finished");
                         (ev.tool_id, ev.tool, ev.tool_name) = (Some(cid), Some(stored_tool), Some(name.into()));
-                        ev.extra.insert("outcome".into(), json!(outcome));
-                        if outcome == "rejected" {
+                        ev.extra.insert("outcome".into(), json!(outcome_str));
+                        if outcome_str == "rejected" {
                             ev.is_error = Some(true);
                             ev.exit_code = Some(1);
                             ev.extra.insert("rejected".into(), json!(true));
                             ev.output = payload.get("reason").and_then(|r| r.as_str()).map(ToString::to_string);
-                        } else if outcome == "needsConfirmation" {
+                        } else if outcome_str == "needsConfirmation" {
                             ev.is_error = Some(true);
                             ev.exit_code = Some(1);
                             ev.extra.insert("needs_confirmation".into(), json!(true));
                             ev.output = Some("Cursor requires confirmation before this action can continue.".into());
-                        } else if FAILURE_OUTCOMES.contains(&outcome) {
+                        } else if FAILURE_OUTCOMES.contains(&outcome_str) {
                             ev.is_error = Some(true);
                             ev.exit_code = Some(code.unwrap_or(1));
                             ev.output = Some(Value::Object(payload.clone()).to_string());
-                        } else if STATUS_OUTCOMES.contains(&outcome) {
+                        } else if STATUS_OUTCOMES.contains(&outcome_str) {
                             ev.is_error = Some(false);
-                            ev.extra.insert("tool_status".into(), json!(outcome));
+                            ev.extra.insert("tool_status".into(), json!(outcome_str));
                             ev.output = Some(Value::Object(payload.clone()).to_string());
                         } else {
                             ev.is_error = Some(false);
@@ -338,14 +436,41 @@ impl CursorStreamNormalizer {
                             ev.output = Some(Value::Object(payload.clone()).to_string());
                             if let Some(bg) = payload.get("backgroundReason").and_then(|r| r.as_str()).filter(|r| !r.is_empty() && !r.ends_with("_UNSPECIFIED")) {
                                 let _ = bg;
-                                if let Some(id) = payload.get("shellId").or_else(|| payload.get("agentId")) { ev.extra.insert("background_task_started".into(), id.clone()); }
+                                if let Some(id) = payload.get("shellId").or_else(|| payload.get("agentId")) {
+                                    if let Some(s) = id.as_str() {
+                                        self.background_tasks.insert(s.to_string());
+                                    } else if let Some(n) = id.as_i64() {
+                                        self.background_tasks.insert(n.to_string());
+                                    }
+                                    ev.extra.insert("background_task_started".into(), id.clone());
+                                }
                             }
-                            if let Some(tid) = payload.get("complete").and_then(|c| c.get("taskId")) { ev.extra.insert("background_task_ended".into(), tid.clone()); }
+                            if let Some(tid) = payload.get("complete").and_then(|c| c.get("taskId")) {
+                                if let Some(s) = tid.as_str() {
+                                    self.background_tasks.remove(s);
+                                } else if let Some(n) = tid.as_i64() {
+                                    self.background_tasks.remove(&n.to_string());
+                                }
+                                ev.extra.insert("background_task_ended".into(), tid.clone());
+                            }
                         }
                         out.push(ev);
                     }
                     _ => return Err(CursorParseError("unrecognized tool_call subtype".into())),
                 }
+            }
+            "error" => {
+                self.flush_thinking(session_id, run_id, &mut out);
+                let msg = obj
+                    .get("message")
+                    .or_else(|| obj.get("error").and_then(|e| e.get("message").or(Some(e))))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Cursor reported an error")
+                    .to_string();
+                self.result_error = Some(msg.clone());
+                let mut ev = base("error");
+                ev.message = Some(msg);
+                out.push(ev);
             }
             "result" => {
                 self.flush_thinking(session_id, run_id, &mut out);
@@ -357,6 +482,17 @@ impl CursorStreamNormalizer {
                 let text = obj.get("result").and_then(|x| x.as_str()).unwrap_or("").to_string();
                 let exit_code = obj.get("exitCode").and_then(|x| x.as_i64()).map(|n| n as i32).unwrap_or(if is_err { 1 } else { 0 });
                 self.last_exit_code = Some(exit_code);
+                self.terminal_result_received = true;
+                if !text.is_empty() {
+                    self.final_text = text.clone();
+                }
+                if is_err {
+                    let err_msg = if !text.is_empty() { text.clone() } else { "Cursor turn failed".into() };
+                    self.result_error = Some(err_msg.clone());
+                    let mut err_ev = base("error");
+                    err_ev.message = Some(err_msg);
+                    out.push(err_ev);
+                }
                 let mut usage = serde_json::Map::new();
                 if let Some(u) = obj.get("usage").and_then(|x| x.as_object()) {
                     for (src, dst) in [("inputTokens", "input_tokens"), ("outputTokens", "output_tokens"), ("cacheReadTokens", "cache_read_tokens"), ("cacheWriteTokens", "cache_write_tokens")] {
@@ -567,14 +703,31 @@ pub struct CursorGoalState { pub goal_id: String, pub objective: String, pub sta
 pub struct CursorControlState { pub goals: RwLock<HashMap<String, CursorGoalState>> }
 
 #[derive(Clone)]
-struct CursorRouterState { store: Arc<ServerStore>, control: Arc<CursorControlState> }
+struct CursorRouterState {
+    store: Arc<ServerStore>,
+    control: Arc<CursorControlState>,
+    queue_coord: Option<Arc<crate::queue_ops::QueueCoordinator>>,
+}
 
 pub fn router(store: Arc<ServerStore>) -> Router { router_with_state(store, Arc::new(CursorControlState::default())) }
 pub fn router_with_state(store: Arc<ServerStore>, control: Arc<CursorControlState>) -> Router {
+    router_inner(CursorRouterState { store, control, queue_coord: None })
+}
+pub fn router_with_queue(
+    store: Arc<ServerStore>,
+    queue_coord: Arc<crate::queue_ops::QueueCoordinator>,
+) -> Router {
+    router_inner(CursorRouterState {
+        store,
+        control: Arc::new(CursorControlState::default()),
+        queue_coord: Some(queue_coord),
+    })
+}
+fn router_inner(state: CursorRouterState) -> Router {
     Router::new()
         .route("/api/sessions/:id/cursor/runtime", get(get_cursor_runtime))
         .route("/api/sessions/:id/cursor/goal", get(get_cursor_goal).put(put_cursor_goal).delete(delete_cursor_goal))
-        .with_state(CursorRouterState { store, control })
+        .with_state(state)
 }
 
 fn require_cursor_session(store: &ServerStore, headers: &HeaderMap, id: &str) -> Result<Session, Response> {
@@ -614,7 +767,7 @@ fn default_start() -> String { "start".into() }
 
 async fn put_cursor_goal(State(st): State<CursorRouterState>, headers: HeaderMap, Path(id): Path<String>, Json(req): Json<CursorGoalReq>) -> Response {
     if let Err(r) = require_cursor_session(&st.store, &headers, &id) { return r; }
-    match req.action.as_str() {
+    let command_prompt: Option<String> = match req.action.as_str() {
         "start" => {
             let obj = req.objective.as_deref().map(str::trim).unwrap_or("");
             if obj.is_empty() || obj.eq_ignore_ascii_case("clear") { return json_error(StatusCode::BAD_REQUEST, "Enter a goal objective for Cursor"); }
@@ -622,24 +775,42 @@ async fn put_cursor_goal(State(st): State<CursorRouterState>, headers: HeaderMap
                 goal_id: format!("cg_{}", &Uuid::new_v4().simple().to_string()[..12]),
                 objective: obj.into(), status: "active".into(), updated_at: Utc::now().to_rfc3339(),
             });
+            Some(format!("/goal {obj}"))
         }
         "continue" => {
             let goals = st.control.goals.read();
             if !goals.get(&id).map(|g| g.status == "active").unwrap_or(false) { return json_error(StatusCode::CONFLICT, "No active Cursor goal to continue"); }
+            Some("Continue working toward the active goal.".into())
         }
         "resume" => {
             let mut goals = st.control.goals.write();
             let Some(g) = goals.get_mut(&id).filter(|g| g.status == "paused") else { return json_error(StatusCode::CONFLICT, "No paused Cursor goal to resume"); };
             g.status = "active".into();
             g.updated_at = Utc::now().to_rfc3339();
+            Some("Resume the paused goal and continue working toward it.".into())
         }
         _ => return json_error(StatusCode::BAD_REQUEST, "Unsupported Cursor goal action"),
+    };
+    if let (Some(coord), Some(prompt)) = (&st.queue_coord, command_prompt) {
+        if let Err((status, detail)) = coord.force_send_command(&id, prompt).await {
+            return (status, Json(json!({ "detail": detail }))).into_response();
+        }
     }
     match cursor_runtime_snapshot_value(&st, &id) { Ok(v) => (StatusCode::OK, Json(v)).into_response(), Err(r) => r }
 }
 
 async fn delete_cursor_goal(State(st): State<CursorRouterState>, headers: HeaderMap, Path(id): Path<String>) -> Response {
-    if let Err(r) = require_cursor_session(&st.store, &headers, &id) { return r; }
+    let sess = match require_cursor_session(&st.store, &headers, &id) { Ok(s) => s, Err(r) => return r };
+    if let Some(ref coord) = st.queue_coord {
+        let has_provider_conv = crate::providers::existing_resume_id(&sess).is_some();
+        let is_running = sess.running || st.store.is_session_running(&id);
+        if has_provider_conv || is_running {
+            st.store.set_scheduled_job_stop_hold(&id);
+            if let Err((status, detail)) = coord.force_send_command(&id, "/goal clear".into()).await {
+                return (status, Json(json!({ "detail": detail }))).into_response();
+            }
+        }
+    }
     if let Some(g) = st.control.goals.write().get_mut(&id) { g.status = "complete".into(); g.updated_at = Utc::now().to_rfc3339(); }
     match cursor_runtime_snapshot_value(&st, &id) { Ok(v) => (StatusCode::OK, Json(v)).into_response(), Err(r) => r }
 }
@@ -658,7 +829,7 @@ mod tests {
 
         let mut n = CursorStreamNormalizer::default();
         assert_eq!(n.normalize_line("s1", "r1", r#"{"type":"system","subtype":"init","session_id":"c1"}"#).unwrap()[0].event_type, "provider_session");
-        assert!(n.normalize_line("s1", "r1", r#"{"type":"thinking","subtype":"delta","session_id":"c1","text":"hmm "}"#).unwrap().is_empty());
+        assert_eq!(n.normalize_line("s1", "r1", r#"{"type":"thinking","subtype":"delta","session_id":"c1","text":"hmm "}"#).unwrap()[0].event_type, "reasoning_delta");
         assert_eq!(n.normalize_line("s1", "r1", r#"{"type":"thinking","subtype":"completed","session_id":"c1"}"#).unwrap()[0].text.as_deref(), Some("hmm"));
         assert_eq!(n.normalize_line("s1", "r1", r#"{"type":"assistant","session_id":"c1","message":{"content":[{"type":"text","text":"Hi"}]}}"#).unwrap()[0].event_type, "assistant_text");
         let ts = n.normalize_line("s1", "r1", r#"{"type":"tool_call","subtype":"started","call_id":"k1","tool_call":{"shellToolCall":{"args":{"command":"ls"}}}}"#).unwrap();

@@ -74,6 +74,26 @@ pub fn set_cached_gemini_goal(session_id: &str, goal: Option<GeminiGoalRecord>) 
     goal_registry().lock().insert(session_id.to_string(), goal);
 }
 
+/// Restart-safe read of a Gemini chat's persisted goal state:
+/// prefers the live in-memory cache, then falls back to `sess.gemini_goal` or `sess.goal` in SQLite.
+pub fn get_gemini_goal(store: &ServerStore, session_id: &str) -> Option<GeminiGoalRecord> {
+    if let Some(cached) = get_cached_gemini_goal(session_id) {
+        return Some(cached);
+    }
+    let sess = store.get_session(session_id).ok().flatten()?;
+    if let Some(ref raw) = sess.gemini_goal {
+        if let Ok(rec) = serde_json::from_value::<GeminiGoalRecord>(raw.clone()) {
+            return Some(rec);
+        }
+    }
+    sess.goal.map(|g| GeminiGoalRecord {
+        objective: g.objective,
+        status: g.status,
+        set_at: g.updated_at.unwrap_or_else(|| Utc::now().to_rfc3339()),
+        ended_at: None,
+    })
+}
+
 /// Validate a canonical lowercase hyphenated UUID string.
 pub fn valid_session_id(value: &str) -> Option<String> {
     Uuid::parse_str(value).ok().map(|u| u.hyphenated().to_string()).filter(|c| c == value)
@@ -515,11 +535,16 @@ pub fn clear_goal(store: &ServerStore, session_id: &str) -> Result<()> {
     set_goal(store, session_id, None)
 }
 
-/// Persist a Gemini goal state and emit `gemini_goal_changed`.
+/// Persist a Gemini goal state (both `gemini_goal` and `goal`) and emit `gemini_goal_changed`.
 pub fn set_goal(store: &ServerStore, session_id: &str, goal: Option<GeminiGoalRecord>) -> Result<()> {
     set_cached_gemini_goal(session_id, goal.clone());
+    let goal_json = goal
+        .as_ref()
+        .and_then(|g| serde_json::to_value(g).ok())
+        .unwrap_or(serde_json::Value::Null);
     let patch_val = match &goal {
         Some(g) => serde_json::json!({
+            "gemini_goal": goal_json,
             "goal": GoalState {
                 backend: Backend::Gemini,
                 objective: g.objective.clone(),
@@ -529,14 +554,14 @@ pub fn set_goal(store: &ServerStore, session_id: &str, goal: Option<GeminiGoalRe
                 time_budget_seconds: None,
                 time_used_seconds: 0,
                 iterations: 0,
-                updated_at: Some(Utc::now().to_rfc3339()),
+                updated_at: Some(g.ended_at.clone().unwrap_or_else(|| g.set_at.clone())),
             }
         }),
-        None => serde_json::json!({ "goal": null }),
+        None => serde_json::json!({ "gemini_goal": null, "goal": null }),
     };
     let _ = store.patch_session(session_id, &patch_val);
     let mut ev = Event { event_type: "gemini_goal_changed".into(), backend: Some(Backend::Gemini), ..Default::default() };
-    ev.extra.insert("goal".into(), goal.as_ref().and_then(|g| serde_json::to_value(g).ok()).unwrap_or(serde_json::Value::Null));
+    ev.extra.insert("goal".into(), goal_json);
     let _ = store.append_event(session_id, ev, 4096);
     Ok(())
 }
@@ -562,62 +587,99 @@ fn require_gemini_session(store: &ServerStore, session_id: &str) -> Result<Sessi
     Ok(sess)
 }
 
+#[derive(Clone)]
+struct GeminiGoalRouterState {
+    store: Arc<ServerStore>,
+    queue_coord: Option<Arc<crate::queue_ops::QueueCoordinator>>,
+}
+
 #[derive(Deserialize)]
 struct GeminiGoalRequest {
     objective: String,
 }
 
 async fn get_gemini_goal_handler(
-    State(store): State<Arc<ServerStore>>,
+    State(st): State<GeminiGoalRouterState>,
     headers: HeaderMap,
     AxumPath(session_id): AxumPath<String>,
 ) -> Response {
-    if let Err(r) = check_session_auth(&store, &headers) { return r; }
-    let sess = match require_gemini_session(&store, &session_id) { Ok(s) => s, Err(r) => return r };
-    let goal = get_cached_gemini_goal(&session_id).and_then(|g| serde_json::to_value(g).ok())
-        .or(sess.gemini_goal).or_else(|| sess.goal.and_then(|g| serde_json::to_value(g).ok()));
+    if let Err(r) = check_session_auth(&st.store, &headers) { return r; }
+    if let Err(r) = require_gemini_session(&st.store, &session_id) { return r; }
+    let goal = get_gemini_goal(&st.store, &session_id)
+        .and_then(|g| serde_json::to_value(g).ok());
     (StatusCode::OK, Json(serde_json::json!({ "goal": goal }))).into_response()
 }
 
 async fn put_gemini_goal_handler(
-    State(store): State<Arc<ServerStore>>,
+    State(st): State<GeminiGoalRouterState>,
     headers: HeaderMap,
     AxumPath(session_id): AxumPath<String>,
     Json(req): Json<GeminiGoalRequest>,
 ) -> Response {
-    if let Err(r) = check_session_auth(&store, &headers) { return r; }
-    if let Err(r) = require_gemini_session(&store, &session_id) { return r; }
+    if let Err(r) = check_session_auth(&st.store, &headers) { return r; }
+    if let Err(r) = require_gemini_session(&st.store, &session_id) { return r; }
     let obj = req.objective.trim();
     if obj.is_empty() || obj.chars().count() > 4000 || obj.eq_ignore_ascii_case("clear") {
         return json_err(StatusCode::BAD_REQUEST, "Enter a goal for Antigravity");
     }
+    if let Some(ref coord) = st.queue_coord {
+        // Run Antigravity CLI's native `/goal <objective>` as the chat's next turn (Force Send
+        // interrupts a running turn so the goal takes effect immediately). `gemini_acp` persists
+        // the active goal and broadcasts `gemini_goal_changed` once the CLI accepts the turn.
+        return match coord.force_send_command(&session_id, format!("/goal {obj}")).await {
+            Ok(_) => (StatusCode::OK, Json(serde_json::json!({ "accepted": true }))).into_response(),
+            Err((status, detail)) => (status, Json(serde_json::json!({ "detail": detail }))).into_response(),
+        };
+    }
     let rec = GeminiGoalRecord { objective: obj.to_string(), status: "active".into(), set_at: Utc::now().to_rfc3339(), ended_at: None };
-    if let Err(e) = set_goal(&store, &session_id, Some(rec.clone())) {
+    if let Err(e) = set_goal(&st.store, &session_id, Some(rec.clone())) {
         return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     (StatusCode::OK, Json(serde_json::json!({ "accepted": true, "goal": rec }))).into_response()
 }
 
 async fn delete_gemini_goal_handler(
-    State(store): State<Arc<ServerStore>>,
+    State(st): State<GeminiGoalRouterState>,
     headers: HeaderMap,
     AxumPath(session_id): AxumPath<String>,
 ) -> Response {
-    if let Err(r) = check_session_auth(&store, &headers) { return r; }
-    if let Err(r) = require_gemini_session(&store, &session_id) { return r; }
-    if let Err(e) = clear_goal(&store, &session_id) {
+    if let Err(r) = check_session_auth(&st.store, &headers) { return r; }
+    let sess = match require_gemini_session(&st.store, &session_id) { Ok(s) => s, Err(r) => return r };
+    if let Some(ref coord) = st.queue_coord {
+        let has_provider_conv = crate::providers::existing_resume_id(&sess).is_some();
+        let is_running = sess.running || st.store.is_session_running(&session_id);
+        if has_provider_conv || is_running {
+            st.store.set_scheduled_job_stop_hold(&session_id);
+            return match coord.force_send_command(&session_id, "/goal clear".into()).await {
+                Ok(_) => (StatusCode::OK, Json(serde_json::json!({ "accepted": true }))).into_response(),
+                Err((status, detail)) => (status, Json(serde_json::json!({ "detail": detail }))).into_response(),
+            };
+        }
+    }
+    if let Err(e) = clear_goal(&st.store, &session_id) {
         return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     (StatusCode::OK, Json(serde_json::json!({ "accepted": true, "goal": null }))).into_response()
 }
 
 pub fn router(store: Arc<ServerStore>) -> Router {
+    router_inner(GeminiGoalRouterState { store, queue_coord: None })
+}
+
+pub fn router_with_queue(
+    store: Arc<ServerStore>,
+    queue_coord: Arc<crate::queue_ops::QueueCoordinator>,
+) -> Router {
+    router_inner(GeminiGoalRouterState { store, queue_coord: Some(queue_coord) })
+}
+
+fn router_inner(state: GeminiGoalRouterState) -> Router {
     Router::new()
         .route(
             "/api/sessions/:session_id/gemini/goal",
             get(get_gemini_goal_handler).put(put_gemini_goal_handler).delete(delete_gemini_goal_handler),
         )
-        .with_state(store)
+        .with_state(state)
 }
 
 #[cfg(test)]
@@ -701,5 +763,28 @@ mod tests {
         assert_eq!(cli.delete(&url).header("x-agentsdock-token", "tok").send().await.unwrap().status(), 200);
         let got2: serde_json::Value = cli.get(&url).header("x-agentsdock-token", "tok").send().await.unwrap().json().await.unwrap();
         assert!(got2["goal"].is_null());
+    }
+
+    #[test]
+    fn gemini_goal_persists_in_session_and_survives_cache_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ServerStore::open(dir.path().join("g2.sqlite3").to_str().unwrap(), "test".into(), "".into()).unwrap());
+        let sess = store.create_session(Some("s_gem_persist".into()), "G".into(), Backend::Gemini, None, None, None, None).unwrap();
+        let rec = GeminiGoalRecord {
+            objective: "达到 7/7".into(),
+            status: "active".into(),
+            set_at: Utc::now().to_rfc3339(),
+            ended_at: None,
+        };
+        set_goal(&store, &sess.id, Some(rec)).unwrap();
+        // Verify BOTH `gemini_goal` (mobile/desktop AntigravityGoalBar) and `goal` are persisted.
+        let reloaded = store.get_session(&sess.id).unwrap().unwrap();
+        assert_eq!(reloaded.gemini_goal.as_ref().and_then(|v| v.get("objective")).and_then(|v| v.as_str()), Some("达到 7/7"));
+        assert_eq!(reloaded.gemini_goal.as_ref().and_then(|v| v.get("status")).and_then(|v| v.as_str()), Some("active"));
+        // Simulate server restart by wiping in-memory cache; restart-safe reader must still find it.
+        set_cached_gemini_goal(&sess.id, None);
+        let recovered = get_gemini_goal(&store, &sess.id).expect("persisted gemini_goal must survive cache clear");
+        assert_eq!(recovered.objective, "达到 7/7");
+        assert_eq!(recovered.status, "active");
     }
 }

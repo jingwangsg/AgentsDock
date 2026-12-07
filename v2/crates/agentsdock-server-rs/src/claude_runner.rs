@@ -409,10 +409,27 @@ impl ClaudeControlState {
 }
 
 #[derive(Clone)]
-struct ClaudeRouterState { store: Arc<ServerStore>, control: Arc<ClaudeControlState> }
+struct ClaudeRouterState {
+    store: Arc<ServerStore>,
+    control: Arc<ClaudeControlState>,
+    queue_coord: Option<Arc<crate::queue_ops::QueueCoordinator>>,
+}
 
 pub fn router(store: Arc<ServerStore>) -> Router { router_with_state(store, Arc::new(ClaudeControlState::new(default_config_env_file(), true))) }
 pub fn router_with_state(store: Arc<ServerStore>, control: Arc<ClaudeControlState>) -> Router {
+    router_inner(ClaudeRouterState { store, control, queue_coord: None })
+}
+pub fn router_with_queue(
+    store: Arc<ServerStore>,
+    queue_coord: Arc<crate::queue_ops::QueueCoordinator>,
+) -> Router {
+    router_inner(ClaudeRouterState {
+        store,
+        control: Arc::new(ClaudeControlState::new(default_config_env_file(), true)),
+        queue_coord: Some(queue_coord),
+    })
+}
+fn router_inner(state: ClaudeRouterState) -> Router {
     Router::new()
         .route("/api/admin/claude/token", put(put_claude_token))
         .route("/api/admin/provider-auth/import", post(post_provider_auth_import))
@@ -422,7 +439,7 @@ pub fn router_with_state(store: Arc<ServerStore>, control: Arc<ClaudeControlStat
         .route("/api/sessions/:id/claude/goal", get(get_claude_goal).put(put_claude_goal).delete(delete_claude_goal))
         .route("/api/sessions/:id/claude/context-usage/refresh", post(post_claude_context_usage_refresh))
         .route("/api/sessions/:id/claude/interactions/:interaction_id/resolve", post(post_resolve_claude_interaction))
-        .with_state(ClaudeRouterState { store, control })
+        .with_state(state)
 }
 fn require_claude_session(store: &ServerStore, headers: &HeaderMap, id: &str, wrong_status: StatusCode, wrong_detail: Value) -> Result<Session, Response> {
     require_session_auth(store, headers)?;
@@ -605,11 +622,26 @@ async fn put_claude_goal(State(st): State<ClaudeRouterState>, headers: HeaderMap
     if let Err(r) = require_claude_session(&st.store, &headers, &id, StatusCode::BAD_REQUEST, json!("Goals here require a Claude chat")) { return r; }
     let cond = req.condition.trim();
     if cond.is_empty() || cond.len() > 4000 || cond.eq_ignore_ascii_case("clear") { return json_error(StatusCode::BAD_REQUEST, "Enter a completion condition for Claude"); }
+    if let Some(ref coord) = st.queue_coord {
+        if let Err((status, detail)) = coord.force_send_command(&id, format!("/goal {cond}")).await {
+            return (status, Json(json!({ "detail": detail }))).into_response();
+        }
+    }
     st.control.sessions.write().entry(id.clone()).or_default().goal = Some(ClaudeGoalState { condition: cond.into(), status: "active".into(), set_at: Utc::now().timestamp_millis() });
     match claude_runtime_snapshot_value(&st, &id) { Ok(v) => (StatusCode::OK, Json(v)).into_response(), Err(r) => r }
 }
 async fn delete_claude_goal(State(st): State<ClaudeRouterState>, headers: HeaderMap, Path(id): Path<String>) -> Response {
-    if let Err(r) = require_claude_session(&st.store, &headers, &id, StatusCode::BAD_REQUEST, json!("Goals here require a Claude chat")) { return r; }
+    let sess = match require_claude_session(&st.store, &headers, &id, StatusCode::BAD_REQUEST, json!("Goals here require a Claude chat")) { Ok(s) => s, Err(r) => return r };
+    if let Some(ref coord) = st.queue_coord {
+        let has_provider_conv = crate::providers::existing_resume_id(&sess).is_some();
+        let is_running = sess.running || st.store.is_session_running(&id);
+        if has_provider_conv || is_running {
+            st.store.set_scheduled_job_stop_hold(&id);
+            if let Err((status, detail)) = coord.force_send_command(&id, "/goal clear".into()).await {
+                return (status, Json(json!({ "detail": detail }))).into_response();
+            }
+        }
+    }
     if let Some(c) = st.control.sessions.write().get_mut(&id) { if let Some(ref mut g) = c.goal { g.status = "cleared".into(); } }
     match claude_runtime_snapshot_value(&st, &id) { Ok(v) => (StatusCode::OK, Json(v)).into_response(), Err(r) => r }
 }

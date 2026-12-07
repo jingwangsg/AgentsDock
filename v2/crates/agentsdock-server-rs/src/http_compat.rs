@@ -178,15 +178,24 @@ pub fn build_router_with_services(
         .merge(crate::search_export::router(store.clone()))
         .merge(crate::local_sessions::router(store.clone()))
         .merge(crate::surfaces_folders::router_with_state(services.surfaces_store.clone()))
-        .merge(crate::claude_runner::router(store.clone()))
-        .merge(crate::cursor_runner::router(store.clone()))
+        .merge(crate::claude_runner::router_with_queue(
+            store.clone(),
+            services.queue_coord.clone(),
+        ))
+        .merge(crate::cursor_runner::router_with_queue(
+            store.clone(),
+            services.queue_coord.clone(),
+        ))
         .merge(crate::provider_shared::router(store.clone()))
         .merge(crate::codex_routes::router_with_config(
             store.clone(),
             state_dir.clone(),
             crate::codex_app_server::active_codex_manager(),
         ))
-        .merge(crate::gemini_history::router(store.clone()))
+        .merge(crate::gemini_history::router_with_queue(
+            store.clone(),
+            services.queue_coord.clone(),
+        ))
         .merge(crate::gemini_skills::router_with_state_dir(
             store.clone(),
             state_dir,

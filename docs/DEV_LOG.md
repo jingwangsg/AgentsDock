@@ -1,5 +1,24 @@
 # Public development log
 
+## 2026-12-08 — Rust Hub goal dispatch, Antigravity FIFO queueing, busy job deferral, Cursor streaming, and Codex message projection
+
+- **Real Goal execution across Antigravity, Cursor, and Claude (`agentsdock-server-rs`):**
+  - Wired `QueueCoordinator::force_send_command` into `gemini_history::router_with_queue`, `cursor_runner::router_with_queue`, and `claude_runner::router_with_queue` (mounted in `http_compat.rs`) so `PUT/DELETE` goal routes dispatch actual `/goal <objective>` and `/goal clear` turns to the provider CLI instead of only updating metadata.
+  - Added restart-safe goal loading (`get_gemini_goal`), published Antigravity active goals only after ACP session initialization succeeds, prevented `Stop` from forcing Antigravity goals to `paused`, and removed duplicate `"gemini_goal"` / `"codex_goal"` writes from `Session.extra` in `store.rs::patch_session` that previously caused `duplicate field` JSON readback errors.
+- **Antigravity FIFO queueing vs explicit Run Now / steer (`agentsdock-server-rs`):**
+  - Removed automatic mid-turn steering from `QueueCoordinator::admit_turn`; normal sends to a busy Antigravity chat now enqueue in FIFO order (`202` `turn_queued`) and only invoke native ACP steering (`steer_gemini_turn`) on explicit Run Now (`/queue/:queued_id/run-now`) or `mode: "steer"`.
+- **Recurring chat job silent busy deferral (`agentsdock-server-rs`):**
+  - Updated `jobs_daemon.rs` and `store.rs` (`scheduled_job_stop_holds`) so recurring `chat`-context jobs silently reschedule when the target chat is busy, has active queued items, or is under a user `Stop` hold instead of piling duplicate items into the follow-up queue or incrementing `run_count`.
+- **Cursor live thinking, termination, and timeouts (`agentsdock-server-rs`):**
+  - Updated `cursor_runner.rs` and `providers.rs` to stream `thinking/delta` as ephemeral `reasoning_delta` snapshots, flush buffered thinking on `tool_call`/`assistant`/`result`, break immediately on `terminal_result_received` (fixing duplicate `turn_finished` and lingering open-stdout hangs), surface approval prompts and retriable HTTP/2 cancel errors, and enforce startup (120s) and idle (300s warn / 900s kill, paused during open tools or background tasks) watchdogs.
+- **Codex native commentary and final-answer projection (`agentsdock-server-rs`):**
+  - Updated `CodexEventProjector` in `codex_app_server.rs` and `providers.rs` to buffer `item/agentMessage/delta` per `itemId` instead of persisting per-token `assistant_text` rows, project completed `agentMessage` items by `phase` (`commentary` -> `reasoning_summary`, `final_answer` -> single non-delta `assistant_text`, unknown phase -> `pending_unknown`), isolate summary/plaintext/plan reasoning channels without reading `encrypted_content`, and emit Codex events through `store.emit_runner_event` so ephemeral reasoning deltas and token-usage updates stay out of SQLite.
+- **Verification:**
+  - Source / branch: `fix/goal-queue-cursor` (rebased onto `main` `50f46630`, fast-forward merged into local `main`).
+  - Automated suites: `cargo test -p agentsdock-server-rs --lib` (190/190 passed) and `cargo test -p agentsdock-server-rs --test queue_completion` (8/8 passed) with zero warnings in `agentsdock-server-rs`.
+  - Live server checks: verified real `agy 1.5.25 acp` native `/goal` Stop-hook continuation and `/goal clear` cancellation against a local mock upstream; exercised the compiled `agentsdock-server-rs` binary over isolated loopback HTTP across AGY FIFO queueing + explicit Run Now steering, AGY `PUT/DELETE /gemini/goal` dispatch and clean persistence, Cursor live thinking + non-hanging `result/success` termination (0.32s with 1 `turn_finished`), and Codex commentary vs `final_answer` projection (0 per-token rows, 0 persisted `reasoning_delta` rows).
+  - Remaining boundaries: local and remote running servers were not restarted or deployed (not requested); rebuilding/restarting `agentsdock-server-rs` is required for live hubs to pick up these fixes, and older mobile clients require updating to receive post-`0adc3544` client-side delta coalescing for pre-existing legacy rows.
+
 ## 2026-12-08 — Keep active mobile chats running across mid-turn session summary pushes
 
 - **Mobile active-session state (`mobile-react`):**

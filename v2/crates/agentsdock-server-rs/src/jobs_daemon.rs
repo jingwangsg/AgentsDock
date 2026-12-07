@@ -23,6 +23,9 @@ use uuid::Uuid;
 
 pub const DEFAULT_JOB_MIN_AVAILABLE_MEM_MB: u64 = 512;
 pub const DEFAULT_JOB_MAX_ACTIVE_RUNS: usize = 4;
+pub const DEFAULT_JOB_BUSY_RETRY_SECONDS: i64 = 60;
+pub const JOB_CHAT_BUSY_DETAIL: &str = "chat already has a running turn";
+pub const JOB_STOPPED_BY_USER_DETAIL: &str = "chat was explicitly stopped by the user";
 
 pub type JobTurnLauncher =
     Arc<dyn Fn(Arc<ServerStore>, Session, String, String, Job) + Send + Sync>;
@@ -246,6 +249,87 @@ impl JobsStore {
             return Err((StatusCode::CONFLICT, "unarchive this chat before running scheduled jobs".into()));
         }
 
+        let retry_secs = std::env::var("JOB_BUSY_RETRY_SECONDS")
+            .ok()
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .map(|s| s.max(5))
+            .unwrap_or(DEFAULT_JOB_BUSY_RETRY_SECONDS);
+        let queue_coord = self.queue_coord.read().clone();
+
+        // A chat-context job never piles duplicate ticks into the user's follow-up queue while its
+        // chat is busy or explicitly stopped by the user (matching Python `JOB_CHAT_BUSY_DETAIL` /
+        // `SCHEDULED_JOB_STOP_HOLDS`). Automatic occurrences defer silently and retry after
+        // `JOB_BUSY_RETRY_SECONDS`; manual Run Now marks `manual_run_pending` until the chat frees.
+        if job.context_mode != "standalone" {
+            if !manual && self.store.is_scheduled_job_stop_held(&job.session_id) {
+                let mut map = self.jobs.lock();
+                if let Some(j) = map.get_mut(job_id) {
+                    let now = Utc::now();
+                    let next = now + Duration::seconds(retry_secs);
+                    let prev_reason = j.extra.get("last_defer_reason").and_then(|v| v.as_str()).map(ToString::to_string);
+                    j.next_run_at = Some(next.timestamp() as f64);
+                    j.next_run_at_iso = Some(next.to_rfc3339());
+                    j.extra.insert("last_defer_reason".into(), Value::String(JOB_STOPPED_BY_USER_DETAIL.into()));
+                    j.extra.insert("last_deferred_at".into(), Value::String(now.to_rfc3339()));
+                    j.updated_at = Some(now.to_rfc3339());
+                    let updated = j.clone();
+                    self.persist_locked(&map);
+                    let _ = self.store.upsert_job(&updated);
+                    if prev_reason.as_deref() != Some(JOB_STOPPED_BY_USER_DETAIL) {
+                        let _ = self.emit_job_event(&updated, "job_deferred", None, Some(JOB_STOPPED_BY_USER_DETAIL));
+                    }
+                    return Ok(JobRunNowResult {
+                        ok: true, job_id: job_id.to_string(), job: public_job_json(&updated),
+                        run_id: None, queued: false, deferred: true, manual_run_pending: updated.manual_run_pending,
+                        message: format!("Deferred: {}", JOB_STOPPED_BY_USER_DETAIL),
+                    });
+                }
+            }
+            let chat_busy = parent.running
+                || self.store.is_session_running(&job.session_id)
+                || queue_coord.as_ref().is_some_and(|c| c.has_active_queue(&job.session_id));
+            if chat_busy {
+                let mut map = self.jobs.lock();
+                if let Some(j) = map.get_mut(job_id) {
+                    let now = Utc::now();
+                    if manual {
+                        j.manual_run_pending = true;
+                        j.extra.insert("manual_run_defer_reason".into(), Value::String(JOB_CHAT_BUSY_DETAIL.into()));
+                    } else {
+                        let next = now + Duration::seconds(retry_secs);
+                        j.next_run_at = Some(next.timestamp() as f64);
+                        j.next_run_at_iso = Some(next.to_rfc3339());
+                        j.extra.insert("last_defer_reason".into(), Value::String(JOB_CHAT_BUSY_DETAIL.into()));
+                        j.extra.insert("last_deferred_at".into(), Value::String(now.to_rfc3339()));
+                    }
+                    j.updated_at = Some(now.to_rfc3339());
+                    let updated = j.clone();
+                    self.persist_locked(&map);
+                    let _ = self.store.upsert_job(&updated);
+                    return Ok(JobRunNowResult {
+                        ok: true,
+                        job_id: job_id.to_string(),
+                        job: public_job_json(&updated),
+                        run_id: None,
+                        queued: manual,
+                        deferred: true,
+                        manual_run_pending: updated.manual_run_pending,
+                        message: if manual {
+                            format!(
+                                "Run now is queued for {}: {}. It will start automatically when the chat is available.",
+                                updated.title, JOB_CHAT_BUSY_DETAIL
+                            )
+                        } else {
+                            format!("Deferred: {}", JOB_CHAT_BUSY_DETAIL)
+                        },
+                    });
+                }
+            }
+        }
+        if manual {
+            self.store.clear_scheduled_job_stop_hold(&job.session_id);
+        }
+
         if let Some(reason) = self.resource_blocker() {
             let mut map = self.jobs.lock();
             if let Some(j) = map.get_mut(job_id) {
@@ -280,6 +364,8 @@ impl JobsStore {
             let mut map = self.jobs.lock();
             let j = map.get_mut(job_id).ok_or((StatusCode::NOT_FOUND, "job not found".into()))?;
             j.manual_run_pending = false;
+            j.extra.remove("last_defer_reason");
+            j.extra.remove("manual_run_defer_reason");
             j.last_run_started_at = Some(now_iso.clone());
             j.last_run_at = Some(now_iso.clone());
             j.run_count = j.run_count.saturating_add(1);
@@ -294,143 +380,108 @@ impl JobsStore {
         };
 
         let launcher = self.turn_launcher.read().clone();
-        let queue_coord = self.queue_coord.read().clone();
-        let mut queued = false;
 
         if let Some(runner) = launcher {
-            // If the target chat session is currently running a turn and this job runs in `chat`
-            // context mode, enqueue through `QueueCoordinator` instead of colliding with the live turn.
-            if job.context_mode != "standalone"
-                && self.store.is_session_running(&target_session_id)
-                && queue_coord.is_some()
-            {
-                queued = true;
-                self.active_runs.fetch_sub(1, Ordering::AcqRel);
-                let _ = self.emit_job_event(
-                    &updated,
-                    "job_queued",
-                    Some(&run_id),
-                    Some(&format!("Queued {}", updated.title)),
-                );
-                if let (Some(coord), Ok(rt)) = (queue_coord, tokio::runtime::Handle::try_current()) {
-                    let sid = target_session_id.clone();
-                    let req = crate::queue_ops::TurnRequest {
-                        prompt: updated.prompt.clone(),
-                        backend: updated.backend,
-                        model: updated.model.clone(),
-                        effort: updated.effort.clone(),
-                        purpose: Some("scheduled_job".into()),
-                        job_id: Some(updated.id.clone()),
-                        chat_references: updated.chat_references.clone(),
-                        team_references: updated.team_references.clone(),
-                        ..Default::default()
-                    };
-                    rt.spawn(async move {
-                        let _ = coord.admit_turn(&sid, req).await;
-                    });
-                }
-            } else {
-                let _ = self.emit_job_event(
-                    &updated,
-                    "job_started",
-                    Some(&run_id),
-                    Some(&format!("Running {}", updated.title)),
-                );
-                let mut rx = self.store.subscribe_session(&target_session_id);
-                let store_for_watch = self.store.clone();
-                let active_runs = self.active_runs.clone();
-                let watch_job = updated.clone();
-                let watch_run_id = run_id.clone();
-                let watch_target_sid = target_session_id.clone();
+            let _ = self.emit_job_event(
+                &updated,
+                "job_started",
+                Some(&run_id),
+                Some(&format!("Running {}", updated.title)),
+            );
+            let mut rx = self.store.subscribe_session(&target_session_id);
+            let store_for_watch = self.store.clone();
+            let active_runs = self.active_runs.clone();
+            let watch_job = updated.clone();
+            let watch_run_id = run_id.clone();
+            let watch_target_sid = target_session_id.clone();
 
-                // Dispatch the real provider turn via the registered launcher.
-                runner(
-                    self.store.clone(),
-                    target_sess,
-                    run_id.clone(),
-                    updated.prompt.clone(),
-                    updated.clone(),
-                );
+            // Dispatch the real provider turn via the registered launcher.
+            runner(
+                self.store.clone(),
+                target_sess,
+                run_id.clone(),
+                updated.prompt.clone(),
+                updated.clone(),
+            );
 
-                // Watch EventBus for real turn completion before emitting `job_ran`/`job_error`
-                // and archiving standalone runs.
-                if let Ok(rt) = tokio::runtime::Handle::try_current() {
-                    rt.spawn(async move {
-                        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30 * 60);
-                        let mut succeeded = false;
-                        let mut err_detail: Option<String> = None;
-                        loop {
-                            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-                            if rem.is_zero() {
-                                err_detail = Some("job execution timed out".into());
+            // Watch EventBus for real turn completion before emitting `job_ran`/`job_error`
+            // and archiving standalone runs.
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn(async move {
+                    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30 * 60);
+                    let mut succeeded = false;
+                    let mut err_detail: Option<String> = None;
+                    loop {
+                        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                        if rem.is_zero() {
+                            err_detail = Some("job execution timed out".into());
+                            break;
+                        }
+                        match tokio::time::timeout(rem, rx.recv()).await {
+                            Ok(Ok(ev)) => {
+                                if ev.run_id.as_deref() != Some(watch_run_id.as_str()) {
+                                    continue;
+                                }
+                                match ev.event_type.as_str() {
+                                    "turn_finished" => {
+                                        succeeded = true;
+                                        break;
+                                    }
+                                    "turn_stopped" => {
+                                        err_detail = Some("job turn stopped".into());
+                                        break;
+                                    }
+                                    "error" => {
+                                        err_detail = ev.message.or(ev.text).or_else(|| Some("job turn failed".into()));
+                                        break;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+                            _ => {
+                                err_detail = Some("job event stream closed".into());
                                 break;
                             }
-                            match tokio::time::timeout(rem, rx.recv()).await {
-                                Ok(Ok(ev)) => {
-                                    if ev.run_id.as_deref() != Some(watch_run_id.as_str()) {
-                                        continue;
-                                    }
-                                    match ev.event_type.as_str() {
-                                        "turn_finished" => {
-                                            succeeded = true;
-                                            break;
-                                        }
-                                        "turn_stopped" => {
-                                            err_detail = Some("job turn stopped".into());
-                                            break;
-                                        }
-                                        "error" => {
-                                            err_detail = ev.message.or(ev.text).or_else(|| Some("job turn failed".into()));
-                                            break;
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
-                                _ => {
-                                    err_detail = Some("job event stream closed".into());
-                                    break;
-                                }
-                            }
                         }
-                        let mut extra = BTreeMap::new();
-                        extra.insert("job_id".into(), Value::String(watch_job.id.clone()));
-                        extra.insert("job".into(), public_job_json(&watch_job));
-                        if let Some(ts) = watch_job.scheduled_run_at {
-                            extra.insert("job_scheduled_run_at".into(), serde_json::json!(ts));
-                        }
-                        let (ev_type, msg) = if succeeded {
-                            ("job_ran", format!("Executed {}", watch_job.title))
-                        } else {
-                            (
-                                "job_error",
-                                err_detail.unwrap_or_else(|| format!("Failed {}", watch_job.title)),
-                            )
-                        };
-                        let _ = store_for_watch.append_event(
-                            &watch_job.session_id,
-                            Event {
-                                event_type: ev_type.into(),
-                                run_id: Some(watch_run_id),
-                                message: Some(msg),
-                                extra,
-                                ..Default::default()
-                            },
-                            4096,
-                        );
-                        if succeeded
-                            && watch_job.context_mode == "standalone"
-                            && watch_job.archive_successful_runs
-                            && watch_target_sid != watch_job.session_id
-                        {
-                            let _ = store_for_watch
-                                .patch_session(&watch_target_sid, &serde_json::json!({ "archived": true }));
-                        }
-                        active_runs.fetch_sub(1, Ordering::AcqRel);
-                    });
-                } else {
-                    self.active_runs.fetch_sub(1, Ordering::AcqRel);
-                }
+                    }
+                    let mut extra = BTreeMap::new();
+                    extra.insert("job_id".into(), Value::String(watch_job.id.clone()));
+                    extra.insert("job".into(), public_job_json(&watch_job));
+                    if let Some(ts) = watch_job.scheduled_run_at {
+                        extra.insert("job_scheduled_run_at".into(), serde_json::json!(ts));
+                    }
+                    let (ev_type, msg) = if succeeded {
+                        ("job_ran", format!("Executed {}", watch_job.title))
+                    } else {
+                        (
+                            "job_error",
+                            err_detail.unwrap_or_else(|| format!("Failed {}", watch_job.title)),
+                        )
+                    };
+                    let _ = store_for_watch.append_event(
+                        &watch_job.session_id,
+                        Event {
+                            event_type: ev_type.into(),
+                            run_id: Some(watch_run_id),
+                            message: Some(msg),
+                            extra,
+                            ..Default::default()
+                        },
+                        4096,
+                    );
+                    if succeeded
+                        && watch_job.context_mode == "standalone"
+                        && watch_job.archive_successful_runs
+                        && watch_target_sid != watch_job.session_id
+                    {
+                        let _ = store_for_watch
+                            .patch_session(&watch_target_sid, &serde_json::json!({ "archived": true }));
+                    }
+                    active_runs.fetch_sub(1, Ordering::AcqRel);
+                });
+            } else {
+                self.active_runs.fetch_sub(1, Ordering::AcqRel);
             }
         } else {
             let _ = self.emit_job_event(&updated, "job_started", Some(&run_id), Some(&format!("Running {}", updated.title)));
@@ -443,12 +494,8 @@ impl JobsStore {
 
         Ok(JobRunNowResult {
             ok: true, job_id: job_id.to_string(), job: public_job_json(&updated),
-            run_id: Some(run_id), queued, deferred: false, manual_run_pending: false,
-            message: if queued {
-                format!("Queued run for {}.", updated.title)
-            } else {
-                format!("Run now started for {}.", updated.title)
-            },
+            run_id: Some(run_id), queued: false, deferred: false, manual_run_pending: false,
+            message: format!("Run now started for {}.", updated.title),
         })
     }
 

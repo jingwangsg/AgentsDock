@@ -184,6 +184,9 @@ impl QueueCoordinator {
 
         let is_fenced = self.stop_fences.lock().contains(session_id);
         let is_running = sess.running || self.store.is_session_running(session_id);
+        if req.purpose.is_none() {
+            self.store.clear_scheduled_job_stop_hold(session_id);
+        }
         // load-bearing: paused-after-stop items remain parked in the queue shelf and must NOT
         // trap new user messages sent while the chat is idle.
         let has_active_queue = self
@@ -192,7 +195,12 @@ impl QueueCoordinator {
             .get(session_id)
             .map(|list| list.iter().any(|t| !t.paused.unwrap_or(false)))
             .unwrap_or(false);
-        let can_auto_steer_gemini = req.purpose.is_none()
+        // load-bearing: normal messages sent while a chat is busy stay queued in FIFO order
+        // across all backends (including Antigravity/Gemini). Native mid-turn steering runs
+        // only when the user explicitly requests "Run now" / "插队" (`run_queued_turn_now`)
+        // or passes `mode == "steer"`.
+        let explicit_steer_gemini = req.mode.as_deref() == Some("steer")
+            && req.purpose.is_none()
             && !req.prompt.trim_start().starts_with('/')
             && sess.backend == Backend::Gemini
             && self.steer_hook.lock().is_none()
@@ -207,7 +215,7 @@ impl QueueCoordinator {
             if r.len() >= 2048 { r.clear(); }
             r.insert((session_id.to_string(), req_id.to_string()), receipt.clone());
         }
-        let queued_id_for_steer = if can_auto_steer_gemini
+        let queued_id_for_steer = if explicit_steer_gemini
             && receipt.status_code == StatusCode::ACCEPTED.as_u16()
         {
             receipt
@@ -215,7 +223,7 @@ impl QueueCoordinator {
                 .get("queued_id")
                 .and_then(|v| v.as_str())
                 .filter(|qid| {
-                    // Treat this item as eligible for auto-steer when it is the first unpaused row,
+                    // Treat this item as eligible for explicit steer when it is the first unpaused row,
                     // even if paused-after-stop items are parked ahead of it.
                     self.queues
                         .lock()
@@ -586,6 +594,56 @@ impl QueueCoordinator {
         cache.retain(|_, (ts, _)| now.saturating_duration_since(*ts) < Duration::from_secs(RUN_NOW_CACHE_TTL_SECS));
         if cache.len() >= 512 { cache.clear(); }
         cache.insert((session_id.to_string(), queued_id.to_string()), (now, receipt.clone()));
+    }
+
+    pub fn has_active_queue(&self, session_id: &str) -> bool {
+        self.queues
+            .lock()
+            .get(session_id)
+            .map(|list| list.iter().any(|t| !t.paused.unwrap_or(false)))
+            .unwrap_or(false)
+    }
+
+    /// Admit a provider goal command (such as `/goal <objective>` or `/goal clear`) and,
+    /// when a turn is already running, immediately Force Send it as the next turn.
+    /// If Force Send fails before the command runs, withdraw it from the queue so a failed
+    /// request never executes unasked after the current turn ends.
+    pub async fn force_send_command(
+        &self,
+        session_id: &str,
+        prompt: String,
+    ) -> Result<TurnReceipt, (StatusCode, Value)> {
+        let receipt = self
+            .admit_turn(
+                session_id,
+                TurnRequest {
+                    prompt,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        if receipt.status_code != StatusCode::ACCEPTED.as_u16() {
+            return Ok(receipt);
+        }
+        let Some(queued_id) = receipt
+            .body
+            .get("queued_id")
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string)
+        else {
+            return Ok(receipt);
+        };
+        match self.run_queued_turn_now(session_id, &queued_id).await {
+            Ok(promoted) => Ok(promoted),
+            Err((StatusCode::NOT_FOUND, _)) => {
+                // Active turn may have finished and auto-drained this queued command first.
+                Ok(receipt)
+            }
+            Err(err) => {
+                let _ = self.delete_queued_turn(session_id, &queued_id).await;
+                Err(err)
+            }
+        }
     }
 
     pub async fn run_queued_turn_now(&self, session_id: &str, queued_id: &str) -> Result<TurnReceipt, (StatusCode, Value)> {
@@ -996,13 +1054,16 @@ impl QueueCoordinator {
             }, 4096);
         }
 
+        self.store.set_scheduled_job_stop_hold(session_id);
         let mut goal_paused = false;
         if let Ok(Some(sess)) = self.store.get_session(session_id) {
-            if let Some(mut goal) = sess.goal {
-                if goal.status != "paused" {
-                    goal.status = "paused".into();
-                    let _ = self.store.patch_session(session_id, &serde_json::json!({ "goal": goal }));
-                    goal_paused = true;
+            if sess.backend != Backend::Gemini {
+                if let Some(mut goal) = sess.goal {
+                    if goal.status != "paused" {
+                        goal.status = "paused".into();
+                        let _ = self.store.patch_session(session_id, &serde_json::json!({ "goal": goal }));
+                        goal_paused = true;
+                    }
                 }
             }
         }

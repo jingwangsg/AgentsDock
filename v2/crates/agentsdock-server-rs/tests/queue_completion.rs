@@ -531,3 +531,248 @@ async fn paused_head_never_deadlocks_subsequent_unpaused_queue_items() {
     assert_eq!(q_final[0].id, "q_paused_head");
     assert_eq!(q_final[0].paused, Some(true));
 }
+
+#[tokio::test]
+async fn agy_normal_send_stays_queued_until_explicit_run_now_or_completion() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(
+        ServerStore::open(
+            dir.path().join("agy_queue.sqlite3").to_str().unwrap(),
+            "test".into(),
+            String::new(),
+        )
+        .unwrap(),
+    );
+    let sess = store
+        .create_session(None, "AGY Queue".into(), Backend::Gemini, None, None, None, None)
+        .unwrap();
+    let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+    let coordinator = Arc::new(
+        QueueCoordinator::new(store.clone(), dir.path().into()).with_launcher(Arc::new(
+            move |st, s, rid, prompt| {
+                let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+                let completion = st.register_active_run_with_completion(&s.id, &rid, cancel_tx);
+                let _ = started_tx.send((rid.clone(), prompt));
+                tokio::spawn(async move {
+                    let _completion = completion;
+                    let _ = cancel_rx.await;
+                    let _ = st.append_event(
+                        &s.id,
+                        Event {
+                            event_type: "turn_stopped".into(),
+                            run_id: Some(rid.clone()),
+                            message: Some("Stopped by user".into()),
+                            ..Default::default()
+                        },
+                        4096,
+                    );
+                    st.finish_active_run(&s.id, &rid);
+                });
+            },
+        )),
+    );
+    let _router = router_with_state(coordinator.clone());
+
+    // Start first turn.
+    assert_eq!(
+        coordinator
+            .admit_turn(&sess.id, TurnRequest { prompt: "turn-1".into(), ..Default::default() })
+            .await
+            .unwrap()
+            .status_code,
+        200
+    );
+    let (run1, _) = started_rx.recv().await.unwrap();
+
+    // Send a normal follow-up (no `mode: "steer"`, no Run Now): MUST stay queued, NOT jump the queue.
+    let q_rcpt = coordinator
+        .admit_turn(&sess.id, TurnRequest { prompt: "wait-in-line".into(), ..Default::default() })
+        .await
+        .unwrap();
+    assert_eq!(q_rcpt.status_code, 202);
+    let qid = q_rcpt.body["queued_id"].as_str().unwrap().to_string();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(started_rx.try_recv().is_err(), "normal send must NOT auto-steer/interrupt active turn");
+    let queued = coordinator.list_queue(&sess.id);
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].id, qid);
+
+    // Explicit Run Now ("插队") interrupts run1 and runs the queued message immediately.
+    let promoted = coordinator.run_queued_turn_now(&sess.id, &qid).await.unwrap();
+    assert_eq!(promoted.status_code, 200);
+    let (run2, prompt2) = tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(run2, run1);
+    assert_eq!(prompt2, "wait-in-line");
+    assert!(coordinator.list_queue(&sess.id).is_empty());
+    let _ = coordinator.stop_session_fenced(&sess.id).await;
+}
+
+#[tokio::test]
+async fn gemini_goal_put_and_delete_dispatch_real_goal_commands_via_queue_coordinator() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(
+        ServerStore::open(
+            dir.path().join("agy_goal.sqlite3").to_str().unwrap(),
+            "test".into(),
+            "tok".into(),
+        )
+        .unwrap(),
+    );
+    let sess = store
+        .create_session(None, "AGY Goal".into(), Backend::Gemini, None, None, None, None)
+        .unwrap();
+    let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+    let coordinator = Arc::new(
+        QueueCoordinator::new(store.clone(), dir.path().into()).with_launcher(Arc::new(
+            move |st, s, rid, prompt| {
+                let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+                let completion = st.register_active_run_with_completion(&s.id, &rid, cancel_tx);
+                let _ = started_tx.send((rid.clone(), prompt));
+                tokio::spawn(async move {
+                    let _completion = completion;
+                    let _ = cancel_rx.await;
+                    let _ = st.append_event(
+                        &s.id,
+                        Event {
+                            event_type: "turn_stopped".into(),
+                            run_id: Some(rid.clone()),
+                            message: Some("Stopped by user".into()),
+                            ..Default::default()
+                        },
+                        4096,
+                    );
+                    st.finish_active_run(&s.id, &rid);
+                });
+            },
+        )),
+    );
+    let app = agentsdock_server_rs::gemini_history::router_with_queue(store.clone(), coordinator.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
+
+    let cli = reqwest::Client::new();
+    let url = format!("http://{addr}/api/sessions/{}/gemini/goal", sess.id);
+
+    // 1. PUT /gemini/goal on an idle chat dispatches `/goal 达到 7/7` as a real turn.
+    let put_res = cli
+        .put(&url)
+        .header("x-agentsdock-token", "tok")
+        .json(&json!({ "objective": "达到 7/7" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_res.status(), 200);
+    let (run1, prompt1) = tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(prompt1, "/goal 达到 7/7");
+
+    // 2. DELETE /gemini/goal while running Force Sends `/goal clear` (stops run1 and launches `/goal clear`).
+    let del_res = cli
+        .delete(&url)
+        .header("x-agentsdock-token", "tok")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_res.status(), 200);
+    let (run2, prompt2) = tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(run2, run1);
+    assert_eq!(prompt2, "/goal clear");
+    let _ = coordinator.stop_session_fenced(&sess.id).await;
+}
+
+#[tokio::test]
+async fn recurring_chat_job_defers_silently_when_chat_busy_without_piling_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(
+        ServerStore::open(
+            dir.path().join("jobs_busy.sqlite3").to_str().unwrap(),
+            "test".into(),
+            String::new(),
+        )
+        .unwrap(),
+    );
+    let sess = store
+        .create_session(None, "Stage 4".into(), Backend::Cursor, None, None, None, None)
+        .unwrap();
+    let coordinator = Arc::new(QueueCoordinator::new(store.clone(), dir.path().into()));
+    let (job_tx, mut job_rx) = tokio::sync::mpsc::unbounded_channel();
+    let jobs = Arc::new(agentsdock_server_rs::jobs_daemon::JobsStore::new(store.clone(), dir.path().into()));
+    jobs.set_queue_coordinator(coordinator.clone());
+    jobs.set_turn_launcher(Arc::new(move |st, s, rid, prompt, _job| {
+        let (cancel, _rx) = tokio::sync::oneshot::channel();
+        st.register_active_run(&s.id, &rid, cancel);
+        let _ = job_tx.send((rid, prompt));
+    }));
+
+    let created = jobs
+        .create_job(
+            agentsdock_server_rs::jobs_daemon::CreateJobBody {
+                id: None,
+                session_id: Some(sess.id.clone()),
+                title: "Overnight Stage 4".into(),
+                prompt: "Overnight autonomous supervision tick".into(),
+                cron_expression: None,
+                rrule: None,
+                interval_seconds: Some(60),
+                timezone: Some("UTC".into()),
+                enabled: Some(true),
+                context_mode: Some("chat".into()),
+                archive_successful_runs: Some(false),
+                first_run_at: None,
+                scheduled_run_at: None,
+                schedule_kind: Some("interval".into()),
+                loop_enabled: Some(true),
+                max_runs: None,
+                backend: None,
+                model: None,
+                effort: None,
+                chat_references: Some(Vec::new()),
+                team_references: Some(Vec::new()),
+            },
+            None,
+        )
+        .unwrap();
+
+    // Mark session busy with an active turn.
+    let (cancel1, _rx1) = tokio::sync::oneshot::channel();
+    store.register_active_run(&sess.id, "run_busy_1", cancel1);
+
+    // Three consecutive automatic ticks while busy must defer silently:
+    // zero items pushed to QUEUED_TURNS, zero `job_queued` events, run_count stays 0.
+    for _ in 0..3 {
+        let res = jobs.run_job_now(&created.id, false).unwrap();
+        assert!(res.deferred, "busy chat must defer automatic job tick");
+        assert!(!res.queued, "automatic busy tick must not claim queued");
+        assert!(res.run_id.is_none());
+    }
+    assert!(coordinator.list_queue(&sess.id).is_empty(), "recurring ticks must NEVER pile up in queue");
+    assert_eq!(jobs.get_job(&created.id).unwrap().run_count, 0);
+    let evs = store.load_all_events_asc(&sess.id).unwrap();
+    assert!(!evs.iter().any(|e| e.event_type == "job_queued" || e.event_type == "job_deferred"));
+
+    // Explicit Stop holds automatic ticks until the user sends a turn or runs manually.
+    store.finish_active_run(&sess.id, "run_busy_1");
+    store.set_scheduled_job_stop_hold(&sess.id);
+    let held = jobs.run_job_now(&created.id, false).unwrap();
+    assert!(held.deferred);
+    assert_eq!(jobs.get_job(&created.id).unwrap().run_count, 0);
+
+    // Clearing the stop hold allows the job to launch directly (still not piling into queue).
+    store.clear_scheduled_job_stop_hold(&sess.id);
+    let started = jobs.run_job_now(&created.id, false).unwrap();
+    assert!(!started.deferred);
+    assert!(started.run_id.is_some());
+    let (_rid, prompt) = job_rx.recv().await.unwrap();
+    assert_eq!(prompt, "Overnight autonomous supervision tick");
+    assert!(coordinator.list_queue(&sess.id).is_empty());
+    assert_eq!(jobs.get_job(&created.id).unwrap().run_count, 1);
+}
