@@ -63,6 +63,7 @@ impl JobsStore {
                 for j in p.jobs { map.insert(j.id.clone(), j); }
             }
         }
+        store.set_jobs_count(map.len());
         let min_mem = std::env::var("JOB_MIN_AVAILABLE_MEM_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_JOB_MIN_AVAILABLE_MEM_MB);
         let max_runs = std::env::var("JOB_MAX_ACTIVE_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_JOB_MAX_ACTIVE_RUNS);
         Self {
@@ -223,7 +224,11 @@ impl JobsStore {
             return Err((StatusCode::NOT_FOUND, "job not found".into()));
         }
         map.remove(job_id);
+        let remaining = map.len();
         self.persist_locked(&map);
+        drop(map);
+        let _ = self.store.delete_job(job_id);
+        self.store.set_jobs_count(remaining);
         Ok(true)
     }
 
@@ -499,6 +504,12 @@ impl JobsStore {
         })
     }
 
+    pub fn has_due_jobs(&self, now: DateTime<Utc>) -> bool {
+        self.jobs.lock().values().any(|j| {
+            j.manual_run_pending || (j.enabled && j.next_run_at.is_some_and(|ts| ts <= now.timestamp() as f64))
+        })
+    }
+
     pub fn tick_scheduler(&self, now: DateTime<Utc>) -> usize {
         let due_ids: Vec<(String, bool)> = self.jobs.lock().values()
             .filter(|j| j.manual_run_pending || (j.enabled && j.next_run_at.is_some_and(|ts| ts <= now.timestamp() as f64)))
@@ -531,7 +542,13 @@ pub fn spawn_jobs_daemon(jobs: Arc<JobsStore>, mut shutdown_rx: broadcast::Recei
         loop {
             tokio::select! {
                 _ = shutdown_rx.recv() => break,
-                _ = interval.tick() => { let _ = jobs.tick_scheduler(Utc::now()); }
+                _ = interval.tick() => {
+                    let now = Utc::now();
+                    if jobs.has_due_jobs(now) {
+                        let jobs_bg = jobs.clone();
+                        let _ = tokio::task::spawn_blocking(move || jobs_bg.tick_scheduler(now)).await;
+                    }
+                }
             }
         }
     })
@@ -957,6 +974,7 @@ mod tests {
         assert!(jid.starts_with("job_"));
         assert!(body["job"]["next_run_at"].as_f64().is_some());
         assert_eq!(body["job"]["schedule_kind"], "cron");
+        assert_eq!(store.health_json().unwrap()["jobs"]["count"], 1);
 
         // 2. RRULE calculation
         let next_daily = compute_next_rrule("FREQ=DAILY;BYHOUR=10;BYMINUTE=30", Utc.with_ymd_and_hms(2026, 6, 1, 9, 0, 0).unwrap()).unwrap();
@@ -982,6 +1000,7 @@ mod tests {
         // 6. Delete -> {"ok": true, "deleted": true}
         let del: Value = client.delete(format!("{}/api/jobs/{}", base, jid)).send().await.unwrap().json().await.unwrap();
         assert_eq!(del["deleted"], true);
+        assert_eq!(store.health_json().unwrap()["jobs"]["count"], 0);
         assert_eq!(client.delete(format!("{}/api/jobs/{}", base, jid)).send().await.unwrap().status(), reqwest::StatusCode::NOT_FOUND);
     }
 }

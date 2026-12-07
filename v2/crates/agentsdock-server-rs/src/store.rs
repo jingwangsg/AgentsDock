@@ -249,6 +249,14 @@ pub struct ServerStore {
     /// Sessions explicitly stopped by the user; automatic scheduled jobs wait until user acts.
     scheduled_job_stop_holds: Mutex<HashSet<String>>,
     pub(crate) queue_owner: RwLock<Weak<crate::queue_ops::QueueCoordinator>>,
+    /// In-memory per-session queued-turn counts mirrored from QueueCoordinator mutations so
+    /// `/api/health` never scans `state_dir/queues` on disk (prevents Lustre/NFS metadata stalls
+    /// from freezing the HTTP server).
+    queued_counts: RwLock<BTreeMap<String, usize>>,
+    /// In-memory count of persisted scheduled jobs so `/api/health` never queries SQLite.
+    jobs_count: AtomicUsize,
+    /// Resolved startup default working directory so `/api/health` never stats cwd/HOME on disk.
+    default_cwd: PathBuf,
     /// Active port tunnel counters enforcing global (64) & per-session (16) caps.
     active_tunnels_total: AtomicUsize,
     active_tunnels_per_session: Mutex<HashMap<String, usize>>,
@@ -476,6 +484,15 @@ impl ServerStore {
             }
         }
 
+        let initial_queued_counts = load_queued_counts_from_disk(&state_dir);
+        let initial_jobs_count = local.list_jobs(PROFILE_LOCAL).map(|j| j.len()).unwrap_or(0);
+        let default_cwd = agentsdock_setting("AGENT_CWD")
+            .map(|v| PathBuf::from(v.trim()))
+            .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
+            .or_else(|| std::env::current_dir().ok().filter(|p| p.is_dir()))
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from).filter(|p| p.is_dir()))
+            .unwrap_or_else(|| PathBuf::from("/"));
+
         Ok(Self {
             #[cfg(unix)]
             ssh_worker: crate::remote_servers_api::SshWorker::from_env(),
@@ -504,6 +521,9 @@ impl ServerStore {
             active_runs: Mutex::new(HashMap::new()),
             scheduled_job_stop_holds: Mutex::new(HashSet::new()),
             queue_owner: RwLock::new(Weak::new()),
+            queued_counts: RwLock::new(initial_queued_counts),
+            jobs_count: AtomicUsize::new(initial_jobs_count),
+            default_cwd,
             active_tunnels_total: AtomicUsize::new(0),
             active_tunnels_per_session: Mutex::new(HashMap::new()),
             ptys: Mutex::new(HashMap::new()),
@@ -579,20 +599,7 @@ impl ServerStore {
     }
 
     pub fn default_cwd(&self) -> PathBuf {
-        if let Some(configured) = agentsdock_setting("AGENT_CWD") {
-            let trimmed = configured.trim();
-            if !trimmed.is_empty() {
-                let p = PathBuf::from(trimmed);
-                if p.is_dir() {
-                    return p;
-                }
-            }
-        }
-        std::env::current_dir()
-            .ok()
-            .filter(|p| p.is_dir())
-            .or_else(|| std::env::var_os("HOME").map(PathBuf::from).filter(|p| p.is_dir()))
-            .unwrap_or_else(|| PathBuf::from("/"))
+        self.default_cwd.clone()
     }
 
     pub fn active_runs_count(&self) -> usize {
@@ -758,29 +765,41 @@ impl ServerStore {
     pub fn import_legacy_state_dir(&self, state_dir: &Path) -> Result<(usize, usize)> {
         let _guard = self.append_lock.lock();
         let res = self.local.import_legacy_state_dir(PROFILE_LOCAL, state_dir)?;
+        *self.queued_counts.write() = load_queued_counts_from_disk(&self.state_dir);
+        self.refresh_jobs_count();
         self.bump_lsn();
         Ok(res)
     }
 
-    fn queued_counts_snapshot(&self) -> BTreeMap<String, usize> {
-        let mut counts = BTreeMap::new();
-        let queues_dir = self.state_dir.join("queues");
-        if let Ok(entries) = std::fs::read_dir(&queues_dir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.extension().and_then(|e| e.to_str()) != Some("json") {
-                    continue;
-                }
-                if let Ok(text) = std::fs::read_to_string(&p) {
-                    if let Ok(items) = serde_json::from_str::<Vec<QueuedTurn>>(&text) {
-                        if let Some(sid) = items.first().map(|t| t.session_id.clone()).filter(|s| !s.is_empty()) {
-                            counts.insert(sid, items.len());
-                        }
-                    }
-                }
+    pub fn set_session_queued_count(&self, session_id: &str, count: usize) {
+        let changed = {
+            let mut guard = self.queued_counts.write();
+            if count == 0 {
+                guard.remove(session_id).is_some()
+            } else {
+                guard.insert(session_id.to_string(), count) != Some(count)
             }
+        };
+        if changed {
+            self.invalidate_health_cache();
         }
-        counts
+    }
+
+    pub fn set_jobs_count(&self, count: usize) {
+        if self.jobs_count.swap(count, Ordering::AcqRel) != count {
+            self.invalidate_health_cache();
+        }
+    }
+
+    pub fn refresh_jobs_count(&self) {
+        let count = self.local.list_jobs(PROFILE_LOCAL).map(|j| j.len()).unwrap_or(0);
+        self.set_jobs_count(count);
+    }
+
+    fn queued_counts_snapshot(&self) -> BTreeMap<String, usize> {
+        // load-bearing: read only in-memory counts; scanning state_dir/queues on /api/health
+        // blocks on shared filesystems (e.g. Lustre MDT failover) and stalls clients.
+        self.queued_counts.read().clone()
     }
 
     pub fn health(&self) -> Result<Health> {
@@ -1371,8 +1390,8 @@ impl ServerStore {
             }),
         );
 
-        let jobs_count = self.local.list_jobs(PROFILE_LOCAL).map(|j| j.len()).unwrap_or(0);
-        let default_cwd = self.default_cwd().to_string_lossy().to_string();
+        let jobs_count = self.jobs_count.load(Ordering::Acquire);
+        let default_cwd = self.default_cwd.to_string_lossy().to_string();
 
         Ok(Health {
             ok: true,
@@ -1447,16 +1466,25 @@ impl ServerStore {
         }
     }
 
+    /// Fast lock-only lookup for hot `/api/health` responses; callers can fall back to
+    /// `spawn_blocking(|| store.health_json_bytes())` on a cache miss so slow disk/runtime probes
+    /// never block Tokio async worker threads.
+    pub fn health_json_bytes_if_cached(&self) -> Option<axum::body::Bytes> {
+        let key = self.health_cache_key();
+        let guard = self.health_cache.read();
+        let entry = guard.as_ref()?;
+        (entry.key == key && entry.cached_at.elapsed() < Duration::from_millis(250))
+            .then(|| entry.json_bytes.clone())
+    }
+
     /// Cached pre-serialized `/api/health` JSON bytes shared by HTTP `/api/health` and ADK2 QUIC
     /// `SyncDeltaBatch`, invalidated immediately on any revision/LSN/active-run/emergency change
     /// and bounded to a 250ms TTL so queue/jobs counts stay fresh with zero per-request overhead.
     pub fn health_json_bytes(&self) -> Result<axum::body::Bytes> {
-        let key = self.health_cache_key();
-        if let Some(ref entry) = *self.health_cache.read() {
-            if entry.key == key && entry.cached_at.elapsed() < Duration::from_millis(250) {
-                return Ok(entry.json_bytes.clone());
-            }
+        if let Some(cached) = self.health_json_bytes_if_cached() {
+            return Ok(cached);
         }
+        let key = self.health_cache_key();
         let val = self.health_json()?;
         let bytes = axum::body::Bytes::from(serde_json::to_vec(&val)?);
         *self.health_cache.write() = Some(HealthCacheEntry {
@@ -1588,6 +1616,21 @@ impl ServerStore {
     pub fn list_sessions_summary_http_cached(&self) -> Result<(axum::body::Bytes, String)> {
         let e = self.ensure_sessions_cache()?;
         Ok((e.summary_http_json.clone(), e.summary_http_etag.clone()))
+    }
+
+    pub fn list_sessions_summary_http_if_cached(
+        &self,
+    ) -> Option<(axum::body::Bytes, axum::body::Bytes, String)> {
+        let cur_lsn = self.global_lsn();
+        let guard = self.sessions_cache.read();
+        let entry = guard.as_ref()?;
+        (entry.lsn == cur_lsn).then(|| {
+            (
+                entry.summary_http_json.clone(),
+                entry.summary_http_gzip.clone(),
+                entry.summary_http_etag.clone(),
+            )
+        })
     }
 
     pub fn list_sessions_summary_http_cached_with_gzip(
@@ -3156,6 +3199,14 @@ impl ServerStore {
 
     pub fn upsert_job(&self, job: &Job) -> Result<()> {
         self.local.upsert_job(PROFILE_LOCAL, job)?;
+        self.refresh_jobs_count();
+        self.bump_lsn();
+        Ok(())
+    }
+
+    pub fn delete_job(&self, job_id: &str) -> Result<()> {
+        self.local.delete_job(PROFILE_LOCAL, job_id)?;
+        self.refresh_jobs_count();
         self.bump_lsn();
         Ok(())
     }
@@ -3299,6 +3350,27 @@ struct HealthCacheKey {
     group_rev: u64,
     unack_emergencies: usize,
     quic_port: u16,
+}
+
+fn load_queued_counts_from_disk(state_dir: &Path) -> BTreeMap<String, usize> {
+    let mut counts = BTreeMap::new();
+    let queues_dir = state_dir.join("queues");
+    if let Ok(entries) = std::fs::read_dir(&queues_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            if let Ok(text) = std::fs::read_to_string(&p) {
+                if let Ok(items) = serde_json::from_str::<Vec<QueuedTurn>>(&text) {
+                    if let Some(sid) = items.first().map(|t| t.session_id.clone()).filter(|s| !s.is_empty()) {
+                        counts.insert(sid, items.len());
+                    }
+                }
+            }
+        }
+    }
+    counts
 }
 
 struct HealthCacheEntry {
@@ -3672,5 +3744,65 @@ mod tests {
         let reopened = ServerStore::open(db.to_str().unwrap(), "Wire Test".into(), "tok123".into()).unwrap();
         assert_eq!(reopened.server_identity(), id1);
         assert!(reopened.deleted_sessions_since_lsn(pre_del_lsn).contains(&"s1".to_string()));
+    }
+
+    #[test]
+    fn health_uses_in_memory_queued_and_job_counts_without_rescanning_queues_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let queues_dir = dir.path().join("queues");
+        std::fs::create_dir_all(&queues_dir).unwrap();
+        std::fs::write(
+            queues_dir.join("sess_boot.json"),
+            serde_json::json!([
+                { "id": "q1", "session_id": "sess_boot", "prompt": "one", "position": 1 },
+                { "id": "q2", "session_id": "sess_boot", "prompt": "two", "position": 2 }
+            ])
+            .to_string(),
+        )
+        .unwrap();
+
+        let db = dir.path().join("health_mem.sqlite3");
+        let store = ServerStore::open(db.to_str().unwrap(), "Mem Health".into(), "tok".into()).unwrap();
+
+        // Startup loads existing disk queues once into memory.
+        let h0 = store.health_json().unwrap();
+        assert_eq!(h0["queued"]["sess_boot"], 2);
+        assert_eq!(h0["jobs"]["count"], 0);
+
+        // Mutating queues/ directly on disk without notifying ServerStore must NOT be rescanned
+        // by /api/health (proving health_json does zero disk I/O on state_dir/queues).
+        std::fs::remove_file(queues_dir.join("sess_boot.json")).unwrap();
+        std::fs::write(
+            queues_dir.join("sess_untracked.json"),
+            serde_json::json!([{ "id": "q9", "session_id": "sess_untracked", "prompt": "x", "position": 1 }])
+                .to_string(),
+        )
+        .unwrap();
+        store.invalidate_health_cache();
+        let h1 = store.health_json().unwrap();
+        assert_eq!(h1["queued"]["sess_boot"], 2);
+        assert!(h1["queued"].get("sess_untracked").is_none());
+
+        // Warm cache -> in-memory queue/job updates immediately invalidate cache and reflect new counts.
+        let _ = store.health_json_bytes().unwrap();
+        assert!(store.health_json_bytes_if_cached().is_some());
+        store.set_session_queued_count("sess_boot", 0);
+        assert!(store.health_json_bytes_if_cached().is_none());
+        store.set_session_queued_count("sess_live", 3);
+        let h2 = store.health_json().unwrap();
+        assert!(h2["queued"].get("sess_boot").is_none());
+        assert_eq!(h2["queued"]["sess_live"], 3);
+
+        let job = Job {
+            id: "job_health_1".into(),
+            session_id: "sess_live".into(),
+            title: "Health Job".into(),
+            prompt: "ping".into(),
+            ..Default::default()
+        };
+        store.upsert_job(&job).unwrap();
+        assert_eq!(store.health_json().unwrap()["jobs"]["count"], 1);
+        store.delete_job(&job.id).unwrap();
+        assert_eq!(store.health_json().unwrap()["jobs"]["count"], 0);
     }
 }

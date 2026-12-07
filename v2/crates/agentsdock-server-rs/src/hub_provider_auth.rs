@@ -97,10 +97,15 @@ static CURSOR_TOKEN_CACHE: LazyLock<Mutex<HashMap<PathBuf, (String, f64)>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static GEMINI_DIRECT_KEY_CACHE: LazyLock<Mutex<HashMap<PathBuf, String>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+// Cache resolved install paths so /api/health's socket_signature checks only stat /tmp
+// instead of calling canonicalize() on shared filesystems (Lustre/NFS) on every probe.
+static CANONICAL_INSTALL_CACHE: LazyLock<Mutex<HashMap<PathBuf, PathBuf>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 pub fn clear_caches() {
     CURSOR_TOKEN_CACHE.lock().clear();
     GEMINI_DIRECT_KEY_CACHE.lock().clear();
+    CANONICAL_INSTALL_CACHE.lock().clear();
 }
 
 /// Returns the managed installation directory when this server delegates provider
@@ -210,9 +215,25 @@ pub fn codex_identity(token: &str) -> Result<String, HubAuthError> {
 }
 
 #[cfg(unix)]
+fn canonicalize_install_cached(install: &Path) -> PathBuf {
+    if let Some(cached) = CANONICAL_INSTALL_CACHE.lock().get(install).cloned() {
+        return cached;
+    }
+    match std::fs::canonicalize(install) {
+        Ok(resolved) => {
+            CANONICAL_INSTALL_CACHE
+                .lock()
+                .insert(install.to_path_buf(), resolved.clone());
+            resolved
+        }
+        Err(_) => install.to_path_buf(),
+    }
+}
+
+#[cfg(unix)]
 pub fn socket_path(install: &Path) -> PathBuf {
     use std::os::unix::ffi::OsStrExt;
-    let resolved = std::fs::canonicalize(install).unwrap_or_else(|_| install.to_path_buf());
+    let resolved = canonicalize_install_cached(install);
     let digest = hex::encode(Sha256::digest(resolved.as_os_str().as_bytes()));
     let uid = unsafe { nix::libc::getuid() };
     PathBuf::from(format!("/tmp/agentsdock-auth-{uid}-{}", &digest[..24])).join("socket")
@@ -391,7 +412,14 @@ fn is_valid_gemini_direct_key(key: &str) -> bool {
 }
 
 fn cache_key(install: &Path) -> PathBuf {
-    std::fs::canonicalize(install).unwrap_or_else(|_| install.to_path_buf())
+    #[cfg(unix)]
+    {
+        canonicalize_install_cached(install)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::canonicalize(install).unwrap_or_else(|_| install.to_path_buf())
+    }
 }
 
 /// Applies the Hub Cursor token to `env`, matching Python `agent_server.py::cursor_hub_env`.
@@ -680,5 +708,26 @@ mod tests {
         assert!(matches!(request_codex_grant(install_dir.path(), "", false), Err(HubAuthError::Login(_))));
 
         let _ = std::fs::remove_dir_all(&sock_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_path_caches_canonicalized_install_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_dir = dir.path().join("real-install");
+        let link_dir = dir.path().join("link-install");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+
+        let p_real = socket_path(&real_dir);
+        let p_link_before = socket_path(&link_dir);
+        assert_eq!(p_real, p_link_before);
+
+        // Removing the symlink leaves canonicalize(&link_dir) failing; socket_path must still
+        // return the cached canonical path without hitting the filesystem again.
+        std::fs::remove_file(&link_dir).unwrap();
+        let p_link_after = socket_path(&link_dir);
+        assert_eq!(p_link_after, p_real);
+        clear_caches();
     }
 }

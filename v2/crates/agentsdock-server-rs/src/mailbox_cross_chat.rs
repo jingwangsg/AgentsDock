@@ -870,7 +870,8 @@ impl CrossChatMailbox {
             let mut summaries_rx = self.store.subscribe_summaries();
             let mut sweep = tokio::time::interval(Duration::from_secs(5));
             loop {
-                let _ = self.process_pending_wakes_once();
+                let this = Arc::clone(&self);
+                let _ = tokio::task::spawn_blocking(move || this.process_pending_wakes_once()).await;
                 tokio::select! {
                     _ = shutdown_rx.recv() => break,
                     _ = self.wake_notify.notified() => {}

@@ -1,5 +1,18 @@
 # Public development log
 
+## 2026-12-08 — Keep Rust server health and Tokio workers responsive under shared-filesystem stalls
+
+- **Non-blocking `/api/health`, session summaries, and worker pool isolation (`agentsdock-server-rs`):**
+  - Cached per-session queued turn counts (`queued_counts`), scheduled job counts (`jobs_count`), resolved `default_cwd`, and canonicalized Hub install directories (`hub_provider_auth.rs`) in memory, synchronized from `queue_ops.rs` and `jobs_daemon.rs` mutations so `/api/health` and `/api/sessions?summary=true` no longer perform synchronous directory scans (`read_dir` on `queues/`), SQLite `list_jobs` queries, or `canonicalize()` on every 250ms cache miss.
+  - Added non-blocking in-memory fast paths in `http_compat.rs` (`health_json_bytes_if_cached`, `list_sessions_summary_http_if_cached`) and offloaded synchronous SQLite/filesystem work across hot HTTP handlers (`health`, `list_sessions`, `get_session`, `create_session`, `patch_session`, `delete_session`, `mark_session_read_route`, `mark_session_unread_route`, `host_diagnostics`), QUIC `SyncReq` assembly (`quic_api.rs`), and periodic background pollers (`jobs_daemon.rs`, `mailbox_cross_chat.rs`, `group_chats_api.rs`, `cross_server_mail.rs`) to `tokio::task::spawn_blocking`, preventing a stalled shared-filesystem metadata call from starving Tokio async I/O workers and causing repeated client `Retrying` / offline timeouts.
+- **UTF-8 safe provider stdout preview slicing (`agentsdock-server-rs`):**
+  - Replaced raw `&line[..line.len().min(512)]` slicing in `providers.rs` with `line.floor_char_boundary(line.len().min(512))` so multi-byte UTF-8 characters straddling byte 512 in provider stdout lines no longer panic the runner task.
+- **Verification:**
+  - Source / branch: `fix/nonblocking-health-and-lustre-resilience` (rebased onto `main` `5e698fae`, fast-forward merged into local `main`; Rust `agentsdock-server-rs` `2.0.0-beta.1`).
+  - Automated suites: `cargo test -p agentsdock-server-rs -- --test-threads=8` passed (`194/194` unit tests + `8/8` `queue_completion` integration tests, zero warnings in `agentsdock-server-rs`), including new regression tests covering in-memory health queue/job counts, `canonicalize` caching, single-worker Tokio responsiveness under an active SQLite `BEGIN IMMEDIATE` write lock, and multi-byte UTF-8 stdout lines crossing byte 512.
+  - Live server check: built `agentsdock-server-rs` and exercised the real binary over isolated loopback HTTP (`/api/health`, `/api/sessions`, `/api/jobs`, `/api/sessions?summary=true`, `PATCH /api/sessions/:id`) while holding a real SQLite `BEGIN IMMEDIATE` write lock to block an in-flight `PATCH`; cold-cache `/api/health` returned 200 in `7.2ms` and `/api/sessions?summary=true` returned 200 in `4.8ms` while `PATCH` waited cleanly for lock release (`778.5ms`).
+  - Availability and boundaries: source only on local `main`; live Hub and remote server processes were not restarted or redeployed (not requested) and require rebuilding/updating `agentsdock-server-rs` to take effect on running hosts.
+
 ## 2026-12-08 — Rust Hub goal dispatch, Antigravity FIFO queueing, busy job deferral, Cursor streaming, and Codex message projection
 
 - **Real Goal execution across Antigravity, Cursor, and Claude (`agentsdock-server-rs`):**

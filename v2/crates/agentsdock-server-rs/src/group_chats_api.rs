@@ -611,18 +611,24 @@ impl GroupChatManager {
         Fut: std::future::Future<Output = Result<String, String>> + Send,
     {
         tokio::time::sleep(COALESCE_DELAY).await;
-        let pending: Vec<(String, String, String, String, String, i64, i64, String)> = self.db.read(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT d.dispatch_id,d.group_id,d.membership_id,d.server_identity,d.session_id,d.wave_id,d.relay_round,d.prompt \
-                 FROM group_dispatches d JOIN group_chats g ON g.id=d.group_id \
-                 JOIN group_memberships m ON m.membership_id=d.membership_id \
-                 WHERE d.state='pending' AND d.stop_epoch=g.stop_epoch AND d.cancel_requested=0 AND m.removed_seq IS NULL ORDER BY d.created_at ASC LIMIT 32",
-            ).unwrap();
-            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))
-                .unwrap()
-                .filter_map(Result::ok)
-                .collect()
-        });
+        let db = self.db.clone();
+        let pending: Vec<(String, String, String, String, String, i64, i64, String)> =
+            tokio::task::spawn_blocking(move || {
+                db.read(|conn| {
+                    let mut stmt = conn.prepare(
+                        "SELECT d.dispatch_id,d.group_id,d.membership_id,d.server_identity,d.session_id,d.wave_id,d.relay_round,d.prompt \
+                         FROM group_dispatches d JOIN group_chats g ON g.id=d.group_id \
+                         JOIN group_memberships m ON m.membership_id=d.membership_id \
+                         WHERE d.state='pending' AND d.stop_epoch=g.stop_epoch AND d.cancel_requested=0 AND m.removed_seq IS NULL ORDER BY d.created_at ASC LIMIT 32",
+                    ).unwrap();
+                    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))
+                        .unwrap()
+                        .filter_map(Result::ok)
+                        .collect()
+                })
+            })
+            .await
+            .unwrap_or_default();
         if pending.is_empty() {
             return 0;
         }

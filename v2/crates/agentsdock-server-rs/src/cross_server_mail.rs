@@ -286,9 +286,9 @@ impl CrossServerMailService {
         Ok(hex::encode(Sha256::digest(data)))
     }
 
-    pub fn due_outbox(&self, limit: i64, with_attachments: bool) -> Vec<Value> {
+    fn due_outbox_from_db(db: &UnifiedMetaDb, limit: i64, with_attachments: bool) -> Vec<Value> {
         let now = Utc::now().to_rfc3339();
-        self.db.read(|conn| {
+        db.read(|conn| {
             let sql = if with_attachments {
                 "SELECT id,kind,pair_id,route_id,source_session_id,target_server_identity,target_session_id,body,message_id,attempts,created_at,next_attempt_at,attachments_json FROM cross_server_outbox WHERE state='pending' AND next_attempt_at<=?1 ORDER BY next_attempt_at ASC, created_at ASC LIMIT ?2"
             } else {
@@ -300,6 +300,10 @@ impl CrossServerMailService {
                 Ok(json!({ "id": r.get::<_, String>(0)?, "kind": r.get::<_, String>(1)?, "pair_id": r.get::<_, String>(2)?, "route_id": r.get::<_, String>(3)?, "source_session_id": r.get::<_, String>(4)?, "target_server_identity": r.get::<_, String>(5)?, "target_session_id": r.get::<_, String>(6)?, "body": r.get::<_, String>(7)?, "message_id": r.get::<_, String>(8)?, "attempts": r.get::<_, i64>(9)?, "created_at": r.get::<_, String>(10)?, "next_attempt_at": r.get::<_, String>(11)?, "attachments": att }))
             }).ok().map(|rows| rows.filter_map(Result::ok).collect()).unwrap_or_default()
         })
+    }
+
+    pub fn due_outbox(&self, limit: i64, with_attachments: bool) -> Vec<Value> {
+        Self::due_outbox_from_db(&self.db, limit, with_attachments)
     }
 
     pub fn wake_outbox(&self, target_srv: &str) -> usize {
@@ -896,7 +900,10 @@ impl CrossServerMailService {
         let mut delivered = 0usize;
 
         // 1. Drain this hub's own local outbox to remote targets.
-        let items = self.due_outbox(20, true);
+        let db = self.db.clone();
+        let items = tokio::task::spawn_blocking(move || Self::due_outbox_from_db(&db, 20, true))
+            .await
+            .unwrap_or_default();
         for item in items {
             let item_id = item["id"].as_str().unwrap_or("").to_string();
             let kind = item["kind"].as_str().unwrap_or("mail");

@@ -2218,7 +2218,8 @@ fn spawn_provider_turn_inner(
                                     let line = String::from_utf8_lossy(&raw_bytes);
                                     if attempt_stdout_acc.len() < 8192 {
                                         if !attempt_stdout_acc.is_empty() { attempt_stdout_acc.push('\n'); }
-                                        attempt_stdout_acc.push_str(&line[..line.len().min(512)]);
+                                        let prefix_end = line.floor_char_boundary(line.len().min(512));
+                                        attempt_stdout_acc.push_str(&line[..prefix_end]);
                                     }
                                     let mut saw_terminal_result = false;
                                     let mut record_watchdog = true;
@@ -3310,5 +3311,66 @@ sleep 30
             events.iter().any(|e| e.event_type == "assistant_text" && e.text.as_deref() == Some("All checked.")),
             "expected assistant_text"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn provider_stdout_line_with_multibyte_utf8_at_512_bytes_does_not_panic() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("prov_utf8.sqlite3");
+        let store = Arc::new(
+            ServerStore::open(db_path.to_str().unwrap(), "UTF8 Hub".into(), "tok".into()).unwrap(),
+        );
+        let sess = store
+            .create_session(
+                None,
+                "UTF8 Slice".into(),
+                Backend::Codex,
+                None,
+                Some(dir.path().to_string_lossy().into_owned()),
+                None,
+                None,
+            )
+            .unwrap();
+
+        // Construct a JSON stdout line where the 3-byte en-dash '–' spans bytes 511..514.
+        let prefix = "a".repeat(511);
+        let multibyte_line = format!(
+            "{prefix}\u{2013}tail"
+        );
+        assert_eq!(multibyte_line.as_bytes()[511..514], [0xe2, 0x80, 0x93]);
+        let script = dir.path().join("utf8_provider.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' '{multibyte_line}'\n\
+                 printf '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"ok\"}}}}\\n'\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut rx = store.subscribe_session(&sess.id);
+        spawn_provider_turn_inner(
+            store.clone(),
+            sess.clone(),
+            "run_utf8_512".into(),
+            "ping".into(),
+            Some(script.to_string_lossy().into_owned()),
+            None,
+        );
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let ev = tokio::time::timeout(rem, rx.recv()).await.unwrap().unwrap();
+            if ev.event_type == "turn_finished" {
+                assert_eq!(ev.exit_code, Some(0));
+                break;
+            }
+        }
     }
 }

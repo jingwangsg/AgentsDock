@@ -262,63 +262,71 @@ async fn handle_quic_stream(
                 )
                 .await;
             }
-            // load-bearing: snapshot server_global_lsn BEFORE reading session_upserts_json
-            // so concurrent writes at L2 > L1 are never missed in (L1, L2].
-            let snapshot_lsn = store.global_lsn();
-            let session_upserts_json =
-                store.list_sessions_summary_json_since_lsn(req.client_global_lsn)?;
+            let store_bg = store.clone();
+            let db_path_bg = db_path.clone();
+            let reply = tokio::task::spawn_blocking(move || -> Result<WireEnvelope> {
+                // load-bearing: snapshot server_global_lsn BEFORE reading session_upserts_json
+                // so concurrent writes at L2 > L1 are never missed in (L1, L2].
+                let snapshot_lsn = store_bg.global_lsn();
+                let session_upserts_json =
+                    store_bg.list_sessions_summary_json_since_lsn(req.client_global_lsn)?;
 
-            let mut events_json = Vec::new();
-            let mut has_more = false;
-            let threshold = req.skeleton_threshold_bytes as usize;
-            for cursor in &req.open_sessions {
-                let mut evs = store.load_events_page(
-                    &cursor.session_id,
-                    cursor.after_seq,
-                    None,
-                    SYNC_EVENTS_PAGE_LIMIT + 1,
-                )?;
-                if evs.len() > SYNC_EVENTS_PAGE_LIMIT {
-                    has_more = true;
-                    evs.truncate(SYNC_EVENTS_PAGE_LIMIT);
-                }
-                for mut ev in evs {
-                    if threshold > 0 {
-                        if let Some((_sha, raw_bytes)) =
-                            compact_event_for_bandwidth(&mut ev, threshold)
-                        {
-                            let _ = store.put_blob(&raw_bytes, Some("text/plain"));
+                let mut events_json = Vec::new();
+                let mut has_more = false;
+                let threshold = req.skeleton_threshold_bytes as usize;
+                for cursor in &req.open_sessions {
+                    let mut evs = store_bg.load_events_page(
+                        &cursor.session_id,
+                        cursor.after_seq,
+                        None,
+                        SYNC_EVENTS_PAGE_LIMIT + 1,
+                    )?;
+                    if evs.len() > SYNC_EVENTS_PAGE_LIMIT {
+                        has_more = true;
+                        evs.truncate(SYNC_EVENTS_PAGE_LIMIT);
+                    }
+                    for mut ev in evs {
+                        if threshold > 0 {
+                            if let Some((_sha, raw_bytes)) =
+                                compact_event_for_bandwidth(&mut ev, threshold)
+                            {
+                                let _ = store_bg.put_blob(&raw_bytes, Some("text/plain"));
+                            }
+                        }
+                        let serialized = serde_json::to_string(&ev)?;
+                        if let Some(safe) = client_safe_event_json(&serialized, &cursor.session_id) {
+                            events_json.push(safe.into_bytes());
                         }
                     }
-                    let serialized = serde_json::to_string(&ev)?;
-                    if let Some(safe) = client_safe_event_json(&serialized, &cursor.session_id) {
-                        events_json.push(safe.into_bytes());
+                }
+
+                let mut deleted_set: BTreeSet<String> = store_bg
+                    .deleted_sessions_since_lsn(req.client_global_lsn)
+                    .into_iter()
+                    .collect();
+                if db_path_bg.as_deref() != store_bg.db_path() {
+                    for persisted in
+                        read_persisted_deleted_sessions(db_path_bg.as_deref(), req.client_global_lsn)
+                    {
+                        deleted_set.insert(persisted);
                     }
                 }
-            }
+                let session_deletes: Vec<String> = deleted_set.into_iter().collect();
 
-            let mut deleted_set: BTreeSet<String> = store
-                .deleted_sessions_since_lsn(req.client_global_lsn)
-                .into_iter()
-                .collect();
-            if db_path.as_deref() != store.db_path() {
-                for persisted in read_persisted_deleted_sessions(db_path.as_deref(), req.client_global_lsn) {
-                    deleted_set.insert(persisted);
-                }
-            }
-            let session_deletes: Vec<String> = deleted_set.into_iter().collect();
-
-            let health_json = Some(store.health_json_bytes()?.to_vec());
-            let reply = WireEnvelope {
-                body: Some(wire_envelope::Body::SyncDelta(SyncDeltaBatch {
-                    server_global_lsn: snapshot_lsn,
-                    session_upserts_json,
-                    session_deletes,
-                    events_json,
-                    health_json,
-                    has_more,
-                })),
-            };
+                let health_json = Some(store_bg.health_json_bytes()?.to_vec());
+                Ok(WireEnvelope {
+                    body: Some(wire_envelope::Body::SyncDelta(SyncDeltaBatch {
+                        server_global_lsn: snapshot_lsn,
+                        session_upserts_json,
+                        session_deletes,
+                        events_json,
+                        health_json,
+                        has_more,
+                    })),
+                })
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("sync delta task panicked: {e}"))??;
             writer.write_payload(&reply.to_bytes(), FrameFlags::FINAL).await?;
             writer.finish().await?;
         }
@@ -959,6 +967,9 @@ async fn execute_control_cmd(
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| (400, "job_id is required".into()))?;
             let deleted = delete_job_in_sqlite(db_path, job_id).map_err(|e| (500, e.to_string()))?;
+            if deleted > 0 {
+                store.refresh_jobs_count();
+            }
             serde_json::to_vec(&serde_json::json!({ "deleted": deleted > 0, "job_id": job_id }))
                 .map_err(|e| (500, e.to_string()))
         }

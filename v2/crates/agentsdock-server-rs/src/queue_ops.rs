@@ -102,6 +102,7 @@ impl QueueCoordinator {
         self.stop_locks.lock().entry(sid.to_string()).or_insert_with(|| Arc::new(AsyncMutex::new(()))).clone()
     }
     fn persist_queue(&self, sid: &str, items: &[QueuedTurn]) {
+        self.store.set_session_queued_count(sid, items.len());
         let path = self.state_dir.join("queues").join(format!("{}.json", sanitize_segment(sid)));
         // An empty file takes precedence over an older imported SQLite queue on restart.
         if let Err(error) = atomic_write_json(&path, &items) {
@@ -146,7 +147,10 @@ impl QueueCoordinator {
             }
             renumber_positions(&mut rows);
         }
+        let count = rows.len();
         queues.insert(sid.to_owned(), rows);
+        drop(queues);
+        self.store.set_session_queued_count(sid, count);
         Ok(())
     }
 
@@ -485,7 +489,14 @@ impl QueueCoordinator {
 
     pub async fn recover_queued_turns_on_startup(&self) -> usize {
         let mut started = 0usize;
-        for sid in load_all_queues_from_disk(&self.state_dir).into_keys() {
+        let state_dir = self.state_dir.clone();
+        let disk_queues = tokio::task::spawn_blocking(move || load_all_queues_from_disk(&state_dir))
+            .await
+            .unwrap_or_default();
+        for (sid, items) in &disk_queues {
+            self.store.set_session_queued_count(sid, items.len());
+        }
+        for sid in disk_queues.into_keys() {
             match self.drain_next_queued_turn(&sid).await {
                 Ok(Some(_)) => started += 1,
                 Ok(None) => {}
@@ -1340,6 +1351,7 @@ mod tests {
         assert_eq!(b2["queued"], true);
         let b3: Value = client.post(format!("{}/api/sessions/{}/turns", base, sess.id)).json(&serde_json::json!({"prompt": "third"})).send().await.unwrap().json().await.unwrap();
         let q2 = b3["queued_id"].as_str().unwrap().to_string();
+        assert_eq!(store.health_json().unwrap()["queued"][&sess.id], 2);
 
         let patched: Value = client.patch(format!("{}/api/sessions/{}/queue/{}", base, sess.id, q1)).json(&serde_json::json!({"prompt": "second-edited", "model": "opus"})).send().await.unwrap().json().await.unwrap();
         assert_eq!(patched["queued_turn"]["prompt"], "second-edited");
@@ -1357,6 +1369,7 @@ mod tests {
 
         let sn: Value = client.post(format!("{}/api/sessions/{}/send-now", base, sess.id)).send().await.unwrap().json().await.unwrap();
         assert_eq!(sn["ok"], true);
+        assert_eq!(store.health_json().unwrap()["queued"][&sess.id], 1);
 
         let stop_res: Value = client.post(format!("{}/api/sessions/{}/stop", base, sess.id)).send().await.unwrap().json().await.unwrap();
         assert_eq!(stop_res["ok"], true);
@@ -1366,6 +1379,7 @@ mod tests {
         let _ = client.patch(format!("{}/api/sessions/{}/queue/{}", base, sess.id, q1)).json(&serde_json::json!({"paused": false})).send().await.unwrap();
         let recovered = QueueCoordinator::new(store.clone(), dir.path().to_path_buf()).with_launcher(noop);
         assert_eq!(recovered.recover_queued_turns_on_startup().await, 1);
+        assert!(store.health_json().unwrap()["queued"].get(&sess.id).is_none());
 
         assert_eq!(client.delete(format!("{}/api/sessions/{}/queue/q_missing", base, sess.id)).send().await.unwrap().status(), reqwest::StatusCode::NOT_FOUND);
     }

@@ -10,7 +10,7 @@ use crate::ws_close::{
     WS_CLOSE_NORMAL, WS_CLOSE_NOT_FOUND, WS_CLOSE_UNAUTHORIZED,
 };
 use agentsdock_core::timeline::client_safe_event;
-use agentsdock_proto::{Backend, Event};
+use agentsdock_proto::{Backend, Event, Session};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
@@ -402,9 +402,16 @@ async fn host_diagnostics(
     if let Err(resp) = check_http_auth(&store, &headers, None) {
         return resp;
     }
-    let body = match q.limit {
-        Some(limit) => crate::host_monitor::host_diagnostics_json_with_limit(store.state_dir(), limit),
-        None => crate::host_monitor::host_diagnostics_json(store.state_dir()),
+    let state_dir = store.state_dir().to_path_buf();
+    let limit = q.limit;
+    let body = match tokio::task::spawn_blocking(move || match limit {
+        Some(limit) => crate::host_monitor::host_diagnostics_json_with_limit(&state_dir, limit),
+        None => crate::host_monitor::host_diagnostics_json(&state_dir),
+    })
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return ApiError::detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
     Json(body).into_response()
 }
@@ -425,12 +432,13 @@ async fn mark_session_read_route(
         return resp;
     }
     let req_seq = body.and_then(|Json(b)| b.last_read_agent_event_seq);
-    match store.mark_session_read(&session_id, req_seq) {
-        Ok(s) => Json(serde_json::json!({ "session": s })).into_response(),
-        Err(e) if e.to_string().contains("initializing") => {
+    match tokio::task::spawn_blocking(move || store.mark_session_read(&session_id, req_seq)).await {
+        Ok(Ok(s)) => Json(serde_json::json!({ "session": s })).into_response(),
+        Ok(Err(e)) if e.to_string().contains("initializing") => {
             ApiError::detail(StatusCode::CONFLICT, e.to_string()).into_response()
         }
-        Err(e) => ApiError::detail(StatusCode::NOT_FOUND, e.to_string()).into_response(),
+        Ok(Err(e)) => ApiError::detail(StatusCode::NOT_FOUND, e.to_string()).into_response(),
+        Err(e) => ApiError::detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
 
@@ -442,12 +450,13 @@ async fn mark_session_unread_route(
     if let Err(resp) = check_http_auth(&store, &headers, None) {
         return resp;
     }
-    match store.mark_session_unread(&session_id) {
-        Ok(s) => Json(serde_json::json!({ "session": s })).into_response(),
-        Err(e) if e.to_string().contains("initializing") => {
+    match tokio::task::spawn_blocking(move || store.mark_session_unread(&session_id)).await {
+        Ok(Ok(s)) => Json(serde_json::json!({ "session": s })).into_response(),
+        Ok(Err(e)) if e.to_string().contains("initializing") => {
             ApiError::detail(StatusCode::CONFLICT, e.to_string()).into_response()
         }
-        Err(e) => ApiError::detail(StatusCode::NOT_FOUND, e.to_string()).into_response(),
+        Ok(Err(e)) => ApiError::detail(StatusCode::NOT_FOUND, e.to_string()).into_response(),
+        Err(e) => ApiError::detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
 
@@ -456,7 +465,17 @@ async fn health(State(store): State<Arc<ServerStore>>, headers: HeaderMap) -> Re
         return resp;
     }
     // Omit ETag on /api/health so live active_runs / memory / revision probes are never 304-cached.
-    match store.health_json_bytes() {
+    // Fast-path cache hits stay on the async worker; cache misses offload to spawn_blocking so
+    // any fallback filesystem/runtime check cannot starve Tokio's epoll I/O driver.
+    let res = if let Some(cached) = store.health_json_bytes_if_cached() {
+        Ok(cached)
+    } else {
+        match tokio::task::spawn_blocking(move || store.health_json_bytes()).await {
+            Ok(inner) => inner,
+            Err(e) => Err(anyhow::anyhow!(e.to_string())),
+        }
+    };
+    match res {
         Ok(bytes) => (
             StatusCode::OK,
             [
@@ -495,7 +514,15 @@ async fn list_sessions(
         return resp;
     }
     if q.summary {
-        match store.list_sessions_summary_http_cached_with_gzip() {
+        let summary_res = if let Some(cached) = store.list_sessions_summary_http_if_cached() {
+            Ok(cached)
+        } else {
+            match tokio::task::spawn_blocking(move || store.list_sessions_summary_http_cached_with_gzip()).await {
+                Ok(inner) => inner,
+                Err(e) => Err(anyhow::anyhow!(e.to_string())),
+            }
+        };
+        match summary_res {
             Ok((body, gzip_body, etag)) => {
                 if let Some(inm) = headers
                     .get(header::IF_NONE_MATCH)
@@ -562,12 +589,13 @@ async fn list_sessions(
             Err(e) => return ApiError::detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
         }
     }
-    match store.list_sessions() {
-        Ok(sessions) => json_with_conditional_etag(
+    match tokio::task::spawn_blocking(move || store.list_sessions()).await {
+        Ok(Ok(sessions)) => json_with_conditional_etag(
             "/api/sessions",
             &headers,
             &serde_json::json!({ "sessions": sessions }),
         ),
+        Ok(Err(e)) => ApiError::detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
         Err(e) => ApiError::detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
@@ -613,19 +641,6 @@ async fn create_session(
             return ApiError::detail(StatusCode::UNPROCESSABLE_ENTITY, "Invalid session id").into_response();
         }
     }
-    let resolved_cwd = match body.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(raw) => {
-            if !std::path::Path::new(raw).is_dir() {
-                return ApiError::detail(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    format!("Working directory does not exist: {raw}"),
-                )
-                .into_response();
-            }
-            Some(raw.to_string())
-        }
-        None => Some(store.default_cwd().to_string_lossy().into_owned()),
-    };
     if let Some(limit) = body.subagent_limit {
         if let Err((status, msg)) = crate::local_sessions::validate_session_subagent_limit(
             body.backend,
@@ -635,51 +650,71 @@ async fn create_session(
             return ApiError::detail(status, msg).into_response();
         }
     }
-    match store.create_session(
-        body.id,
-        body.title,
-        body.backend,
-        body.folder,
-        resolved_cwd,
-        body.model,
-        body.effort,
-    ) {
-        Ok(mut s) => {
-            let mut patch = serde_json::Map::new();
-            if let Some(pm) = body.permission_mode {
-                patch.insert("permission_mode".into(), serde_json::json!(pm));
-            }
-            if let Some(sp) = body.system_prompt {
-                patch.insert("system_prompt".into(), serde_json::json!(sp));
-            }
-            if let Some(psid) = body.provider_session_id {
-                patch.insert("provider_session_id".into(), serde_json::json!(psid));
-            }
-            if let Some(sl) = body.subagent_limit {
-                patch.insert("subagent_limit".into(), serde_json::json!(sl));
-            }
-            for k in [
-                "claude_permission_mode", "cursor_permission_mode", "gemini_permission_mode",
-                "opencode_permission_mode", "codex_sandbox_mode", "codex_approval_policy",
-                "auto_title_enabled", "provider_jobs_access",
-            ] {
-                if let Some(v) = body.extra.get(k) {
-                    patch.insert(k.into(), v.clone());
+    match tokio::task::spawn_blocking(move || -> Response {
+        let resolved_cwd = match body.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => {
+                if !std::path::Path::new(raw).is_dir() {
+                    return ApiError::detail(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        format!("Working directory does not exist: {raw}"),
+                    )
+                    .into_response();
                 }
+                Some(raw.to_string())
             }
-            if !patch.is_empty() {
-                if let Ok(updated) = store.patch_session(&s.id, &serde_json::Value::Object(patch)) {
-                    s = updated;
+            None => Some(store.default_cwd().to_string_lossy().into_owned()),
+        };
+        match store.create_session(
+            body.id,
+            body.title,
+            body.backend,
+            body.folder,
+            resolved_cwd,
+            body.model,
+            body.effort,
+        ) {
+            Ok(mut s) => {
+                let mut patch = serde_json::Map::new();
+                if let Some(pm) = body.permission_mode {
+                    patch.insert("permission_mode".into(), serde_json::json!(pm));
                 }
+                if let Some(sp) = body.system_prompt {
+                    patch.insert("system_prompt".into(), serde_json::json!(sp));
+                }
+                if let Some(psid) = body.provider_session_id {
+                    patch.insert("provider_session_id".into(), serde_json::json!(psid));
+                }
+                if let Some(sl) = body.subagent_limit {
+                    patch.insert("subagent_limit".into(), serde_json::json!(sl));
+                }
+                for k in [
+                    "claude_permission_mode", "cursor_permission_mode", "gemini_permission_mode",
+                    "opencode_permission_mode", "codex_sandbox_mode", "codex_approval_policy",
+                    "auto_title_enabled", "provider_jobs_access",
+                ] {
+                    if let Some(v) = body.extra.get(k) {
+                        patch.insert(k.into(), v.clone());
+                    }
+                }
+                if !patch.is_empty() {
+                    if let Ok(updated) = store.patch_session(&s.id, &serde_json::Value::Object(patch)) {
+                        s = updated;
+                    }
+                }
+                let _ = crate::surfaces_folders::SurfacesFoldersStore::new(
+                    store.clone(),
+                    store.state_dir().to_path_buf(),
+                )
+                .remember_folder(s.folder.as_deref());
+                (StatusCode::OK, Json(serde_json::json!({ "session": s, "id": s.id }))).into_response()
             }
-            let _ = crate::surfaces_folders::SurfacesFoldersStore::new(
-                store.clone(),
-                store.state_dir().to_path_buf(),
-            )
-            .remember_folder(s.folder.as_deref());
-            (StatusCode::OK, Json(serde_json::json!({ "session": s, "id": s.id }))).into_response()
+            Err(e) => ApiError::detail(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
         }
-        Err(e) => ApiError::detail(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(e) => ApiError::detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
 
@@ -853,119 +888,126 @@ async fn get_session(
     if let Err(resp) = check_http_auth(&store, &headers, None) {
         return resp;
     }
-    let Ok(Some(mut session)) = store.get_session(&session_id) else {
-        return ApiError::not_found().into_response();
-    };
-    let latest_seq = session
-        .latest_event_seq
-        .max(store.max_event_seq(&session_id).unwrap_or(0));
-    session.latest_event_seq = latest_seq;
-    let limit = q.limit.clamp(1, 1000);
-    let files = store.list_files(&session_id).unwrap_or_default();
-    if q.after == 0 {
-        match store.load_events_page_raw_json_with_options(&session_id, q.before, limit, q.skeleton) {
+    match tokio::task::spawn_blocking(move || -> Response {
+        let Ok(Some(mut session)) = store.get_session(&session_id) else {
+            return ApiError::not_found().into_response();
+        };
+        let latest_seq = session
+            .latest_event_seq
+            .max(store.max_event_seq(&session_id).unwrap_or(0));
+        session.latest_event_seq = latest_seq;
+        let limit = q.limit.clamp(1, 1000);
+        let files = store.list_files(&session_id).unwrap_or_default();
+        if q.after == 0 {
+            match store.load_events_page_raw_json_with_options(&session_id, q.before, limit, q.skeleton) {
+                Ok(raw_events) => {
+                    let raw_count = raw_events.len();
+                    let window_count = store
+                        .count_events_window(&session_id, 0, q.before)
+                        .unwrap_or(raw_count);
+                    let events_omitted_before = window_count.saturating_sub(raw_count);
+                    let has_more = events_omitted_before > 0;
+                    let needs_sanitize = raw_events.iter().any(|s| {
+                        s.contains("\"reasoning_delta\"")
+                            || s.contains("\"reasoning_done\"")
+                            || s.contains("\"delta\":true")
+                            || s.contains("\"delta\": true")
+                            || s.contains("\"ephemeral\":true")
+                            || s.contains("\"ephemeral\": true")
+                    });
+                    let raw_events = if needs_sanitize {
+                        let parsed: Vec<Event> = raw_events
+                            .iter()
+                            .filter_map(|s| serde_json::from_str::<Event>(s).ok())
+                            .collect();
+                        sanitize_session_events_for_read(parsed)
+                            .into_iter()
+                            .filter_map(|ev| serde_json::to_string(&ev).ok())
+                            .collect()
+                    } else {
+                        raw_events
+                    };
+                    let total = raw_events.len();
+                    let sess_json = serde_json::to_string(&session).unwrap_or_else(|_| "{}".into());
+                    let queued_json = serde_json::to_string(&store.list_queued(&session_id).unwrap_or_default())
+                        .unwrap_or_else(|_| "[]".into());
+                    let files_json = serde_json::to_string(&files).unwrap_or_else(|_| "[]".into());
+                    let pins_json = serde_json::to_string(&store.list_pins(&session_id).unwrap_or_default())
+                        .unwrap_or_else(|_| "[]".into());
+                    let mut out = String::with_capacity(
+                        sess_json.len() + raw_events.iter().map(|s| s.len() + 1).sum::<usize>() + files_json.len() + 256,
+                    );
+                    out.push_str(r#"{"session":"#);
+                    out.push_str(&sess_json);
+                    out.push_str(r#","events":["#);
+                    for (idx, ev) in raw_events.iter().enumerate() {
+                        if idx > 0 {
+                            out.push(',');
+                        }
+                        out.push_str(ev);
+                    }
+                    out.push_str(r#"],"total":"#);
+                    out.push_str(&total.to_string());
+                    out.push_str(r#","event_count":"#);
+                    out.push_str(&window_count.to_string());
+                    out.push_str(r#","events_omitted_before":"#);
+                    out.push_str(&events_omitted_before.to_string());
+                    out.push_str(r#","events_omitted_after":0,"has_more":"#);
+                    out.push_str(if has_more { "true" } else { "false" });
+                    out.push_str(r#","queued_turns":"#);
+                    out.push_str(&queued_json);
+                    out.push_str(r#","files":"#);
+                    out.push_str(&files_json);
+                    out.push_str(r#","pins":"#);
+                    out.push_str(&pins_json);
+                    out.push_str(r#","latest_seq":"#);
+                    out.push_str(&latest_seq.to_string());
+                    out.push('}');
+                    return (
+                        StatusCode::OK,
+                        [
+                            (header::CONTENT_TYPE, HeaderValue::from_static("application/json")),
+                            (header::CACHE_CONTROL, HeaderValue::from_static("private, no-cache")),
+                        ],
+                        out,
+                    )
+                        .into_response();
+                }
+                Err(e) => return ApiError::detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+            }
+        }
+        match store.load_events_page_with_options(&session_id, q.after, q.before, limit, q.skeleton) {
             Ok(raw_events) => {
                 let raw_count = raw_events.len();
                 let window_count = store
-                    .count_events_window(&session_id, 0, q.before)
+                    .count_events_window(&session_id, q.after, q.before)
                     .unwrap_or(raw_count);
-                let events_omitted_before = window_count.saturating_sub(raw_count);
-                let has_more = events_omitted_before > 0;
-                let needs_sanitize = raw_events.iter().any(|s| {
-                    s.contains("\"reasoning_delta\"")
-                        || s.contains("\"reasoning_done\"")
-                        || s.contains("\"delta\":true")
-                        || s.contains("\"delta\": true")
-                        || s.contains("\"ephemeral\":true")
-                        || s.contains("\"ephemeral\": true")
-                });
-                let raw_events = if needs_sanitize {
-                    let parsed: Vec<Event> = raw_events
-                        .iter()
-                        .filter_map(|s| serde_json::from_str::<Event>(s).ok())
-                        .collect();
-                    sanitize_session_events_for_read(parsed)
-                        .into_iter()
-                        .filter_map(|ev| serde_json::to_string(&ev).ok())
-                        .collect()
-                } else {
-                    raw_events
-                };
-                let total = raw_events.len();
-                let sess_json = serde_json::to_string(&session).unwrap_or_else(|_| "{}".into());
-                let queued_json = serde_json::to_string(&store.list_queued(&session_id).unwrap_or_default())
-                    .unwrap_or_else(|_| "[]".into());
-                let files_json = serde_json::to_string(&files).unwrap_or_else(|_| "[]".into());
-                let pins_json = serde_json::to_string(&store.list_pins(&session_id).unwrap_or_default())
-                    .unwrap_or_else(|_| "[]".into());
-                let mut out = String::with_capacity(
-                    sess_json.len() + raw_events.iter().map(|s| s.len() + 1).sum::<usize>() + files_json.len() + 256,
-                );
-                out.push_str(r#"{"session":"#);
-                out.push_str(&sess_json);
-                out.push_str(r#","events":["#);
-                for (idx, ev) in raw_events.iter().enumerate() {
-                    if idx > 0 {
-                        out.push(',');
-                    }
-                    out.push_str(ev);
-                }
-                out.push_str(r#"],"total":"#);
-                out.push_str(&total.to_string());
-                out.push_str(r#","event_count":"#);
-                out.push_str(&window_count.to_string());
-                out.push_str(r#","events_omitted_before":"#);
-                out.push_str(&events_omitted_before.to_string());
-                out.push_str(r#","events_omitted_after":0,"has_more":"#);
-                out.push_str(if has_more { "true" } else { "false" });
-                out.push_str(r#","queued_turns":"#);
-                out.push_str(&queued_json);
-                out.push_str(r#","files":"#);
-                out.push_str(&files_json);
-                out.push_str(r#","pins":"#);
-                out.push_str(&pins_json);
-                out.push_str(r#","latest_seq":"#);
-                out.push_str(&latest_seq.to_string());
-                out.push('}');
-                return (
-                    StatusCode::OK,
-                    [
-                        (header::CONTENT_TYPE, HeaderValue::from_static("application/json")),
-                        (header::CACHE_CONTROL, HeaderValue::from_static("private, no-cache")),
-                    ],
-                    out,
-                )
-                    .into_response();
+                let events_omitted_after = window_count.saturating_sub(raw_count);
+                let has_more = events_omitted_after > 0;
+                let events = sanitize_session_events_for_read(raw_events);
+                let queued_turns = store.list_queued(&session_id).unwrap_or_default();
+                let pins = store.list_pins(&session_id).unwrap_or_default();
+                Json(serde_json::json!({
+                    "session": session,
+                    "events": events,
+                    "total": events.len(),
+                    "event_count": window_count,
+                    "events_omitted_before": 0,
+                    "events_omitted_after": events_omitted_after,
+                    "has_more": has_more,
+                    "queued_turns": queued_turns,
+                    "files": files,
+                    "pins": pins,
+                    "latest_seq": latest_seq
+                }))
+                .into_response()
             }
-            Err(e) => return ApiError::detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+            Err(e) => ApiError::detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
         }
-    }
-    match store.load_events_page_with_options(&session_id, q.after, q.before, limit, q.skeleton) {
-        Ok(raw_events) => {
-            let raw_count = raw_events.len();
-            let window_count = store
-                .count_events_window(&session_id, q.after, q.before)
-                .unwrap_or(raw_count);
-            let events_omitted_after = window_count.saturating_sub(raw_count);
-            let has_more = events_omitted_after > 0;
-            let events = sanitize_session_events_for_read(raw_events);
-            let queued_turns = store.list_queued(&session_id).unwrap_or_default();
-            let pins = store.list_pins(&session_id).unwrap_or_default();
-            Json(serde_json::json!({
-                "session": session,
-                "events": events,
-                "total": events.len(),
-                "event_count": window_count,
-                "events_omitted_before": 0,
-                "events_omitted_after": events_omitted_after,
-                "has_more": has_more,
-                "queued_turns": queued_turns,
-                "files": files,
-                "pins": pins,
-                "latest_seq": latest_seq
-            }))
-            .into_response()
-        }
+    })
+    .await
+    {
+        Ok(resp) => resp,
         Err(e) => ApiError::detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
@@ -979,37 +1021,54 @@ async fn patch_session(
     if let Err(resp) = check_http_auth(&store, &headers, None) {
         return resp;
     }
-    let Ok(Some(existing)) = store.get_session(&session_id) else {
-        return ApiError::not_found().into_response();
-    };
-    if let Some(req_backend) = body.get("backend") {
-        if let Ok(b) = serde_json::from_value::<Backend>(req_backend.clone()) {
-            if b != existing.backend && (existing.running || existing.backend_locked) {
-                return ApiError::detail(
-                    StatusCode::CONFLICT,
-                    "Cannot switch backend while session is busy or already started",
-                )
-                .into_response();
+    let store_bg = store.clone();
+    let sid_bg = session_id.clone();
+    let outcome = match tokio::task::spawn_blocking(move || -> Result<(Session, bool), Response> {
+        let Ok(Some(existing)) = store_bg.get_session(&sid_bg) else {
+            return Err(ApiError::not_found().into_response());
+        };
+        if let Some(req_backend) = body.get("backend") {
+            if let Ok(b) = serde_json::from_value::<Backend>(req_backend.clone()) {
+                if b != existing.backend && (existing.running || existing.backend_locked) {
+                    return Err(ApiError::detail(
+                        StatusCode::CONFLICT,
+                        "Cannot switch backend while session is busy or already started",
+                    )
+                    .into_response());
+                }
             }
         }
-    }
-    let archiving = body.get("archived").and_then(|v| v.as_bool()) == Some(true) && !existing.archived;
-    match store.patch_session(&session_id, &body) {
-        Ok(s) => {
-            if body.get("folder").is_some() {
-                let _ = crate::surfaces_folders::SurfacesFoldersStore::new(
-                    store.clone(),
-                    store.state_dir().to_path_buf(),
-                )
-                .remember_folder(s.folder.as_deref());
+        let archiving = body.get("archived").and_then(|v| v.as_bool()) == Some(true) && !existing.archived;
+        match store_bg.patch_session(&sid_bg, &body) {
+            Ok(s) => {
+                if body.get("folder").is_some() {
+                    let _ = crate::surfaces_folders::SurfacesFoldersStore::new(
+                        store_bg.clone(),
+                        store_bg.state_dir().to_path_buf(),
+                    )
+                    .remember_folder(s.folder.as_deref());
+                }
+                if archiving {
+                    store_bg.close_pty(&sid_bg);
+                }
+                Ok((s, archiving))
             }
+            Err(e) => Err(ApiError::detail(StatusCode::NOT_FOUND, e.to_string()).into_response()),
+        }
+    })
+    .await
+    {
+        Ok(res) => res,
+        Err(e) => return ApiError::detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    match outcome {
+        Ok((s, archiving)) => {
             if archiving {
-                store.close_pty(&session_id);
                 let _ = crate::port_tunnel::retire_session_tunnels(&session_id).await;
             }
             (StatusCode::OK, Json(serde_json::json!({ "session": s }))).into_response()
         }
-        Err(e) => ApiError::detail(StatusCode::NOT_FOUND, e.to_string()).into_response(),
+        Err(resp) => resp,
     }
 }
 
@@ -1021,12 +1080,14 @@ async fn delete_session(
     if let Err(resp) = check_http_auth(&store, &headers, None) {
         return resp;
     }
-    match store.delete_session_checked(&session_id) {
-        Ok(true) => {
+    let sid_bg = session_id.clone();
+    match tokio::task::spawn_blocking(move || store.delete_session_checked(&sid_bg)).await {
+        Ok(Ok(true)) => {
             let _ = crate::port_tunnel::retire_session_tunnels(&session_id).await;
             (StatusCode::OK, Json(serde_json::json!({ "ok": true, "deleted": true }))).into_response()
         }
-        Ok(false) => ApiError::not_found().into_response(),
+        Ok(Ok(false)) => ApiError::not_found().into_response(),
+        Ok(Err(e)) => ApiError::detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
         Err(e) => ApiError::detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
@@ -3198,5 +3259,110 @@ for raw in sys.stdin:
             if let Some(prev) = prev_home2 { std::env::set_var("HOME", prev); } else { std::env::remove_var("HOME"); }
         }
         srv.abort();
+    }
+
+    #[test]
+    fn health_stays_responsive_while_sqlite_write_blocks_single_worker_runtime() {
+        // Reproduces Tokio epoll I/O driver starvation on a 1-worker runtime: when an HTTP handler
+        // blocks inside SQLite/disk I/O without spawn_blocking, /api/health cannot be served until
+        // the blocking call returns.
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("stall_repro.sqlite3");
+            let tok = "stall-test-tok";
+            let store = Arc::new(
+                ServerStore::open(db_path.to_str().unwrap(), "Stall Test".into(), tok.into())
+                    .unwrap(),
+            );
+            let sess = store
+                .create_session(None, "Before".into(), Backend::Claude, None, None, None, None)
+                .unwrap();
+            // Warm summary cache so summary requests also stay non-blocking while SQLite is locked.
+            let _ = store.list_sessions_summary_http_cached_with_gzip().unwrap();
+
+            let app = build_router(store.clone());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            let base = format!("http://{addr}");
+            let client = reqwest::Client::new();
+            let auth_hdr = format!("Bearer {tok}");
+
+            // Hold a real SQLite IMMEDIATE write transaction from a second connection so
+            // PATCH /api/sessions/:id blocks inside SQLite busy_timeout until we release it.
+            let blocker = rusqlite::Connection::open(&db_path).unwrap();
+            blocker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+            let patch_client = client.clone();
+            let patch_url = format!("{base}/api/sessions/{}", sess.id);
+            let patch_auth = auth_hdr.clone();
+            let patch_task = tokio::spawn(async move {
+                patch_client
+                    .patch(patch_url)
+                    .header("Authorization", patch_auth)
+                    .json(&serde_json::json!({ "title": "After" }))
+                    .send()
+                    .await
+                    .unwrap()
+            });
+
+            // Give PATCH a moment to enter SQLite and block on the write lock.
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            assert!(!patch_task.is_finished(), "PATCH should still be waiting on SQLite write lock");
+
+            // Invalidate health cache so /api/health takes the cold cache-miss build path while
+            // SQLite is write-locked on this 1-worker runtime.
+            store.invalidate_health_cache();
+            let t0 = std::time::Instant::now();
+            let health_resp = tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                client
+                    .get(format!("{base}/api/health"))
+                    .header("Authorization", &auth_hdr)
+                    .send(),
+            )
+            .await
+            .expect("/api/health must not stall while SQLite write is blocked")
+            .unwrap();
+            assert_eq!(health_resp.status(), StatusCode::OK);
+            assert!(
+                t0.elapsed() < std::time::Duration::from_millis(500),
+                "/api/health took too long under blocked SQLite: {:?}",
+                t0.elapsed()
+            );
+
+            let sum_resp = tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                client
+                    .get(format!("{base}/api/sessions?summary=true"))
+                    .header("Authorization", &auth_hdr)
+                    .send(),
+            )
+            .await
+            .expect("cached summary list must stay responsive while SQLite write is blocked")
+            .unwrap();
+            assert_eq!(sum_resp.status(), StatusCode::OK);
+
+            // Release the SQLite write lock and verify the in-flight PATCH completes cleanly.
+            blocker.execute_batch("ROLLBACK;").unwrap();
+            drop(blocker);
+            let patch_resp = tokio::time::timeout(std::time::Duration::from_secs(5), patch_task)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(patch_resp.status(), StatusCode::OK);
+            assert_eq!(
+                store.get_session(&sess.id).unwrap().unwrap().title,
+                "After"
+            );
+            srv.abort();
+        });
     }
 }
