@@ -1,5 +1,20 @@
 # Public development log
 
+## 2026-12-08 — Keep active mobile chats running across mid-turn session summary pushes
+
+- **Mobile active-session state (`mobile-react`):**
+  - Added `Session.running` (`mobile-react/src/types.ts`) and `classifyPushedSessionSummary` (`mobile-react/src/lib/active-sessions.ts`) so `flushPendingSummaryBatch` and `applyPushedSessionSummary` (`mobile-react/src/store/useAppStore.ts`) no longer drop a running chat from `activeSessionIds` or trigger premature completion handling when a metadata mutation (such as `markRead` on opening a chat) pushes a `session_summary` mid-turn while `latest_event_type` is a non-agent-visible event (`tool_started`, `tool_finished`, `reasoning_summary`, `process_started`, `turn_queued`, etc.) and `latest_agent_event_type` still holds the previous turn's `turn_finished` or `turn_stopped`.
+  - Respected explicit `session.running` from v2 Rust servers (including healing `activeSessionIds` on non-stale `syncSelectedSession` / `sendPrompt` responses and ignoring delayed summaries older than the locally observed `latest_event_seq`) while preserving legacy Python-server compatibility where `running` is omitted.
+  - Bumped `activeSessionRevision` when a pushed summary changes `activeSessionIds` so an in-flight `/api/health` response cannot revert a newer summary transition.
+- **Verification:**
+  - Change and expected user behavior: opening or reading an actively running chat during tool/reasoning execution keeps the Stop/Steer controls, `RunActivityBar` (`Working…`), and `"Queue a follow-up…"` prompt visible, and queued follow-ups drain once the running turn finishes.
+  - Source / server version: `fix/mobile-summary-active-state` (branched from `d4772975`, merged into `main`); verified against isolated Rust `agentsdock-server-rs` `2.0.0-beta.1` (no server update required).
+  - Test surface: isolated Rust server over real HTTP + WebSocket (`/api/sessions`, `/api/sessions/:id/turns`, `/api/sessions/:id/read`, `/api/session-summaries/events`) with stubbed `cursor-agent` binary, plus mobile unit/store test suites.
+  - Actions exercised and observed outcomes: reproduced the failure on pre-fix `main` (opening/reading Turn 2 at `tool_started` dropped `activeSessionIds` to `false`); verified on the fix that `activeSessionIds` stayed `true` and `runActivityLabel` stayed live (`Working…`) across `tool_started`, `POST /unread` + `POST /read` summary pushes, and queuing a follow-up (`go on`), then returned to idle with an empty queue after Turn 2 and the queued follow-up completed.
+  - Focused regression / typecheck: `tsc --noEmit` passed; passed `active-sessions.test.ts`, `run-activity.test.ts`, `session-mutation-reconciler.test.ts`, `AgentServerClient.test.ts`, `useAppStore.lifecycle-hardening.test.ts`, `useAppStore.summary-batcher.test.ts`, `useAppStore.live-refresh.test.ts`, `useAppStore.state-hardening.test.ts`, `useAppStore.subagents.test.ts`, `useAppStore.timeline-recovery.test.ts`, `useAppStore.rewind.test.ts`, and `useAppStore.session-creation.test.ts` (note: `useAppStore.integration.test.ts` has a pre-existing failure on unmodified `main` at the background-refresh request-count assertion, left untouched).
+  - Remaining limitations or blocked acceptance: native Android/iOS app build and physical-device/emulator UI walkthrough were not performed (no Android `adb`/emulator or booted iOS simulator available, and packaging/installation was not requested).
+  - Availability: source only (merged into local `main`; requires rebuilding/reinstalling the mobile app to take effect on-device).
+
 ## 2026-12-07 — Native Side Chat, Antigravity steer/stop/cross-chat DM parity, and desktop/Android packages
 
 - **Native Side Chat (`agentsdock-server-rs`):**

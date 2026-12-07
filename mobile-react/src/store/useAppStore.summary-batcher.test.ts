@@ -137,6 +137,19 @@ try {
     // Flushed synchronously (without 40ms wait) so activeSessionIds is immediately updated.
     assert.equal(useAppStore.getState().activeSessionIds.has('chat-2'), true)
 
+    // A mid-turn metadata push (e.g. markRead during tool_started while latest_agent_event_type is still
+    // the previous turn's turn_finished) must keep chat-2 active through the 40ms batch window and backgrounding.
+    streamHandlers!.onSession(makeSession('chat-2', {
+      title: 'Started Turn',
+      latest_event_seq: 3,
+      latest_event_type: 'tool_started',
+      latest_agent_event_seq: 1,
+      latest_agent_event_type: 'turn_finished',
+      last_read_agent_event_seq: 1,
+    }))
+    await new Promise(resolve => setTimeout(resolve, 60))
+    assert.equal(useAppStore.getState().activeSessionIds.has('chat-2'), true, 'mid-turn tool_started summary must not clear activeSessionIds')
+
     // Backgrounding immediately after turn_started must keep the summary stream open for backgroundTurnIds!
     appState.__emitAppState('background')
     assert.equal(streamStoppedCount, stopsBefore, 'summary stream must stay open for active turn_started background notification')

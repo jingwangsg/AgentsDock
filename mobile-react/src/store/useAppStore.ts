@@ -69,7 +69,7 @@ import { AgentServerClient, AgentServerClientDisposedError, AgentServerClientUnv
 import { addressProvesServer } from '../lib/connect-proof'
 import { DIRECT_WARMING_PACE, REMOTE_WARMING_PACE, drainedWarmingBytes, nextWarmingPause, warmChatOrder, warmingBudgetWaitMs, type WarmingPace } from '../lib/chat-warming'
 import { errorMessage, normalizeServerURL } from '../lib/format'
-import { reconcileHealthActiveSessions } from '../lib/active-sessions'
+import { classifyPushedSessionSummary, reconcileHealthActiveSessions } from '../lib/active-sessions'
 import { isSubagentActive, subagentsFromEvents } from '../lib/subagents'
 import { isServerSetupRequired, shouldAutoConnectServer } from '../lib/first-launch'
 import { SNAPSHOT_CACHE_VERSION, shouldReplaceCachedTimeline, snapshotLatestSeq } from '../lib/history'
@@ -2669,6 +2669,9 @@ export const useAppStore = create<AppState>((set, get) => ({
           ?? current?.session
           ?? page.session
         const reconciledSession = sessionMutations.reconcileIncoming(currentSession, page.session, sessionRead)
+        const currentLatestSeq = Math.max(currentSession?.latest_event_seq ?? 0, current?.latestSeq ?? 0)
+        const pageReportsRunning = page.session.running === true
+          && (page.session.latest_event_seq ?? 0) >= currentLatestSeq
         const now = Date.now()
         const next = snapshotFromPage(current, page, {
           session: reconciledSession, fetchedFullTail, fullTailSemanticPaging, historyDiverged, eventIdsAtStart,
@@ -2684,8 +2687,12 @@ export const useAppStore = create<AppState>((set, get) => ({
             && prevMeta.complete === nextMeta.complete
             && prevMeta.truncatedFloorSeq === nextMeta.truncatedFloorSeq,
           )
+          const activeSessionIds = pageReportsRunning && !state.activeSessionIds.has(sessionId)
+            ? new Set([...state.activeSessionIds, sessionId])
+            : state.activeSessionIds
           return {
             snapshots: snapshotMapWith(state.snapshots, sessionId, next),
+            ...(activeSessionIds === state.activeSessionIds ? {} : { activeSessionIds }),
             ...(subagentsBySession === state.subagentsBySession ? {} : { subagentsBySession }),
             ...(metaUnchanged || !nextMeta ? {} : {
               subagentSnapshotMetaBySession: {
@@ -3677,27 +3684,36 @@ export const useAppStore = create<AppState>((set, get) => ({
         stateAfterSend.sessions.find(value => value.id === sessionId)?.latest_event_seq ?? 0,
       )
       const sentFileIds = new Set(files.map(file => file.id))
-      set(state => ({
-        uploads: consumeComposer
-          ? {
-              ...state.uploads,
-              [sessionId]: (state.uploads[sessionId] ?? []).filter(file => !sentFileIds.has(file.id)),
-            }
-          : state.uploads,
-        sessions: state.sessions.map(value => value.id === sessionId
-          ? sessionMutations.reconcileIncoming(
-              value,
-              mergeTurnResponseSession(response.session, value),
-              sessionRead,
-            )
-          : value),
-        pendingServerUpdate: pendingServerUpdateMatchesScope(state.pendingServerUpdate, scope)
-          ? null
-          : state.pendingServerUpdate,
-        error: pendingServerUpdateMatchesScope(state.pendingServerUpdate, scope)
-          ? null
-          : state.error,
-      }))
+      const responseReportsRunning = response.session?.running === true
+        && (response.session.latest_event_seq ?? 0) >= locallyObservedSeq
+      let activeHealed = false
+      set(state => {
+        const healActive = responseReportsRunning && !state.activeSessionIds.has(sessionId)
+        activeHealed = healActive
+        return {
+          uploads: consumeComposer
+            ? {
+                ...state.uploads,
+                [sessionId]: (state.uploads[sessionId] ?? []).filter(file => !sentFileIds.has(file.id)),
+              }
+            : state.uploads,
+          ...(healActive ? { activeSessionIds: new Set([...state.activeSessionIds, sessionId]) } : {}),
+          sessions: state.sessions.map(value => value.id === sessionId
+            ? sessionMutations.reconcileIncoming(
+                value,
+                mergeTurnResponseSession(response.session, value),
+                sessionRead,
+              )
+            : value),
+          pendingServerUpdate: pendingServerUpdateMatchesScope(state.pendingServerUpdate, scope)
+            ? null
+            : state.pendingServerUpdate,
+          error: pendingServerUpdateMatchesScope(state.pendingServerUpdate, scope)
+            ? null
+            : state.error,
+        }
+      })
+      if (activeHealed) activeSessionRevision += 1
       if (consumeComposer) void saveCurrentWorkspace(get)
       if (response.event && response.event.seq > locallyObservedSeq) applyLiveEvent(scope, response.event, set, get)
       const responseQueued = Boolean(response.queued || response.queued_id || response.event?.type === 'turn_queued')
@@ -6908,6 +6924,7 @@ function flushPendingSummaryBatch(scope: ConnectionScope): void {
   const background = NativeAppState.currentState !== 'active'
   const newlyTerminalIds: string[] = []
   let changed = false
+  let activeChanged = false
   useAppStore.setState(state => {
     const byId = new Map(state.sessions.map(session => [session.id, session]))
     let activeSessionIds = state.activeSessionIds
@@ -6918,8 +6935,8 @@ function flushPendingSummaryBatch(scope: ConnectionScope): void {
     }
     for (const incoming of batch) {
       const before = byId.get(incoming.id)
-      const terminal = incoming.latest_agent_event_type === 'turn_finished' || incoming.latest_agent_event_type === 'turn_stopped'
-      const newTerminal = terminal && incoming.latest_event_type !== 'turn_started'
+      const transition = classifyPushedSessionSummary(incoming, before)
+      const newTerminal = transition.terminal
         && (incoming.latest_agent_event_seq ?? 0) > (before?.latest_agent_event_seq ?? 0)
       if (background && (!backgroundTurnIds.has(incoming.id) || !newTerminal)) continue
       const next = before ? sessionMutations.reconcileIncoming(before, incoming, sessionRead) : incoming
@@ -6928,18 +6945,18 @@ function flushPendingSummaryBatch(scope: ConnectionScope): void {
         changed = true
       }
       if (newTerminal) newlyTerminalIds.push(incoming.id)
-      // turn_started is not an agent-visible event: latest_agent_event_type still names the previous
-      // turn's end when a run starts, so the running set would be cleared at the start of every run.
-      if (incoming.latest_event_type === 'turn_started' && !activeSessionIds.has(incoming.id)) {
+      if (transition.active === true && !activeSessionIds.has(incoming.id)) {
         ensureMutableActive().add(incoming.id)
-      } else if (terminal && activeSessionIds.has(incoming.id)) {
+      } else if (transition.active === false && activeSessionIds.has(incoming.id)) {
         ensureMutableActive().delete(incoming.id)
       }
     }
-    if (!changed) return {}
+    activeChanged = activeCloned
+    if (!changed && !activeCloned) return {}
     const sessions = Array.from(byId.values())
     return { sessions, activeSessionIds, profiles: updateProfileRuntime(state.profiles, scope.profileId, { cachedUnreadCount: unreadCount(sessions) }) }
   })
+  if (activeChanged) activeSessionRevision += 1
   if (!changed) return
   const currentSessions = get().sessions
   const onScreen = get().onScreenSessionId
@@ -6975,13 +6992,17 @@ function flushPendingSummaryBatch(scope: ConnectionScope): void {
 function applyPushedSessionSummary(scope: ConnectionScope, incoming: Session): void {
   const get = useAppStore.getState
   if (!connectionIsCurrent(scope) || !get().connected || !scope.client.isValidated) return
-  pendingSummaryBatch.set(incoming.id, incoming)
+  const state = get()
+  const before = state.sessions.find(session => session.id === incoming.id)
+  const transition = classifyPushedSessionSummary(incoming, before)
   const background = NativeAppState.currentState !== 'active'
-  const terminal = incoming.latest_agent_event_type === 'turn_finished' || incoming.latest_agent_event_type === 'turn_stopped'
-  const started = incoming.latest_event_type === 'turn_started'
+  if (background && (!backgroundTurnIds.has(incoming.id) || !transition.terminal)) return
+  pendingSummaryBatch.set(incoming.id, incoming)
+  const activeChange = (transition.active === true && !state.activeSessionIds.has(incoming.id))
+    || (transition.active === false && state.activeSessionIds.has(incoming.id))
   // Coalesce high-frequency bursts across large fleets (>=32 agents) into a 40ms
   // batch while flushing small workspaces, background notices, turn starts, and turn ends immediately.
-  if (get().sessions.length < 32 || background || terminal || started) {
+  if (state.sessions.length < 32 || background || transition.terminal || activeChange) {
     flushPendingSummaryBatch(scope)
     return
   }

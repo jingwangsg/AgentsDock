@@ -187,7 +187,7 @@ try {
       })
     }
     if (url.pathname === '/api/sessions') return jsonResponse({ sessions: [serverSession] })
-    if (url.pathname === '/api/runtime/catalog') return jsonResponse({ backends: {} })
+    if (url.pathname === '/api/runtime/catalog') return jsonResponse({ backends: { claude: { available: true }, cursor: { available: true } } })
     if (url.pathname === '/api/jobs') return jsonResponse({ jobs: [] })
     if (url.pathname === `/api/sessions/${session.id}`) {
       return jsonResponse({
@@ -206,6 +206,22 @@ try {
     if (url.pathname === `/api/sessions/${session.id}/read`) {
       serverSession = { ...serverSession, last_read_agent_event_seq: serverSession.latest_agent_event_seq }
       return jsonResponse({ session: serverSession })
+    }
+    if (url.pathname === `/api/sessions/${session.id}/turns` && method === 'POST') {
+      return jsonResponse({
+        queued: true,
+        queued_id: 'q_follow_up',
+        session: serverSession,
+        event: {
+          seq: (serverSession.latest_event_seq ?? 0) + 1,
+          id: 'evt-queued-follow-up',
+          session_id: session.id,
+          type: 'turn_queued',
+          queued_id: 'q_follow_up',
+          prompt: 'go on',
+          ts: timestamp,
+        },
+      })
     }
     return new Response(JSON.stringify({ detail: `Unhandled test endpoint: ${url.pathname}` }), { status: 404 })
   }) as typeof fetch
@@ -362,16 +378,45 @@ try {
   assert.equal(useAppStore.getState().sessions.find(value => value.id === session.id)?.last_read_agent_event_seq, 8, 'the open chat ends read')
 
   const summaries = FakeWebSocket.instances.filter(ws => ws.url.includes('/session-summaries/events')).at(-1)!
-  const running = { ...serverSession, backend: 'cursor', latest_event_type: 'turn_started', latest_event_seq: 9 }
+  const running = {
+    ...serverSession,
+    backend: 'cursor' as const,
+    latest_event_type: 'turn_started',
+    latest_event_seq: 9,
+    latest_agent_event_type: 'turn_finished',
+    latest_agent_event_seq: 8,
+  }
   summaries.emitMessage({ type: 'session_summary', session: running })
   assert.ok(useAppStore.getState().activeSessionIds.has(session.id))
+  const notices = (Notifications as typeof Notifications & { __scheduledNotifications(): { body?: string }[] }).__scheduledNotifications()
+  const priorMidTurn = notices.length
+  // Mid-turn metadata pushes (e.g. markRead while tools/await are running before any assistant_text)
+  // still carry the previous turn's latest_agent_event_type='turn_finished'; neither legacy nor Rust
+  // summaries may drop the active session or emit a premature completion notice.
+  summaries.emitMessage({
+    type: 'session_summary',
+    session: { ...running, latest_event_type: 'tool_started', latest_event_seq: 10, last_read_agent_event_seq: 8 },
+  })
+  assert.equal(useAppStore.getState().activeSessionIds.has(session.id), true, 'mid-turn legacy summary during tool_started must keep the chat active')
+  assert.equal(notices.length, priorMidTurn, 'mid-turn legacy summary must not emit a turn-finished notification')
+  // Even if activeSessionIds missed turn_started, an explicit running=true summary heals it, and a stale running=false summary cannot undo it.
+  useAppStore.setState({ activeSessionIds: new Set() })
+  summaries.emitMessage({
+    type: 'session_summary',
+    session: { ...running, running: true, latest_event_type: 'tool_started', latest_event_seq: 11, last_read_agent_event_seq: 8 },
+  })
+  assert.equal(useAppStore.getState().activeSessionIds.has(session.id), true, 'mid-turn running=true summary must restore active state')
+  summaries.emitMessage({
+    type: 'session_summary',
+    session: { ...running, running: false, latest_event_type: 'turn_finished', latest_event_seq: 8, latest_agent_event_seq: 8 },
+  })
+  assert.equal(useAppStore.getState().activeSessionIds.has(session.id), true, 'stale summary older than observed latest_event_seq must not clear active state')
   useAppStore.setState({ onScreenSessionId: session.id })
   appState.__emitAppState('background')
   assert.equal(timelineSockets().at(-1)?.readyState, FakeWebSocket.CLOSED)
   assert.notEqual(summaries.readyState, FakeWebSocket.CLOSED, 'Home keeps the running chat’s summary subscription')
-  const notices = (Notifications as typeof Notifications & { __scheduledNotifications(): { body?: string }[] }).__scheduledNotifications()
   const prior = notices.length
-  const finished = { ...running, latest_event_type: 'turn_finished', latest_agent_event_type: 'turn_finished', latest_event_seq: 10, latest_agent_event_seq: 10 }
+  const finished = { ...running, running: false, latest_event_type: 'turn_finished', latest_agent_event_type: 'turn_finished', latest_event_seq: 12, latest_agent_event_seq: 12 }
   summaries.emitMessage({ type: 'session_summary', session: { ...finished, id: 'unrelated' } })
   assert.equal(notices.length, prior)
   summaries.emitMessage({ type: 'session_summary', session: finished })
@@ -379,6 +424,42 @@ try {
   assert.equal(notices.length, prior + 1)
   assert.equal(notices.at(-1)?.body, 'Cursor turn finished')
   assert.equal(summaries.readyState, FakeWebSocket.CLOSED, 'the final notice closes the summary subscription')
+
+  // Returning active: syncSelectedSession and sendPrompt also heal activeSessionIds from non-stale `session.running === true`,
+  // while rejecting a stale `running: true` from an older seq.
+  serverSession = {
+    ...running,
+    backend: 'claude',
+    running: true,
+    latest_event_type: 'tool_started',
+    latest_event_seq: 13,
+    latest_agent_event_type: 'turn_finished',
+    latest_agent_event_seq: 12,
+  }
+  serverNewEvents = [{ seq: 13, id: 'event-13', session_id: session.id, type: 'tool_started', ts: timestamp }]
+  appState.__emitAppState('active')
+  await waitFor(() => FakeWebSocket.instances.filter(ws => ws.url.includes('/session-summaries/events')).at(-1) !== summaries, 'summary stream should reconnect on foreground')
+  useAppStore.setState({ activeSessionIds: new Set() })
+  await useAppStore.getState().syncSelectedSession('manual')
+  assert.equal(useAppStore.getState().activeSessionIds.has(session.id), true, 'syncSelectedSession must heal activeSessionIds when page.session.running is true')
+
+  useAppStore.setState(state => ({
+    activeSessionIds: new Set(),
+    drafts: { ...state.drafts, [session.id]: 'go on' },
+  }))
+  assert.equal(
+    await useAppStore.getState().sendPrompt(false, useAppStore.getState().profileGeneration, session.id),
+    true,
+    `sendPrompt failed: error=${useAppStore.getState().error} connected=${useAppStore.getState().connected} selected=${useAppStore.getState().selectedSessionId}`,
+  )
+  assert.equal(useAppStore.getState().activeSessionIds.has(session.id), true, 'queued sendPrompt must heal activeSessionIds when response.session.running is true')
+
+  // Stale running=true from an older event cursor must not resurrect a stopped turn.
+  serverSession = { ...serverSession, running: true, latest_event_seq: 10 }
+  serverNewEvents = []
+  useAppStore.setState({ activeSessionIds: new Set() })
+  await useAppStore.getState().syncSelectedSession('manual')
+  assert.equal(useAppStore.getState().activeSessionIds.has(session.id), false, 'stale page.session.running must not resurrect an idle chat')
 
   console.log('store lifecycle, runtime invalidation, passive trace, and read-receipt regressions passed')
 } finally {

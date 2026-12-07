@@ -499,6 +499,8 @@ export interface Session {
   last_read_agent_event_seq?: number | null
   last_read_agent_event_at?: string | null
   manual_unread?: boolean | null
+  /** Live turn state reported by v2 Rust servers; absent on legacy Python servers. */
+  running?: boolean | null
   emergency_alert?: EmergencyAlert | null
   unacknowledged_emergency_count?: number | null
 }
