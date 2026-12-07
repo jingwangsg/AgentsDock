@@ -4,6 +4,7 @@ import fcntl
 import gzip
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -18,7 +19,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 
@@ -189,6 +190,35 @@ def retire_stale_auth_relays(directory):
             continue
 
 
+def json_values_equal(left, right):
+    """Compare JSON values exactly, allowing 1-ULP IEEE-754 float round-trip drift between Python and serde_json."""
+    if type(left) is bool or type(right) is bool:
+        return type(left) is type(right) and left == right
+    if left == right:
+        return True
+    if (
+        isinstance(left, (int, float))
+        and isinstance(right, (int, float))
+        and (isinstance(left, float) or isinstance(right, float))
+    ):
+        return math.isfinite(left) and math.isfinite(right) and math.isclose(left, right, rel_tol=1e-13, abs_tol=1e-12)
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(json_values_equal(left[k], right[k]) for k in left)
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(json_values_equal(a, b) for a, b in zip(left, right))
+    return False
+
+
+@contextmanager
+def safe_temp_dir(prefix, directory):
+    """Temporary directory whose cleanup ignores transient Lustre/NFS rmtree errors on any Python 3 version."""
+    path = tempfile.mkdtemp(prefix=prefix, dir=directory)
+    try:
+        yield path
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
+
+
 def check_import(state, port, token):
     manifest = state / "sessions.json"
     sessions = json.loads(manifest.read_bytes()) if manifest.exists() else {}
@@ -223,7 +253,7 @@ def check_import(state, port, token):
                         if isinstance(original.get("output"), (dict, list)) and isinstance(stored.get("output"), str):
                             stored["output"] = json.loads(stored["output"])
                         for key, value in original.items():
-                            if value is not None and stored.get(key) != value:
+                            if value is not None and not json_values_equal(stored.get(key), value):
                                 raise RuntimeError(f"Rust history mismatch in {sid} at sequence {original['seq']} ({key})")
                         total += 1
             if rows:
@@ -246,7 +276,7 @@ def check_import(state, port, token):
                     and stored_session.get(key) == max_visible_seq
                 ):
                     continue
-                if stored_session.get(key) != value:
+                if not json_values_equal(stored_session.get(key), value):
                     raise RuntimeError(f"Rust session metadata mismatch for {sid} ({key})")
     log(f"Verified {len(sessions)} chat IDs and {total} history events")
     return set(sessions)
@@ -274,7 +304,7 @@ def stage(binary, legacy, state, token, migrate):
     else:
         state.mkdir(mode=0o700)
     state.chmod(0o700)
-    with tempfile.TemporaryDirectory(prefix=".canary-", dir=state.parent) as tmp:
+    with safe_temp_dir(".canary-", state.parent) as tmp:
         output = Path(tmp) / "startup.log"
         with output.open("wb") as log_file:
             env = {"HOME": tmp, "PATH": "/usr/bin:/bin", "AGENTSDOCK_AGENT_TOKEN": token, "AGENTSDOCK_STATE_DIR": str(state)}
@@ -413,7 +443,7 @@ def install():
             log("Verified the current Rust release and retained its live state")
             new = previous
     else:
-        with tempfile.TemporaryDirectory(prefix=".rust-stage-", dir=directory) as temp:
+        with safe_temp_dir(".rust-stage-", directory) as temp:
             pre, ids = stage(binary, state if was_rust else legacy, Path(temp) / "state", token, not was_rust)
             if ids != old_ids or (previous and previous["server_identity"] != pre["server_identity"]):
                 raise RuntimeError("Canary identity or sessions differ from the incumbent; no cutover performed")
@@ -439,7 +469,7 @@ def install():
                 stopped = True
             if not was_rust:
                 # Recopy offline so turns saved between preflight and the drain are included.
-                with tempfile.TemporaryDirectory(prefix=".rust-import-", dir=directory) as temp:
+                with safe_temp_dir(".rust-import-", directory) as temp:
                     fresh = Path(temp) / "state"
                     pre, ids = stage(binary, legacy, fresh, token, True)
                     if previous and pre["server_identity"] != previous["server_identity"]:

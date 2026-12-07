@@ -1073,6 +1073,33 @@ time.sleep(30)
         src = (rs.SERVER_DIR / "remote_rust_bootstrap.py").read_text()
         self.assertIn('replace(directory / ".hub-provider-proof", proof.encode())', src)
 
+    def test_rust_bootstrap_json_values_equal_and_safe_temp_dir(self) -> None:
+        import remote_rust_bootstrap as rrb
+
+        # 1-ULP IEEE-754 float64 round-trip drift between Python json and Rust serde_json (observed on oci_posttrain_512g).
+        self.assertTrue(rrb.json_values_equal(
+            {"job": {"next_run_at": 1796595901.2668657, "steps": [1.0, 0.30000000000000004]}},
+            {"job": {"next_run_at": 1796595901.2668655, "steps": [1, 0.3]}},
+        ))
+        # Genuine differences must still fail: millisecond float drift, bool vs int, large 64-bit ints, keys, strings.
+        self.assertFalse(rrb.json_values_equal(1796595901.266, 1796595901.267))
+        self.assertFalse(rrb.json_values_equal(True, 1))
+        self.assertFalse(rrb.json_values_equal(False, 0))
+        self.assertFalse(rrb.json_values_equal(1234567890123456789, 1234567890123456790))
+        self.assertFalse(rrb.json_values_equal({"a": 1}, {"a": 1, "b": 2}))
+        self.assertFalse(rrb.json_values_equal("1.0", 1.0))
+
+        # safe_temp_dir creates and removes a 0700 directory and does not raise on Lustre-like rmtree OSErrors.
+        with rrb.safe_temp_dir(".canary-", self.tmp_path) as tmp:
+            created = Path(tmp)
+            self.assertTrue(created.is_dir())
+        self.assertFalse(created.exists())
+        with mock.patch.object(rrb.shutil, "rmtree") as rmtree:
+            with rrb.safe_temp_dir(".canary-", self.tmp_path) as tmp:
+                created2 = Path(tmp)
+            rmtree.assert_called_once_with(str(created2), ignore_errors=True)
+            shutil.rmtree(created2, ignore_errors=True)
+
     def test_a_password_installs_the_hubs_key_once_before_the_probe(self) -> None:
         calls = self.fake_host(existing_port=None)
         self.enterContext(mock.patch.object(rs, "hub_public_key", mock.AsyncMock(return_value="ssh-ed25519 AAAAtest hub")))
