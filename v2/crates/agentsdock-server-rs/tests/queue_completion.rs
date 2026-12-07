@@ -398,3 +398,136 @@ async fn chat_reference_grants_route_injects_routes_block_and_health_advertises_
     assert_eq!(back_routes.len(), 1);
     assert_eq!(back_routes[0]["target_session_id"].as_str(), Some(src.id.as_str()));
 }
+
+#[tokio::test]
+async fn paused_head_never_deadlocks_subsequent_unpaused_queue_items() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(
+        ServerStore::open(
+            dir.path().join("db.sqlite3").to_str().unwrap(),
+            "test".into(),
+            String::new(),
+        )
+        .unwrap(),
+    );
+    let sess = store
+        .create_session(None, "Mixed Queue".into(), Backend::Gemini, None, None, None, None)
+        .unwrap();
+
+    // Seed a mixed legacy queue on disk: [paused-head, unpaused-stuck] while session is idle.
+    let queues_dir = dir.path().join("queues");
+    std::fs::create_dir_all(&queues_dir).unwrap();
+    let seeded = vec![
+        agentsdock_proto::QueuedTurn {
+            id: "q_paused_head".into(),
+            session_id: sess.id.clone(),
+            prompt: "parked-after-stop".into(),
+            position: 1,
+            mode: "queue".into(),
+            created_at: "2026-12-07T10:14:54Z".into(),
+            backend: Some(Backend::Gemini),
+            paused: Some(true),
+            pause_reason: Some("stopped".into()),
+            ..Default::default()
+        },
+        agentsdock_proto::QueuedTurn {
+            id: "q_stuck_unpaused".into(),
+            session_id: sess.id.clone(),
+            prompt: "stuck-unpaused".into(),
+            position: 2,
+            mode: "queue".into(),
+            created_at: "2026-12-07T10:16:14Z".into(),
+            backend: Some(Backend::Gemini),
+            paused: None,
+            pause_reason: None,
+            ..Default::default()
+        },
+    ];
+    std::fs::write(
+        queues_dir.join(format!("{}.json", sess.id)),
+        serde_json::to_vec(&seeded).unwrap(),
+    )
+    .unwrap();
+
+    let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+    let coordinator = Arc::new(
+        QueueCoordinator::new(store.clone(), dir.path().into()).with_launcher(Arc::new(
+            move |st, s, run_id, prompt| {
+                let (cancel, _rx) = tokio::sync::oneshot::channel();
+                st.register_active_run(&s.id, &run_id, cancel);
+                let _ = started_tx.send((run_id, prompt));
+            },
+        )),
+    );
+    let _router = router_with_state(coordinator.clone());
+
+    // 1. Sending a new message while idle with [paused, unpaused] must kick draining of the
+    //    unpaused item rather than stranding all unpaused turns forever.
+    let rcpt = coordinator
+        .admit_turn(&sess.id, TurnRequest { prompt: "go on".into(), ..Default::default() })
+        .await
+        .unwrap();
+    assert_eq!(rcpt.status_code, 202);
+    let (run1, prompt1) = tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(prompt1, "stuck-unpaused");
+
+    // Paused head must remain parked at position 1; "go on" must remain queued at position 2.
+    let q_mid = coordinator.list_queue(&sess.id);
+    assert_eq!(q_mid.len(), 2);
+    assert_eq!(q_mid[0].id, "q_paused_head");
+    assert_eq!(q_mid[0].paused, Some(true));
+    assert_eq!(q_mid[1].prompt, "go on");
+
+    // 2. Completing run1 must skip q_paused_head and drain "go on".
+    store
+        .append_event(
+            &sess.id,
+            Event {
+                event_type: "turn_finished".into(),
+                run_id: Some(run1.clone()),
+                ..Default::default()
+            },
+            4096,
+        )
+        .unwrap();
+    store.finish_active_run(&sess.id, &run1);
+    let (run2, prompt2) = tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(prompt2, "go on");
+
+    // 3. Completing run2 leaves only q_paused_head parked; a fresh send starts immediately.
+    store
+        .append_event(
+            &sess.id,
+            Event {
+                event_type: "turn_finished".into(),
+                run_id: Some(run2.clone()),
+                ..Default::default()
+            },
+            4096,
+        )
+        .unwrap();
+    store.finish_active_run(&sess.id, &run2);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(started_rx.try_recv().is_err(), "paused head must NOT auto-run");
+    assert!(!store.get_session(&sess.id).unwrap().unwrap().running);
+    let fresh = coordinator
+        .admit_turn(&sess.id, TurnRequest { prompt: "fresh-after-drain".into(), ..Default::default() })
+        .await
+        .unwrap();
+    assert_eq!(fresh.status_code, 200);
+    let (_run3, prompt3) = tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(prompt3, "fresh-after-drain");
+    let q_final = coordinator.list_queue(&sess.id);
+    assert_eq!(q_final.len(), 1);
+    assert_eq!(q_final[0].id, "q_paused_head");
+    assert_eq!(q_final[0].paused, Some(true));
+}

@@ -178,6 +178,7 @@ impl QueueCoordinator {
         self.validate_session_admissible(&sess)?;
 
         let is_fenced = self.stop_fences.lock().contains(session_id);
+        let is_running = sess.running || self.store.is_session_running(session_id);
         // load-bearing: paused-after-stop items remain parked in the queue shelf and must NOT
         // trap new user messages sent while the chat is idle.
         let has_active_queue = self
@@ -191,7 +192,7 @@ impl QueueCoordinator {
             && sess.backend == Backend::Gemini
             && self.steer_hook.lock().is_none()
             && crate::gemini_acp::is_gemini_session_steerable(session_id);
-        let receipt = if sess.running || self.store.is_session_running(session_id) || is_fenced || has_active_queue {
+        let receipt = if is_running || is_fenced || has_active_queue {
             self.enqueue_locked(&sess, req)?
         } else {
             self.start_locked(&sess, req, None, None)?
@@ -203,12 +204,28 @@ impl QueueCoordinator {
         }
         let queued_id_for_steer = if can_auto_steer_gemini
             && receipt.status_code == StatusCode::ACCEPTED.as_u16()
-            && receipt.body.get("position").and_then(|v| v.as_i64()) == Some(1)
         {
-            receipt.body.get("queued_id").and_then(|v| v.as_str()).map(ToString::to_string)
+            receipt
+                .body
+                .get("queued_id")
+                .and_then(|v| v.as_str())
+                .filter(|qid| {
+                    // Treat this item as eligible for auto-steer when it is the first unpaused row,
+                    // even if paused-after-stop items are parked ahead of it.
+                    self.queues
+                        .lock()
+                        .get(session_id)
+                        .and_then(|list| list.iter().find(|t| !t.paused.unwrap_or(false)))
+                        .is_some_and(|first| first.id == *qid)
+                })
+                .map(ToString::to_string)
         } else {
             None
         };
+        let should_kick_idle_drain = !is_running
+            && !is_fenced
+            && receipt.status_code == StatusCode::ACCEPTED.as_u16()
+            && queued_id_for_steer.is_none();
         drop(_guard);
         if let Some(qid) = queued_id_for_steer {
             if let Some(coord) = self.store.queue_owner.read().upgrade() {
@@ -217,6 +234,10 @@ impl QueueCoordinator {
                     let _ = coord.run_queued_turn_now_inner(&sid, &qid, true).await;
                 });
             }
+        } else if should_kick_idle_drain {
+            // load-bearing: if an idle session already had unpaused queued rows (for example,
+            // legacy queue state behind a paused row), kick drain immediately so it cannot stall.
+            let _ = self.drain_next_queued_turn(session_id).await;
         }
         Ok(receipt)
     }
@@ -414,7 +435,14 @@ impl QueueCoordinator {
         if sess.running || self.store.is_session_running(session_id) || sess.archived { return Ok(None); }
         let next_item = {
             let q = self.queues.lock();
-            let Some(item) = q.get(session_id).and_then(|list| list.first()).filter(|t| !t.paused.unwrap_or(false)) else { return Ok(None); };
+            // load-bearing: skip paused-after-stop items parked ahead of active queued rows so
+            // Stop -> Send new turn -> Queue follow-up (or legacy mixed queues) never deadlocks.
+            let Some(item) = q
+                .get(session_id)
+                .and_then(|list| list.iter().find(|t| !t.paused.unwrap_or(false)))
+            else {
+                return Ok(None);
+            };
             item.clone()
         };
         let id = next_item.id.clone();
