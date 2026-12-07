@@ -1424,31 +1424,24 @@ async fn run_codex_app_server_turn(
                             continue;
                         }
                         watchdog.record_activity(std::time::Instant::now());
-                        if n.method == "turn/completed" {
-                            break;
-                        }
-                        if n.method == "turn/failed" {
-                            had_error = true;
-                            let msg = n.params.pointer("/error/message").or_else(|| n.params.get("message"))
-                                .and_then(|v| v.as_str()).unwrap_or("Codex turn failed").to_string();
-                            CAPACITY_TRACKER.note_error_message(run_id, &msg);
-                            let _ = store.append_event(&sess.id, Event {
-                                event_type: "error".into(),
-                                run_id: Some(run_id.to_string()),
-                                backend: Some(Backend::Codex),
-                                message: Some(msg),
-                                ..Default::default()
-                            }, 4096);
-                            break;
-                        }
                         let cur_seq = store.max_event_seq(&sess.id).unwrap_or(0);
                         for ev in projector.project(&n, cur_seq) {
+                            if ev.event_type == "error" {
+                                had_error = true;
+                                if let Some(msg) = &ev.message {
+                                    CAPACITY_TRACKER.note_error_message(run_id, msg);
+                                }
+                            }
                             if ev.event_type == "assistant_text" {
                                 if let Some(ref t) = ev.text {
                                     acc_text.push_str(t);
                                 }
                             }
                             let _ = store.append_event(&sess.id, ev, 4096);
+                        }
+                        if matches!(n.method.as_str(), "turn/completed" | "turn/failed") {
+                            stopped = n.params.pointer("/turn/status").and_then(|s| s.as_str()) == Some("interrupted");
+                            break;
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,

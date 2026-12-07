@@ -720,6 +720,16 @@ impl CodexEventProjector {
     pub fn project(&mut self, notif: &CodexNotification, current_seq: i64) -> Vec<Event> {
         let mut out = Vec::new();
         match notif.method.as_str() {
+            "turn/completed" | "turn/failed" => {
+                let turn_error = notif.params.pointer("/turn/error").filter(|e| !e.is_null());
+                if notif.method == "turn/failed" || turn_error.is_some() || notif.params.pointer("/turn/status").and_then(|s| s.as_str()) == Some("failed") {
+                    let message = turn_error.or_else(|| notif.params.get("error"))
+                        .and_then(|e| e.get("message").and_then(|s| s.as_str()).or_else(|| e.as_str()))
+                        .or_else(|| notif.params.get("message").and_then(|s| s.as_str()))
+                        .unwrap_or("Codex turn failed");
+                    out.push(Event { event_type: "error".into(), run_id: Some(self.run_id.clone()), backend: Some(Backend::Codex), message: Some(message.to_string()), ..Default::default() });
+                }
+            }
             "item/agentMessage/delta" => {
                 let delta = notif.params.get("delta").and_then(|v| v.as_str()).unwrap_or("");
                 if !delta.is_empty() {
@@ -841,6 +851,23 @@ pub fn build_exec_rollover_prompt(reason: &str, fork_memory: &str, user_prompt: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completed_turn_reports_the_provider_failure() {
+        let mut projector = CodexEventProjector::new("run".into());
+        for (method, params, expected) in [
+            ("turn/completed", serde_json::json!({"turn":{"status":"failed","error":{"message":"model not supported"}}}), Some("model not supported")),
+            ("turn/failed", serde_json::json!({"error":{"message":"network error"}}), Some("network error")),
+            ("turn/completed", serde_json::json!({"turn":{"status":"completed","error":null}}), None),
+        ] {
+            let events = projector.project(&CodexNotification { seq: 1, method: method.into(), params }, 0);
+            assert_eq!(events.len(), usize::from(expected.is_some()));
+            if let Some(message) = expected {
+                assert_eq!(events[0].event_type, "error");
+                assert_eq!(events[0].message.as_deref(), Some(message));
+            }
+        }
+    }
 
     #[tokio::test]
     async fn supervisor_multiplexes_rpcs_interactions_watermark_and_retired_drain() {

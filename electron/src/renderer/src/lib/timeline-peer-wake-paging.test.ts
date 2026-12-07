@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it, vi } from 'vitest'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -12,6 +13,7 @@ import { cachedTimelineProjection, clearTimelineProjectionCache } from './timeli
 import { PAGED_MAILBOX_WAKE_PROMPT, peerMailboxWakePagingFixture } from './test-fixtures/peer-mailbox-wake-paging'
 
 vi.mock('electron', () => ({ app: { getPath: () => '/tmp' } }))
+vi.mock('./analytics', () => ({ trackEvent: vi.fn() }))
 import { LocalCache } from '../../../main/persistence'
 
 const fixture = peerMailboxWakePagingFixture()

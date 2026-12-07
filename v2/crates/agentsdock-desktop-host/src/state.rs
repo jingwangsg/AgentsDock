@@ -865,17 +865,16 @@ impl DesktopHostState {
             .ok()
             .and_then(|v| v.get("jobs").and_then(|j| j.as_array()).cloned())
             .unwrap_or_default();
-        let (folder_order, shared_folder_order) = match folder_res {
-            Ok(v) => {
-                let arr = v
-                    .get("order")
-                    .and_then(|o| o.as_array())
-                    .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect::<Vec<_>>())
-                    .unwrap_or_default();
-                let shared = v.get("shared").and_then(|b| b.as_bool()).unwrap_or(v["order"].is_array());
-                (arr, shared)
+        let response = folder_res.unwrap_or(Value::Null);
+        let (folder_order, shared_folder_order) = match response["order"].as_array() {
+            Some(order) => (
+                order.iter().filter_map(|name| name.as_str().map(str::to_owned)).collect(),
+                response.get("shared").and_then(Value::as_bool).unwrap_or(true),
+            ),
+            None => {
+                let saved = self.get_preference(&format!("{pid}:folderOrder"), json!([]));
+                (serde_json::from_value::<Vec<String>>(saved).unwrap_or_default(), false)
             }
-            Err(_) => (Vec::new(), false),
         };
         let runtime_catalog = catalog_res.ok();
         let unread_count = sessions_json

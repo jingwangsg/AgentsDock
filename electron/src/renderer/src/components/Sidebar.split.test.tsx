@@ -1,4 +1,5 @@
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AgentsDockAPI } from '@shared/ipc'
 import type { PublicServerProfile, Session } from '@shared/types'
@@ -68,6 +69,22 @@ describe('sidebar split pane context', () => {
     expect(container.querySelector('.session-pane-marker')).not.toBeInTheDocument()
     expect(within(row).queryByText(/split pane/i)).not.toBeInTheDocument()
     expect(row).not.toHaveTextContent(/(?:^|\s)[12](?:\s|$)/)
+  })
+
+  it('opens a different timeline when the title in its draggable row is clicked', async () => {
+    const user = userEvent.setup()
+    const session = sessions[1]
+    const cached = vi.fn().mockResolvedValue({
+      session, events: [], files: [], queuedTurns: [], hasMoreEvents: false, filesTotal: 0, cachedAt: Date.now()
+    })
+    Object.assign(window.agentsDock, { timeline: { cached, subscribe: vi.fn().mockResolvedValue(undefined) } })
+    render(<Sidebar />)
+
+    await user.click(screen.getByText(session.title))
+
+    expect(cached).toHaveBeenCalledWith(session.id)
+    expect(useAppStore.getState().selectedSessionId).toBe(session.id)
+    expect(screen.getByText(session.title).closest('.session-row')).toHaveClass('selected')
   })
 
   it('opens Team Network from one labeled action and disables it during a profile switch', () => {
