@@ -1,5 +1,11 @@
 # Public development log
 
+## 2026-12-07 — Android build 201 restores the React Native UI on the Rust client
+
+- Both v2 Android packaging commands now build the arm64 Rust JNI library and bundle it with the existing React Native application. The package audit requires the original launcher, the JavaScript bundle and the Rust library.
+- Built from `fbf74682`. On an isolated Android 35 arm64 emulator, a signed sideload update from Compose build 200 to React Native build 201 kept the original install time and Android app ID. The process loaded the Rust JNI library and opened its SQLite WAL/FTS5 database. The sidebar displayed two synthetic sessions from a Rust Hub; switching sessions displayed the selected transcript and composer.
+- TypeScript, 21 Android contract tests and the native project verifier passed. All 22 loadable ELF sections in the packaged JNI library matched the compiler output. Physical-device installation and migration of Compose-specific preferences were not tested.
+
 ## 2026-12-07 — Complete Rust/v2 session revert parity across Codex, Claude, QUIC, desktop host, and local cache sync
 
 - **Native Codex & Claude rewind correctness (`agentsdock-server-rs`):**
