@@ -27,7 +27,7 @@ const keyboardControllerPatch = read('patches/react-native-keyboard-controller@1
 
 test('Android release identity, LAN access, keyboard resize, icon, and notification metadata are explicit', () => {
   assert.equal(config.android.package, 'com.zhengyiluo.agentsdock')
-  assert.equal(config.android.versionCode, 201)
+  assert.equal(config.android.versionCode, 202)
   assert.equal(config.android.usesCleartextTraffic, true)
   assert.equal(config.android.allowBackup, false)
   assert.equal(config.android.softwareKeyboardLayoutMode, 'resize')
