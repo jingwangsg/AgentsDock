@@ -59,14 +59,13 @@ pub struct QueueCoordinator {
 
 impl QueueCoordinator {
     pub fn new(store: Arc<ServerStore>, state_dir: PathBuf) -> Self {
-        let loaded = load_all_queues_from_disk(&state_dir);
         let launcher: TurnLauncher = Arc::new(|st, sess, run_id, prompt| {
             crate::providers::spawn_provider_turn(st, sess, run_id, prompt);
         });
         Self {
             store, state_dir,
             admission_locks: Mutex::new(HashMap::new()), stop_locks: Mutex::new(HashMap::new()),
-            stop_fences: Mutex::new(HashSet::new()), queues: Mutex::new(loaded),
+            stop_fences: Mutex::new(HashSet::new()), queues: Mutex::new(HashMap::new()),
             receipts: Mutex::new(HashMap::new()), launcher, steer_hook: Mutex::new(None),
             stop_timeout: Duration::from_secs(DEFAULT_STOP_TIMEOUT_SECS),
         }
@@ -77,25 +76,60 @@ impl QueueCoordinator {
     pub fn with_stop_timeout(mut self, timeout: Duration) -> Self { self.stop_timeout = timeout; self }
     pub fn set_steer_hook(&self, hook: Option<SteerHook>) { *self.steer_hook.lock() = hook; }
 
-    fn admission_lock(&self, sid: &str) -> Arc<AsyncMutex<()>> {
-        self.admission_locks.lock().entry(sid.to_string()).or_insert_with(|| Arc::new(AsyncMutex::new(()))).clone()
+    fn admission_lock(&self, sid: &str) -> Result<Arc<AsyncMutex<()>>, (StatusCode, Value)> {
+        self.load_queue(sid).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Value::String(e.to_string())))?;
+        Ok(self.admission_locks.lock().entry(sid.to_string()).or_insert_with(|| Arc::new(AsyncMutex::new(()))).clone())
     }
     fn stop_lock(&self, sid: &str) -> Arc<AsyncMutex<()>> {
         self.stop_locks.lock().entry(sid.to_string()).or_insert_with(|| Arc::new(AsyncMutex::new(()))).clone()
     }
     fn persist_queue(&self, sid: &str, items: &[QueuedTurn]) {
         let path = self.state_dir.join("queues").join(format!("{}.json", sanitize_segment(sid)));
-        if items.is_empty() { let _ = std::fs::remove_file(path); } else { let _ = atomic_write_json(&path, &items); }
+        // An empty file takes precedence over an older imported SQLite queue on restart.
+        if let Err(error) = atomic_write_json(&path, &items) {
+            tracing::warn!(%sid, %error, "Could not persist the turn queue");
+        }
     }
 
     pub fn list_queue(&self, session_id: &str) -> Vec<QueuedTurn> {
-        let mut items = self.queues.lock().get(session_id).cloned().unwrap_or_default();
-        if items.is_empty() {
-            if let Ok(db_items) = self.store.list_queued(session_id) {
-                if !db_items.is_empty() { items = db_items; }
+        self.queue_snapshot(session_id).unwrap_or_default()
+    }
+
+    pub(crate) fn queue_snapshot(&self, session_id: &str) -> anyhow::Result<Vec<QueuedTurn>> {
+        self.load_queue(session_id)?;
+        Ok(self.queues.lock().get(session_id).cloned().unwrap_or_default())
+    }
+
+    fn load_queue(&self, sid: &str) -> anyhow::Result<()> {
+        let mut queues = self.queues.lock();
+        if queues.contains_key(sid) { return Ok(()); }
+        let path = self.state_dir.join("queues").join(format!("{}.json", sanitize_segment(sid)));
+        let (mut rows, imported): (Vec<QueuedTurn>, _) = match std::fs::read(path) {
+            Ok(bytes) => (serde_json::from_slice(&bytes)?, false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let rows = self.store.list_imported_queue(sid)?;
+                if rows.is_empty() { return Ok(()); }
+                (rows, true)
             }
+            Err(e) => return Err(e.into()),
+        };
+        anyhow::ensure!(rows.iter().all(|r| r.session_id == sid && !r.id.is_empty()), "invalid saved turn queue for {sid}");
+        if !rows.is_empty() {
+            // A crash can leave a stale snapshot after the queued turn was durably consumed.
+            let consumed: HashSet<_> = self.store.load_session_events_by_types(sid, &["turn_started", "turn_unqueued", "turn_steered"])?
+                .into_iter().filter_map(|e| e.queued_id).collect();
+            rows.retain(|r| !consumed.contains(&r.id));
+            if imported {
+                // SQLite-only rows used to be displayed but never dispatched. Require an explicit Run Now.
+                for row in &mut rows {
+                    row.paused = Some(true);
+                    if row.pause_reason.is_none() { row.pause_reason = Some("imported".into()); }
+                }
+            }
+            renumber_positions(&mut rows);
         }
-        items
+        queues.insert(sid.to_owned(), rows);
+        Ok(())
     }
 
     fn validate_session_admissible(&self, sess: &Session) -> Result<(), (StatusCode, Value)> {
@@ -115,7 +149,7 @@ impl QueueCoordinator {
         if req.purpose.as_deref() == Some(crate::store::RESTART_RESUME_PURPOSE) {
             return Err((StatusCode::BAD_REQUEST, Value::String("Restart recovery is admitted by the original server.".into())));
         }
-        let lock = self.admission_lock(session_id);
+        let lock = self.admission_lock(session_id)?;
         let _guard = lock.lock().await;
 
         if let Some(ref req_id) = req.client_request_id {
@@ -132,10 +166,10 @@ impl QueueCoordinator {
 
         let is_fenced = self.stop_fences.lock().contains(session_id);
         let has_queue = !self.queues.lock().get(session_id).map(Vec::is_empty).unwrap_or(true);
-        let receipt = if sess.running || is_fenced || has_queue {
+        let receipt = if sess.running || self.store.is_session_running(session_id) || is_fenced || has_queue {
             self.enqueue_locked(&sess, req)?
         } else {
-            self.start_locked(&sess, req)?
+            self.start_locked(&sess, req, None)?
         };
         if let Some(req_id) = receipt.body.get("client_request_id").and_then(|v| v.as_str()) {
             let mut r = self.receipts.lock();
@@ -190,7 +224,7 @@ impl QueueCoordinator {
         Ok(TurnReceipt { status_code: StatusCode::ACCEPTED.as_u16(), body })
     }
 
-    fn start_locked(&self, sess: &Session, req: TurnRequest) -> Result<TurnReceipt, (StatusCode, Value)> {
+    fn start_locked(&self, sess: &Session, req: TurnRequest, queued_id: Option<String>) -> Result<TurnReceipt, (StatusCode, Value)> {
         let run_id = format!("run_{}", &Uuid::new_v4().simple().to_string()[..12]);
         let req_id = req.client_request_id.clone();
         let mut ev_extra = BTreeMap::new();
@@ -199,13 +233,23 @@ impl QueueCoordinator {
         if let Some(ref sid) = req.shared_chat_id { ev_extra.insert("shared_chat_id".into(), Value::String(sid.clone())); }
         if let Some(ref djid) = req.digest_job_id { ev_extra.insert("digest_job_id".into(), Value::String(djid.clone())); }
         if let Some(ref sk) = req.skill_selection { ev_extra.insert("skill_selection".into(), sk.clone()); }
+        // Snapshot readers must see the dequeue at the same boundary as its durable start event.
+        let mut queues = queued_id.as_ref().map(|_| self.queues.lock());
         let ev = self.store.append_event(&sess.id, Event {
-            event_type: "turn_started".into(), run_id: Some(run_id.clone()),
+            event_type: "turn_started".into(), run_id: Some(run_id.clone()), queued_id,
             backend: req.backend.or(Some(sess.backend)), prompt: Some(req.prompt.clone()), purpose: req.purpose,
             file_ids: req.file_ids, chat_references: req.chat_references, team_references: req.team_references,
             extra: ev_extra, ..Default::default()
         }, 4096).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Value::String(e.to_string())))?;
 
+        if let (Some(list), Some(id)) = (queues.as_mut().and_then(|q| q.get_mut(&sess.id)), ev.queued_id.as_ref()) {
+            if let Some(pos) = list.iter().position(|t| &t.id == id) {
+                list.remove(pos);
+                renumber_positions(list);
+                self.persist_queue(&sess.id, list);
+            }
+        }
+        drop(queues);
         let updated_sess = self.store.get_session(&sess.id).ok().flatten().unwrap_or_else(|| sess.clone());
         (self.launcher)(self.store.clone(), updated_sess.clone(), run_id, req.prompt);
 
@@ -215,39 +259,34 @@ impl QueueCoordinator {
     }
 
     pub async fn drain_next_queued_turn(&self, session_id: &str) -> Result<Option<TurnReceipt>, (StatusCode, Value)> {
-        let lock = self.admission_lock(session_id);
+        let lock = self.admission_lock(session_id)?;
         let _guard = lock.lock().await;
         if self.stop_fences.lock().contains(session_id) { return Ok(None); }
         let Some(sess) = self.store.get_session(session_id).ok().flatten() else { return Ok(None); };
-        if sess.running || sess.archived { return Ok(None); }
+        if sess.running || self.store.is_session_running(session_id) || sess.archived { return Ok(None); }
         let next_item = {
-            let mut q = self.queues.lock();
-            let Some(list) = q.get_mut(session_id) else { return Ok(None); };
-            let Some(pos) = list.iter().position(|t| !t.paused.unwrap_or(false)) else { return Ok(None); };
-            let item = list.remove(pos);
-            renumber_positions(list);
-            self.persist_queue(session_id, list);
-            item
+            let q = self.queues.lock();
+            let Some(item) = q.get(session_id).and_then(|list| list.first()).filter(|t| !t.paused.unwrap_or(false)) else { return Ok(None); };
+            item.clone()
         };
-        Ok(Some(self.start_locked(&sess, queued_turn_to_request(next_item))?))
+        let id = next_item.id.clone();
+        Ok(Some(self.start_locked(&sess, queued_turn_to_request(next_item), Some(id))?))
     }
 
     pub async fn recover_queued_turns_on_startup(&self) -> usize {
-        let session_ids: Vec<String> = {
-            let loaded = load_all_queues_from_disk(&self.state_dir);
-            let mut q = self.queues.lock();
-            for (sid, items) in loaded { q.entry(sid).or_insert(items); }
-            q.keys().cloned().collect()
-        };
         let mut started = 0usize;
-        for sid in session_ids {
-            if let Ok(Some(_)) = self.drain_next_queued_turn(&sid).await { started += 1; }
+        for sid in load_all_queues_from_disk(&self.state_dir).into_keys() {
+            match self.drain_next_queued_turn(&sid).await {
+                Ok(Some(_)) => started += 1,
+                Ok(None) => {}
+                Err((status, detail)) => tracing::warn!(%sid, %status, %detail, "Queue recovery left the turn pending"),
+            }
         }
         started
     }
 
     pub async fn delete_queued_turn(&self, session_id: &str, queued_id: &str) -> Result<Vec<QueuedTurn>, (StatusCode, Value)> {
-        let lock = self.admission_lock(session_id);
+        let lock = self.admission_lock(session_id)?;
         let _guard = lock.lock().await;
         if self.store.get_session(session_id).ok().flatten().is_none() {
             return Err((StatusCode::NOT_FOUND, Value::String("session not found".into())));
@@ -269,7 +308,7 @@ impl QueueCoordinator {
     }
 
     pub async fn patch_queued_turn(&self, session_id: &str, queued_id: &str, req: UpdateQueuedTurnBody) -> Result<(QueuedTurn, Vec<QueuedTurn>), (StatusCode, Value)> {
-        let lock = self.admission_lock(session_id);
+        let lock = self.admission_lock(session_id)?;
         let _guard = lock.lock().await;
         if self.store.get_session(session_id).ok().flatten().is_none() {
             return Err((StatusCode::NOT_FOUND, Value::String("session not found".into())));
@@ -302,7 +341,7 @@ impl QueueCoordinator {
     }
 
     pub async fn move_queued_turn(&self, session_id: &str, queued_id: &str, req: MoveQueuedTurnBody) -> Result<Vec<QueuedTurn>, (StatusCode, Value)> {
-        let lock = self.admission_lock(session_id);
+        let lock = self.admission_lock(session_id)?;
         let _guard = lock.lock().await;
         if self.store.get_session(session_id).ok().flatten().is_none() {
             return Err((StatusCode::NOT_FOUND, Value::String("session not found".into())));
@@ -333,7 +372,7 @@ impl QueueCoordinator {
     }
 
     pub async fn run_queued_turn_now(&self, session_id: &str, queued_id: &str) -> Result<TurnReceipt, (StatusCode, Value)> {
-        let lock = self.admission_lock(session_id);
+        let lock = self.admission_lock(session_id)?;
         let _guard = lock.lock().await;
         let sess = self.store.get_session(session_id).ok().flatten()
             .ok_or_else(|| (StatusCode::NOT_FOUND, Value::String("session not found".into())))?;
@@ -382,7 +421,7 @@ impl QueueCoordinator {
             }
             self.store.stop_active_run(session_id);
         }
-        self.start_locked(&sess, queued_turn_to_request(item))
+        self.start_locked(&sess, queued_turn_to_request(item), Some(queued_id.to_owned()))
     }
 
     pub async fn skip_cross_chat_delivery(&self, session_id: &str, queued_id: &str, req: SkipCrossChatBody) -> Result<Vec<QueuedTurn>, (StatusCode, Value)> {
@@ -392,7 +431,7 @@ impl QueueCoordinator {
         if has_env == (has_exch || has_leg) || has_exch != has_leg {
             return Err((StatusCode::UNPROCESSABLE_ENTITY, Value::String("provide exactly cross_chat_envelope_id or both cross_chat_exchange_id and cross_chat_exchange_leg_id".into())));
         }
-        let lock = self.admission_lock(session_id);
+        let lock = self.admission_lock(session_id)?;
         let _guard = lock.lock().await;
         if self.store.get_session(session_id).ok().flatten().is_none() {
             return Err((StatusCode::NOT_FOUND, Value::String("session not found".into())));
@@ -435,9 +474,12 @@ impl QueueCoordinator {
         }
         let s_lock = self.stop_lock(session_id);
         let _stop_guard = s_lock.lock().await;
-        self.stop_fences.lock().insert(session_id.to_string());
 
         let paused_queued = {
+            // A completion and Stop must agree which side of the fence owns the head row.
+            let admission = self.admission_lock(session_id)?;
+            let _guard = admission.lock().await;
+            self.stop_fences.lock().insert(session_id.to_string());
             let mut q = self.queues.lock();
             let mut count = 0usize;
             if let Some(list) = q.get_mut(session_id) {
@@ -498,6 +540,8 @@ impl QueueCoordinator {
 }
 
 pub async fn stop_session_fenced(store: &Arc<ServerStore>, session_id: &str) -> Result<Value, (StatusCode, Value)> {
+    let owner = store.queue_owner.read().upgrade();
+    if let Some(owner) = owner { return owner.stop_session_fenced(session_id).await; }
     QueueCoordinator::from_store(store.clone()).stop_session_fenced(session_id).await
 }
 
@@ -558,6 +602,7 @@ pub fn router(store: Arc<ServerStore>) -> Router {
 }
 
 pub fn router_with_state(coord: Arc<QueueCoordinator>) -> Router {
+    *coord.store.queue_owner.write() = Arc::downgrade(&coord);
     Router::new()
         .route("/api/sessions/:session_id/turns", post(post_turn_route))
         .route("/api/sessions/:session_id/queue", get(list_queue_route))
@@ -581,7 +626,10 @@ async fn post_turn_route(State(c): State<Arc<QueueCoordinator>>, Path(sid): Path
 async fn list_queue_route(State(c): State<Arc<QueueCoordinator>>, Path(sid): Path<String>, headers: HeaderMap) -> Response {
     if let Err(r) = check_auth(&c.store, &headers) { return r; }
     if c.store.get_session(&sid).ok().flatten().is_none() { return json_error(StatusCode::NOT_FOUND, "session not found"); }
-    Json(serde_json::json!({ "queued_turns": c.list_queue(&sid) })).into_response()
+    match c.queue_snapshot(&sid) {
+        Ok(items) => Json(serde_json::json!({ "queued_turns": items })).into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
 }
 async fn delete_queue_route(State(c): State<Arc<QueueCoordinator>>, Path((sid, qid)): Path<(String, String)>, headers: HeaderMap) -> Response {
     if let Err(r) = check_auth(&c.store, &headers) { return r; }

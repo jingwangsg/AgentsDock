@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, oneshot};
 use uuid::Uuid;
@@ -178,6 +178,7 @@ pub struct ServerStore {
     deleted_sessions: Mutex<Vec<(u64, String)>>,
     /// Live subprocess cancellation channels keyed by session_id -> (run_id, backend, cancel_tx).
     active_runs: Mutex<HashMap<String, (String, Backend, oneshot::Sender<()>)>>,
+    pub(crate) queue_owner: RwLock<Weak<crate::queue_ops::QueueCoordinator>>,
     /// Active port tunnel counters enforcing global (64) & per-session (16) caps.
     active_tunnels_total: AtomicUsize,
     active_tunnels_per_session: Mutex<HashMap<String, usize>>,
@@ -427,6 +428,7 @@ impl ServerStore {
             deleting_sessions: Mutex::new(HashSet::new()),
             deleted_sessions: Mutex::new(Vec::new()),
             active_runs: Mutex::new(HashMap::new()),
+            queue_owner: RwLock::new(Weak::new()),
             active_tunnels_total: AtomicUsize::new(0),
             active_tunnels_per_session: Mutex::new(HashMap::new()),
             ptys: Mutex::new(HashMap::new()),
@@ -1744,6 +1746,14 @@ impl ServerStore {
         drop(runs);
         if matches {
             let _ = self.set_session_running(session_id, false);
+            if let Some(queue) = self.queue_owner.read().upgrade() {
+                let session_id = session_id.to_owned();
+                tokio::spawn(async move {
+                    if let Err((status, detail)) = queue.drain_next_queued_turn(&session_id).await {
+                        tracing::warn!(%session_id, %status, %detail, "Could not start the next queued turn");
+                    }
+                });
+            }
         }
     }
 
@@ -2608,6 +2618,13 @@ impl ServerStore {
     }
 
     pub fn list_queued(&self, session_id: &str) -> Result<Vec<QueuedTurn>> {
+        if let Some(queue) = self.queue_owner.read().upgrade() {
+            return queue.queue_snapshot(session_id);
+        }
+        self.list_imported_queue(session_id)
+    }
+
+    pub(crate) fn list_imported_queue(&self, session_id: &str) -> Result<Vec<QueuedTurn>> {
         self.local.list_queued_turns(PROFILE_LOCAL, session_id)
     }
 
