@@ -2855,29 +2855,47 @@ class RemoteServerManager:
 
         A CLI that fails goes into `job.cli_failures` and the next one still runs, unless it would fail the same way."""
         products = {**CLI_PRODUCT_NAMES, "gemini": "Antigravity CLI"} if gemini else CLI_PRODUCT_NAMES
+        transient_markers = (
+            "curl: (22)", "curl: (28)", "curl: (35)", "curl: (52)", "curl: (56)", "curl: (7)",
+            "exit status: 22", "returned error: 404", "returned error: 429",
+            "returned error: 500", "returned error: 502", "returned error: 503", "returned error: 504",
+            "connection reset", "timed out", "temporary failure in name resolution",
+        )
+        retry_delays = (2.0, 5.0)
         for backend, product in products.items():
             # The hub learns that a CLI was missing only from the server's answer, so this line says "Updating"
             # and the result line says "Installed".
             job.progress("cli", f"Updating {product}…")
-            try:
-                version, installed = await run(backend)
-                if installed:
-                    job.progress("cli", f"Installed {product} {version}".rstrip())
-                else:
-                    job.progress("cli", f"{product} {version or 'updated'}")
-            except asyncio.CancelledError:
-                # For a deploy, which stays deployed and reports this; update-all ends as cancelled.
-                job.cli_failures.append(f"CLI update cancelled at {product}.")
-                raise
-            except Exception as exc:  # noqa: BLE001 - the job view carries the message
-                detail = str(getattr(exc, "detail", None) or exc or exc.__class__.__name__)
-                # The next CLI would fail the same way: the server cannot be reached, or it still runs an update.
-                stopped = isinstance(exc, httpx.TransportError) or detail == CLI_UPDATE_RUNNING
-                failure = f"CLI update stopped at {product}: {detail}" if stopped else f"{product}: {detail}"
-                job.cli_failures.append(failure)
-                job.progress("cli", failure)
-                if stopped:
-                    return
+            attempt = 0
+            while True:
+                try:
+                    version, installed = await run(backend)
+                    if installed:
+                        job.progress("cli", f"Installed {product} {version}".rstrip())
+                    else:
+                        job.progress("cli", f"{product} {version or 'updated'}")
+                    break
+                except asyncio.CancelledError:
+                    # For a deploy, which stays deployed and reports this; update-all ends as cancelled.
+                    job.cli_failures.append(f"CLI update cancelled at {product}.")
+                    raise
+                except Exception as exc:  # noqa: BLE001 - the job view carries the message
+                    detail = str(getattr(exc, "detail", None) or exc or exc.__class__.__name__)
+                    # The next CLI would fail the same way: the server cannot be reached, or it still runs an update.
+                    stopped = isinstance(exc, httpx.TransportError) or detail == CLI_UPDATE_RUNNING
+                    lowered = detail.lower()
+                    if not stopped and attempt < len(retry_delays) and any(m in lowered for m in transient_markers):
+                        delay = retry_delays[attempt]
+                        attempt += 1
+                        job.progress("cli", f"{product}: transient download error; retrying in {int(delay)}s…")
+                        await asyncio.sleep(delay)
+                        continue
+                    failure = f"CLI update stopped at {product}: {detail}" if stopped else f"{product}: {detail}"
+                    job.cli_failures.append(failure)
+                    job.progress("cli", failure)
+                    if stopped:
+                        return
+                    break
 
     def _save_update_all(
         self,

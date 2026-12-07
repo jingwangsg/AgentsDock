@@ -202,27 +202,20 @@ def check_import(state, port, token):
         for sid in sessions:
             if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", sid):
                 raise RuntimeError("Invalid session ID in the legacy inventory")
-            session_row = db.execute("SELECT json FROM sessions WHERE id=?", (sid,)).fetchone()
-            stored_session = json.loads(session_row[0])
-            for key, value in sessions[sid].items():
-                if value is None or key == "running":
-                    continue
-                if key == "codex_thread_status" and isinstance(value, dict):
-                    value = value.get("type")
-                if key not in stored_session and (value is False or value == 0):
-                    continue
-                if stored_session.get(key) != value:
-                    raise RuntimeError(f"Rust session metadata mismatch for {sid} ({key})")
             event_file = state / "sessions" / sid / "events.jsonl"
             if not event_file.exists():
                 event_file = state / "events" / f"{sid}.jsonl"
             rows = dict(db.execute("SELECT seq,json FROM events WHERE session_id=?", (sid,)))
+            max_visible_seq = 0
             if event_file.exists():
                 with event_file.open() as events:
                     for line in events:
                         if not line.strip():
                             continue
                         original = json.loads(line)
+                        if original.get("type") != "_event_sequence_checkpoint" and isinstance(original.get("seq"), int):
+                            if original["seq"] > max_visible_seq:
+                                max_visible_seq = original["seq"]
                         stored = json.loads(rows.pop(original["seq"], "null"))
                         if not isinstance(stored, dict):
                             raise RuntimeError(f"Rust history missing a row in {sid} at sequence {original['seq']}")
@@ -235,6 +228,26 @@ def check_import(state, port, token):
                         total += 1
             if rows:
                 raise RuntimeError(f"Unexpected additional Rust events for {sid}")
+            session_row = db.execute("SELECT json FROM sessions WHERE id=?", (sid,)).fetchone()
+            stored_session = json.loads(session_row[0])
+            for key, value in sessions[sid].items():
+                if value is None or key == "running":
+                    continue
+                if key == "codex_thread_status" and isinstance(value, dict):
+                    value = value.get("type")
+                if key not in stored_session and (value is False or value == 0):
+                    continue
+                # On a hot preflight snapshot of an active chat, events.jsonl may be slightly ahead
+                # of sessions.json's cached latest_event_seq; Rust import advances it to max_visible_seq.
+                if (
+                    key == "latest_event_seq"
+                    and isinstance(value, int)
+                    and max_visible_seq >= value
+                    and stored_session.get(key) == max_visible_seq
+                ):
+                    continue
+                if stored_session.get(key) != value:
+                    raise RuntimeError(f"Rust session metadata mismatch for {sid} ({key})")
     log(f"Verified {len(sessions)} chat IDs and {total} history events")
     return set(sessions)
 

@@ -216,6 +216,30 @@ pub(crate) async fn update(
     .unwrap_or_else(|_| error(S::INTERNAL_SERVER_ERROR, "The CLI update task stopped."))
 }
 
+fn is_transient_cli_update_error(output: &str) -> bool {
+    let lowered = output.to_ascii_lowercase();
+    [
+        "curl: (22)",
+        "curl: (28)",
+        "curl: (35)",
+        "curl: (52)",
+        "curl: (56)",
+        "curl: (7)",
+        "exit status: 22",
+        "returned error: 404",
+        "returned error: 429",
+        "returned error: 500",
+        "returned error: 502",
+        "returned error: 503",
+        "returned error: 504",
+        "connection reset",
+        "timed out",
+        "temporary failure in name resolution",
+    ]
+    .iter()
+    .any(|marker| lowered.contains(marker))
+}
+
 async fn run(backend: Backend) -> Response {
     use StatusCode as S;
     if backend == Backend::Gemini
@@ -310,74 +334,101 @@ async fn run(backend: Backend) -> Response {
         }
     }
 
-    let mut cmd = Command::new("bash");
-    cmd.args(["-o", "pipefail", "-c"]);
-    let action = if let Some(ref exe) = executable.as_ref().filter(|_| !unmanaged) {
-        cmd.args(["exec 2>&1; exec \"$1\" update", "agentsdock-update"])
-            .arg(exe);
+    let retry_delays_secs = [2u64, 5u64];
+    let action = if executable.as_ref().filter(|_| !unmanaged).is_some() {
         "update"
     } else {
-        cmd.arg(format!("exec 2>&1; {installer}"));
         "install"
     };
-    cmd.current_dir(&home)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped());
-    scrub_update_command_env(&mut cmd);
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.as_std_mut().process_group(0);
-    }
-    let mut child = match cmd.kill_on_drop(true).spawn() {
-        Ok(child) => child,
-        Err(e) => {
-            if let Some(m) = moved_aside {
-                m.finish(false);
-            }
-            return error(S::INTERNAL_SERVER_ERROR, e);
+    let mut attempt = 0usize;
+    let (status, output) = loop {
+        let mut cmd = Command::new("bash");
+        cmd.args(["-o", "pipefail", "-c"]);
+        if let Some(ref exe) = executable.as_ref().filter(|_| !unmanaged) {
+            cmd.args(["exec 2>&1; exec \"$1\" update", "agentsdock-update"])
+                .arg(exe);
+        } else {
+            cmd.arg(format!("exec 2>&1; {installer}"));
         }
-    };
-    let mut stdout = child.stdout.take().unwrap();
-    let mut tail = Vec::new();
-    let result = tokio::time::timeout(Duration::from_secs(600), async {
-        let mut chunk = [0; 4096];
-        loop {
-            let n = stdout.read(&mut chunk).await?;
-            if n == 0 {
-                break;
-            }
-            tail.extend_from_slice(&chunk[..n]);
-            if tail.len() > 4096 {
-                tail.drain(..tail.len() - 4096);
-            }
+        cmd.current_dir(&home)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped());
+        scrub_update_command_env(&mut cmd);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.as_std_mut().process_group(0);
         }
-        child.wait().await
-    })
-    .await;
-    let status = match result {
-        Ok(Ok(status)) => status,
-        other => {
-            #[cfg(unix)]
-            if let Some(pid) = child.id() {
-                use nix::{
-                    sys::signal::{killpg, Signal},
-                    unistd::Pid,
-                };
-                let _ = killpg(Pid::from_raw(pid as i32), Signal::SIGKILL);
+        let mut child = match cmd.kill_on_drop(true).spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                if let Some(m) = moved_aside {
+                    m.finish(false);
+                }
+                return error(S::INTERNAL_SERVER_ERROR, e);
             }
-            let _ = child.kill().await;
-            if let Some(m) = moved_aside {
-                m.finish(false);
+        };
+        let mut stdout = child.stdout.take().unwrap();
+        let mut tail = Vec::new();
+        let result = tokio::time::timeout(Duration::from_secs(600), async {
+            let mut chunk = [0; 4096];
+            loop {
+                let n = stdout.read(&mut chunk).await?;
+                if n == 0 {
+                    break;
+                }
+                tail.extend_from_slice(&chunk[..n]);
+                if tail.len() > 4096 {
+                    tail.drain(..tail.len() - 4096);
+                }
             }
-            return error(
-                S::INTERNAL_SERVER_ERROR,
-                match other {
-                    Ok(Err(e)) => e.to_string(),
-                    _ => "The CLI update did not finish within 10 minutes.".into(),
-                },
+            child.wait().await
+        })
+        .await;
+        let status = match result {
+            Ok(Ok(status)) => status,
+            other => {
+                #[cfg(unix)]
+                if let Some(pid) = child.id() {
+                    use nix::{
+                        sys::signal::{killpg, Signal},
+                        unistd::Pid,
+                    };
+                    let _ = killpg(Pid::from_raw(pid as i32), Signal::SIGKILL);
+                }
+                let _ = child.kill().await;
+                if let Some(m) = moved_aside {
+                    m.finish(false);
+                }
+                return error(
+                    S::INTERNAL_SERVER_ERROR,
+                    match other {
+                        Ok(Err(e)) => e.to_string(),
+                        _ => "The CLI update did not finish within 10 minutes.".into(),
+                    },
+                );
+            }
+        };
+        let text = String::from_utf8_lossy(&tail);
+        let mut lines: Vec<_> = text.trim().lines().rev().take(5).collect();
+        lines.reverse();
+        let output = lines.join("\n");
+        if !status.success()
+            && attempt < retry_delays_secs.len()
+            && is_transient_cli_update_error(&output)
+        {
+            let delay = retry_delays_secs[attempt];
+            attempt += 1;
+            tracing::warn!(
+                backend = backend.as_str(),
+                attempt,
+                delay_secs = delay,
+                "Transient CLI update download error; retrying"
             );
+            tokio::time::sleep(Duration::from_secs(delay)).await;
+            continue;
         }
+        break (status, output);
     };
 
     let post_exe = resolve_update_binary(backend);
@@ -386,10 +437,6 @@ async fn run(backend: Backend) -> Response {
         m.finish(post_owned);
     }
 
-    let text = String::from_utf8_lossy(&tail);
-    let mut lines: Vec<_> = text.trim().lines().rev().take(5).collect();
-    lines.reverse();
-    let output = lines.join("\n");
     if !status.success() {
         return error(
             S::INTERNAL_SERVER_ERROR,
@@ -558,5 +605,14 @@ mod tests {
         fs::write(&bad, "#!/bin/sh\necho 'Something else'\n").unwrap();
         fs::set_permissions(&bad, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(!cursor_about_identifies_cli(&bad).await);
+    }
+
+    #[test]
+    fn transient_cli_update_error_classifier_matches_codex_curl_404() {
+        assert!(is_transient_cli_update_error(
+            "curl: (22) The requested URL returned error: 404\nError: `sh -c ...` failed with status exit status: 22"
+        ));
+        assert!(is_transient_cli_update_error("curl: (56) Recv failure: Connection reset by peer"));
+        assert!(!is_transient_cli_update_error("Could not detect the Codex installation method"));
     }
 }
