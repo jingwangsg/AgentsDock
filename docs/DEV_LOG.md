@@ -1,5 +1,12 @@
 # Public development log
 
+## 2026-12-07 — Desktop build 201 startup and Android build 202 upgrade
+
+- The Rust desktop host now keeps the local sidebar order when the Hub has no shared order. The former package forwarded a null folder list, which put the original React UI into its “The window could not be drawn” error page. The two macOS build entry points now package the same freshly built React UI and Rust host.
+- The Apple-silicon installer contains AgentsDock 2.0.0 build 201. Its expanded, ad hoc signed application passed a strict signature check, startup and reopen against a disposable authenticated Rust Hub. Negative tests reject both the actual React crash boundary and a rejected bridge call. In the foreground window, selecting chats by mouse and search, sending to real Codex, reporting an invalid model, stopping and sending again, pin/unpin, settings navigation, and restoring an unsent draft after a normal quit were exercised. The standalone Rust terminal handshake was also checked with actual PTY input. This is a local installer without Developer ID installer signing or notarization.
+- Android 0.1.1 build 202 forces the sideload bundling step to include the current app metadata. Updating 201 in place preserved the app identity, installation time, and saved Hub credentials. On the isolated Android emulator, the original React settings and native package both reported 202. Rust JNI and SQLite, selecting two transcripts, refreshing, cold reopening, and unpinning a chat with Hub readback were verified.
+- Test boundaries: desktop and mobile used disposable Hub state. Browser and Canvas preview depend on the Hub's runtime assets. The provider error projection is a Hub change and takes effect when that server is updated. End-user machines and production services were outside client-package validation.
+
 ## 2026-12-07 — Android build 201 restores the React Native UI on the Rust client
 
 - Both v2 Android packaging commands now build the arm64 Rust JNI library and bundle it with the existing React Native application. The package audit requires the original launcher, the JavaScript bundle and the Rust library.
