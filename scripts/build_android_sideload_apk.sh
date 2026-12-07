@@ -66,7 +66,9 @@ if [[ -z "${AGENTSDOCK_ANDROID_KEYSTORE_PATH:-}" ]]; then
   export AGENTSDOCK_ANDROID_KEY_PASSWORD=android
 fi
 
-(cd android && ./gradlew --no-daemon -q assembleSideloadRelease)
+# React Native's bundle task omits app.json and Expo's inlined environment from
+# its cache inputs. Rebundle so Settings and the JS client match this APK.
+(cd android && ./gradlew --no-daemon -q :app:createBundleSideloadReleaseJsAndAssets --rerun :app:assembleSideloadRelease)
 
 # The package gets its name once checked: gradle takes the version and the version code from build.gradle.
 BUILT="$PROJECT/android/app/build/outputs/apk/sideload/release/app-sideload-release.apk"
