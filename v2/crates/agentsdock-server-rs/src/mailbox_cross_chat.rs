@@ -148,7 +148,7 @@ impl CrossChatMailbox {
                         run_id: Some(run_id.clone()),
                         backend: Some(sess.backend),
                         prompt: Some(prompt.clone()),
-                        extra: BTreeMap::from([("purpose".into(), json!("chat_mailbox_wake"))]),
+                        purpose: Some("chat_mailbox_wake".into()),
                         ..Default::default()
                     },
                     4096,
@@ -296,6 +296,130 @@ impl CrossChatMailbox {
         }))
     }
 
+    /// Idempotently ensure a durable cross-chat handoff route exists for an `@Chat` reference
+    /// (and optionally its reciprocal reply route sharing the same `pair_id`).
+    pub fn ensure_chat_reference_route(
+        &self,
+        source_sid: &str,
+        target_sid: &str,
+        alias_hint: &str,
+        grant_reciprocal: bool,
+    ) -> Result<Value, ApiError> {
+        if source_sid == target_sid {
+            return Err(ApiError::detail(StatusCode::BAD_REQUEST, "a chat cannot route to itself"));
+        }
+        let Some(src_sess) = self.store.get_session(source_sid).map_err(db_err)? else {
+            return Err(ApiError::detail(StatusCode::NOT_FOUND, "source session not found"));
+        };
+        let Some(tgt_sess) = self.store.get_session(target_sid).map_err(db_err)? else {
+            return Err(ApiError::detail(StatusCode::NOT_FOUND, "target session not found"));
+        };
+        if tgt_sess.archived {
+            return Err(ApiError::detail(StatusCode::CONFLICT, "target session is archived"));
+        }
+        let now = Utc::now().to_rfc3339();
+        let default_acts_json = "[\"instruction\",\"request_reply\"]";
+        let (route_id, pair_id, alias, handover_and_archive, created_forward) = self.db.write(|conn| {
+            let existing: Option<(String, String, String, i64)> = conn
+                .query_row(
+                    "SELECT route_id, pair_id, alias, handover_and_archive FROM agent_handoff_routes \
+                     WHERE source_session_id=?1 AND target_session_id=?2 AND revoked_at IS NULL",
+                    params![source_sid, target_sid],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()
+                .map_err(db_err)?;
+
+            let pick_unique_alias = |conn: &rusqlite::Connection, owner_sid: &str, base_raw: &str| -> String {
+                let base = base_raw.trim();
+                let base = if base.is_empty() { "chat" } else { base };
+                let mut candidate = base.to_string();
+                let mut suffix = 2u32;
+                while conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM agent_handoff_routes WHERE source_session_id=?1 AND alias=?2 AND revoked_at IS NULL",
+                        params![owner_sid, candidate],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .unwrap_or(0)
+                    > 0
+                {
+                    candidate = format!("{base}-{suffix}");
+                    suffix += 1;
+                }
+                candidate
+            };
+
+            let (rid, pair_id, alias, ha, created_forward) = if let Some((rid, pair_id, alias, ha)) = existing {
+                (rid, pair_id, alias, ha != 0, false)
+            } else {
+                let rid = new_id("route", 32);
+                let pair_id = new_id("pair", 32);
+                let base_alias = if alias_hint.trim().is_empty() {
+                    tgt_sess.title.as_str()
+                } else {
+                    alias_hint
+                };
+                let alias = pick_unique_alias(conn, source_sid, base_alias);
+                conn.execute(
+                    "INSERT INTO agent_handoff_routes (route_id,source_session_id,target_session_id,pair_id,alias,actions_json,revision_num,handover_and_archive,created_at,updated_at) \
+                     VALUES (?1,?2,?3,?4,?5,?6,1,0,?7,?7)",
+                    params![rid, source_sid, target_sid, pair_id, alias, default_acts_json, now],
+                )
+                .map_err(db_err)?;
+                (rid, pair_id, alias, false, true)
+            };
+
+            if grant_reciprocal {
+                let rev_exists: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM agent_handoff_routes WHERE source_session_id=?1 AND target_session_id=?2 AND revoked_at IS NULL",
+                        params![target_sid, source_sid],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                if rev_exists == 0 {
+                    let rev_rid = new_id("route", 32);
+                    let rev_alias = pick_unique_alias(conn, target_sid, &src_sess.title);
+                    let _ = conn.execute(
+                        "INSERT INTO agent_handoff_routes (route_id,source_session_id,target_session_id,pair_id,alias,actions_json,revision_num,handover_and_archive,created_at,updated_at) \
+                         VALUES (?1,?2,?3,?4,?5,?6,1,0,?7,?7)",
+                        params![rev_rid, target_sid, source_sid, pair_id, rev_alias, default_acts_json, now],
+                    );
+                }
+            }
+
+            Ok::<_, ApiError>((rid, pair_id, alias, ha, created_forward))
+        })?;
+        if created_forward {
+            let extra = BTreeMap::from([
+                ("route_id".into(), json!(route_id)),
+                ("alias".into(), json!(alias)),
+                ("actions".into(), json!(["instruction", "request_reply"])),
+            ]);
+            let _ = self.store.append_event(
+                source_sid,
+                Event {
+                    event_type: "agent_handoff_route_created".into(),
+                    target_session_id: Some(target_sid.to_string()),
+                    target_title: Some(tgt_sess.title.clone()),
+                    message: Some(format!("Granted cross-chat route to {}", tgt_sess.title)),
+                    extra,
+                    ..Default::default()
+                },
+                4096,
+            );
+        }
+        Ok(json!({
+            "route_id": route_id,
+            "source_session_id": source_sid,
+            "target_session_id": target_sid,
+            "pair_id": pair_id,
+            "alias": alias,
+            "handover_and_archive": self.effective_handover_and_archive(target_sid, handover_and_archive),
+        }))
+    }
+
     pub fn patch_route(&self, source_sid: &str, route_id: &str, expected_rev: u64, alias: Option<String>, actions: Option<Vec<String>>, handover_and_archive: Option<bool>) -> Result<Value, ApiError> {
         let (target, pair_id, next_alias, next_acts, next_rev, next_ha, created_at, now) = self.db.write(|conn| {
             let row = conn.query_row("SELECT target_session_id,pair_id,alias,actions_json,revision_num,handover_and_archive,created_at FROM agent_handoff_routes WHERE route_id=?1 AND source_session_id=?2 AND revoked_at IS NULL", params![route_id, source_sid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, u64>(4)?, r.get::<_, i64>(5)?, r.get::<_, String>(6)?))).optional().map_err(db_err)?;
@@ -367,6 +491,78 @@ impl CrossChatMailbox {
             Ok::<_, ApiError>(seq)
         })?;
         self.wake_notify.notify_one();
+        // Publish durable timeline cards so both source and target chats render the DM immediately.
+        let src_title = self
+            .store
+            .get_session(source_sid)
+            .ok()
+            .flatten()
+            .map(|s| s.title)
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| source_sid.to_string());
+        let tgt_title = self
+            .store
+            .get_session(target_sid)
+            .ok()
+            .flatten()
+            .map(|s| s.title)
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| target_sid.to_string());
+        let preview: String = body.chars().take(4096).collect();
+        let body_chars = body.chars().count();
+        let body_sha256 = hex::encode(Sha256::digest(body.as_bytes()));
+        let base_extra = BTreeMap::from([
+            ("cross_chat_envelope_id".into(), json!(env_id)),
+            ("message_id".into(), json!(env_id)),
+            ("conversation_id".into(), json!(pair_id)),
+            ("conversation_mode".into(), json!("async_route_v1")),
+            ("inbox_state".into(), json!("unread")),
+            ("handoff_action".into(), json!("instruction")),
+            ("action".into(), json!("instruction")),
+            ("kind".into(), json!("instruction")),
+            ("handoff_preview".into(), json!(preview)),
+            ("message_body".into(), json!(body)),
+            ("handoff_body_chars".into(), json!(body_chars)),
+            ("handoff_body_sha256".into(), json!(body_sha256)),
+            ("handoff_body_truncated".into(), json!(body_chars > 4096)),
+            ("mailbox_seq".into(), json!(seq)),
+            ("stored_at".into(), json!(now)),
+        ]);
+        let _ = self.store.append_event(
+            source_sid,
+            Event {
+                event_type: "chat_conversation_message_registered".into(),
+                run_id: (!run_id.is_empty()).then(|| run_id.to_string()),
+                message: Some("Agent mail stored in the chat inbox.".into()),
+                source_session_id: Some(source_sid.to_string()),
+                target_session_id: Some(target_sid.to_string()),
+                source_title: Some(src_title.clone()),
+                target_title: Some(tgt_title.clone()),
+                handoff_id: Some(env_id.clone()),
+                handoff_status: Some("stored".into()),
+                delivery_mode: Some("mailbox".into()),
+                extra: base_extra.clone(),
+                ..Default::default()
+            },
+            8192,
+        );
+        let _ = self.store.append_event(
+            target_sid,
+            Event {
+                event_type: "chat_conversation_message_received".into(),
+                message: Some("Agent mail stored in the chat inbox.".into()),
+                source_session_id: Some(source_sid.to_string()),
+                target_session_id: Some(target_sid.to_string()),
+                source_title: Some(src_title),
+                target_title: Some(tgt_title),
+                handoff_id: Some(env_id.clone()),
+                handoff_status: Some("stored".into()),
+                delivery_mode: Some("mailbox".into()),
+                extra: base_extra,
+                ..Default::default()
+            },
+            8192,
+        );
         Ok(json!({ "message_id": env_id, "mailbox_seq": seq, "source_session_id": source_sid, "target_session_id": target_sid, "pair_id": pair_id, "status": "stored", "delivery_mode": "mailbox", "stored_at": now }))
     }
 
@@ -449,7 +645,8 @@ impl CrossChatMailbox {
             });
             let prompt = format!(
                 "You have {} unread peer mail message(s) in your AgentsDock mailbox (through_seq={}). \
-                 Check your inbox with the AgentsDock chats helper and respond as needed.",
+                 Read them with `\"$AGENTSDOCK_HELPER_BIN\" helper chats inbox` (and use `chats list` + \
+                 `chats send --route <route_id> --message \"...\"` to reply) and respond as needed.",
                 unread_count.max(1),
                 through_seq
             );
@@ -848,9 +1045,25 @@ async fn agent_read_inbox_h(State(mb): State<Arc<CrossChatMailbox>>, req: Reques
     res_json(mb.read_sender_inbox(&cap.session_id, &body.source_session_id, &cap.run_id, &body.request_id, body.after_seq, body.limit))
 }
 
-async fn list_routes_h(State(mb): State<Arc<CrossChatMailbox>>, Path(id): Path<String>, h: HeaderMap) -> Response {
+#[derive(Deserialize, Default)]
+struct ListRoutesQuery {
+    #[serde(default)]
+    unlimited_routes: Option<bool>,
+}
+
+async fn list_routes_h(
+    State(mb): State<Arc<CrossChatMailbox>>,
+    Path(id): Path<String>,
+    Query(q): Query<ListRoutesQuery>,
+    h: HeaderMap,
+) -> Response {
     if let Err(r) = check_auth(&mb.store, &h) { return r; }
-    res_json(mb.list_routes(&id).map(|routes| json!({ "routes": routes, "max_routes": 16 })))
+    let max_routes = if q.unlimited_routes == Some(true) {
+        Value::Null
+    } else {
+        json!(16)
+    };
+    res_json(mb.list_routes(&id).map(|routes| json!({ "routes": routes, "max_routes": max_routes })))
 }
 
 async fn create_route_h(State(mb): State<Arc<CrossChatMailbox>>, Path(id): Path<String>, h: HeaderMap, Json(b): Json<CreateRouteBody>) -> Response {

@@ -199,3 +199,202 @@ async fn stale_disk_and_imported_sqlite_rows_do_not_replay_or_resurrect() {
     assert!(store.list_queued(&sess.id).unwrap().is_empty());
     assert_eq!(rebooted.recover_queued_turns_on_startup().await, 0);
 }
+
+#[tokio::test]
+async fn stop_waits_for_runner_emits_single_stop_and_allows_fresh_send_with_paused_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(
+        ServerStore::open(
+            dir.path().join("db.sqlite3").to_str().unwrap(),
+            "test".into(),
+            String::new(),
+        )
+        .unwrap(),
+    );
+    let sess = store
+        .create_session(None, "AGY Stop".into(), Backend::Gemini, None, None, None, None)
+        .unwrap();
+    let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+    let coordinator = Arc::new(
+        QueueCoordinator::new(store.clone(), dir.path().into()).with_launcher(Arc::new(
+            move |st, s, rid, prompt| {
+                let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+                let completion = st.register_active_run_with_completion(&s.id, &rid, cancel_tx);
+                let _ = started_tx.send((rid.clone(), prompt));
+                tokio::spawn(async move {
+                    let _completion = completion;
+                    let _ = cancel_rx.await;
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    let _ = st.append_event(
+                        &s.id,
+                        Event {
+                            event_type: "turn_stopped".into(),
+                            run_id: Some(rid.clone()),
+                            message: Some("Stopped by user".into()),
+                            ..Default::default()
+                        },
+                        4096,
+                    );
+                    st.finish_active_run(&s.id, &rid);
+                });
+            },
+        )),
+    );
+    let _router = router_with_state(coordinator.clone());
+
+    // 1. Start first turn and queue a follow-up while busy.
+    assert_eq!(
+        coordinator
+            .admit_turn(&sess.id, TurnRequest { prompt: "first".into(), ..Default::default() })
+            .await
+            .unwrap()
+            .status_code,
+        200
+    );
+    let (run1, _) = started_rx.recv().await.unwrap();
+    let q_rcpt = coordinator
+        .admit_turn(&sess.id, TurnRequest { prompt: "queued-before-stop".into(), ..Default::default() })
+        .await
+        .unwrap();
+    assert_eq!(q_rcpt.status_code, 202);
+    let qid = q_rcpt.body["queued_id"].as_str().unwrap().to_string();
+
+    // 2. Stop must wait for the runner's `turn_stopped`, emit `turn_queue_paused`,
+    //    and NOT emit a duplicate `turn_stopped` with `run_id: None`.
+    let stop_res = coordinator.stop_session_fenced(&sess.id).await.unwrap();
+    assert_eq!(stop_res["ok"], true);
+    assert_eq!(stop_res["stopped"], true);
+    assert_eq!(stop_res["paused_queued"], 1);
+
+    let evs = store.load_all_events_asc(&sess.id).unwrap();
+    let stops: Vec<_> = evs.iter().filter(|e| e.event_type == "turn_stopped").collect();
+    assert_eq!(stops.len(), 1, "expected exactly one turn_stopped, got {stops:?}");
+    assert_eq!(stops[0].run_id.as_deref(), Some(run1.as_str()));
+    assert!(
+        evs.iter().any(|e| e.event_type == "turn_queue_paused"
+            && e.extra.get("queued_ids").and_then(|v| v.as_array()).is_some_and(|a| a.iter().any(|x| x.as_str() == Some(&qid)))),
+        "stop must emit turn_queue_paused with paused queued_ids"
+    );
+
+    // 3. A brand-new message sent while idle must start IMMEDIATELY (HTTP 200) instead
+    //    of getting trapped behind the paused queued item!
+    let fresh = coordinator
+        .admit_turn(&sess.id, TurnRequest { prompt: "fresh-after-stop".into(), ..Default::default() })
+        .await
+        .unwrap();
+    assert_eq!(fresh.status_code, 200, "fresh send after stop must start immediately: {:?}", fresh.body);
+    let (run2, prompt2) = tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(prompt2, "fresh-after-stop");
+    assert_ne!(run2, run1);
+
+    // 4. Non-native Run Now interrupt must wait for `run2`'s `turn_stopped` BEFORE `run3`'s `turn_started`.
+    let q_int = coordinator
+        .admit_turn(&sess.id, TurnRequest { prompt: "interrupt-me".into(), ..Default::default() })
+        .await
+        .unwrap();
+    assert_eq!(q_int.status_code, 202);
+    let q_int_id = q_int.body["queued_id"].as_str().unwrap().to_string();
+    let run_now = coordinator.run_queued_turn_now(&sess.id, &q_int_id).await.unwrap();
+    assert_eq!(run_now.status_code, 200);
+    let (run3, prompt3) = tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(prompt3, "interrupt-me");
+    let evs_after = store.load_all_events_asc(&sess.id).unwrap();
+    let stop2_seq = evs_after
+        .iter()
+        .find(|e| e.event_type == "turn_stopped" && e.run_id.as_deref() == Some(run2.as_str()))
+        .expect("run2 must emit turn_stopped before run3 starts")
+        .seq;
+    let start3_seq = evs_after
+        .iter()
+        .find(|e| e.event_type == "turn_started" && e.run_id.as_deref() == Some(run3.as_str()))
+        .expect("run3 must emit turn_started")
+        .seq;
+    assert!(
+        stop2_seq < start3_seq,
+        "old run turn_stopped ({stop2_seq}) must strictly precede new run turn_started ({start3_seq})"
+    );
+    assert!(
+        store.get_session(&sess.id).unwrap().unwrap().running,
+        "session must remain running after promoted turn starts"
+    );
+    let _ = coordinator.stop_session_fenced(&sess.id).await;
+}
+
+#[tokio::test]
+async fn chat_reference_grants_route_injects_routes_block_and_health_advertises_gemini_cross_chat() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(
+        ServerStore::open(
+            dir.path().join("db.sqlite3").to_str().unwrap(),
+            "test".into(),
+            String::new(),
+        )
+        .unwrap(),
+    );
+    let health = store.health().unwrap();
+    let cap = health.capabilities.get("cross_chat_handoffs_v1").expect("cross_chat_handoffs_v1");
+    assert!(cap["version"].as_u64().unwrap_or(0) >= 7);
+    assert_eq!(cap["features"]["durable_route_grants"], true);
+    assert_eq!(cap["features"]["agent_cross_chat_routes"], true);
+    assert_eq!(cap["features"]["agent_ambient_local_handoffs"], false);
+    assert_eq!(cap["agent_routes"]["policy"], "default_deny");
+    assert_eq!(cap["agent_routes"]["client_capability"], "agent_cross_chat_routes_v2");
+    let targets = cap["supported_target_backends"].as_array().unwrap();
+    assert!(targets.iter().any(|v| v.as_str() == Some("gemini")));
+
+    let src = store
+        .create_session(None, "AGY Source".into(), Backend::Gemini, None, None, None, None)
+        .unwrap();
+    let dst = store
+        .create_session(None, "Codex Target".into(), Backend::Codex, None, None, None, None)
+        .unwrap();
+    let mailbox = agentsdock_server_rs::mailbox_cross_chat::CrossChatMailbox::from_store(store.clone()).unwrap();
+    let (prompt_tx, mut prompt_rx) = tokio::sync::mpsc::unbounded_channel();
+    let coordinator = Arc::new(
+        QueueCoordinator::new(store.clone(), dir.path().into()).with_launcher(Arc::new(
+            move |_, _, _, prompt| {
+                let _ = prompt_tx.send(prompt);
+            },
+        )),
+    );
+    coordinator.set_mailbox(mailbox.clone());
+
+    let prompt = "Ask @Codex Target to check status";
+    let chip = agentsdock_proto::ChatReference {
+        session_id: dst.id.clone(),
+        display_title_snapshot: Some("Codex Target".into()),
+        source_text_start: Some(4),
+        source_text_end: Some(17),
+        action: Some("route".into()),
+        grant_intent: Some(true),
+        ..Default::default()
+    };
+    let rcpt = coordinator
+        .admit_turn(
+            &src.id,
+            TurnRequest {
+                prompt: prompt.into(),
+                chat_references: vec![chip],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(rcpt.status_code, 200);
+    let sent_prompt = prompt_rx.recv().await.unwrap();
+    let routes = mailbox.list_routes(&src.id).unwrap();
+    assert_eq!(routes.len(), 1);
+    let rid = routes[0]["route_id"].as_str().unwrap();
+    assert!(sent_prompt.contains("[AgentsDock chat reference routes]"), "prompt: {sent_prompt}");
+    assert!(sent_prompt.contains(&format!("route_id={rid}")), "prompt: {sent_prompt}");
+    // Reciprocal reply route should also exist on the target session.
+    let back_routes = mailbox.list_routes(&dst.id).unwrap();
+    assert_eq!(back_routes.len(), 1);
+    assert_eq!(back_routes[0]["target_session_id"].as_str(), Some(src.id.as_str()));
+}

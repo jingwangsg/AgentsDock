@@ -789,12 +789,37 @@ async fn execute_control_cmd(
             serde_json::to_vec(&sess).map_err(|e| (500, e.to_string()))
         }
         "send_turn" => {
-            let prompt = parsed.get("prompt").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let (run_id, deduped) = store
-                .admit_turn(&cmd.session_id, prompt, Some(&cmd.client_request_id))
-                .map_err(|e| (400, e.to_string()))?;
-            serde_json::to_vec(&serde_json::json!({ "run_id": run_id, "deduplicated": deduped }))
-                .map_err(|e| (500, e.to_string()))
+            let queue = store.queue_owner.read().upgrade();
+            if let Some(queue) = queue {
+                let mut req: crate::queue_ops::TurnRequest =
+                    serde_json::from_value(parsed.clone()).unwrap_or_default();
+                if req.client_request_id.as_deref().map(str::trim).unwrap_or("").is_empty()
+                    && !cmd.client_request_id.trim().is_empty()
+                {
+                    req.client_request_id = Some(cmd.client_request_id.clone());
+                }
+                let rcpt = queue
+                    .admit_turn(&cmd.session_id, req)
+                    .await
+                    .map_err(|(st, val)| {
+                        let msg = val.as_str().map(ToString::to_string).unwrap_or_else(|| val.to_string());
+                        (st.as_u16() as u32, msg)
+                    })?;
+                let mut body = rcpt.body;
+                if let Some(obj) = body.as_object_mut() {
+                    if let Some(rid) = obj.get("event").and_then(|e| e.get("run_id")).and_then(|v| v.as_str()).map(ToString::to_string) {
+                        obj.entry("run_id".to_string()).or_insert_with(|| serde_json::Value::String(rid));
+                    }
+                }
+                serde_json::to_vec(&body).map_err(|e| (500, e.to_string()))
+            } else {
+                let prompt = parsed.get("prompt").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let (run_id, deduped) = store
+                    .admit_turn(&cmd.session_id, prompt, Some(&cmd.client_request_id))
+                    .map_err(|e| (400, e.to_string()))?;
+                serde_json::to_vec(&serde_json::json!({ "run_id": run_id, "deduplicated": deduped }))
+                    .map_err(|e| (500, e.to_string()))
+            }
         }
         "patch_session" => {
             let sess = store
@@ -968,38 +993,57 @@ async fn execute_control_cmd(
             }
         }
         "stop_session" => {
-            let was_running = store
-                .get_session(&cmd.session_id)
-                .ok()
-                .flatten()
-                .map(|s| s.running)
-                .unwrap_or(false);
-            let killed = store.stop_active_run(&cmd.session_id);
-            // load-bearing: when an active runner was cancelled, the runner itself emits
-            // `turn_stopped`; only append a fallback marker for stale orphaned running flags.
-            let ev = if !killed && was_running {
-                Some(
-                    store
-                        .append_event(
-                            &cmd.session_id,
-                            agentsdock_proto::Event {
-                                event_type: "turn_stopped".into(),
-                                message: Some("Stopped by P0 control".into()),
-                                ..Default::default()
-                            },
-                            4096,
-                        )
-                        .map_err(|e| (400, e.to_string()))?,
-                )
+            let queue = store.queue_owner.read().upgrade();
+            if let Some(queue) = queue {
+                let mut res = queue
+                    .stop_session_fenced(&cmd.session_id)
+                    .await
+                    .map_err(|(st, val)| {
+                        let msg = val.as_str().map(ToString::to_string).unwrap_or_else(|| val.to_string());
+                        (st.as_u16() as u32, msg)
+                    })?;
+                if let Some(obj) = res.as_object_mut() {
+                    let stopped = obj.get("stopped").and_then(|v| v.as_bool()).unwrap_or(false);
+                    obj.entry("killed_process".to_string()).or_insert(serde_json::Value::Bool(stopped));
+                }
+                serde_json::to_vec(&res).map_err(|e| (500, e.to_string()))
             } else {
-                None
-            };
-            serde_json::to_vec(&serde_json::json!({
-                "ok": true,
-                "killed_process": killed,
-                "event": ev,
-            }))
-            .map_err(|e| (500, e.to_string()))
+                let was_running = store
+                    .get_session(&cmd.session_id)
+                    .ok()
+                    .flatten()
+                    .map(|s| s.running)
+                    .unwrap_or(false);
+                let outcome = store
+                    .stop_active_run_and_wait(&cmd.session_id, std::time::Duration::from_secs(crate::queue_ops::DEFAULT_STOP_TIMEOUT_SECS), true)
+                    .await;
+                let killed = outcome.stopped;
+                // load-bearing: when an active runner was cancelled, the runner itself emits
+                // `turn_stopped`; only append a fallback marker for stale orphaned running flags.
+                let ev = if !killed && was_running && !outcome.timed_out {
+                    Some(
+                        store
+                            .append_event(
+                                &cmd.session_id,
+                                agentsdock_proto::Event {
+                                    event_type: "turn_stopped".into(),
+                                    message: Some("Stopped by P0 control".into()),
+                                    ..Default::default()
+                                },
+                                4096,
+                            )
+                            .map_err(|e| (400, e.to_string()))?,
+                    )
+                } else {
+                    None
+                };
+                serde_json::to_vec(&serde_json::json!({
+                    "ok": !outcome.timed_out,
+                    "killed_process": killed,
+                    "event": ev,
+                }))
+                .map_err(|e| (500, e.to_string()))
+            }
         }
         other => Err((400, format!("unknown control action: {other}"))),
         }

@@ -760,12 +760,18 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
                         active_run_id = Some(rid.clone());
                     }
                 }
-                if let Some(ref prompt) = ev.prompt {
+                let text = ev
+                    .extra
+                    .get("display_prompt")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .or(ev.prompt.as_deref());
+                if let Some(prompt) = text {
                     if !prompt.is_empty() {
                         rows.push(TimelineRow::UserMessage {
                             seq: ev.seq,
                             ts: ev.ts.clone(),
-                            text: prompt.clone(),
+                            text: prompt.to_string(),
                             file_ids: ev.file_ids.clone(),
                             chat_refs: ev
                                 .chat_references
@@ -788,6 +794,64 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
                                 .collect(),
                             editable: true,
                         });
+                    }
+                }
+            }
+
+            "turn_steered" => {
+                let is_native_user_steer = ev
+                    .extra
+                    .get("native_steer")
+                    .and_then(|v| v.as_bool())
+                    == Some(true)
+                    && ev
+                        .extra
+                        .get("provider_user_authored")
+                        .and_then(|v| v.as_bool())
+                        == Some(true)
+                    && ev
+                        .run_id
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|s| !s.is_empty());
+                if is_native_user_steer {
+                    open_assistant_idx = None;
+                    open_reasoning_idx = None;
+                    let text = ev
+                        .extra
+                        .get("display_prompt")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .or(ev.prompt.as_deref());
+                    if let Some(prompt) = text {
+                        if !prompt.is_empty() || !ev.file_ids.is_empty() {
+                            rows.push(TimelineRow::UserMessage {
+                                seq: ev.seq,
+                                ts: ev.ts.clone(),
+                                text: prompt.to_string(),
+                                file_ids: ev.file_ids.clone(),
+                                chat_refs: ev
+                                    .chat_references
+                                    .iter()
+                                    .map(|c| {
+                                        c.display_title_snapshot
+                                            .clone()
+                                            .unwrap_or_else(|| c.session_id.clone())
+                                    })
+                                    .collect(),
+                                team_refs: ev
+                                    .team_references
+                                    .iter()
+                                    .map(|t| {
+                                        t.display_name_snapshot
+                                            .clone()
+                                            .filter(|s| !s.is_empty())
+                                            .unwrap_or_else(|| t.target_id.clone())
+                                    })
+                                    .collect(),
+                                editable: false,
+                            });
+                        }
                     }
                 }
             }
@@ -1343,7 +1407,12 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
                 } else {
                     active_run_id = None;
                 }
-                if stopped {
+                let native_steer_transition = ev
+                    .extra
+                    .get("native_steer")
+                    .and_then(|v| v.as_bool())
+                    == Some(true);
+                if stopped && !native_steer_transition {
                     rows.push(TimelineRow::SystemNotice {
                         seq: ev.seq,
                         ts: ev.ts.clone(),
@@ -2901,5 +2970,73 @@ mod tests {
                 ..
             } if text == "Hello Claude"
         ));
+    }
+
+    #[test]
+    fn native_user_authored_turn_steered_projects_as_user_message() {
+        let mut steer_extra = BTreeMap::new();
+        steer_extra.insert("native_steer".into(), serde_json::json!(true));
+        steer_extra.insert("provider_user_authored".into(), serde_json::json!(true));
+
+        let mut internal_extra = BTreeMap::new();
+        internal_extra.insert("native_steer".into(), serde_json::json!(true));
+
+        let events = vec![
+            Event {
+                seq: 1,
+                event_type: "turn_started".into(),
+                run_id: Some("run_1".into()),
+                backend: Some(Backend::Gemini),
+                prompt: Some("First question".into()),
+                ..Default::default()
+            },
+            Event {
+                seq: 2,
+                event_type: "assistant_text".into(),
+                run_id: Some("run_1".into()),
+                backend: Some(Backend::Gemini),
+                text: Some("Starting...".into()),
+                ..Default::default()
+            },
+            Event {
+                seq: 3,
+                event_type: "turn_steered".into(),
+                run_id: Some("run_1".into()),
+                backend: Some(Backend::Gemini),
+                prompt: Some("Internal nudge".into()),
+                extra: internal_extra,
+                ..Default::default()
+            },
+            Event {
+                seq: 4,
+                event_type: "turn_steered".into(),
+                run_id: Some("run_1".into()),
+                backend: Some(Backend::Gemini),
+                prompt: Some("Steered follow-up".into()),
+                extra: steer_extra,
+                ..Default::default()
+            },
+            Event {
+                seq: 5,
+                event_type: "assistant_text".into(),
+                run_id: Some("run_1".into()),
+                backend: Some(Backend::Gemini),
+                text: Some("Steered answer".into()),
+                ..Default::default()
+            },
+        ];
+        let tl = project_semantic_timeline(&events, Backend::Gemini);
+        let user_msgs: Vec<(i64, &str, bool)> = tl
+            .rows
+            .iter()
+            .filter_map(|r| match r {
+                TimelineRow::UserMessage { seq, text, editable, .. } => Some((*seq, text.as_str(), *editable)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            user_msgs,
+            vec![(1, "First question", true), (4, "Steered follow-up", false)]
+        );
     }
 }

@@ -248,6 +248,13 @@ impl RunningServer {
                         recovered_deliveries
                     );
                 }
+                let cleaned_side_copies = em_services_bg.side_chat.cleanup_leftover_copies();
+                if cleaned_side_copies > 0 {
+                    tracing::info!(
+                        "Cleaned up {} leftover side-chat provider copy(ies) on startup",
+                        cleaned_side_copies
+                    );
+                }
             })
             .await;
 

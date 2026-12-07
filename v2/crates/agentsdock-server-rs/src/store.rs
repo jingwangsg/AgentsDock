@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::{broadcast, oneshot, watch};
 use uuid::Uuid;
 
 const PROFILE_LOCAL: &str = "server";
@@ -182,6 +182,39 @@ fn reasoning_stream_key(ev: &Event) -> (String, String) {
     (run_id, item_id)
 }
 
+struct ActiveRunEntry {
+    run_id: String,
+    backend: Backend,
+    cancel_tx: oneshot::Sender<()>,
+    /// Present for real spawned provider tasks; becomes `true` once the runner task finishes
+    /// (after emitting its terminal event and cleaning up).
+    done_rx: Option<watch::Receiver<bool>>,
+}
+
+/// RAII completion handle owned by a spawned provider turn task.
+/// Dropping it guarantees `active_runs` cleanup and signals any `stop_active_run_and_wait` waiter.
+pub struct ActiveRunCompletion {
+    store: Arc<ServerStore>,
+    session_id: String,
+    run_id: String,
+    done_tx: watch::Sender<bool>,
+}
+
+impl Drop for ActiveRunCompletion {
+    fn drop(&mut self) {
+        self.store.finish_active_run(&self.session_id, &self.run_id);
+        let _ = self.done_tx.send(true);
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StopActiveRunOutcome {
+    pub stopped: bool,
+    pub runner_owns_event: bool,
+    pub timed_out: bool,
+    pub interrupted_run_id: Option<String>,
+}
+
 pub struct ServerStore {
     #[cfg(unix)]
     pub(crate) ssh_worker: Option<crate::remote_servers_api::SshWorker>,
@@ -211,8 +244,8 @@ pub struct ServerStore {
     deleting_sessions: Mutex<HashSet<String>>,
     /// Bounded tombstone ring of `(lsn, session_id)` for ADK2 QUIC `session_deletes` propagation.
     deleted_sessions: Mutex<Vec<(u64, String)>>,
-    /// Live subprocess cancellation channels keyed by session_id -> (run_id, backend, cancel_tx).
-    active_runs: Mutex<HashMap<String, (String, Backend, oneshot::Sender<()>)>>,
+    /// Live subprocess cancellation channels keyed by session_id.
+    active_runs: Mutex<HashMap<String, ActiveRunEntry>>,
     pub(crate) queue_owner: RwLock<Weak<crate::queue_ops::QueueCoordinator>>,
     /// Active port tunnel counters enforcing global (64) & per-session (16) caps.
     active_tunnels_total: AtomicUsize,
@@ -752,12 +785,12 @@ impl ServerStore {
             let guard = self.active_runs.lock();
             let mut sids = Vec::with_capacity(guard.len());
             let mut runs = Vec::with_capacity(guard.len());
-            for (sid, (rid, backend, _)) in guard.iter() {
+            for (sid, entry) in guard.iter() {
                 sids.push(sid.clone());
                 runs.push(serde_json::json!({
                     "session_id": sid,
-                    "run_id": rid,
-                    "backend": backend.as_str(),
+                    "run_id": entry.run_id,
+                    "backend": entry.backend.as_str(),
                 }));
             }
             sids.sort();
@@ -1093,11 +1126,69 @@ impl ServerStore {
         );
         let cross_chat_cap = serde_json::json!({
             "available": true,
-            "version": 1,
+            "required": false,
+            "message": "Secure same-server cross-chat conversations, instructions, and final-result handoffs are available.",
+            "action": serde_json::Value::Null,
+            "version": 13,
             "mailbox": true,
             "live_exchanges": true,
             "handover_template": true,
-            "digest": true
+            "digest": true,
+            "actions": ["route", "request_reply", "instruction", "final_result"],
+            "default_action": "route",
+            "artifact_grants": false,
+            "supported_target_backends": ["codex", "claude", "cursor", "gemini"],
+            "features": {
+                "direct_message_mentions": false,
+                "route_mentions": true,
+                "route_hint_mentions": true,
+                "durable_route_grants": true,
+                "async_route_v1": true,
+                "chat_mailbox_v1": true,
+                "async_queued_message_controls": true,
+                "agent_cross_chat_routes": true,
+                "agent_ambient_local_handoffs": false,
+                "configured_route_async_request_reply": true,
+                "configured_route_live_request_reply": true,
+                "configured_route_request_reply_default": "live",
+                "live_same_server_request_reply": true,
+                "live_wait_timeout_async_fallback": false,
+                "live_wait_restart_async_fallback": true,
+                "exact_queued_delivery_skip": true,
+                "exact_queued_delivery_reorder": true,
+                "secure_peer_fifo_barriers": false,
+                "secure_peer_agent_relay": false,
+                "cross_server_delivery": "team_network_inbox_only",
+                "cross_server_chat_references": true,
+                "handover_template": true,
+                "handover_archive_routes": true,
+                "new_agent_handover_and_archive": true
+            },
+            "agent_routes": {
+                "policy": "default_deny",
+                "same_server_only": true,
+                "client_capability": "agent_cross_chat_routes_v2",
+                "durable": true,
+                "directional": true,
+                "revoke_requires_revision": true,
+                "max_routes_per_chat": serde_json::Value::Null,
+                "actions": ["instruction", "request_reply"],
+                "default_actions": ["instruction", "request_reply"],
+                "transcript_access": false,
+                "async_route_v1": {
+                    "available": true,
+                    "client_capability": "chat_conversation_async_route_v1",
+                    "mode": "async_route_v1",
+                    "delivery": "mailbox",
+                    "automatic_final_response": false
+                },
+                "chat_mailbox_v1": {
+                    "available": true,
+                    "delivery": "mailbox",
+                    "automatic_execution": true,
+                    "wake_policy": "idle_only"
+                }
+            }
         });
         caps.insert("cross_chat_handoff_v1".into(), cross_chat_cap.clone());
         caps.insert("cross_chat_handoffs_v1".into(), cross_chat_cap);
@@ -1766,8 +1857,8 @@ impl ServerStore {
             if self.local.get_session(PROFILE_LOCAL, session_id)?.is_none() {
                 return Ok(false);
             }
-            if let Some((_rid, _backend, tx)) = self.active_runs.lock().remove(session_id) {
-                let _ = tx.send(());
+            if let Some(entry) = self.active_runs.lock().remove(session_id) {
+                let _ = entry.cancel_tx.send(());
             }
             self.close_pty(session_id);
             let removed = self.local.delete_session_checked(PROFILE_LOCAL, session_id)?;
@@ -2097,7 +2188,14 @@ impl ServerStore {
                     written.event_type.as_str(),
                     "turn_finished" | "turn_stopped" | "turn_interrupted"
                 ) {
-                    sess.running = false;
+                    // load-bearing: a late terminal event from a superseded run must never
+                    // clear `sess.running` while a newer run is registered active.
+                    let superseded_by_newer = self.active_runs.lock().get(session_id).is_some_and(|entry| {
+                        written.run_id.as_deref().is_some_and(|rid| rid != entry.run_id)
+                    });
+                    if !superseded_by_newer {
+                        sess.running = false;
+                    }
                 }
             },
         )?;
@@ -2141,20 +2239,60 @@ impl ServerStore {
             .flatten()
             .map(|s| s.backend)
             .unwrap_or(Backend::Claude);
-        if let Some((_old_run, _old_backend, old_tx)) = self.active_runs.lock().insert(
+        if let Some(old) = self.active_runs.lock().insert(
             session_id.to_string(),
-            (run_id.to_string(), backend, cancel_tx),
+            ActiveRunEntry {
+                run_id: run_id.to_string(),
+                backend,
+                cancel_tx,
+                done_rx: None,
+            },
         ) {
-            let _ = old_tx.send(());
+            let _ = old.cancel_tx.send(());
         }
         let _ = self.set_session_running(session_id, true);
+    }
+
+    /// Register a real provider turn with a completion handle awaited by `stop_active_run_and_wait`.
+    pub fn register_active_run_with_completion(
+        self: &Arc<Self>,
+        session_id: &str,
+        run_id: &str,
+        cancel_tx: oneshot::Sender<()>,
+    ) -> ActiveRunCompletion {
+        let backend = self
+            .local
+            .get_session(PROFILE_LOCAL, session_id)
+            .ok()
+            .flatten()
+            .map(|s| s.backend)
+            .unwrap_or(Backend::Claude);
+        let (done_tx, done_rx) = watch::channel(false);
+        if let Some(old) = self.active_runs.lock().insert(
+            session_id.to_string(),
+            ActiveRunEntry {
+                run_id: run_id.to_string(),
+                backend,
+                cancel_tx,
+                done_rx: Some(done_rx),
+            },
+        ) {
+            let _ = old.cancel_tx.send(());
+        }
+        let _ = self.set_session_running(session_id, true);
+        ActiveRunCompletion {
+            store: Arc::clone(self),
+            session_id: session_id.to_string(),
+            run_id: run_id.to_string(),
+            done_tx,
+        }
     }
 
     pub fn finish_active_run(&self, session_id: &str, run_id: &str) {
         let mut runs = self.active_runs.lock();
         let matches = runs
             .get(session_id)
-            .map(|(rid, _, _)| rid == run_id)
+            .map(|entry| entry.run_id == run_id)
             .unwrap_or(false);
         if matches {
             runs.remove(session_id);
@@ -2174,8 +2312,8 @@ impl ServerStore {
     }
 
     pub fn stop_active_run(&self, session_id: &str) -> bool {
-        let stopped = if let Some((_rid, _backend, tx)) = self.active_runs.lock().remove(session_id) {
-            let _ = tx.send(());
+        let stopped = if let Some(entry) = self.active_runs.lock().remove(session_id) {
+            let _ = entry.cancel_tx.send(());
             true
         } else {
             false
@@ -2183,6 +2321,74 @@ impl ServerStore {
         let _ = self.record_manual_stop_fence(session_id);
         let _ = self.set_session_running(session_id, false);
         stopped
+    }
+
+    /// Signal the active run to cancel and, when backed by a real spawned provider task,
+    /// wait up to `timeout` for the task to emit its terminal event and exit cleanly.
+    pub async fn stop_active_run_and_wait(
+        &self,
+        session_id: &str,
+        timeout: Duration,
+        record_manual_fence: bool,
+    ) -> StopActiveRunOutcome {
+        let entry = self.active_runs.lock().remove(session_id);
+        if record_manual_fence {
+            let _ = self.record_manual_stop_fence(session_id);
+        }
+        let Some(entry) = entry else {
+            if !self.active_runs.lock().contains_key(session_id) {
+                let _ = self.set_session_running(session_id, false);
+            }
+            return StopActiveRunOutcome {
+                stopped: false,
+                runner_owns_event: false,
+                timed_out: false,
+                interrupted_run_id: None,
+            };
+        };
+        let interrupted_run_id = Some(entry.run_id);
+        let _ = entry.cancel_tx.send(());
+        match entry.done_rx {
+            Some(mut done_rx) => {
+                let completed = tokio::time::timeout(timeout, async {
+                    if *done_rx.borrow() {
+                        return;
+                    }
+                    let _ = done_rx.wait_for(|&done| done).await;
+                })
+                .await
+                .is_ok();
+                if completed {
+                    if !self.active_runs.lock().contains_key(session_id) {
+                        let _ = self.set_session_running(session_id, false);
+                    }
+                    StopActiveRunOutcome {
+                        stopped: true,
+                        runner_owns_event: true,
+                        timed_out: false,
+                        interrupted_run_id,
+                    }
+                } else {
+                    StopActiveRunOutcome {
+                        stopped: false,
+                        runner_owns_event: true,
+                        timed_out: true,
+                        interrupted_run_id,
+                    }
+                }
+            }
+            None => {
+                if !self.active_runs.lock().contains_key(session_id) {
+                    let _ = self.set_session_running(session_id, false);
+                }
+                StopActiveRunOutcome {
+                    stopped: true,
+                    runner_owns_event: false,
+                    timed_out: false,
+                    interrupted_run_id,
+                }
+            }
+        }
     }
 
     /// Record the explicit user Stop fence so a later restart never auto-resumes a manually stopped turn.

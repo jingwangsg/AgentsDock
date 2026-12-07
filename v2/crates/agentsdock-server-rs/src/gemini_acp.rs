@@ -11,7 +11,7 @@ use crate::providers::{
     strip_gemini_warning_banner_line, GEMINI_PROVIDER_RETRY_PROMPT,
 };
 use crate::store::ServerStore;
-use agentsdock_proto::{Backend, Event, Session};
+use agentsdock_proto::{Backend, ChatReference, Event, Session, TeamReference};
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -20,7 +20,7 @@ use axum::routing::{get, post};
 use axum::Router;
 use futures_util::StreamExt;
 use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
@@ -1293,7 +1293,9 @@ struct AcpTurnProjector {
     total_output_bytes: usize,
     goal_status: Option<&'static str>,
     calls: HashMap<String, serde_json::Value>,
+    tool_kinds: HashMap<String, String>,
     seen: HashSet<String>,
+    parts: Vec<String>,
     attempt_text_acc: String,
     attempt_tool_finished: bool,
 }
@@ -1313,7 +1315,9 @@ impl AcpTurnProjector {
             total_output_bytes: 0,
             goal_status: None,
             calls: HashMap::new(),
+            tool_kinds: HashMap::new(),
             seen: HashSet::new(),
+            parts: Vec::new(),
             attempt_text_acc: String::new(),
             attempt_tool_finished: false,
         }
@@ -1379,6 +1383,11 @@ impl AcpTurnProjector {
             self.attempt_text_acc.push('\n');
         }
         self.attempt_text_acc.push_str(&clean);
+        if let Some(last) = self.parts.last_mut() {
+            last.push_str(&clean);
+        } else {
+            self.parts.push(clean.clone());
+        }
         let item_id = format!("gemini-text-{}", self.block);
         Event {
             event_type: "assistant_text".into(),
@@ -1529,6 +1538,7 @@ impl AcpTurnProjector {
                 if !self.text_open {
                     self.block += 1;
                     self.text_open = true;
+                    self.parts.push(String::new());
                 }
                 let clean = self.release(true, text, false);
                 if !clean.is_empty() {
@@ -1583,6 +1593,9 @@ impl AcpTurnProjector {
                         }
                     }
                     self.seen.insert(call_id.to_string());
+                    if let Some(tk) = safe_update.get("kind").and_then(|v| v.as_str()) {
+                        self.tool_kinds.insert(call_id.to_string(), tk.to_string());
+                    }
                     self.calls.insert(call_id.to_string(), tool.clone());
                     let ev = Event {
                         event_type: "tool_started".into(),
@@ -1691,6 +1704,76 @@ fn build_decline_permission_reply(params: &serde_json::Value) -> serde_json::Val
     }
 }
 
+/// Answer read-only side chat permission requests (`gemini_agent_client.allow_commands` parity):
+/// allow read/search/fetch/execute via `allow_once`; decline edits, MCP tools, and everything else.
+pub(crate) fn build_allow_commands_permission_reply(
+    params: &serde_json::Value,
+    allow_execute: bool,
+) -> serde_json::Value {
+    let tool_kind = params
+        .get("toolCall")
+        .and_then(|t| t.get("kind"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let allowed_kind = matches!(tool_kind, "read" | "search" | "fetch")
+        || (allow_execute && tool_kind == "execute");
+    if allowed_kind {
+        let allow_id = params
+            .get("options")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| {
+                arr.iter().find_map(|opt| {
+                    (opt.get("kind").and_then(|v| v.as_str()) == Some("allow_once"))
+                        .then(|| opt.get("optionId").and_then(|v| v.as_str()))
+                        .flatten()
+                })
+            });
+        if let Some(opt_id) = allow_id {
+            return serde_json::json!({
+                "result": { "outcome": { "outcome": "selected", "optionId": opt_id } }
+            });
+        }
+    }
+    build_decline_permission_reply(params)
+}
+
+/// Allow `session/request_permission` for `default`/`accept_edits` Antigravity chats ONLY when
+/// the requested command directly invokes `$AGENTSDOCK_HELPER_BIN helper ...` without chaining.
+fn is_scoped_helper_permission_request(params: &serde_json::Value) -> bool {
+    let Some(tool) = params.get("toolCall") else {
+        return false;
+    };
+    if tool.get("kind").and_then(|v| v.as_str()) != Some("execute") {
+        return false;
+    }
+    let cmd = tool
+        .pointer("/rawInput/command")
+        .or_else(|| tool.pointer("/rawInput/cmd"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if cmd.is_empty() {
+        return false;
+    }
+    // Reject obvious command chaining / subshell expansion outside the helper invocation.
+    if cmd.contains("&&")
+        || cmd.contains("||")
+        || cmd.contains(';')
+        || cmd.contains('|')
+        || cmd.contains('`')
+        || cmd.contains("$(")
+    {
+        return false;
+    }
+    let starts_with_helper_var = cmd.starts_with("\"$AGENTSDOCK_HELPER_BIN\" helper ")
+        || cmd.starts_with("$AGENTSDOCK_HELPER_BIN helper ");
+    let starts_with_exe = std::env::current_exe().ok().is_some_and(|exe| {
+        let s = exe.to_string_lossy();
+        cmd.starts_with(&format!("\"{s}\" helper ")) || cmd.starts_with(&format!("{s} helper "))
+    });
+    starts_with_helper_var || starts_with_exe
+}
+
 /// Return only known, public, credential/prompt-free failure messages (never leak raw prompts).
 pub fn map_public_acp_failure(raw: &str) -> String {
     if raw.contains("Authentication required") {
@@ -1736,11 +1819,14 @@ pub fn build_run_bound_mcp_server(port: u16, secret: &str, script_path: &Path) -
     })
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct GeminiSteerInput {
     pub queued_id: Option<String>,
     pub prompt: String,
     pub display_prompt: Option<String>,
+    pub file_ids: Vec<String>,
+    pub chat_references: Vec<ChatReference>,
+    pub team_references: Vec<TeamReference>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -1749,6 +1835,8 @@ pub struct GeminiSteerResult {
     pub queued_id: Option<String>,
     pub run_id: String,
     pub native_steer: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub event: Option<Event>,
 }
 
 struct GeminiSteerRequest {
@@ -1760,6 +1848,10 @@ fn active_steer_queues() -> &'static Mutex<HashMap<String, (String, mpsc::Sender
     static QUEUES: OnceLock<Mutex<HashMap<String, (String, mpsc::Sender<GeminiSteerRequest>)>>> =
         OnceLock::new();
     QUEUES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn is_gemini_session_steerable(session_id: &str) -> bool {
+    active_steer_queues().lock().contains_key(session_id)
 }
 
 /// Deliver a native mid-turn ACP steering message to a live Gemini turn.
@@ -1816,6 +1908,7 @@ pub struct GeminiRunOverrides {
     pub retry_waits: Option<Vec<Duration>>,
     pub isolate_app_data: Option<bool>,
     pub mcp_servers: Vec<serde_json::Value>,
+    pub extra_env: BTreeMap<String, String>,
     pub extra_secrets: Vec<String>,
     pub additional_directories: Vec<String>,
     pub runtime_context: Option<String>,
@@ -1842,10 +1935,15 @@ fn collect_additional_directories(
 ) -> Vec<String> {
     let mut dirs = Vec::new();
     if let Ok(safe_sid) = sanitize_path_segment(session_id) {
-        let canvas_dir = state_dir.join("canvases").join(safe_sid);
-        if canvas_dir.is_dir() {
-            if let Ok(canon) = std::fs::canonicalize(&canvas_dir) {
-                dirs.push(canon.to_string_lossy().to_string());
+        for sub in ["canvases", "files"] {
+            let dir = state_dir.join(sub).join(&safe_sid);
+            if dir.is_dir() {
+                if let Ok(canon) = std::fs::canonicalize(&dir) {
+                    let s = canon.to_string_lossy().to_string();
+                    if !dirs.contains(&s) {
+                        dirs.push(s);
+                    }
+                }
             }
         }
     }
@@ -1887,6 +1985,7 @@ pub async fn run_gemini_acp_turn(
     let retry_waits = ov.retry_waits.unwrap_or_else(gemini_retry_waits);
     let isolate_override = ov.isolate_app_data;
     let mcp_servers = ov.mcp_servers;
+    let extra_env = ov.extra_env;
     let extra_secrets = ov.extra_secrets;
     let extra_dirs = ov.additional_directories;
     let runtime_context = ov.runtime_context.unwrap_or_default();
@@ -2180,6 +2279,15 @@ pub async fn run_gemini_acp_turn(
                 cmd.env_remove(k);
             }
         }
+        // Inject per-run scoped AgentsDock helper/canvas env vars (never overriding gateway vars).
+        for (k, v) in &extra_env {
+            if !matches!(
+                k.as_str(),
+                "GEMINI_API_KEY" | "GOOGLE_GEMINI_BASE_URL" | "NO_PROXY" | "no_proxy"
+            ) {
+                cmd.env(k, v);
+            }
+        }
         cmd.env("GEMINI_API_KEY", &gateway.token)
             .env("GOOGLE_GEMINI_BASE_URL", format!("http://127.0.0.1:{}", gateway.port))
             .env(
@@ -2273,17 +2381,89 @@ pub async fn run_gemini_acp_turn(
                     .await
                     .map_err(|e| format!("Failed to flush ACP request {method}: {e}"))?;
 
+                struct PendingSteer {
+                    steer_req_id: u64,
+                    old_req_id: u64,
+                    deadline: tokio::time::Instant,
+                    req: GeminiSteerRequest,
+                }
+                let mut pending_steer: Option<PendingSteer> = None;
+                let mut superseded_usage: Option<serde_json::Value> = None;
+
+                let commit_steer = |pending: PendingSteer,
+                                    active_req_id: &mut u64,
+                                    step_deadline: &mut Option<tokio::time::Instant>,
+                                    projector: &mut AcpTurnProjector| {
+                    *active_req_id = pending.steer_req_id;
+                    if per_attempt_timeout_secs > 0 {
+                        *step_deadline = Some(
+                            tokio::time::Instant::now()
+                                + Duration::from_secs(per_attempt_timeout_secs),
+                        );
+                    }
+                    for ev in projector.flush(false) {
+                        let _ = store.emit_runner_event(session_id, ev, 4096);
+                    }
+                    let mut steered_ev = Event {
+                        event_type: "turn_steered".into(),
+                        run_id: Some(run_id.to_string()),
+                        queued_id: pending.req.input.queued_id.clone(),
+                        backend: Some(Backend::Gemini),
+                        prompt: Some(
+                            pending
+                                .req
+                                .input
+                                .display_prompt
+                                .clone()
+                                .unwrap_or_else(|| pending.req.input.prompt.clone()),
+                        ),
+                        file_ids: pending.req.input.file_ids.clone(),
+                        chat_references: pending.req.input.chat_references.clone(),
+                        team_references: pending.req.input.team_references.clone(),
+                        ..Default::default()
+                    };
+                    steered_ev
+                        .extra
+                        .insert("native_steer".into(), serde_json::json!(true));
+                    steered_ev
+                        .extra
+                        .insert("provider_user_authored".into(), serde_json::json!(true));
+                    let written = store.append_event(session_id, steered_ev, 4096).ok();
+                    let _ = pending.req.reply.send(Ok(GeminiSteerResult {
+                        ok: true,
+                        queued_id: pending.req.input.queued_id,
+                        run_id: run_id.to_string(),
+                        native_steer: true,
+                        event: written,
+                    }));
+                };
+
                 let mut step_deadline = timeout.map(|d| tokio::time::Instant::now() + d);
                 loop {
                     let remaining = step_deadline
                         .map(|d| d.saturating_duration_since(tokio::time::Instant::now()));
                     if matches!(remaining, Some(r) if r.is_zero()) {
+                        if let Some(pending) = pending_steer.take() {
+                            let _ = pending
+                                .req
+                                .reply
+                                .send(Err(format!("Antigravity CLI timed out during {method}.")));
+                        }
                         return Err(format!("Antigravity CLI timed out during {method}."));
                     }
+                    let steer_handoff_remaining = pending_steer
+                        .as_ref()
+                        .map(|p| p.deadline.saturating_duration_since(tokio::time::Instant::now()));
                     tokio::select! {
                         biased;
                         _ = wait_cancelled(cancel_rx) => {
                             *stopped = true;
+                            if let Some(pending) = pending_steer.take() {
+                                let _ = pending
+                                    .req
+                                    .reply
+                                    .send(Err("run is stopping or finished".into()));
+                            }
                             if let Some(nid) = native_id {
                                 let cancel_msg = serde_json::json!({
                                     "jsonrpc": "2.0",
@@ -2295,14 +2475,32 @@ pub async fn run_gemini_acp_turn(
                             }
                             return Err("Stopped by user".into());
                         }
+                        _ = async {
+                            match steer_handoff_remaining {
+                                Some(d) => tokio::time::sleep(d).await,
+                                None => std::future::pending::<()>().await,
+                            }
+                        } => {
+                            // Verified with agy acp 1.5.24: if the CLI does not reject the new
+                            // session/prompt within 1s, the mid-turn steer is accepted.
+                            if let Some(pending) = pending_steer.take() {
+                                commit_steer(pending, &mut active_req_id, &mut step_deadline, projector);
+                            }
+                        }
                         steer_opt = async {
-                            match steer_rx.as_deref_mut() {
-                                Some(rx) => rx.recv().await,
-                                None => std::future::pending().await,
+                            if pending_steer.is_some() {
+                                std::future::pending().await
+                            } else {
+                                match steer_rx.as_deref_mut() {
+                                    Some(rx) => rx.recv().await,
+                                    None => std::future::pending().await,
+                                }
                             }
                         } => {
                             if let Some(req) = steer_opt {
-                                if let Some(nid) = native_id {
+                                if *cancel_rx.borrow() {
+                                    let _ = req.reply.send(Err("run is stopping or finished".into()));
+                                } else if let Some(nid) = native_id {
                                     *next_rpc_id += 1;
                                     let steer_req_id = *next_rpc_id;
                                     let steer_msg = serde_json::json!({
@@ -2317,38 +2515,12 @@ pub async fn run_gemini_acp_turn(
                                     match child_in.write_all(format!("{steer_msg}\n").as_bytes()).await {
                                         Ok(()) => {
                                             let _ = child_in.flush().await;
-                                            active_req_id = steer_req_id;
-                                            if per_attempt_timeout_secs > 0 {
-                                                step_deadline = Some(
-                                                    tokio::time::Instant::now()
-                                                        + Duration::from_secs(per_attempt_timeout_secs),
-                                                );
-                                            }
-                                            for ev in projector.flush(false) {
-                                                let _ = store.emit_runner_event(session_id, ev, 4096);
-                                            }
-                                            let mut steered_ev = Event {
-                                                event_type: "turn_steered".into(),
-                                                run_id: Some(run_id.to_string()),
-                                                queued_id: req.input.queued_id.clone(),
-                                                backend: Some(Backend::Gemini),
-                                                prompt: Some(
-                                                    req.input
-                                                        .display_prompt
-                                                        .clone()
-                                                        .unwrap_or_else(|| req.input.prompt.clone()),
-                                                ),
-                                                ..Default::default()
-                                            };
-                                            steered_ev.extra.insert("native_steer".into(), serde_json::json!(true));
-                                            steered_ev.extra.insert("provider_user_authored".into(), serde_json::json!(true));
-                                            let _ = store.append_event(session_id, steered_ev, 4096);
-                                            let _ = req.reply.send(Ok(GeminiSteerResult {
-                                                ok: true,
-                                                queued_id: req.input.queued_id,
-                                                run_id: run_id.to_string(),
-                                                native_steer: true,
-                                            }));
+                                            pending_steer = Some(PendingSteer {
+                                                steer_req_id,
+                                                old_req_id: active_req_id,
+                                                deadline: tokio::time::Instant::now() + Duration::from_secs(1),
+                                                req,
+                                            });
                                         }
                                         Err(e) => {
                                             let _ = req.reply.send(Err(format!("Failed to write ACP steer: {e}")));
@@ -2365,6 +2537,12 @@ pub async fn run_gemini_acp_turn(
                                 None => std::future::pending::<()>().await,
                             }
                         } => {
+                            if let Some(pending) = pending_steer.take() {
+                                let _ = pending
+                                    .req
+                                    .reply
+                                    .send(Err(format!("Antigravity CLI timed out during {method}.")));
+                            }
                             return Err(format!("Antigravity CLI timed out during {method}."));
                         }
                         line_res = lines.next_line() => {
@@ -2378,7 +2556,42 @@ pub async fn run_gemini_acp_turn(
                                         continue;
                                     };
                                     if val.get("method").is_none() {
-                                        if val.get("id").and_then(|v| v.as_u64()) == Some(active_req_id) {
+                                        let resp_id = val.get("id").and_then(|v| v.as_u64());
+                                        if let Some(pending) = pending_steer.take() {
+                                            if resp_id == Some(pending.steer_req_id) {
+                                                if let Some(err) = val.get("error") {
+                                                    // Steer rejected: report error to steer caller while keeping
+                                                    // the original prompt (`active_req_id`) alive and untouched.
+                                                    let msg = err
+                                                        .get("message")
+                                                        .and_then(|v| v.as_str())
+                                                        .unwrap_or("Antigravity CLI rejected the steering message.");
+                                                    let _ = pending.req.reply.send(Err(msg.to_string()));
+                                                    continue;
+                                                }
+                                                commit_steer(pending, &mut active_req_id, &mut step_deadline, projector);
+                                                let mut res = val.get("result").cloned().unwrap_or_else(|| serde_json::json!({}));
+                                                if res.get("usage").is_none() {
+                                                    if let Some(u) = superseded_usage.take() {
+                                                        if let Some(obj) = res.as_object_mut() {
+                                                            obj.insert("usage".into(), u);
+                                                        }
+                                                    }
+                                                }
+                                                return Ok(res);
+                                            }
+                                            if resp_id == Some(pending.old_req_id) {
+                                                // Accepting a mid-turn session/prompt immediately resolves
+                                                // the previous prompt with end_turn while keeping running tools alive.
+                                                if let Some(u) = val.pointer("/result/usage").filter(|v| v.is_object()) {
+                                                    superseded_usage = Some(u.clone());
+                                                }
+                                                commit_steer(pending, &mut active_req_id, &mut step_deadline, projector);
+                                                continue;
+                                            }
+                                            pending_steer = Some(pending);
+                                        }
+                                        if resp_id == Some(active_req_id) {
                                             if let Some(err) = val.get("error") {
                                                 let msg = err
                                                     .get("message")
@@ -2386,13 +2599,27 @@ pub async fn run_gemini_acp_turn(
                                                     .unwrap_or("Antigravity CLI rejected the request.");
                                                 return Err(msg.to_string());
                                             }
-                                            return Ok(val.get("result").cloned().unwrap_or_else(|| serde_json::json!({})));
+                                            let mut res = val.get("result").cloned().unwrap_or_else(|| serde_json::json!({}));
+                                            if res.get("usage").is_none() {
+                                                if let Some(u) = superseded_usage.take() {
+                                                    if let Some(obj) = res.as_object_mut() {
+                                                        obj.insert("usage".into(), u);
+                                                    }
+                                                }
+                                            }
+                                            return Ok(res);
+                                        } else if let Some(u) = val.pointer("/result/usage").filter(|v| v.is_object()) {
+                                            superseded_usage = Some(u.clone());
                                         }
                                     } else if let Some(in_id) = val.get("id") {
                                         let in_method = val.get("method").and_then(|v| v.as_str()).unwrap_or("");
                                         let in_params = val.get("params").cloned().unwrap_or_else(|| serde_json::json!({}));
                                         let reply = if in_method == "session/request_permission" {
-                                            build_decline_permission_reply(&in_params)
+                                            if is_scoped_helper_permission_request(&in_params) {
+                                                build_allow_commands_permission_reply(&in_params, true)
+                                            } else {
+                                                build_decline_permission_reply(&in_params)
+                                            }
                                         } else {
                                             serde_json::json!({
                                                 "error": { "code": -32601, "message": "Method not found" }
@@ -2929,6 +3156,689 @@ fn emit_terminal_error(store: &ServerStore, session_id: &str, run_id: &str, msg:
         },
         4096,
     );
+}
+
+#[derive(Debug, Clone)]
+pub struct GeminiSideChatOutput {
+    pub answer: String,
+    pub context_note: String,
+}
+
+/// Run a read-only Antigravity Side Chat question against a temporary copy of the chat's
+/// native conversation DB (`~/.gemini/antigravity-cli/conversations/<copy_id>.db`), matching
+/// `server/agent_server.py::AntigravitySideChat`.
+pub async fn run_gemini_side_chat(
+    session: &Session,
+    state_dir: &Path,
+    prompt: &str,
+    model_override: Option<&str>,
+    effort_override: Option<&str>,
+    allow_execute: bool,
+    on_step: Arc<dyn Fn(serde_json::Value) + Send + Sync>,
+    record_copy: Arc<dyn Fn(&str, &str) + Send + Sync>,
+    forget_copy: Arc<dyn Fn(&str) + Send + Sync>,
+    overrides: Option<GeminiRunOverrides>,
+) -> Result<GeminiSideChatOutput, (StatusCode, String)> {
+    let ov = overrides.unwrap_or_default();
+    let home = ov.home_dir.or_else(home_dir).ok_or_else(|| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Could not resolve HOME directory for Antigravity side chat.".into(),
+        )
+    })?;
+    let parent_id = existing_resume_id(session)
+        .and_then(|id| gemini_history::valid_session_id(&id))
+        .ok_or_else(|| {
+            (
+                StatusCode::CONFLICT,
+                "This chat has no Antigravity conversation yet: send a message in the chat first."
+                    .into(),
+            )
+        })?;
+    let conv_exists = gemini_history::conversation_path(&home, &parent_id)
+        .map(|p| p.is_file())
+        .unwrap_or(false);
+    if !conv_exists {
+        return Err((
+            StatusCode::CONFLICT,
+            "This chat has no Antigravity conversation yet: send a message in the chat first."
+                .into(),
+        ));
+    }
+
+    let raw_cwd = session
+        .cwd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/tmp")));
+    let cwd = std::fs::canonicalize(&raw_cwd).map_err(|_| {
+        (
+            StatusCode::CONFLICT,
+            "The original Antigravity workspace is unavailable.".into(),
+        )
+    })?;
+    if !cwd.is_dir() {
+        return Err((
+            StatusCode::CONFLICT,
+            "The original Antigravity workspace is unavailable.".into(),
+        ));
+    }
+    if let Some(expected_cwd) = session.extra.get("gemini_session_cwd").and_then(|v| v.as_str()) {
+        if std::fs::canonicalize(expected_cwd).ok().as_deref() != Some(cwd.as_path()) {
+            return Err((
+                StatusCode::CONFLICT,
+                "The original Antigravity workspace is unavailable.".into(),
+            ));
+        }
+    }
+    let cwd_str = cwd.to_string_lossy().to_string();
+
+    let executable = match ov.program {
+        Some(p) if !p.is_empty() => p,
+        _ => resolve_provider_binary(Backend::Gemini).ok_or_else(|| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Antigravity CLI (agy) is not installed or not on PATH.".into(),
+            )
+        })?,
+    };
+    let upstream_base = ov
+        .upstream_base
+        .unwrap_or_else(|| DEFAULT_UPSTREAM_HUB.to_string());
+    let timeout_secs = effective_gemini_turn_timeout_seconds(ov.turn_timeout_secs).max(60);
+
+    let gateway = if let Some(k) = ov.hub_key {
+        GeminiGateway::start(k, upstream_base)
+            .await
+            .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, format!("Failed to start Antigravity gateway: {e}")))?
+    } else if let Some(install) = crate::hub_provider_auth::hub_provider_install() {
+        let install_req = install.clone();
+        let route = tokio::task::spawn_blocking(move || {
+            crate::hub_provider_auth::resolve_hub_gemini_route(&install_req, false)
+        })
+        .await
+        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, crate::hub_provider_auth::FAILURE.into()))?
+        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e.to_string()))?;
+        let refresh_cb: RefreshRouteCallback = Arc::new(move || {
+            crate::hub_provider_auth::resolve_hub_gemini_route(&install, false).ok()
+        });
+        GeminiGateway::start_with_routes(route.direct_key, upstream_base, route.relay, Some(refresh_cb))
+            .await
+            .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, format!("Failed to start Antigravity gateway: {e}")))?
+    } else {
+        let hub_key = load_hub_credential_from(None)
+            .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e.to_string()))?;
+        GeminiGateway::start(hub_key, upstream_base)
+            .await
+            .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, format!("Failed to start Antigravity gateway: {e}")))?
+    };
+
+    let copy_id = Uuid::new_v4().hyphenated().to_string();
+    // load-bearing: record before copying so crash recovery cleans up copies if the server dies mid-run.
+    (record_copy)(&copy_id, &cwd_str);
+
+    struct SideCleanupGuard {
+        child_pid: Arc<std::sync::atomic::AtomicU32>,
+        isolated_app_dir: Arc<Mutex<Option<PathBuf>>>,
+        home: PathBuf,
+        copy_id: String,
+        forget_copy: Arc<dyn Fn(&str) + Send + Sync>,
+        cleaned: Arc<AtomicBool>,
+    }
+    impl Drop for SideCleanupGuard {
+        fn drop(&mut self) {
+            if self.cleaned.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let pid = self.child_pid.swap(0, Ordering::AcqRel);
+            #[cfg(unix)]
+            if pid > 0 {
+                let _ = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pid as i32), nix::sys::signal::Signal::SIGKILL);
+                let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), nix::sys::signal::Signal::SIGKILL);
+            }
+            if let Some(dir) = self.isolated_app_dir.lock().take() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+            let _ = gemini_history::remove_copy_files(&self.home, &self.copy_id);
+            (self.forget_copy)(&self.copy_id);
+        }
+    }
+
+    let child_pid = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let isolated_app_dir: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+    let cleaned = Arc::new(AtomicBool::new(false));
+    let guard = SideCleanupGuard {
+        child_pid: child_pid.clone(),
+        isolated_app_dir: isolated_app_dir.clone(),
+        home: home.clone(),
+        copy_id: copy_id.clone(),
+        forget_copy: forget_copy.clone(),
+        cleaned: cleaned.clone(),
+    };
+
+    let home_copy = home.clone();
+    let parent_copy = parent_id.clone();
+    let copy_id_copy = copy_id.clone();
+    tokio::task::spawn_blocking(move || {
+        gemini_history::copy_conversation(&home_copy, &parent_copy, None, Some(&copy_id_copy))
+    })
+    .await
+    .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Failed to copy Antigravity conversation.".into()))?
+    .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, format!("Failed to copy Antigravity conversation: {e}")))?;
+
+    let isolate = match ov.isolate_app_data {
+        Some(v) => v,
+        None => supports_isolated_app_data_async(executable.clone()).await,
+    };
+    let mut args = vec!["acp".to_string(), "--disable-telemetry".to_string()];
+    if isolate {
+        let rel = format!("antigravity-cli/.agentsdock-runs/side-{copy_id}");
+        match prepare_isolated_app_data(&home, &rel, Some(&copy_id)) {
+            Ok(dir) => {
+                args.push("--gemini-dir".to_string());
+                args.push(home.join(".gemini").to_string_lossy().to_string());
+                args.push("--app-data-dir".to_string());
+                args.push(rel);
+                *isolated_app_dir.lock() = Some(dir);
+            }
+            Err(e) => {
+                tracing::warn!("Could not prepare isolated Antigravity side-chat app-data dir: {e}");
+            }
+        }
+    }
+
+    let mut cmd = Command::new(&executable);
+    cmd.args(&args)
+        .current_dir(&cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    // Isolate side-chat env: scrub all AgentsDock/provider authority variables and secrets.
+    for (k, _) in std::env::vars() {
+        if k.starts_with("AGENTSDOCK_")
+            || k.starts_with("ZENITHDOCK_")
+            || k.starts_with("ZENITHBOT_")
+            || SCRUBBED_CHILD_ENV_KEYS.contains(&k.as_str())
+        {
+            cmd.env_remove(&k);
+        }
+    }
+    cmd.env("GEMINI_API_KEY", &gateway.token)
+        .env("GOOGLE_GEMINI_BASE_URL", format!("http://127.0.0.1:{}", gateway.port))
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env("no_proxy", "127.0.0.1,localhost");
+
+    let mut child = cmd.spawn().map_err(|e| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("Failed to start Antigravity CLI for Side chat: {e}"),
+        )
+    })?;
+    if let Some(pid) = child.id() {
+        child_pid.store(pid, Ordering::Release);
+    }
+
+    let mut child_in = child.stdin.take().ok_or_else(|| {
+        (StatusCode::SERVICE_UNAVAILABLE, "Antigravity CLI stdin unavailable.".into())
+    })?;
+    let child_out = child.stdout.take().ok_or_else(|| {
+        (StatusCode::SERVICE_UNAVAILABLE, "Antigravity CLI stdout unavailable.".into())
+    })?;
+    let mut lines = BufReader::with_capacity(64 * 1024, child_out).lines();
+    let mut next_rpc_id = 0u64;
+
+    let active_model = normalize_model_family(model_override.or(session.model.as_deref()));
+    let active_effort = effort_override
+        .or(session.effort.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_GEMINI_EFFORT)
+        .to_string();
+    let additional_dirs = collect_additional_directories(state_dir, &session.id, &ov.additional_directories);
+    let mut secrets = vec![gateway.token.clone()];
+    secrets.extend(ov.extra_secrets);
+
+    let mut projector = AcpTurnProjector::new(format!("side-{copy_id}"), secrets, 0);
+    let mut reported_parts = 0usize;
+
+    async fn side_rpc(
+        child_in: &mut tokio::process::ChildStdin,
+        lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+        next_rpc_id: &mut u64,
+        method: &str,
+        params: serde_json::Value,
+        timeout: Duration,
+        expected_sid: Option<&str>,
+        allow_execute: bool,
+        collect_steps: bool,
+        projector: &mut AcpTurnProjector,
+        reported_parts: &mut usize,
+        on_step: &Arc<dyn Fn(serde_json::Value) + Send + Sync>,
+    ) -> Result<serde_json::Value, String> {
+        *next_rpc_id += 1;
+        let req_id = *next_rpc_id;
+        let msg = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": method,
+            "params": params,
+        });
+        child_in
+            .write_all(format!("{msg}\n").as_bytes())
+            .await
+            .map_err(|e| format!("Failed to write ACP {method}: {e}"))?;
+        child_in
+            .flush()
+            .await
+            .map_err(|e| format!("Failed to flush ACP {method}: {e}"))?;
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                return Err(format!("Antigravity side chat timed out during {method}."));
+            }
+            let line = tokio::time::timeout(rem, lines.next_line())
+                .await
+                .map_err(|_| format!("Antigravity side chat timed out during {method}."))?
+                .map_err(|e| format!("Antigravity side chat read error: {e}"))?;
+            let Some(line) = line else {
+                return Err("Antigravity CLI closed its connection.".into());
+            };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                continue;
+            };
+            if val.get("method").is_none() {
+                if val.get("id").and_then(|v| v.as_u64()) == Some(req_id) {
+                    if let Some(err) = val.get("error") {
+                        let m = err
+                            .get("message")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Antigravity CLI rejected the side chat request.");
+                        return Err(m.to_string());
+                    }
+                    return Ok(val.get("result").cloned().unwrap_or_else(|| serde_json::json!({})));
+                }
+            } else if let Some(in_id) = val.get("id") {
+                let in_method = val.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                let in_params = val.get("params").cloned().unwrap_or_else(|| serde_json::json!({}));
+                let reply = if in_method == "session/request_permission" {
+                    build_allow_commands_permission_reply(&in_params, allow_execute)
+                } else {
+                    serde_json::json!({
+                        "error": { "code": -32601, "message": "Method not found" }
+                    })
+                };
+                let mut envelope = serde_json::Map::new();
+                envelope.insert("jsonrpc".into(), serde_json::json!("2.0"));
+                envelope.insert("id".into(), in_id.clone());
+                if let Some(obj) = reply.as_object() {
+                    for (k, v) in obj {
+                        envelope.insert(k.clone(), v.clone());
+                    }
+                }
+                let _ = child_in
+                    .write_all(format!("{}\n", serde_json::Value::Object(envelope)).as_bytes())
+                    .await;
+                let _ = child_in.flush().await;
+            } else if val.get("method").and_then(|v| v.as_str()) == Some("session/update") {
+                let p = val.get("params").unwrap_or(&serde_json::Value::Null);
+                let sid_ok = match (expected_sid, p.get("sessionId").and_then(|v| v.as_str())) {
+                    (Some(exp), Some(act)) => exp == act,
+                    _ => false,
+                };
+                if sid_ok {
+                    if let Some(upd) = p.get("update") {
+                        let events = projector.handle_update(upd, 0)?;
+                        if collect_steps {
+                            for ev in events {
+                                if ev.event_type == "tool_started" {
+                                    for idx in *reported_parts..projector.parts.len() {
+                                        let part = projector.parts[idx].trim();
+                                        if !part.is_empty() {
+                                            let title: String = part.chars().take(2000).collect();
+                                            (on_step)(serde_json::json!({
+                                                "id": format!("text-{}", idx + 1),
+                                                "kind": "message",
+                                                "status": "completed",
+                                                "title": title,
+                                            }));
+                                        }
+                                    }
+                                    *reported_parts = projector.parts.len();
+                                    let tid = ev.tool_id.clone().unwrap_or_default();
+                                    let raw_kind = projector.tool_kinds.get(&tid).map(String::as_str).unwrap_or("");
+                                    let step_kind = match raw_kind {
+                                        "execute" => "command",
+                                        "edit" | "delete" | "move" => "file_change",
+                                        "fetch" => "web_search",
+                                        _ => "tool",
+                                    };
+                                    let title: String = ev
+                                        .tool
+                                        .as_ref()
+                                        .and_then(|t| t.get("title").or_else(|| t.get("name")))
+                                        .and_then(|v| v.as_str())
+                                        .or(ev.tool_name.as_deref())
+                                        .unwrap_or("tool")
+                                        .chars()
+                                        .take(2000)
+                                        .collect();
+                                    (on_step)(serde_json::json!({
+                                        "id": tid,
+                                        "kind": step_kind,
+                                        "status": "running",
+                                        "title": title,
+                                    }));
+                                } else if ev.event_type == "tool_finished" {
+                                    let tid = ev.tool_id.clone().unwrap_or_default();
+                                    let raw_kind = projector.tool_kinds.get(&tid).map(String::as_str).unwrap_or("");
+                                    let step_kind = match raw_kind {
+                                        "execute" => "command",
+                                        "edit" | "delete" | "move" => "file_change",
+                                        "fetch" => "web_search",
+                                        _ => "tool",
+                                    };
+                                    let title: String = ev
+                                        .tool
+                                        .as_ref()
+                                        .and_then(|t| t.get("title").or_else(|| t.get("name")))
+                                        .and_then(|v| v.as_str())
+                                        .or(ev.tool_name.as_deref())
+                                        .unwrap_or("tool")
+                                        .chars()
+                                        .take(2000)
+                                        .collect();
+                                    let failed = ev.exit_code.unwrap_or(0) != 0;
+                                    let mut step = serde_json::json!({
+                                        "id": tid,
+                                        "kind": step_kind,
+                                        "status": if failed { "failed" } else { "completed" },
+                                        "title": title,
+                                    });
+                                    if let Some(out) = ev.output.as_deref().filter(|s| !s.is_empty()) {
+                                        let tail: String = out
+                                            .chars()
+                                            .rev()
+                                            .take(2000)
+                                            .collect::<Vec<_>>()
+                                            .into_iter()
+                                            .rev()
+                                            .collect();
+                                        step["output"] = serde_json::json!(tail);
+                                    }
+                                    (on_step)(step);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let run_res: Result<String, String> = async {
+        side_rpc(
+            &mut child_in,
+            &mut lines,
+            &mut next_rpc_id,
+            "initialize",
+            serde_json::json!({
+                "protocolVersion": 1,
+                "clientInfo": { "name": "AgentsServer", "version": "1" },
+                "clientCapabilities": {
+                    "fs": { "readTextFile": false, "writeTextFile": false },
+                    "terminal": false
+                }
+            }),
+            Duration::from_secs(60),
+            None,
+            allow_execute,
+            false,
+            &mut projector,
+            &mut reported_parts,
+            &on_step,
+        )
+        .await?;
+
+        side_rpc(
+            &mut child_in,
+            &mut lines,
+            &mut next_rpc_id,
+            "authenticate",
+            serde_json::json!({ "methodId": "gemini-api-key" }),
+            Duration::from_secs(60),
+            None,
+            allow_execute,
+            false,
+            &mut projector,
+            &mut reported_parts,
+            &on_step,
+        )
+        .await?;
+
+        side_rpc(
+            &mut child_in,
+            &mut lines,
+            &mut next_rpc_id,
+            "session/resume",
+            serde_json::json!({
+                "sessionId": copy_id,
+                "cwd": cwd_str,
+                "mcpServers": [],
+                "additionalDirectories": additional_dirs,
+            }),
+            Duration::from_secs(60),
+            Some(copy_id.as_str()),
+            allow_execute,
+            false,
+            &mut projector,
+            &mut reported_parts,
+            &on_step,
+        )
+        .await?;
+
+        side_rpc(
+            &mut child_in,
+            &mut lines,
+            &mut next_rpc_id,
+            "session/set_config_option",
+            serde_json::json!({
+                "sessionId": copy_id,
+                "configId": "model",
+                "value": active_model,
+            }),
+            Duration::from_secs(30),
+            Some(copy_id.as_str()),
+            allow_execute,
+            false,
+            &mut projector,
+            &mut reported_parts,
+            &on_step,
+        )
+        .await?;
+
+        if !active_effort.is_empty() {
+            side_rpc(
+                &mut child_in,
+                &mut lines,
+                &mut next_rpc_id,
+                "session/set_config_option",
+                serde_json::json!({
+                    "sessionId": copy_id,
+                    "configId": "thought_level",
+                    "value": active_effort,
+                }),
+                Duration::from_secs(30),
+                Some(copy_id.as_str()),
+                allow_execute,
+                false,
+                &mut projector,
+                &mut reported_parts,
+                &on_step,
+            )
+            .await?;
+        }
+
+        side_rpc(
+            &mut child_in,
+            &mut lines,
+            &mut next_rpc_id,
+            "session/set_mode",
+            serde_json::json!({
+                "sessionId": copy_id,
+                "modeId": "default",
+            }),
+            Duration::from_secs(30),
+            Some(copy_id.as_str()),
+            allow_execute,
+            false,
+            &mut projector,
+            &mut reported_parts,
+            &on_step,
+        )
+        .await?;
+
+        let parent_has_active_goal = session
+            .extra
+            .get("gemini_goal")
+            .and_then(|g| g.get("status"))
+            .and_then(|s| s.as_str())
+            == Some("active")
+            || session
+                .extra
+                .get("gemini_goal_cancel_pending")
+                .and_then(|v| v.as_bool())
+                == Some(true)
+            || gemini_history::get_cached_gemini_goal(&session.id)
+                .map(|g| g.status == "active")
+                .unwrap_or(false);
+        if parent_has_active_goal {
+            let mut clear_proj = AcpTurnProjector::new(
+                format!("side-clear-{copy_id}"),
+                vec![gateway.token.clone()],
+                0,
+            );
+            let mut clear_reported = 0usize;
+            let _ = side_rpc(
+                &mut child_in,
+                &mut lines,
+                &mut next_rpc_id,
+                "session/prompt",
+                serde_json::json!({
+                    "sessionId": copy_id,
+                    "prompt": [{ "type": "text", "text": "/goal clear" }],
+                }),
+                Duration::from_secs(120),
+                Some(copy_id.as_str()),
+                allow_execute,
+                false,
+                &mut clear_proj,
+                &mut clear_reported,
+                &on_step,
+            )
+            .await?;
+            let _ = clear_proj.flush(false);
+            if clear_proj.goal_status != Some("cleared") {
+                return Err("The copy's inherited goal did not end.".into());
+            }
+        }
+
+        let prompt_res = side_rpc(
+            &mut child_in,
+            &mut lines,
+            &mut next_rpc_id,
+            "session/prompt",
+            serde_json::json!({
+                "sessionId": copy_id,
+                "prompt": [{ "type": "text", "text": prompt }],
+            }),
+            Duration::from_secs(timeout_secs),
+            Some(copy_id.as_str()),
+            allow_execute,
+            true,
+            &mut projector,
+            &mut reported_parts,
+            &on_step,
+        )
+        .await?;
+        let _ = projector.flush(false);
+        let stop_reason = prompt_res
+            .get("stopReason")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if matches!(stop_reason, "cancelled" | "refusal") {
+            return Err(if stop_reason == "refusal" {
+                "The model declined to answer.".into()
+            } else {
+                "Side question was cancelled.".into()
+            });
+        }
+        let answer = projector
+            .parts
+            .iter()
+            .map(|p| p.trim())
+            .filter(|p| !p.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        if answer.trim().is_empty() {
+            return Err("The provider did not answer in a copy of this chat.".into());
+        }
+        Ok(answer)
+    }
+    .await;
+
+    // Graceful async teardown BEFORE deleting the copied conversation DB so `agy` cannot rewrite it.
+    drop(child_in);
+    let pid_now = child_pid.swap(0, Ordering::AcqRel);
+    match tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
+        Ok(Ok(_)) => {}
+        _ => {
+            if pid_now > 0 {
+                let _ = crate::process_guard::terminate_process_tree(pid_now, 500).await;
+            } else {
+                let _ = child.kill().await;
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+        }
+    }
+    if let Some(dir) = isolated_app_dir.lock().take() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    let home_del = home.clone();
+    let copy_del = copy_id.clone();
+    let bin_del = executable.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = gemini_history::delete_conversation(Some(&bin_del), &home_del, &copy_del);
+    })
+    .await;
+    (forget_copy)(&copy_id);
+    cleaned.store(true, Ordering::Release);
+    drop(guard);
+    drop(gateway);
+
+    match run_res {
+        Ok(answer) => Ok(GeminiSideChatOutput {
+            answer,
+            context_note: "The chat's Antigravity conversation from when the message was sent."
+                .into(),
+        }),
+        Err(msg) => {
+            tracing::warn!("Antigravity side chat failed: {msg}");
+            Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "The provider did not answer in a copy of this chat".into(),
+            ))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3487,6 +4397,7 @@ for raw in sys.stdin:
                     queued_id: Some("q_1".into()),
                     prompt: "Focus on B".into(),
                     display_prompt: None,
+                    ..Default::default()
                 },
             )
             .await

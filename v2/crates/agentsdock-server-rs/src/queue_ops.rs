@@ -10,17 +10,20 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chrono::Utc;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
-use tokio::sync::Mutex as AsyncMutex;
+use std::time::{Duration, Instant};
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 use uuid::Uuid;
 
 pub const DEFAULT_STOP_TIMEOUT_SECS: u64 = 90;
+const RUN_NOW_CACHE_TTL_SECS: u64 = 60;
+const CHAT_REFERENCE_ROUTES_START: &str = "\n\n[AgentsDock chat reference routes]\n";
+const CHAT_REFERENCE_ROUTES_END: &str = "\n[/AgentsDock chat reference routes]";
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct TurnRequest {
@@ -52,6 +55,9 @@ pub struct QueueCoordinator {
     stop_fences: Mutex<HashSet<String>>,
     queues: Mutex<HashMap<String, Vec<QueuedTurn>>>,
     receipts: Mutex<HashMap<(String, String), TurnReceipt>>,
+    in_flight_run_now: Mutex<HashMap<String, (String, Arc<Notify>)>>,
+    recent_run_now: Mutex<HashMap<(String, String), (Instant, TurnReceipt)>>,
+    mailbox: RwLock<Option<Arc<crate::mailbox_cross_chat::CrossChatMailbox>>>,
     launcher: TurnLauncher,
     steer_hook: Mutex<Option<SteerHook>>,
     stop_timeout: Duration,
@@ -66,7 +72,11 @@ impl QueueCoordinator {
             store, state_dir,
             admission_locks: Mutex::new(HashMap::new()), stop_locks: Mutex::new(HashMap::new()),
             stop_fences: Mutex::new(HashSet::new()), queues: Mutex::new(HashMap::new()),
-            receipts: Mutex::new(HashMap::new()), launcher, steer_hook: Mutex::new(None),
+            receipts: Mutex::new(HashMap::new()),
+            in_flight_run_now: Mutex::new(HashMap::new()),
+            recent_run_now: Mutex::new(HashMap::new()),
+            mailbox: RwLock::new(None),
+            launcher, steer_hook: Mutex::new(None),
             stop_timeout: Duration::from_secs(DEFAULT_STOP_TIMEOUT_SECS),
         }
     }
@@ -75,6 +85,9 @@ impl QueueCoordinator {
     pub fn with_launcher(mut self, launcher: TurnLauncher) -> Self { self.launcher = launcher; self }
     pub fn with_stop_timeout(mut self, timeout: Duration) -> Self { self.stop_timeout = timeout; self }
     pub fn set_steer_hook(&self, hook: Option<SteerHook>) { *self.steer_hook.lock() = hook; }
+    pub fn set_mailbox(&self, mailbox: Arc<crate::mailbox_cross_chat::CrossChatMailbox>) {
+        *self.mailbox.write() = Some(mailbox);
+    }
 
     fn admission_lock(&self, sid: &str) -> Result<Arc<AsyncMutex<()>>, (StatusCode, Value)> {
         self.load_queue(sid).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Value::String(e.to_string())))?;
@@ -165,16 +178,45 @@ impl QueueCoordinator {
         self.validate_session_admissible(&sess)?;
 
         let is_fenced = self.stop_fences.lock().contains(session_id);
-        let has_queue = !self.queues.lock().get(session_id).map(Vec::is_empty).unwrap_or(true);
-        let receipt = if sess.running || self.store.is_session_running(session_id) || is_fenced || has_queue {
+        // load-bearing: paused-after-stop items remain parked in the queue shelf and must NOT
+        // trap new user messages sent while the chat is idle.
+        let has_active_queue = self
+            .queues
+            .lock()
+            .get(session_id)
+            .map(|list| list.iter().any(|t| !t.paused.unwrap_or(false)))
+            .unwrap_or(false);
+        let can_auto_steer_gemini = req.purpose.is_none()
+            && !req.prompt.trim_start().starts_with('/')
+            && sess.backend == Backend::Gemini
+            && self.steer_hook.lock().is_none()
+            && crate::gemini_acp::is_gemini_session_steerable(session_id);
+        let receipt = if sess.running || self.store.is_session_running(session_id) || is_fenced || has_active_queue {
             self.enqueue_locked(&sess, req)?
         } else {
-            self.start_locked(&sess, req, None)?
+            self.start_locked(&sess, req, None, None)?
         };
         if let Some(req_id) = receipt.body.get("client_request_id").and_then(|v| v.as_str()) {
             let mut r = self.receipts.lock();
             if r.len() >= 2048 { r.clear(); }
             r.insert((session_id.to_string(), req_id.to_string()), receipt.clone());
+        }
+        let queued_id_for_steer = if can_auto_steer_gemini
+            && receipt.status_code == StatusCode::ACCEPTED.as_u16()
+            && receipt.body.get("position").and_then(|v| v.as_i64()) == Some(1)
+        {
+            receipt.body.get("queued_id").and_then(|v| v.as_str()).map(ToString::to_string)
+        } else {
+            None
+        };
+        drop(_guard);
+        if let Some(qid) = queued_id_for_steer {
+            if let Some(coord) = self.store.queue_owner.read().upgrade() {
+                let sid = session_id.to_string();
+                tokio::spawn(async move {
+                    let _ = coord.run_queued_turn_now_inner(&sid, &qid, true).await;
+                });
+            }
         }
         Ok(receipt)
     }
@@ -224,7 +266,108 @@ impl QueueCoordinator {
         Ok(TurnReceipt { status_code: StatusCode::ACCEPTED.as_u16(), body })
     }
 
-    fn start_locked(&self, sess: &Session, req: TurnRequest, queued_id: Option<String>) -> Result<TurnReceipt, (StatusCode, Value)> {
+    fn build_provider_prompt(
+        &self,
+        sess: &Session,
+        prompt: &str,
+        file_ids: &[String],
+        chat_references: &[ChatReference],
+    ) -> String {
+        let with_files = inject_attached_files_with_state_dir(
+            &self.store,
+            &self.state_dir,
+            &sess.id,
+            prompt,
+            file_ids,
+        );
+        let routes_block = self.resolve_chat_reference_routes_block(sess, prompt, chat_references);
+        if routes_block.is_empty() || with_files.contains(CHAT_REFERENCE_ROUTES_START) {
+            with_files
+        } else {
+            format!("{with_files}{routes_block}")
+        }
+    }
+
+    fn resolve_chat_reference_routes_block(
+        &self,
+        sess: &Session,
+        prompt: &str,
+        chat_references: &[ChatReference],
+    ) -> String {
+        let mut chips: Vec<&ChatReference> = chat_references
+            .iter()
+            .filter(|chip| {
+                let is_cross_server = chip.target_kind.as_deref() == Some("cross_server");
+                let is_local_route = chip.target_kind.is_none()
+                    && matches!(
+                        chip.action.as_deref(),
+                        None | Some("route" | "instruction" | "request_reply")
+                    );
+                !chip.session_id.trim().is_empty() && (is_cross_server || is_local_route)
+            })
+            .collect();
+        if chips.is_empty() {
+            return String::new();
+        }
+        chips.sort_by_key(|c| c.source_text_start.unwrap_or(usize::MAX));
+        let mb = self.mailbox.read().clone();
+        let utf16: Vec<u16> = prompt.encode_utf16().collect();
+        let mut lines = Vec::with_capacity(chips.len());
+        for chip in chips {
+            let title = chip
+                .display_title_snapshot
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| {
+                    self.store
+                        .get_session(&chip.session_id)
+                        .ok()
+                        .flatten()
+                        .map(|s| s.title)
+                })
+                .unwrap_or_else(|| chip.session_id.clone());
+            let marker = format!("@{title}");
+            let start_u16 = chip.source_text_start.unwrap_or(0).min(utf16.len());
+            let prefix = String::from_utf16_lossy(&utf16[..start_u16]);
+            let occurrence = prefix.matches(&marker).count() + 1;
+            let label = serde_json::to_string(&marker).unwrap_or_else(|_| format!("\"{marker}\""));
+            let route_info = if chip.target_kind.is_none() {
+                mb.as_ref().and_then(|m| {
+                    m.ensure_chat_reference_route(&sess.id, &chip.session_id, &title, true).ok()
+                })
+            } else {
+                None
+            };
+            let found = match route_info {
+                Some(ref r) => {
+                    let rid = r["route_id"].as_str().unwrap_or("");
+                    let alias = r["alias"].as_str().unwrap_or(&title);
+                    let ha = if r["handover_and_archive"].as_bool() == Some(true) {
+                        " handover_and_archive=true"
+                    } else {
+                        ""
+                    };
+                    format!("route_id={rid} alias={alias}{ha}")
+                }
+                None => "no route (unavailable to this chat)".to_string(),
+            };
+            lines.push(format!("{label} #{occurrence}: {found}"));
+        }
+        format!(
+            "{CHAT_REFERENCE_ROUTES_START}{}{CHAT_REFERENCE_ROUTES_END}",
+            lines.join("\n")
+        )
+    }
+
+    fn start_locked(
+        &self,
+        sess: &Session,
+        req: TurnRequest,
+        queued_id: Option<String>,
+        steer_interrupted_run_id: Option<String>,
+    ) -> Result<TurnReceipt, (StatusCode, Value)> {
         let run_id = format!("run_{}", &Uuid::new_v4().simple().to_string()[..12]);
         let req_id = req.client_request_id.clone();
         let mut ev_extra = BTreeMap::new();
@@ -233,13 +376,10 @@ impl QueueCoordinator {
         if let Some(ref sid) = req.shared_chat_id { ev_extra.insert("shared_chat_id".into(), Value::String(sid.clone())); }
         if let Some(ref djid) = req.digest_job_id { ev_extra.insert("digest_job_id".into(), Value::String(djid.clone())); }
         if let Some(ref sk) = req.skill_selection { ev_extra.insert("skill_selection".into(), sk.clone()); }
-        let provider_prompt = inject_attached_files_with_state_dir(
-            &self.store,
-            &self.state_dir,
-            &sess.id,
-            &req.prompt,
-            &req.file_ids,
-        );
+        if let Some(ref irid) = steer_interrupted_run_id {
+            ev_extra.insert("steer_interrupted_run_id".into(), Value::String(irid.clone()));
+        }
+        let provider_prompt = self.build_provider_prompt(sess, &req.prompt, &req.file_ids, &req.chat_references);
         // Snapshot readers must see the dequeue at the same boundary as its durable start event.
         let mut queues = queued_id.as_ref().map(|_| self.queues.lock());
         let ev = self.store.append_event(&sess.id, Event {
@@ -269,6 +409,7 @@ impl QueueCoordinator {
         let lock = self.admission_lock(session_id)?;
         let _guard = lock.lock().await;
         if self.stop_fences.lock().contains(session_id) { return Ok(None); }
+        if self.in_flight_run_now.lock().contains_key(session_id) { return Ok(None); }
         let Some(sess) = self.store.get_session(session_id).ok().flatten() else { return Ok(None); };
         if sess.running || self.store.is_session_running(session_id) || sess.archived { return Ok(None); }
         let next_item = {
@@ -277,7 +418,7 @@ impl QueueCoordinator {
             item.clone()
         };
         let id = next_item.id.clone();
-        Ok(Some(self.start_locked(&sess, queued_turn_to_request(next_item), Some(id))?))
+        Ok(Some(self.start_locked(&sess, queued_turn_to_request(next_item), Some(id), None)?))
     }
 
     pub async fn recover_queued_turns_on_startup(&self) -> usize {
@@ -378,50 +519,147 @@ impl QueueCoordinator {
         Ok(list.clone())
     }
 
-    pub async fn run_queued_turn_now(&self, session_id: &str, queued_id: &str) -> Result<TurnReceipt, (StatusCode, Value)> {
-        let lock = self.admission_lock(session_id)?;
-        let _guard = lock.lock().await;
-        let sess = self.store.get_session(session_id).ok().flatten()
-            .ok_or_else(|| (StatusCode::NOT_FOUND, Value::String("session not found".into())))?;
-        self.validate_session_admissible(&sess)?;
+    fn cached_run_now(&self, session_id: &str, queued_id: &str) -> Option<TurnReceipt> {
+        let now = Instant::now();
+        let mut cache = self.recent_run_now.lock();
+        cache.retain(|_, (ts, _)| now.saturating_duration_since(*ts) < Duration::from_secs(RUN_NOW_CACHE_TTL_SECS));
+        cache.get(&(session_id.to_string(), queued_id.to_string())).map(|(_, r)| r.clone())
+    }
 
-        let item = {
-            let mut q = self.queues.lock();
-            let list = q.get_mut(session_id).ok_or_else(|| (StatusCode::NOT_FOUND, Value::String("queued turn not found".into())))?;
-            let idx = list.iter().position(|t| t.id == queued_id).ok_or_else(|| (StatusCode::NOT_FOUND, Value::String("queued turn not found".into())))?;
-            let mut it = list.remove(idx);
-            it.promoted = Some(true);
-            it.paused = Some(false);
-            renumber_positions(list);
-            self.persist_queue(session_id, list);
-            it
+    fn record_run_now(&self, session_id: &str, queued_id: &str, receipt: &TurnReceipt) {
+        let now = Instant::now();
+        let mut cache = self.recent_run_now.lock();
+        cache.retain(|_, (ts, _)| now.saturating_duration_since(*ts) < Duration::from_secs(RUN_NOW_CACHE_TTL_SECS));
+        if cache.len() >= 512 { cache.clear(); }
+        cache.insert((session_id.to_string(), queued_id.to_string()), (now, receipt.clone()));
+    }
+
+    pub async fn run_queued_turn_now(&self, session_id: &str, queued_id: &str) -> Result<TurnReceipt, (StatusCode, Value)> {
+        self.run_queued_turn_now_inner(session_id, queued_id, false).await
+    }
+
+    async fn run_queued_turn_now_inner(&self, session_id: &str, queued_id: &str, steer_only: bool) -> Result<TurnReceipt, (StatusCode, Value)> {
+        struct InFlightGuard<'a> {
+            coord: &'a QueueCoordinator,
+            session_id: String,
+            notify: Arc<Notify>,
+        }
+        impl Drop for InFlightGuard<'_> {
+            fn drop(&mut self) {
+                self.coord.in_flight_run_now.lock().remove(&self.session_id);
+                self.notify.notify_waiters();
+            }
+        }
+
+        // Coalesce concurrent requests for the same `(session_id, queued_id)` (e.g. auto-steer + client Run Now).
+        loop {
+            if let Some(cached) = self.cached_run_now(session_id, queued_id) {
+                return Ok(cached);
+            }
+            let wait_notify = {
+                let in_flight = self.in_flight_run_now.lock();
+                match in_flight.get(session_id) {
+                    Some((other_qid, notify)) if other_qid == queued_id => Some(Arc::clone(notify)),
+                    Some(_) => {
+                        if steer_only {
+                            return Ok(TurnReceipt {
+                                status_code: StatusCode::OK.as_u16(),
+                                body: serde_json::json!({ "ok": false, "deferred": true, "queued_id": queued_id }),
+                            });
+                        }
+                        return Err((StatusCode::CONFLICT, serde_json::json!({
+                            "code": "run_now_in_flight",
+                            "message": "Another Force Send is already being applied. Wait for it to finish.",
+                            "retryable": true,
+                            "queued_id": queued_id,
+                        })));
+                    }
+                    None => None,
+                }
+            };
+            if let Some(notify) = wait_notify {
+                notify.notified().await;
+                continue;
+            }
+            break;
+        }
+
+        let lock = self.admission_lock(session_id)?;
+        let (sess, item, _in_flight_guard) = {
+            let _guard = lock.lock().await;
+            if let Some(cached) = self.cached_run_now(session_id, queued_id) {
+                return Ok(cached);
+            }
+            let sess = self.store.get_session(session_id).ok().flatten()
+                .ok_or_else(|| (StatusCode::NOT_FOUND, Value::String("session not found".into())))?;
+            self.validate_session_admissible(&sess)?;
+            let item = {
+                let q = self.queues.lock();
+                let list = q.get(session_id).ok_or_else(|| (StatusCode::NOT_FOUND, Value::String("queued turn not found".into())))?;
+                list.iter().find(|t| t.id == queued_id).cloned()
+                    .ok_or_else(|| (StatusCode::NOT_FOUND, Value::String("queued turn not found".into())))?
+            };
+            let notify = Arc::new(Notify::new());
+            self.in_flight_run_now.lock().insert(session_id.to_string(), (queued_id.to_string(), Arc::clone(&notify)));
+            (sess, item, InFlightGuard { coord: self, session_id: session_id.to_string(), notify })
         };
 
-        if sess.running {
-            if let Some(hook) = self.steer_hook.lock().clone() {
-                let mut hook_item = item.clone();
-                if !hook_item.file_ids.is_empty() {
-                    if hook_item.display_prompt.is_none() {
-                        hook_item.display_prompt = Some(item.prompt.clone());
+        let is_running = sess.running || self.store.is_session_running(session_id);
+        if is_running {
+            let hook_opt = self.steer_hook.lock().clone();
+            if let Some(hook) = hook_opt {
+                let remaining = {
+                    let _guard = lock.lock().await;
+                    let mut q = self.queues.lock();
+                    if let Some(list) = q.get_mut(session_id) {
+                        if let Some(idx) = list.iter().position(|t| t.id == queued_id) {
+                            list.remove(idx);
+                            renumber_positions(list);
+                            self.persist_queue(session_id, list);
+                        }
+                        list.len()
+                    } else {
+                        0
                     }
-                    hook_item.prompt = inject_attached_files_with_state_dir(
-                        &self.store,
-                        &self.state_dir,
-                        session_id,
-                        &item.prompt,
-                        &item.file_ids,
-                    );
+                };
+                let mut hook_item = item.clone();
+                if hook_item.display_prompt.is_none() && (!hook_item.file_ids.is_empty() || !hook_item.chat_references.is_empty()) {
+                    hook_item.display_prompt = Some(item.prompt.clone());
                 }
+                hook_item.prompt = self.build_provider_prompt(&sess, &item.prompt, &item.file_ids, &item.chat_references);
                 match hook(session_id, &hook_item) {
                     Ok(steer_res) => {
+                        let run_id = steer_res
+                            .get("run_id")
+                            .and_then(|v| v.as_str())
+                            .map(ToString::to_string)
+                            .unwrap_or_else(|| format!("run_{}", &Uuid::new_v4().simple().to_string()[..12]));
+                        let mut extra = BTreeMap::new();
+                        extra.insert("native_steer".into(), Value::Bool(true));
+                        extra.insert("provider_user_authored".into(), Value::Bool(true));
                         let ev = self.store.append_event(session_id, Event {
-                            event_type: "turn_steered".into(), queued_id: Some(queued_id.to_string()),
-                            prompt: Some(item.prompt.clone()), ..Default::default()
+                            event_type: "turn_steered".into(),
+                            run_id: Some(run_id.clone()),
+                            queued_id: Some(queued_id.to_string()),
+                            backend: item.backend.or(Some(sess.backend)),
+                            prompt: Some(item.display_prompt.clone().unwrap_or_else(|| item.prompt.clone())),
+                            file_ids: item.file_ids.clone(),
+                            chat_references: item.chat_references.clone(),
+                            team_references: item.team_references.clone(),
+                            extra,
+                            ..Default::default()
                         }, 4096).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Value::String(e.to_string())))?;
-                        return Ok(TurnReceipt {
+                        let receipt = TurnReceipt {
                             status_code: StatusCode::OK.as_u16(),
-                            body: serde_json::json!({ "ok": true, "steered": true, "queued_id": queued_id, "event": ev, "steer": steer_res }),
-                        });
+                            body: serde_json::json!({
+                                "ok": true, "steered": true, "native_steer": true,
+                                "interrupted": false, "queued_id": queued_id,
+                                "run_id": run_id, "remaining": remaining,
+                                "event": ev, "steer": steer_res,
+                            }),
+                        };
+                        self.record_run_now(session_id, queued_id, &receipt);
+                        return Ok(receipt);
                     }
                     Err(ForceSendError::DeliveryUncertain(msg)) => {
                         return Err((StatusCode::CONFLICT, serde_json::json!({
@@ -439,9 +677,179 @@ impl QueueCoordinator {
                     }
                 }
             }
-            self.store.stop_active_run(session_id);
+
+            // Native Antigravity mid-turn ACP steering: send prompt into the live ACP session
+            // without killing the subprocess; if rejected before acceptance, fall back cleanly.
+            let eligible_gemini_steer = sess.backend == Backend::Gemini
+                && crate::gemini_acp::is_gemini_session_steerable(session_id)
+                && item.purpose.is_none()
+                && !item.prompt.trim_start().starts_with('/');
+            if eligible_gemini_steer {
+                let provider_prompt = self.build_provider_prompt(&sess, &item.prompt, &item.file_ids, &item.chat_references);
+                let steer_input = crate::gemini_acp::GeminiSteerInput {
+                    queued_id: Some(queued_id.to_string()),
+                    prompt: provider_prompt,
+                    display_prompt: Some(item.display_prompt.clone().unwrap_or_else(|| item.prompt.clone())),
+                    file_ids: item.file_ids.clone(),
+                    chat_references: item.chat_references.clone(),
+                    team_references: item.team_references.clone(),
+                };
+                match crate::gemini_acp::steer_gemini_turn(session_id, steer_input).await {
+                    Ok(res) => {
+                        let remaining = {
+                            let _guard = lock.lock().await;
+                            let mut q = self.queues.lock();
+                            if let Some(list) = q.get_mut(session_id) {
+                                if let Some(idx) = list.iter().position(|t| t.id == queued_id) {
+                                    list.remove(idx);
+                                    renumber_positions(list);
+                                    self.persist_queue(session_id, list);
+                                }
+                                list.len()
+                            } else {
+                                0
+                            }
+                        };
+                        let receipt = TurnReceipt {
+                            status_code: StatusCode::OK.as_u16(),
+                            body: serde_json::json!({
+                                "ok": true,
+                                "steered": true,
+                                "native_steer": true,
+                                "interrupted": false,
+                                "queued_id": queued_id,
+                                "run_id": res.run_id,
+                                "remaining": remaining,
+                                "event": res.event,
+                            }),
+                        };
+                        self.record_run_now(session_id, queued_id, &receipt);
+                        return Ok(receipt);
+                    }
+                    Err(reason) => {
+                        tracing::info!(%session_id, %queued_id, %reason, "Native Antigravity steer declined before acceptance");
+                        if steer_only {
+                            drop(_in_flight_guard);
+                            // If the previous run finished while we tried steering, drain immediately so the item is not stranded.
+                            if !self.stop_fences.lock().contains(session_id) && !self.store.is_session_running(session_id) {
+                                let _ = self.drain_next_queued_turn(session_id).await;
+                            }
+                            return Ok(TurnReceipt {
+                                status_code: StatusCode::OK.as_u16(),
+                                body: serde_json::json!({ "ok": false, "deferred": true, "queued_id": queued_id, "message": reason }),
+                            });
+                        }
+                    }
+                }
+            } else if steer_only {
+                return Ok(TurnReceipt {
+                    status_code: StatusCode::OK.as_u16(),
+                    body: serde_json::json!({ "ok": false, "deferred": true, "queued_id": queued_id }),
+                });
+            }
+
+            // Non-native interrupt fallback: wait for the active runner to cancel, emit `turn_stopped`,
+            // and exit cleanly BEFORE starting the promoted turn (prevents colliding runs & dropped messages).
+            let stop_outcome = self.store.stop_active_run_and_wait(session_id, self.stop_timeout, false).await;
+            if stop_outcome.timed_out {
+                return Ok(TurnReceipt {
+                    status_code: StatusCode::OK.as_u16(),
+                    body: serde_json::json!({
+                        "ok": false,
+                        "deferred": true,
+                        "retryable": true,
+                        "interrupted": false,
+                        "queued_id": queued_id,
+                        "message": "The current turn did not stop in time. This message remains queued.",
+                    }),
+                });
+            }
+            let _guard = lock.lock().await;
+            if self.stop_fences.lock().contains(session_id) {
+                return Ok(TurnReceipt {
+                    status_code: StatusCode::OK.as_u16(),
+                    body: serde_json::json!({
+                        "ok": false,
+                        "deferred": true,
+                        "retryable": false,
+                        "interrupted": false,
+                        "queued_id": queued_id,
+                        "message": "Session was stopped; queued message remains paused.",
+                    }),
+                });
+            }
+            let mut promoted_item = {
+                let q = self.queues.lock();
+                let list = q.get(session_id).ok_or_else(|| (StatusCode::NOT_FOUND, Value::String("queued turn not found".into())))?;
+                list.iter().find(|t| t.id == queued_id).cloned()
+                    .ok_or_else(|| (StatusCode::NOT_FOUND, Value::String("queued turn not found".into())))?
+            };
+            promoted_item.promoted = Some(true);
+            promoted_item.paused = Some(false);
+            let mut run_now_extra = BTreeMap::new();
+            if let Some(ref irid) = stop_outcome.interrupted_run_id {
+                run_now_extra.insert("interrupted_run_id".into(), Value::String(irid.clone()));
+            }
+            let _ = self.store.append_event(session_id, Event {
+                event_type: "turn_queue_run_now".into(),
+                queued_id: Some(queued_id.to_string()),
+                prompt: Some(promoted_item.display_prompt.clone().unwrap_or_else(|| promoted_item.prompt.clone())),
+                extra: run_now_extra,
+                ..Default::default()
+            }, 4096);
+            let fresh_sess = self.store.get_session(session_id).ok().flatten().unwrap_or(sess);
+            let mut receipt = self.start_locked(
+                &fresh_sess,
+                queued_turn_to_request(promoted_item),
+                Some(queued_id.to_owned()),
+                stop_outcome.interrupted_run_id,
+            )?;
+            if let Some(obj) = receipt.body.as_object_mut() {
+                obj.insert("ok".into(), Value::Bool(true));
+                obj.insert("interrupted".into(), Value::Bool(stop_outcome.stopped));
+                obj.insert("native_steer".into(), Value::Bool(false));
+                obj.insert("queued_id".into(), Value::String(queued_id.to_string()));
+            }
+            self.record_run_now(session_id, queued_id, &receipt);
+            return Ok(receipt);
         }
-        self.start_locked(&sess, queued_turn_to_request(item), Some(queued_id.to_owned()))
+
+        if steer_only {
+            drop(_in_flight_guard);
+            if !self.stop_fences.lock().contains(session_id) {
+                let _ = self.drain_next_queued_turn(session_id).await;
+            }
+            return Ok(TurnReceipt {
+                status_code: StatusCode::OK.as_u16(),
+                body: serde_json::json!({ "ok": false, "deferred": true, "queued_id": queued_id }),
+            });
+        }
+
+        let _guard = lock.lock().await;
+        if self.stop_fences.lock().contains(session_id) {
+            return Ok(TurnReceipt {
+                status_code: StatusCode::OK.as_u16(),
+                body: serde_json::json!({ "ok": false, "deferred": true, "queued_id": queued_id }),
+            });
+        }
+        let mut promoted_item = {
+            let q = self.queues.lock();
+            let list = q.get(session_id).ok_or_else(|| (StatusCode::NOT_FOUND, Value::String("queued turn not found".into())))?;
+            list.iter().find(|t| t.id == queued_id).cloned()
+                .ok_or_else(|| (StatusCode::NOT_FOUND, Value::String("queued turn not found".into())))?
+        };
+        promoted_item.promoted = Some(true);
+        promoted_item.paused = Some(false);
+        let fresh_sess = self.store.get_session(session_id).ok().flatten().unwrap_or(sess);
+        let mut receipt = self.start_locked(&fresh_sess, queued_turn_to_request(promoted_item), Some(queued_id.to_owned()), None)?;
+        if let Some(obj) = receipt.body.as_object_mut() {
+            obj.insert("ok".into(), Value::Bool(true));
+            obj.insert("interrupted".into(), Value::Bool(false));
+            obj.insert("native_steer".into(), Value::Bool(false));
+            obj.insert("queued_id".into(), Value::String(queued_id.to_string()));
+        }
+        self.record_run_now(session_id, queued_id, &receipt);
+        Ok(receipt)
     }
 
     pub async fn skip_cross_chat_delivery(&self, session_id: &str, queued_id: &str, req: SkipCrossChatBody) -> Result<Vec<QueuedTurn>, (StatusCode, Value)> {
@@ -495,25 +903,39 @@ impl QueueCoordinator {
         let s_lock = self.stop_lock(session_id);
         let _stop_guard = s_lock.lock().await;
 
-        let paused_queued = {
+        let paused_ids = {
             // A completion and Stop must agree which side of the fence owns the head row.
             let admission = self.admission_lock(session_id)?;
             let _guard = admission.lock().await;
             self.stop_fences.lock().insert(session_id.to_string());
+            self.recent_run_now.lock().retain(|(sid, _), _| sid != session_id);
             let mut q = self.queues.lock();
-            let mut count = 0usize;
+            let mut paused = Vec::new();
             if let Some(list) = q.get_mut(session_id) {
                 for item in list.iter_mut() {
                     if !item.paused.unwrap_or(false) {
                         item.paused = Some(true);
                         item.pause_reason = Some("stopped".into());
-                        count += 1;
+                        paused.push(item.id.clone());
                     }
                 }
                 self.persist_queue(session_id, list);
             }
-            count
+            paused
         };
+        let paused_queued = paused_ids.len();
+        if !paused_ids.is_empty() {
+            let mut extra = BTreeMap::new();
+            extra.insert("queued_ids".into(), serde_json::json!(paused_ids));
+            extra.insert("paused".into(), Value::Bool(true));
+            extra.insert("pause_reason".into(), Value::String("stopped".into()));
+            let _ = self.store.append_event(session_id, Event {
+                event_type: "turn_queue_paused".into(),
+                queued_id: (paused_ids.len() == 1).then(|| paused_ids[0].clone()),
+                extra,
+                ..Default::default()
+            }, 4096);
+        }
 
         let mut goal_paused = false;
         if let Ok(Some(sess)) = self.store.get_session(session_id) {
@@ -525,36 +947,32 @@ impl QueueCoordinator {
                 }
             }
         }
-        let _ = self.store.record_manual_stop_fence(session_id);
 
-        let store_clone = self.store.clone();
-        let sid_owned = session_id.to_string();
-        let stop_res = tokio::time::timeout(
-            self.stop_timeout,
-            tokio::task::spawn_blocking(move || store_clone.stop_active_run(&sid_owned)),
-        ).await;
-
+        let outcome = self.store.stop_active_run_and_wait(session_id, self.stop_timeout, true).await;
         self.stop_fences.lock().remove(session_id);
-        match stop_res {
-            Ok(Ok(stopped)) => {
-                if stopped {
-                    let _ = self.store.append_event(session_id, Event {
-                        event_type: "turn_stopped".into(), message: Some("Stopped by user".into()), ..Default::default()
-                    }, 4096);
-                }
-                Ok(serde_json::json!({ "ok": true, "stopped": stopped, "paused_queued": paused_queued, "goal_paused": goal_paused }))
-            }
-            _ => {
-                let mut extra = BTreeMap::new();
-                extra.insert("stop_timeout".into(), Value::Bool(true));
+        if outcome.timed_out {
+            let mut extra = BTreeMap::new();
+            extra.insert("stop_timeout".into(), Value::Bool(true));
+            let _ = self.store.append_event(session_id, Event {
+                event_type: "error".into(), message: Some("Stop did not finish within timeout".into()), extra, ..Default::default()
+            }, 4096);
+            Ok(serde_json::json!({
+                "ok": false, "stopped": false, "pending": true, "timed_out": true,
+                "message": "Stop is taking longer than expected; new turns remain queued while cleanup finishes."
+            }))
+        } else {
+            // load-bearing: real provider runners (`runner_owns_event == true`) emit their own
+            // authoritative `turn_stopped` carrying `run_id`; only emit a fallback marker for
+            // bare mock runs without a spawned runner.
+            if outcome.stopped && !outcome.runner_owns_event {
                 let _ = self.store.append_event(session_id, Event {
-                    event_type: "error".into(), message: Some("Stop did not finish within timeout".into()), extra, ..Default::default()
+                    event_type: "turn_stopped".into(),
+                    run_id: outcome.interrupted_run_id,
+                    message: Some("Stopped by user".into()),
+                    ..Default::default()
                 }, 4096);
-                Ok(serde_json::json!({
-                    "ok": false, "stopped": false, "pending": true, "timed_out": true,
-                    "message": "Stop is taking longer than expected; new turns remain queued while cleanup finishes."
-                }))
             }
+            Ok(serde_json::json!({ "ok": true, "stopped": outcome.stopped, "paused_queued": paused_queued, "goal_paused": goal_paused }))
         }
     }
 }

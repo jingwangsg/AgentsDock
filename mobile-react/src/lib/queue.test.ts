@@ -89,4 +89,14 @@ const existing: QueuedTurn = { queued_id: 'existing', session_id: 'chat-1', prom
 const created: QueuedTurn = { queued_id: 'created', session_id: 'chat-1', prompt: 'Send this now', file_ids: [] }
 assert(resolveNewQueuedTurn(' Send this now ', new Set(['existing']), [existing, created]) === 'created', 'older server responses must resolve the exact newly queued message')
 
+let batchQueue: QueuedTurn[] = [
+  { queued_id: 'q-a', session_id: 'chat-1', prompt: 'A', file_ids: [], position: 1 },
+  { queued_id: 'q-b', session_id: 'chat-1', prompt: 'B', file_ids: [], position: 2 },
+  { queued_id: 'q-c', session_id: 'chat-1', prompt: 'C', file_ids: [], position: 3, paused: true, pause_reason: 'delivery_uncertain' },
+]
+batchQueue = updateQueuedTurns(batchQueue, event('turn_queue_paused', { queued_ids: ['q-a', 'q-b', 'q-c'], pause_reason: 'stopped' }))
+assert(batchQueue[0]?.paused === true && batchQueue[0]?.pause_reason === 'stopped', 'batch turn_queue_paused must pause every listed queued_ids row')
+assert(batchQueue[1]?.paused === true && batchQueue[1]?.pause_reason === 'stopped', 'batch turn_queue_paused must pause second queued_ids row')
+assert(batchQueue[2]?.pause_reason === 'delivery_uncertain', 'batch turn_queue_paused must preserve delivery_uncertain pause reason')
+
 console.log('queue reconciliation regressions passed')

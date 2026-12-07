@@ -123,12 +123,23 @@ export function updateQueuedTurns(current: QueuedTurn[], event: Event): QueuedTu
       pause_reason: event.pause_reason ?? value.pause_reason,
     } : value).sort(queueSort)
   }
-  if (event.type === 'turn_queue_paused' && event.queued_id) {
-    return current.map(value => value.queued_id === event.queued_id ? {
-      ...value,
-      paused: event.paused ?? true,
-      pause_reason: event.pause_reason ?? value.pause_reason,
-    } : value)
+  if (event.type === 'turn_queue_paused') {
+    const pausedIds = new Set(event.queued_ids ?? (event.queued_id ? [event.queued_id] : []))
+    if (!pausedIds.size) return current
+    let changed = false
+    const next = current.map(value => {
+      if (
+        !pausedIds.has(value.queued_id)
+        || (value.paused === true && (value.pause_reason === 'stopped' || value.pause_reason === 'delivery_uncertain'))
+      ) return value
+      changed = true
+      return {
+        ...value,
+        paused: event.paused ?? true,
+        pause_reason: event.pause_reason ?? 'stopped',
+      }
+    })
+    return changed ? next : current
   }
   if (event.positions?.length) {
     const positions = new Map(event.positions.map(value => [value.queued_id, value.position]))

@@ -1506,9 +1506,10 @@ fn spawn_provider_turn_inner(
 ) {
     let session_id = sess.id.clone();
     let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
-    store.register_active_run(&session_id, &run_id, cancel_tx);
+    let run_completion = store.register_active_run_with_completion(&session_id, &run_id, cancel_tx);
 
     tokio::spawn(async move {
+        let _run_completion = run_completion;
         let backend = sess.backend;
         if program_override.is_none() && use_mock_provider() {
             let _ = store.append_event(
@@ -1625,13 +1626,41 @@ fn spawn_provider_turn_inner(
         };
 
         if backend == Backend::Gemini && program_override.is_none() {
+            let mut gemini_env = agent_cli_env;
+            if let Some(ref cdir) = canvas_dir {
+                gemini_env.insert(
+                    "AGENTSDOCK_CANVAS_DIR".into(),
+                    cdir.to_string_lossy().to_string(),
+                );
+            }
+            let runtime_context = if gemini_env.contains_key("AGENTSDOCK_HELPER_BIN") {
+                Some(
+                    "You are operating inside AgentsDock (chat_id=".to_string()
+                        + &session_id
+                        + "). Authorized AgentsDock actions are available through \"$AGENTSDOCK_HELPER_BIN\" helper:\n"
+                        + "- Cross-chat DMs/handoffs: when the user @-mentions another chat (listed under [AgentsDock chat reference routes] with its route_id) or asks to message another agent, run:\n"
+                        + "  - `\"$AGENTSDOCK_HELPER_BIN\" helper chats list` (list authorized routes)\n"
+                        + "  - `\"$AGENTSDOCK_HELPER_BIN\" helper chats send --route <route_id> --message \"...\"` (send a DM/instruction to that chat)\n"
+                        + "  - `\"$AGENTSDOCK_HELPER_BIN\" helper chats ask --route <route_id> --message \"...\"` (send a question expecting a reply)\n"
+                        + "  - `\"$AGENTSDOCK_HELPER_BIN\" helper chats inbox` (read unread peer mail in this chat's inbox)\n"
+                        + "- Always match each @Title to its exact `route_id` in `[AgentsDock chat reference routes]`.\n"
+                        + "- Publish user-facing files/images via `\"$AGENTSDOCK_HELPER_BIN\" helper publish <abs_path>`."
+                )
+            } else {
+                None
+            };
             crate::gemini_acp::run_gemini_acp_turn(
                 store.clone(),
                 sess,
                 run_id.clone(),
                 prompt,
                 cancel_rx,
-                None,
+                Some(crate::gemini_acp::GeminiRunOverrides {
+                    extra_env: gemini_env,
+                    runtime_context,
+                    state_dir: Some(store.state_dir().to_path_buf()),
+                    ..Default::default()
+                }),
             )
             .await;
             if let Some(base) = git_baseline {

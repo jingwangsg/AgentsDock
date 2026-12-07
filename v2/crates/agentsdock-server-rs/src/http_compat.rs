@@ -30,6 +30,7 @@ pub struct ServerServices {
     pub remote_mgr: Arc<crate::remote_servers_api::RemoteServerManager>,
     pub group_mgr: Arc<crate::group_chats_api::GroupChatManager>,
     pub queue_coord: Arc<crate::queue_ops::QueueCoordinator>,
+    pub side_chat: Arc<crate::side_chat::SideChatService>,
     pub surfaces_store: Arc<crate::surfaces_folders::SurfacesFoldersStore>,
     pub jobs_store: Arc<crate::jobs_daemon::JobsStore>,
     pub mailbox: Arc<crate::mailbox_cross_chat::CrossChatMailbox>,
@@ -55,6 +56,10 @@ impl ServerServices {
             store.clone(),
             state_dir.clone(),
         ));
+        let side_chat = Arc::new(
+            crate::side_chat::SideChatService::from_store(store.clone())
+                .expect("open side_chat.db"),
+        );
         let surfaces_store = Arc::new(crate::surfaces_folders::SurfacesFoldersStore::new(
             store.clone(),
             state_dir.clone(),
@@ -67,6 +72,7 @@ impl ServerServices {
 
         let mailbox = crate::mailbox_cross_chat::CrossChatMailbox::from_store(store.clone())
             .expect("open cross_chat.sqlite3");
+        queue_coord.set_mailbox(mailbox.clone());
         let cross_server_mail =
             crate::cross_server_mail::CrossServerMailService::from_store(store.clone())
                 .expect("open cross_server_mail.sqlite3");
@@ -87,6 +93,7 @@ impl ServerServices {
             remote_mgr,
             group_mgr,
             queue_coord,
+            side_chat,
             surfaces_store,
             jobs_store,
             mailbox,
@@ -187,7 +194,7 @@ pub fn build_router_with_services(
             crate::canvas_api::router(store.clone())
                 .layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
         )
-        .merge(crate::side_chat::router(store.clone()))
+        .merge(crate::side_chat::router_with_state(services.side_chat.clone()))
         .merge(crate::chat_shares::router(store.clone()))
         .merge(
             crate::interactive_shares::router(store.clone())
