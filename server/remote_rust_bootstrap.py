@@ -282,28 +282,126 @@ def check_import(state, port, token):
     return set(sessions)
 
 
-def copy_state_file(source, dest):
-    if Path(source).suffix in (".db", ".sqlite", ".sqlite3") and Path(source).stat().st_size:
+# Immutable/large blob subdirs under rust-state that a throwaway Rust->Rust canary
+# never needs to verify /api/health and /api/sessions, and that offline rollback
+# backups can hard-link on the same filesystem instead of duplicating tens of GB.
+CANARY_SKIP_TOP_DIRS = frozenset({"files", "code_diffs", "canvases", "cross-server-attachments"})
+ROLLBACK_HARDLINK_TOP_DIRS = frozenset({"files", "code_diffs", "cross-server-attachments"})
+PROGRESS_HEARTBEAT_SECONDS = 15.0
+
+
+def _copy_with_heartbeat(source, dest, heartbeat):
+    """Copy a regular file in chunks, calling heartbeat() periodically so SSH never hits idle timeout."""
+    if os.path.islink(source):
+        os.symlink(os.readlink(source), dest)
+        return dest
+    size = Path(source).stat().st_size
+    if size < 8 * 1024 * 1024:
+        shutil.copy2(source, dest)
+        heartbeat(Path(source).name)
+        return dest
+    copied = 0
+    with open(source, "rb") as src_f, open(dest, "wb") as dst_f:
+        while True:
+            chunk = src_f.read(4 * 1024 * 1024)
+            if not chunk:
+                break
+            dst_f.write(chunk)
+            copied += len(chunk)
+            pct = int(copied * 100 / size) if size else 100
+            heartbeat(f"{Path(source).name} ({pct}%)")
+    shutil.copystat(source, dest)
+    return dest
+
+
+def _make_heartbeat(prefix):
+    last = [time.monotonic()]
+
+    def beat(detail):
+        now = time.monotonic()
+        if now - last[0] >= PROGRESS_HEARTBEAT_SECONDS:
+            last[0] = now
+            log(f"{prefix}: {detail}…")
+
+    return beat
+
+
+def copy_state_file(source, dest, heartbeat=None):
+    src_path = Path(source)
+    if src_path.suffix in (".db", ".sqlite", ".sqlite3") and src_path.stat().st_size:
         with open(source, "rb") as f:
             sqlite_file = f.read(16) == b"SQLite format 3\x00"
         if sqlite_file:
-            with closing(sqlite3.connect(Path(source).resolve().as_uri() + "?mode=ro", uri=True)) as reader:
-                with closing(sqlite3.connect(dest)) as writer:
-                    reader.backup(writer)
+            beat = heartbeat or _make_heartbeat("Staging state")
+
+            def _progress(_status, remaining, total):
+                if total:
+                    pct = int((total - remaining) * 100 / total)
+                    beat(f"{src_path.name} ({pct}%)")
+
+            with closing(sqlite3.connect(src_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=30.0)) as reader:
+                with closing(sqlite3.connect(dest, timeout=30.0)) as writer:
+                    reader.backup(writer, pages=512, sleep=0.05, progress=_progress)
             shutil.copymode(source, dest)
             return dest
+    if heartbeat is not None:
+        return _copy_with_heartbeat(source, dest, heartbeat)
     return shutil.copy2(source, dest)
+
+
+def backup_rust_state(source_dir, dest_dir):
+    """Snapshot stopped rust-state for rollback: real-copy mutable DBs/metadata, hard-link immutable blobs."""
+    source_root = os.path.abspath(os.fspath(source_dir))
+    beat = _make_heartbeat("Backing up state for rollback")
+
+    def copy_or_link(source, dest):
+        rel = os.path.relpath(os.path.abspath(os.fspath(source)), source_root)
+        top = rel.split(os.sep, 1)[0]
+        if top in ROLLBACK_HARDLINK_TOP_DIRS and not os.path.islink(source):
+            try:
+                os.link(source, dest)
+                beat(f"linked {top}")
+                return dest
+            except OSError:
+                pass
+        return _copy_with_heartbeat(source, dest, beat)
+
+    shutil.copytree(source_dir, dest_dir, symlinks=True, copy_function=copy_or_link, ignore=shutil.ignore_patterns("*.sock"))
 
 
 def stage(binary, legacy, state, token, migrate):
     # The canary may open SQLite databases and reap orphaned providers. It must own an isolated snapshot and home.
     if legacy.is_dir():
-        shutil.copytree(legacy, state, symlinks=True, copy_function=copy_state_file, ignore=shutil.ignore_patterns(
+        log("Staging isolated state snapshot for Rust canary…")
+        legacy_root = os.path.abspath(os.fspath(legacy))
+        beat = _make_heartbeat("Staging canary state")
+        base_ignore = shutil.ignore_patterns(
             "helper.sock", "provider-children.json", "provider-children.lock", "*.sock", "*-wal", "*-shm",
-        ))
+        )
+
+        def stage_ignore(directory, names):
+            ignored = set(base_ignore(directory, names))
+            if not migrate and os.path.abspath(os.fspath(directory)) == legacy_root:
+                for name in names:
+                    if (
+                        name in CANARY_SKIP_TOP_DIRS
+                        or name.startswith("host_health.jsonl")
+                        or name.startswith("history_search.sqlite3")
+                    ):
+                        ignored.add(name)
+            return ignored
+
+        shutil.copytree(
+            legacy,
+            state,
+            symlinks=True,
+            copy_function=lambda s, d: copy_state_file(s, d, heartbeat=beat),
+            ignore=stage_ignore,
+        )
     else:
         state.mkdir(mode=0o700)
     state.chmod(0o700)
+    log("Starting Rust canary verification…")
     with safe_temp_dir(".canary-", state.parent) as tmp:
         # load-bearing: AGENTSDOCK_CANARY_MODE=1 disables background daemons in new Rust builds;
         # stashing queues/ and masking jobs_state.json prevents overdue jobs/queued turns from executing
@@ -482,7 +580,8 @@ def install():
                 else:
                     stop_pidfile_server(directory, port)
                 stopped = True
-                shutil.copytree(state, saved / "rust-state", symlinks=True, ignore=shutil.ignore_patterns("*.sock"))
+                log("Backing up rust-state before binary cutover…")
+                backup_rust_state(state, saved / "rust-state")
             elif previous:
                 # Uses the existing bootstrap's verified state owner, idle check, and pidfd drain.
                 venv_py = directory / "server/.venv/bin/python"
@@ -584,7 +683,7 @@ exec "$PWD/rust-current/agentsdock-server-rs" --state-dir "$PWD/rust-state" --ht
                 if state.exists() and (not was_rust or (saved / "rust-state").is_dir()):
                     state.rename(saved / "failed-state")
                     if was_rust:
-                        shutil.copytree(saved / "rust-state", state, symlinks=True)
+                        (saved / "rust-state").rename(state)
                 if use_systemd:
                     unit_action("daemon-reload")
                 if had_env:

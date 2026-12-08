@@ -1146,6 +1146,62 @@ time.sleep(30)
         self.assertEqual(json.loads((state / "jobs_state.json").read_text()), {"jobs": [{"id": "j1"}]})
         self.assertEqual((state / "queues" / "sess_a.json").read_text(), '[{"id":"q1"}]')
 
+    def test_rust_bootstrap_skips_blob_dirs_in_upgrade_canary_and_hardlinks_rollback(self) -> None:
+        import remote_rust_bootstrap as rrb
+
+        live = self.tmp_path / "rust-state"
+        (live / "files" / "sess_a").mkdir(parents=True)
+        (live / "files" / "sess_a" / "big.bin").write_bytes(b"attachment-bytes")
+        (live / "code_diffs").mkdir()
+        (live / "code_diffs" / "d1.diff").write_text("diff")
+        (live / "host_health.jsonl").write_text("{}\n")
+        (live / "folder_order.json").write_text('{"order":[]}')
+
+        staged = self.tmp_path / "canary-state"
+
+        class FakeProc:
+            def __init__(self, _argv, cwd, env, stdout, stderr):
+                stdout.write(b"ready | http=127.0.0.1:45679 |\n")
+                stdout.flush()
+
+            def poll(self):
+                return None
+
+            def terminate(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 0
+
+        def fake_request(_port, _token, resource="health"):
+            if resource == "health":
+                return {"ok": True, "auth_required": True, "server_version": "2.0.0-beta.1", "server_identity": "abc"}
+            return {"sessions": []}
+
+        with (
+            mock.patch.object(rrb.subprocess, "Popen", FakeProc),
+            mock.patch.object(rrb, "request", fake_request),
+        ):
+            rrb.stage("/bin/false", live, staged, "tok", migrate=False)
+
+        # Upgrade canary copies metadata without copying multi-GB blob/log trees.
+        self.assertTrue((staged / "folder_order.json").is_file())
+        self.assertFalse((staged / "files").exists())
+        self.assertFalse((staged / "code_diffs").exists())
+        self.assertFalse((staged / "host_health.jsonl").exists())
+
+        # Offline rollback snapshot hard-links immutable blobs and real-copies mutable state files.
+        backup = self.tmp_path / "rollback-state"
+        rrb.backup_rust_state(live, backup)
+        self.assertEqual(
+            (live / "files" / "sess_a" / "big.bin").stat().st_ino,
+            (backup / "files" / "sess_a" / "big.bin").stat().st_ino,
+        )
+        self.assertNotEqual(
+            (live / "folder_order.json").stat().st_ino,
+            (backup / "folder_order.json").stat().st_ino,
+        )
+
     def test_a_password_installs_the_hubs_key_once_before_the_probe(self) -> None:
         calls = self.fake_host(existing_port=None)
         self.enterContext(mock.patch.object(rs, "hub_public_key", mock.AsyncMock(return_value="ssh-ed25519 AAAAtest hub")))
