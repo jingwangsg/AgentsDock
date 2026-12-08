@@ -103,7 +103,7 @@ exec "$real" "$@"
 #[derive(Debug, Clone, Default)]
 pub struct CursorCommandOptions {
     pub cursor_bin: String, pub resume_session_id: Option<String>, pub model: Option<String>,
-    pub permission_mode: Option<String>, pub single_turn: bool,
+    pub permission_mode: Option<String>, pub single_turn: bool, pub add_dirs: Vec<String>,
 }
 
 pub fn cursor_permission_flags(mode: &str) -> Vec<String> {
@@ -121,6 +121,10 @@ pub fn build_cursor_command(opts: &CursorCommandOptions) -> Vec<String> {
     if let Some(sid) = opts.resume_session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) { cmd.extend(["--resume".into(), sid.into()]); }
     if let Some(m) = opts.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) { cmd.extend(["--model".into(), m.into()]); }
     if opts.single_turn { cmd.push("--single-turn".into()); }
+    for dir in &opts.add_dirs {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() { cmd.extend(["--add-dir".into(), trimmed.into()]); }
+    }
     cmd.extend(cursor_permission_flags(opts.permission_mode.as_deref().unwrap_or("default")));
     cmd
 }
@@ -1005,7 +1009,7 @@ mod tests {
 
     #[test]
     fn command_env_ndjson_parser_and_recovery_work() {
-        let cmd = build_cursor_command(&CursorCommandOptions { cursor_bin: "cursor-agent".into(), resume_session_id: Some("cs1".into()), model: Some("claude-4".into()), permission_mode: Some("plan".into()), single_turn: true });
+        let cmd = build_cursor_command(&CursorCommandOptions { cursor_bin: "cursor-agent".into(), resume_session_id: Some("cs1".into()), model: Some("claude-4".into()), permission_mode: Some("plan".into()), single_turn: true, ..Default::default() });
         assert!(cmd.contains(&"--trust".to_string()) && cmd.contains(&"--single-turn".to_string()) && cmd.windows(2).any(|w| w == ["--mode", "plan"]));
         let dir = tempfile::tempdir().unwrap();
         let env = build_cursor_subprocess_env(vec![("HOME".into(), "/Users/u".into()), ("AGENTSDOCK_TOKEN".into(), "secret".into()), ("SHELL".into(), "/bin/sh".into())], dir.path());

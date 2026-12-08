@@ -92,6 +92,7 @@ pub struct ClaudeCommandOptions {
     pub fork_session: bool, pub resume_session_at: Option<String>,
     pub allowed_tools: Vec<String>, pub disallowed_tools: Vec<String>,
     pub mcp_config: Option<String>, pub system_prompt_snapshot_off: bool,
+    pub setting_sources: Option<String>, pub add_dirs: Vec<String>,
     pub append_system_prompt: Option<String>, pub prompt: Option<String>,
 }
 
@@ -99,6 +100,11 @@ pub fn build_claude_command(opts: &ClaudeCommandOptions) -> Vec<String> {
     let bin = if opts.claude_bin.trim().is_empty() { "claude".into() } else { opts.claude_bin.clone() };
     let mut cmd = vec![bin, "-p".into(), "--output-format".into(), "stream-json".into(), "--verbose".into()];
     if opts.system_prompt_snapshot_off { cmd.extend(["--system-prompt-snapshot".into(), "off".into()]); }
+    if let Some(sources) = opts.setting_sources.as_deref().map(str::trim).filter(|s| !s.is_empty()) { cmd.extend(["--setting-sources".into(), sources.into()]); }
+    for dir in &opts.add_dirs {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() { cmd.extend(["--add-dir".into(), trimmed.into()]); }
+    }
     if let Some(sid) = opts.resume_session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) { cmd.extend(["--resume".into(), sid.into()]); }
     if opts.fork_session { cmd.push("--fork-session".into()); }
     if let Some(at) = opts.resume_session_at.as_deref().map(str::trim).filter(|s| !s.is_empty()) { cmd.extend(["--resume-session-at".into(), at.into()]); }

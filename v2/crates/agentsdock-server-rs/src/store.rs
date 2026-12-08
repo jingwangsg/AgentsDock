@@ -1901,6 +1901,7 @@ impl ServerStore {
             "opencode_permission_mode", "codex_sandbox_mode", "codex_approval_policy",
             "claude_session_id", "codex_thread_id", "cursor_session_id",
             "gemini_session_id", "opencode_session_id", "provider_jobs_access",
+            "codex_instruction_hash", "cursor_instruction_hash", "gemini_instruction_hash",
             "auto_title_enabled", "gemini_goal_cancel_pending", "codex_approvals_reviewer",
             "_fork_initializing", "_group_chat_internal", "_reconfiguring", "_server_maintenance",
         ] {

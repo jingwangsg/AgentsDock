@@ -212,6 +212,184 @@ pub fn provision_session_canvas_dir_with_runtime(state_dir: &Path, session_id: &
     Ok(dir)
 }
 
+fn shell_quote_path(path: &str) -> String {
+    if !path.is_empty()
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'+' | b':' | b'@'))
+    {
+        path.to_string()
+    } else {
+        format!("'{}'", path.replace('\'', "'\"'\"'"))
+    }
+}
+
+pub fn canvas_check_command() -> String {
+    let bin = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.to_str().map(ToString::to_string))
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "agentsdock-server-rs".to_string());
+    format!("{} canvas check", shell_quote_path(&bin))
+}
+
+/// System/developer prompt section telling an agent where and how to author a Canvas.
+///
+/// `directory_label` (e.g. `"$AGENTSDOCK_CANVAS_DIR"`) replaces the literal per-chat path so a
+/// system prompt stays byte-identical across chats (Claude prompt-cache stability); callers using
+/// a label must export that variable to the agent process.
+pub fn prompt_section(state_dir: &Path, session_id: &str, directory_label: Option<&str>) -> String {
+    let cap = capability(discover_runtime_dir().as_deref());
+    if !cap.available {
+        return format!(
+            "## Canvas\n\
+             Canvas is unavailable on this server: {} \
+             If the user asks for a Canvas, tell them it is unavailable and why before offering another format.",
+            cap.message
+        );
+    }
+    let provisioned = match provision_session_canvas_dir(state_dir, session_id) {
+        Ok(dir) => dir,
+        Err(err) => {
+            return format!(
+                "## Canvas\n\
+                 Canvas is unavailable for this chat: {err} \
+                 If the user asks for a Canvas, tell them it is unavailable and why before offering another format."
+            );
+        }
+    };
+    let dir_str = directory_label
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| provisioned.to_string_lossy().into_owned());
+    let dir_trimmed = dir_str.trim_end_matches('/');
+    let authoring = format!("{dir_trimmed}/AUTHORING.md");
+    let sdk = format!("{dir_trimmed}/sdk.d.ts");
+    let check = canvas_check_command();
+    format!(
+        "## Canvas\n\
+         This chat has a managed Canvas directory: {dir_trimmed}\n\
+         A Canvas is one standalone `<name>.canvas.tsx` interactive technical report that the user views beside the chat: \
+         it holds the full text, as a written report does, with prose in the SDK's Markdown component and the key numbers \
+         in one summary table; it is not a dashboard that links to the text elsewhere. \
+         Create one only when the artifact itself is the deliverable (reports, tutorials, comparisons). \
+         Before writing or editing a Canvas, read {authoring} and the SDK declarations at {sdk}. \
+         Import only from `@zed/canvas`, default-export the component, and embed the data directly. \
+         After saving and after every later change, run `{check} {dir_trimmed}/<name>.canvas.tsx`: it compiles the Canvas and \
+         runs its code once to render it. Fix every reported error and hand over the link only when it reports none. \
+         Name the file after what it shows (`training_loss_comparison`, not `canvas2`) and keep editing it for the same report. \
+         Finish with a short conclusion and a Markdown link to the absolute .canvas.tsx path whose text is the report's title \
+         (the app lists each Canvas by that text); do not paste the report into the chat."
+    )
+}
+
+/// Compile and (when `canvas_runtime/check.cjs` + `node` are available) render-check one `.canvas.tsx` file.
+pub fn check_canvas_file(path: &Path, runtime_dir: Option<&Path>) -> (i32, String, String) {
+    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if !fname.ends_with(CANVAS_SUFFIX) {
+        return (2, String::new(), format!("error: {} must end with {CANVAS_SUFFIX}", path.display()));
+    }
+    let meta = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) => return (2, String::new(), format!("error: {e}")),
+    };
+    if meta.len() as usize > MAX_SOURCE_BYTES {
+        return (1, format!("Canvas source is larger than {} MiB", MAX_SOURCE_BYTES / (1024 * 1024)), String::new());
+    }
+    let source = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) => return (2, String::new(), format!("error: {e}")),
+    };
+
+    // Prefer Node's full compile.cjs + check.cjs render verification when available.
+    if let Some(rd) = runtime_dir {
+        let compiler = rd.join("compile.cjs");
+        let checker = rd.join("check.cjs");
+        if compiler.is_file() && checker.is_file() {
+            if let Ok(stdin_file) = fs::File::open(path) {
+                let mut cmd = Command::new("node");
+                cmd.arg(&compiler)
+                    .arg("--check")
+                    .args(VENDOR_SCRIPTS)
+                    .env_remove("NODE_OPTIONS")
+                    .env_remove("NODE_PATH")
+                    .stdin(Stdio::from(stdin_file));
+                if let Ok(out) = cmd.output() {
+                    if !out.status.success() {
+                        let diag = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                        let fallback = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                        let msg = if !diag.is_empty() { diag } else if !fallback.is_empty() { fallback } else { "Canvas check failed.".into() };
+                        return (1, msg, String::new());
+                    }
+                    if let Ok(report) = serde_json::from_slice::<Value>(&out.stdout) {
+                        let js_bytes = report.get("javascript_bytes").and_then(Value::as_u64).unwrap_or(0);
+                        let findings = report.get("findings").and_then(Value::as_array).cloned().unwrap_or_default();
+                        let notes = report.get("notes").and_then(Value::as_array).cloned().unwrap_or_default();
+                        let errors = findings.iter().filter(|f| f.get("level").and_then(Value::as_str) == Some("error")).count();
+                        let warnings = findings.len().saturating_sub(errors);
+                        let compiled = format!("{fname} compiled ({js_bytes} bytes of JavaScript)");
+                        let mut lines = Vec::new();
+                        if errors > 0 {
+                            lines.push(format!("FAILED: {compiled}, but it does not render as written: {errors} error(s), {warnings} warning(s)."));
+                        } else if warnings > 0 {
+                            lines.push(format!("OK: {compiled}. {warnings} warning(s):"));
+                        } else {
+                            lines.push(format!("OK: {compiled}."));
+                        }
+                        for f in &findings {
+                            let lvl = f.get("level").and_then(Value::as_str).unwrap_or("error");
+                            let rule = f.get("rule").and_then(Value::as_str).unwrap_or("check");
+                            let place = f.get("place").and_then(Value::as_str).unwrap_or("");
+                            let msg = f.get("message").and_then(Value::as_str).unwrap_or("");
+                            if place.is_empty() {
+                                lines.push(format!("{lvl} [{rule}] {msg}"));
+                            } else {
+                                lines.push(format!("{lvl} [{rule}] {place}: {msg}"));
+                            }
+                        }
+                        for n in &notes {
+                            if let Some(txt) = n.as_str() {
+                                lines.push(format!("note: {txt}"));
+                            }
+                        }
+                        return (if errors > 0 { 1 } else { 0 }, lines.join("\n"), String::new());
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback: in-process pure-Rust Oxc compilation check.
+    match compile_canvas_oxc(&source, runtime_dir) {
+        Ok(js) => {
+            let msg = format!(
+                "OK: {fname} compiled ({} bytes of JavaScript).\n\
+                 note: not rendered: the render check is not available on this server (canvas_runtime/check.cjs or node is missing); only compiling was checked",
+                js.len()
+            );
+            (0, msg, String::new())
+        }
+        Err(diag) => (1, diag, String::new()),
+    }
+}
+
+pub fn run_canvas_check_cli(args: &[String]) -> i32 {
+    if args.len() != 2 || args[0] != "check" {
+        eprintln!("usage: agentsdock-server-rs canvas check <file.canvas.tsx>");
+        return 2;
+    }
+    let rd = discover_runtime_dir();
+    let (code, stdout, stderr) = check_canvas_file(Path::new(&args[1]), rd.as_deref());
+    if !stdout.is_empty() {
+        println!("{stdout}");
+    }
+    if !stderr.is_empty() {
+        eprintln!("{stderr}");
+    }
+    code
+}
+
 fn checkpoints_root(state_dir: &Path, session_id: &str) -> PathBuf { state_dir.join("sessions").join(sanitize_segment(session_id)).join("code_diffs/canvases") }
 
 pub fn snapshot_session_canvases(state_dir: &Path, session_id: &str, run_id: &str) -> anyhow::Result<()> {
@@ -1456,5 +1634,39 @@ export default function PerfReport() {
                 "[BENCH canvas_api] oxc={oxc_ms_per_iter:.3}ms/iter ({oxc_iters} iters); node compile.cjs unavailable ({node_diag:?})"
             );
         }
+    }
+
+    #[test]
+    fn prompt_section_and_check_canvas_file_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let literal = prompt_section(dir.path(), "sess_canvas_1", None);
+        let expected_dir = canvas_dir_for_session(dir.path(), "sess_canvas_1").unwrap();
+        assert!(literal.contains("## Canvas"));
+        assert!(literal.contains(&expected_dir.to_string_lossy().to_string()));
+        assert!(literal.contains("AUTHORING.md") && literal.contains("sdk.d.ts"));
+        assert!(literal.contains("canvas check"));
+        assert!(expected_dir.join("AUTHORING.md").is_file());
+        assert!(expected_dir.join("sdk.d.ts").is_file());
+
+        let labeled = prompt_section(dir.path(), "sess_canvas_1", Some("$AGENTSDOCK_CANVAS_DIR"));
+        assert!(labeled.contains("managed Canvas directory: $AGENTSDOCK_CANVAS_DIR"));
+        assert!(labeled.contains("$AGENTSDOCK_CANVAS_DIR/AUTHORING.md"));
+        assert!(!labeled.contains("sess_canvas_1"));
+
+        let ok_file = expected_dir.join("demo.canvas.tsx");
+        fs::write(
+            &ok_file,
+            "import { Stack, Text } from '@zed/canvas';\nexport default function Demo() { return <Stack><Text>hi</Text></Stack>; }\n",
+        )
+        .unwrap();
+        let (code_ok, out_ok, err_ok) = check_canvas_file(&ok_file, discover_runtime_dir().as_deref());
+        assert_eq!(code_ok, 0, "valid canvas should pass check: stdout={out_ok} stderr={err_ok}");
+        assert!(out_ok.contains("OK:"));
+
+        let bad_file = expected_dir.join("broken.canvas.tsx");
+        fs::write(&bad_file, "import lodash from 'lodash'; export default function B() { return null; }\n").unwrap();
+        let (code_bad, out_bad, _) = check_canvas_file(&bad_file, discover_runtime_dir().as_deref());
+        assert_eq!(code_bad, 1);
+        assert!(out_bad.contains("Unsupported") || out_bad.contains("@zed/canvas"), "got: {out_bad}");
     }
 }

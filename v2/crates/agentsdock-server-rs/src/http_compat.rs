@@ -40,6 +40,7 @@ pub struct ServerServices {
     pub mail_hints_broker: Arc<crate::team_mail_hints::RuntimeMailHintsBroker>,
     pub team_hub_mgr: Arc<crate::team_hub_api::TeamHubManager>,
     pub secure_peer_mgr: Arc<crate::secure_peer_api::SecurePeerManager>,
+    pub provider_shared: Arc<crate::provider_shared::ProviderSharedState>,
 }
 
 impl ServerServices {
@@ -91,6 +92,8 @@ impl ServerServices {
         store.set_team_hub_manager(Arc::downgrade(&team_hub_mgr));
 
         let secure_peer_mgr = crate::secure_peer_api::SecurePeerManager::from_store(store.clone());
+        let provider_shared = Arc::new(crate::provider_shared::ProviderSharedState::default());
+        queue_coord.set_provider_shared(provider_shared.clone());
 
         Arc::new(Self {
             emergency_hub,
@@ -106,6 +109,7 @@ impl ServerServices {
             mail_hints_broker,
             team_hub_mgr,
             secure_peer_mgr,
+            provider_shared,
         })
     }
 }
@@ -189,7 +193,10 @@ pub fn build_router_with_services(
             store.clone(),
             services.queue_coord.clone(),
         ))
-        .merge(crate::provider_shared::router(store.clone()))
+        .merge(crate::provider_shared::router_with_state(
+            store.clone(),
+            services.provider_shared.clone(),
+        ))
         .merge(crate::codex_routes::router_with_config(
             store.clone(),
             state_dir.clone(),

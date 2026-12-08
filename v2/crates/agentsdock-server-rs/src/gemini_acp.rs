@@ -1936,6 +1936,8 @@ pub struct GeminiRunOverrides {
     pub extra_secrets: Vec<String>,
     pub additional_directories: Vec<String>,
     pub runtime_context: Option<String>,
+    pub provider_instructions: Option<String>,
+    pub instruction_hash: Option<String>,
     pub state_dir: Option<PathBuf>,
     pub turn_timeout_secs: Option<u64>,
     pub home_dir: Option<PathBuf>,
@@ -1954,6 +1956,7 @@ async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
 
 fn collect_additional_directories(
     state_dir: &Path,
+    home: Option<&Path>,
     session_id: &str,
     extra: &[String],
 ) -> Vec<String> {
@@ -1971,7 +1974,12 @@ fn collect_additional_directories(
             }
         }
     }
-    dirs.extend(crate::gemini_skills::runtime_skill_directories(state_dir));
+    let is_remote = crate::hub_provider_auth::hub_provider_install().is_some();
+    for s in crate::gemini_skills::runtime_skill_directories_for(home, state_dir, is_remote) {
+        if !dirs.contains(&s) {
+            dirs.push(s);
+        }
+    }
     for d in extra {
         if !d.trim().is_empty() && !dirs.contains(d) {
             dirs.push(d.clone());
@@ -2013,6 +2021,8 @@ pub async fn run_gemini_acp_turn(
     let extra_secrets = ov.extra_secrets;
     let extra_dirs = ov.additional_directories;
     let runtime_context = ov.runtime_context.unwrap_or_default();
+    let provider_instructions = ov.provider_instructions;
+    let instruction_hash = ov.instruction_hash;
     let state_dir = ov.state_dir.unwrap_or_else(default_state_dir);
     let timeout_secs = effective_gemini_turn_timeout_seconds(ov.turn_timeout_secs);
     let home = ov.home_dir.or_else(home_dir);
@@ -2132,14 +2142,35 @@ pub async fn run_gemini_acp_turn(
     let mut steered_total: usize = 0;
     let mut last_committed_steer: Option<String> = None;
 
-    let context_parts: Vec<&str> = [
-        sess.system_prompt.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-        synthesized_memory.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-        (!runtime_context.trim().is_empty()).then_some(runtime_context.trim()),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
+    let inject_provider_instructions = provider_instructions
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+        && (current_resume.is_none()
+            || instruction_hash.is_none()
+            || sess.extra.get("gemini_instruction_hash").and_then(|v| v.as_str())
+                != instruction_hash.as_deref());
+    let context_parts: Vec<&str> = if provider_instructions.is_some() {
+        [
+            inject_provider_instructions
+                .then(|| provider_instructions.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+                .flatten(),
+            synthesized_memory.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            (!runtime_context.trim().is_empty()).then_some(runtime_context.trim()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    } else {
+        [
+            sess.system_prompt.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            synthesized_memory.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            (!runtime_context.trim().is_empty()).then_some(runtime_context.trim()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    };
     let full_context = context_parts.join("\n\n");
     let initial_prompt = if full_context.is_empty() {
         prompt.clone()
@@ -2156,7 +2187,8 @@ pub async fn run_gemini_acp_turn(
         )
     };
 
-    let additional_dirs = collect_additional_directories(&state_dir, &session_id, &extra_dirs);
+    let _ = crate::canvas_api::provision_session_canvas_dir(&state_dir, &session_id);
+    let additional_dirs = collect_additional_directories(&state_dir, home.as_deref(), &session_id, &extra_dirs);
     let goal_objective = gemini_history::gemini_goal_objective(&prompt);
     let trimmed_prompt_lower = prompt.trim().to_ascii_lowercase();
     let is_goal_clear = trimmed_prompt_lower == "/goal clear"
@@ -3283,6 +3315,14 @@ pub async fn run_gemini_acp_turn(
         return;
     }
 
+    if inject_provider_instructions && !last_attempt_had_error && current_resume.is_some() {
+        if let Some(ref hash) = instruction_hash {
+            let _ = store.patch_session(
+                &session_id,
+                &serde_json::json!({ "gemini_instruction_hash": hash }),
+            );
+        }
+    }
     let final_text = if all_clean_parts.is_empty() {
         None
     } else {
@@ -3594,7 +3634,7 @@ pub async fn run_gemini_side_chat(
         .filter(|s| !s.is_empty())
         .unwrap_or(DEFAULT_GEMINI_EFFORT)
         .to_string();
-    let additional_dirs = collect_additional_directories(state_dir, &session.id, &ov.additional_directories);
+    let additional_dirs = collect_additional_directories(state_dir, Some(&home), &session.id, &ov.additional_directories);
     let mut secrets = vec![gateway.token.clone()];
     secrets.extend(ov.extra_secrets);
 

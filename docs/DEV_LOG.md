@@ -1,5 +1,24 @@
 # Public development log
 
+## 2026-12-09 — Inject Canvas & runtime prompts and fix skill loading across AGY, Claude, Codex, and Cursor in Rust v2 server
+
+- **Canvas prompt injection & CLI checker (`v2/crates/agentsdock-server-rs/src/canvas_api.rs`, `main.rs`, `session_titles.rs`):**
+  - Added `canvas_api::prompt_section` (provisioning per-session `AUTHORING.md` and `sdk.d.ts` and emitting the managed Canvas guidance section) and fast synchronous CLI subcommand `agentsdock-server-rs canvas check <file.canvas.tsx>` (running Node/`tsc` typecheck when available with Oxc compilation fallback).
+  - Added `session_titles::build_provider_instructions` and `provider_instruction_hash` so all four providers receive unified AgentsDock runtime rules, per-chat `system_prompt`, and Canvas authoring guidance (`$AGENTSDOCK_CANVAS_DIR` indirection for Claude to preserve prompt caching; literal per-session Canvas path for AGY, Codex, and Cursor).
+- **Per-provider injection & resume parity (`providers.rs`, `claude_runner.rs`, `cursor_runner.rs`, `codex_app_server.rs`, `gemini_acp.rs`, `store.rs`):**
+  - **Claude:** Passes `--setting-sources user,project,local`, `--add-dir <canvas_dir>`, and merged `--append-system-prompt` on every turn.
+  - **Codex:** Preserves top-level `developer_instructions` from `$CODEX_HOME/config.toml`, injects `developerInstructions` on `thread/start` and updated `thread/resume` + `thread/inject_items` (persisting `codex_instruction_hash`), and passes `-c developer_instructions=...` on the `codex exec` fallback path.
+  - **Cursor:** Passes `--add-dir <canvas_dir>` and prepends `[AgentsDock provider instructions]` (including `system_prompt` and Canvas guidance) on first turn or instruction hash change (persisting `cursor_instruction_hash`).
+  - **AGY (Gemini ACP):** Provisions the session Canvas directory before collecting `additionalDirectories`, injects full provider instructions on first turn or `gemini_instruction_hash` change, and persists `gemini_instruction_hash` on completion.
+- **Skill discovery & dispatch (`gemini_skills.rs`, `provider_shared.rs`, `queue_ops.rs`, `http_compat.rs`):**
+  - Upgraded `gemini_skills` with bounded recursive nested-skill discovery and local Hub peer-skill materialization (`hub-antigravity-skills-local/.agents/skills/`) for AGY `additionalDirectories`, matching the Python Hub behavior.
+  - Fixed `provider_shared.rs` so non-OpenCode local discovery follows symlinked skill/command directories safely (cycle-checked, bounded depth), parses multiline YAML block scalar descriptions (`>`, `>-`, `>+`, `|`, `|-`, `|+`), covers Claude/Codex/Cursor/Gemini skill roots, and queries live `codex app-server` `skills/list` RPC with filesystem fallback while preserving strict symlink-free OpenCode scanning.
+  - Shared `ProviderSharedState` with `QueueCoordinator` so `POST /api/sessions/:id/turns` resolves `skill_selection`, fails closed with HTTP `409` on invalid Codex/OpenCode selections, and formats Codex skill turns via `$name` + structured `{type: "skill", name, path}` input items.
+- **Verification:**
+  - Automated suites: `cargo check --workspace --tests` (0 errors, 0 warnings in `agentsdock-server-rs`), `cargo test -p agentsdock-server-rs` (`214/214` unit tests, `1/1` `cursor_side_chat`, `11/11` `queue_completion`), including new unit tests for `canvas_api`, `session_titles`, `codex_app_server`, `gemini_skills`, and `provider_shared`.
+  - Real client-server verification: started the compiled `agentsdock-server-rs` binary in an isolated temporary state directory on an ephemeral loopback port, verified `agentsdock-server-rs canvas check` on valid (`exit 0`) and invalid (`exit 1`) `.canvas.tsx` files, verified `GET /api/sessions/:id/provider-commands` across all four providers (real symlinked and nested skills discovered with clean multiline descriptions), verified live Turn 1 and Turn 2 resume across all four real provider CLIs (AGY, Claude, Codex, Cursor) confirming Canvas directory/check command, custom `system_prompt`, loaded skills, and persisted instruction hashes, and verified Codex `skill_selection` fail-closed `409` on invalid selection plus live Turn 2 dispatch with a real selected skill.
+  - Remaining boundaries and availability: committed on local `main`; the running local Hub binary was not replaced or restarted (not requested), and rebuilding/redeploying `agentsdock-server-rs` is required for live Hub/remote instances to pick up these changes.
+
 ## 2026-12-09 — Restore Rust v2 low-bandwidth proxy pooling, filtered session pages, sparse events, and mobile skeleton blob expansion
 
 - **Rust Hub remote read connection pool (`v2/crates/agentsdock-server-rs/src/remote_proxy.rs`):**

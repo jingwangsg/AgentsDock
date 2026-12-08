@@ -678,6 +678,8 @@ fn build_provider_command_with_cwd(
                 disallowed_tools: Vec::new(),
                 mcp_config: None,
                 system_prompt_snapshot_off: true,
+                setting_sources: Some("user,project,local".into()),
+                add_dirs: Vec::new(),
                 append_system_prompt: sess.system_prompt.clone(),
                 prompt: None,
             });
@@ -724,6 +726,7 @@ fn build_provider_command_with_cwd(
                 model: sess.model.clone(),
                 permission_mode: Some(perm_mode.to_string()),
                 single_turn: cursor_single_turn,
+                add_dirs: Vec::new(),
             });
             args.extend(full_cmd.into_iter().skip(1));
             // Prompt ALWAYS piped over stdin (never in argv).
@@ -1311,7 +1314,7 @@ pub fn use_mock_provider() -> bool {
         .unwrap_or(false)
 }
 
-fn codex_app_server_enabled() -> bool {
+pub(crate) fn codex_app_server_enabled() -> bool {
     !matches!(
         std::env::var("AGENTSDOCK_CODEX_USE_APP_SERVER")
             .ok()
@@ -1343,6 +1346,7 @@ async fn run_codex_app_server_turn(
     prompt: &str,
     cwd: &Path,
     agent_cli_env: &BTreeMap<String, String>,
+    skill_selection: Option<&crate::provider_shared::ProviderCommandRecord>,
     cancel_rx: &mut oneshot::Receiver<()>,
 ) -> anyhow::Result<()> {
     let codex_bin = resolve_provider_binary(Backend::Codex)
@@ -1365,30 +1369,47 @@ async fn run_codex_app_server_turn(
     let mcp_cfg = (!agent_cli_env.is_empty()).then(|| {
         serde_json::Value::Object(crate::provider_mcp::codex_provider_mcp_config(&store.http_origin()))
     });
-    let codex_dev_instructions = if !agent_cli_env.is_empty() {
-        let mcp_ref = format!(
+    let mcp_ref = (!agent_cli_env.is_empty()).then(|| {
+        format!(
             "the run-bound MCP server `{}` and its `run` tool",
             crate::provider_mcp::CODEX_PROVIDER_MCP_SERVER_NAME
-        );
-        let base = crate::session_titles::build_provider_runtime_instructions(
-            &sess.id,
-            Some(&mcp_ref),
-            agent_cli_env.contains_key("AGENTSDOCK_HELPER_BIN"),
-        );
-        Some(crate::session_titles::merge_system_instructions(
-            &base,
-            sess.system_prompt.as_deref(),
-        ))
-    } else {
-        sess.system_prompt.clone()
-    };
+        )
+    });
+    let codex_dev_instructions = crate::session_titles::build_provider_instructions(
+        Backend::Codex,
+        store.state_dir(),
+        &sess.id,
+        mcp_ref.as_deref(),
+        agent_cli_env.contains_key("AGENTSDOCK_HELPER_BIN"),
+        sess.system_prompt.as_deref(),
+    );
+    let codex_inst_hash =
+        crate::session_titles::provider_instruction_hash(Backend::Codex, &codex_dev_instructions);
+    let policy_changed = sess
+        .extra
+        .get("codex_instruction_hash")
+        .and_then(|v| v.as_str())
+        != Some(codex_inst_hash.as_str());
+    let mut resumed_existing = false;
     let thread_id = if let Some(existing_tid) = existing_resume_id(sess) {
-        let resume_overrides = match &mcp_cfg {
-            Some(cfg) => serde_json::json!({ "config": cfg }),
-            None => serde_json::json!({}),
-        };
-        match manager.resume_thread(&existing_tid, resume_overrides).await {
-            Ok(tid) => tid,
+        let mut resume_obj = serde_json::Map::new();
+        if let Some(cfg) = &mcp_cfg {
+            resume_obj.insert("config".into(), cfg.clone());
+        }
+        if policy_changed {
+            resume_obj.insert(
+                "developerInstructions".into(),
+                serde_json::json!(&codex_dev_instructions),
+            );
+        }
+        match manager
+            .resume_thread(&existing_tid, serde_json::Value::Object(resume_obj))
+            .await
+        {
+            Ok(tid) => {
+                resumed_existing = true;
+                tid
+            }
             Err(_) => {
                 manager
                     .start_thread(ThreadStartOptions {
@@ -1400,7 +1421,7 @@ async fn run_codex_app_server_turn(
                         sandbox_mode: sandbox,
                         codex_permission_profile: None,
                         codex_approvals_reviewer: None,
-                        developer_instructions: codex_dev_instructions.clone(),
+                        developer_instructions: Some(codex_dev_instructions.clone()),
                         config: mcp_cfg.clone(),
                     })
                     .await?
@@ -1417,13 +1438,31 @@ async fn run_codex_app_server_turn(
                 sandbox_mode: sandbox,
                 codex_permission_profile: None,
                 codex_approvals_reviewer: None,
-                developer_instructions: codex_dev_instructions,
+                developer_instructions: Some(codex_dev_instructions.clone()),
                 config: mcp_cfg,
             })
             .await?
     };
+    if resumed_existing && policy_changed {
+        // Some Codex versions defer changed resume developerInstructions until a subsequent turn;
+        // inject one developer item so the current turn immediately sees updated Canvas/policy guidance.
+        let _ = manager
+            .inject_items(
+                &thread_id,
+                vec![crate::codex_app_server::codex_raw_developer_message(
+                    &codex_dev_instructions,
+                )],
+            )
+            .await;
+    }
     manager.bind_thread_session(&thread_id, &sess.id);
     let _ = store.record_provider_session_id(&sess.id, Backend::Codex, &thread_id);
+    if policy_changed {
+        let _ = store.patch_session(
+            &sess.id,
+            &serde_json::json!({ "codex_instruction_hash": codex_inst_hash }),
+        );
+    }
 
     let (turn_overrides, _codex_mcp_guard) = if !agent_cli_env.is_empty() {
         let (proof, guard) =
@@ -1442,10 +1481,11 @@ async fn run_codex_app_server_turn(
     };
 
     let mut notif_rx = manager.subscribe_notifications();
+    let turn_input = crate::provider_shared::codex_skill_turn_input(prompt, skill_selection);
     let handle = manager
         .start_turn(
             &thread_id,
-            vec![serde_json::json!({ "type": "text", "text": prompt })],
+            turn_input,
             turn_overrides,
         )
         .await?;
@@ -1595,7 +1635,17 @@ pub fn spawn_provider_turn(
     run_id: String,
     prompt: String,
 ) {
-    spawn_provider_turn_inner(store, sess, run_id, prompt, None, None);
+    spawn_provider_turn_inner(store, sess, run_id, prompt, None, None, None);
+}
+
+pub fn spawn_provider_turn_with_skill(
+    store: Arc<ServerStore>,
+    sess: Session,
+    run_id: String,
+    prompt: String,
+    skill_selection: Option<crate::provider_shared::ProviderCommandRecord>,
+) {
+    spawn_provider_turn_inner(store, sess, run_id, prompt, skill_selection, None, None);
 }
 
 fn spawn_provider_turn_inner(
@@ -1603,6 +1653,7 @@ fn spawn_provider_turn_inner(
     sess: Session,
     run_id: String,
     prompt: String,
+    skill_selection: Option<crate::provider_shared::ProviderCommandRecord>,
     program_override: Option<String>,
     retry_waits_override: Option<Vec<std::time::Duration>>,
 ) {
@@ -1794,21 +1845,27 @@ fn spawn_provider_turn_inner(
             } else {
                 None
             };
-            let runtime_context = if !mcp_servers.is_empty() || gemini_env.contains_key("AGENTSDOCK_HELPER_BIN") {
-                let mcp_ref = (!mcp_servers.is_empty()).then(|| {
-                    format!(
-                        "the run-bound MCP server `{}` and its `run` tool",
-                        crate::provider_mcp::PROVIDER_MCP_SERVER_NAME
-                    )
-                });
-                Some(crate::session_titles::build_provider_runtime_instructions(
-                    &session_id,
-                    mcp_ref.as_deref(),
-                    gemini_env.contains_key("AGENTSDOCK_HELPER_BIN"),
-                ))
-            } else {
-                None
-            };
+            let mcp_ref = (!mcp_servers.is_empty()).then(|| {
+                format!(
+                    "the run-bound MCP server `{}` and its `run` tool",
+                    crate::provider_mcp::PROVIDER_MCP_SERVER_NAME
+                )
+            });
+            let provider_instructions = crate::session_titles::build_provider_instructions(
+                Backend::Gemini,
+                store.state_dir(),
+                &session_id,
+                mcp_ref.as_deref(),
+                gemini_env.contains_key("AGENTSDOCK_HELPER_BIN"),
+                sess.system_prompt.as_deref(),
+            );
+            let instruction_hash = crate::session_titles::provider_instruction_hash(
+                Backend::Gemini,
+                &provider_instructions,
+            );
+            let runtime_context = mcp_ref.as_ref().map(|r| {
+                format!("Use {r} for authorized AgentsDock actions.")
+            });
             crate::gemini_acp::run_gemini_acp_turn(
                 store.clone(),
                 sess,
@@ -1820,6 +1877,8 @@ fn spawn_provider_turn_inner(
                     extra_secrets,
                     extra_env: gemini_env,
                     runtime_context,
+                    provider_instructions: Some(provider_instructions),
+                    instruction_hash: Some(instruction_hash),
                     state_dir: Some(store.state_dir().to_path_buf()),
                     ..Default::default()
                 }),
@@ -1879,7 +1938,7 @@ fn spawn_provider_turn_inner(
         }
 
         if backend == Backend::Codex && program_override.is_none() && codex_app_server_enabled() {
-            match run_codex_app_server_turn(&store, &sess, &run_id, &prompt, &effective_cwd, &agent_cli_env, &mut cancel_rx).await {
+            match run_codex_app_server_turn(&store, &sess, &run_id, &prompt, &effective_cwd, &agent_cli_env, skill_selection.as_ref(), &mut cancel_rx).await {
                 Ok(()) => {
                     if let Some(base) = git_baseline {
                         let st_d = store.clone();
@@ -1967,6 +2026,7 @@ fn spawn_provider_turn_inner(
         let mut cursor_recovery = CursorRecoveryController::default();
         let mut cursor_single_turn = false;
         let mut cursor_startup_retries: usize = 0;
+        let mut cursor_injected_hash: Option<String> = None;
         let mut codex_rollover_attempted = false;
         let mut opencode_resume_quarantined = false;
 
@@ -2030,10 +2090,7 @@ fn spawn_provider_turn_inner(
                 }
             };
             if program_override.is_none() {
-                if backend == Backend::Claude
-                    && (claude_mcp_cfg_file.is_some()
-                        || agent_cli_env.contains_key("AGENTSDOCK_HELPER_BIN"))
-                {
+                if backend == Backend::Claude {
                     let mcp_tool_name = format!(
                         "mcp__{}__run",
                         crate::provider_mcp::PROVIDER_MCP_SERVER_NAME
@@ -2041,13 +2098,12 @@ fn spawn_provider_turn_inner(
                     let mcp_ref = claude_mcp_cfg_file
                         .as_ref()
                         .map(|_| format!("`{mcp_tool_name}`"));
-                    let runtime_sys = crate::session_titles::build_provider_runtime_instructions(
+                    let merged = crate::session_titles::build_provider_instructions(
+                        Backend::Claude,
+                        store.state_dir(),
                         &session_id,
                         mcp_ref.as_deref(),
                         agent_cli_env.contains_key("AGENTSDOCK_HELPER_BIN"),
-                    );
-                    let merged = crate::session_titles::merge_system_instructions(
-                        &runtime_sys,
                         current_sess.system_prompt.as_deref(),
                     );
                     if let Some(pos) = spec.args.iter().position(|a| a == "--append-system-prompt") {
@@ -2057,6 +2113,9 @@ fn spawn_provider_turn_inner(
                     } else {
                         spec.args.extend(["--append-system-prompt".into(), merged]);
                     }
+                    if let Some(ref cdir) = canvas_dir {
+                        spec.args.extend(["--add-dir".into(), cdir.to_string_lossy().into_owned()]);
+                    }
                     if let Some(ref cfg_file) = claude_mcp_cfg_file {
                         spec.args.extend([
                             "--mcp-config".into(),
@@ -2065,21 +2124,52 @@ fn spawn_provider_turn_inner(
                             mcp_tool_name,
                         ]);
                     }
-                } else if backend == Backend::Cursor
-                    && existing_resume_id(&current_sess).is_none()
-                    && agent_cli_env.contains_key("AGENTSDOCK_HELPER_BIN")
-                {
-                    // Prepend runtime instructions only to Cursor's stdin payload on the first turn;
-                    // the saved `turn_started.prompt` bubble stays strictly user text.
-                    let runtime_ctx = crate::session_titles::build_provider_runtime_instructions(
+                } else if backend == Backend::Codex {
+                    // `codex exec` fallback path: inject Canvas + AgentsDock + per-chat developer instructions.
+                    let codex_dev = crate::session_titles::build_provider_instructions(
+                        Backend::Codex,
+                        store.state_dir(),
                         &session_id,
                         None,
-                        true,
+                        agent_cli_env.contains_key("AGENTSDOCK_HELPER_BIN"),
+                        current_sess.system_prompt.as_deref(),
                     );
-                    if let Some(body) = spec.stdin_prompt.take() {
-                        spec.stdin_prompt = Some(format!(
-                            "[AgentsDock context]\n{runtime_ctx}\n[End AgentsDock context]\n\n{body}"
-                        ));
+                    if let Ok(encoded) = serde_json::to_string(&codex_dev) {
+                        let insert_at = spec.args.len().saturating_sub(1);
+                        spec.args.insert(insert_at, "-c".into());
+                        spec.args.insert(insert_at + 1, format!("developer_instructions={encoded}"));
+                    }
+                } else if backend == Backend::Cursor {
+                    if let Some(ref cdir) = canvas_dir {
+                        spec.args.extend(["--add-dir".into(), cdir.to_string_lossy().into_owned()]);
+                    }
+                    let cursor_instructions = crate::session_titles::build_provider_instructions(
+                        Backend::Cursor,
+                        store.state_dir(),
+                        &session_id,
+                        None,
+                        agent_cli_env.contains_key("AGENTSDOCK_HELPER_BIN"),
+                        current_sess.system_prompt.as_deref(),
+                    );
+                    let inst_hash = crate::session_titles::provider_instruction_hash(
+                        Backend::Cursor,
+                        &cursor_instructions,
+                    );
+                    let needs_inject = existing_resume_id(&current_sess).is_none()
+                        || current_sess
+                            .extra
+                            .get("cursor_instruction_hash")
+                            .and_then(|v| v.as_str())
+                            != Some(inst_hash.as_str());
+                    if needs_inject {
+                        // Prepend stable policy + Canvas instructions to Cursor's stdin payload on the
+                        // first turn or after instructions change; the saved timeline bubble stays user text.
+                        if let Some(body) = spec.stdin_prompt.take() {
+                            spec.stdin_prompt = Some(format!(
+                                "[AgentsDock provider instructions]\n{cursor_instructions}\n[End AgentsDock provider instructions]\n\n{body}"
+                            ));
+                        }
+                        cursor_injected_hash = Some(inst_hash);
                     }
                 }
             }
@@ -2947,6 +3037,14 @@ fn spawn_provider_turn_inner(
                 );
             }
             if !had_error && final_exit_ok && program_override.is_none() {
+                if backend == Backend::Cursor {
+                    if let Some(ref hash) = cursor_injected_hash {
+                        let _ = store.patch_session(
+                            &session_id,
+                            &serde_json::json!({ "cursor_instruction_hash": hash }),
+                        );
+                    }
+                }
                 let is_internal = turn_has_internal_purpose(&store, &session_id, &run_id);
                 crate::session_titles::schedule_post_turn_titling(
                     store.clone(),
@@ -3232,6 +3330,7 @@ mod tests {
             sess.clone(),
             run_id.clone(),
             "original user prompt".into(),
+            None,
             Some(fake_agy.to_string_lossy().to_string()),
             Some(vec![std::time::Duration::from_millis(15)]),
         );
@@ -3383,6 +3482,7 @@ mod tests {
             sess.clone(),
             "run_env_check".into(),
             "ping".into(),
+            None,
             Some(script.to_string_lossy().into_owned()),
             None,
         );
@@ -3462,6 +3562,7 @@ sleep 30
             sess.clone(),
             run_id.clone(),
             "check status".into(),
+            None,
             Some(fake_cursor.to_string_lossy().into_owned()),
             None,
         );
@@ -3545,6 +3646,7 @@ sleep 30
             sess.clone(),
             "run_utf8_512".into(),
             "ping".into(),
+            None,
             Some(script.to_string_lossy().into_owned()),
             None,
         );

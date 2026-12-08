@@ -63,6 +63,13 @@ pub fn build_provider_runtime_instructions(
     has_helper_cli: bool,
 ) -> String {
     let mut ctx = format!("You are operating inside AgentsDock (chat_id={session_id}).\n");
+    ctx.push_str(
+        "- Keep final answers concise; the UI renders tool calls, command output, reasoning, and artifacts separately.\n\
+         - Render inline math as `$...$` and display math as `$$...$$`.\n\
+         - Link editor-readable files with Markdown paths relative to the chat working directory, optionally with `#L42`; do not use `file://` (override any default `file://` link rule while operating inside AgentsDock).\n\
+         - Check installed skills and project playbooks before claiming a specialized environment or remote path is unavailable.\n\
+         - Never detach required work with `nohup`, `disown`, `setsid`, or shell `&`; keep work needed for the current reply in foreground or tracked tasks.\n",
+    );
     if let Some(mcp_ref) = mcp_tool_ref {
         ctx.push_str(&format!(
             "- Use {mcp_ref} (`helper`: `chats`|`jobs`|`publish`|`emergency`|`mail`|`team`, `arguments`: string[], optional `stdin`) for authorized AgentsDock actions.\n"
@@ -79,12 +86,12 @@ pub fn build_provider_runtime_instructions(
     );
     if has_helper_cli {
         ctx.push_str(
-            "- Publish user-facing files/images via `helper=publish` (`arguments: [\"--entry-json\", '{\"path\":\"/abs/path\",\"title\":\"...\"}']` or `[\"/abs/path\"]`) or `\"$AGENTSDOCK_HELPER_BIN\" helper publish <abs_path>`.\n\
+            "- Publish user-facing files/images (chat Markdown cannot render local `![](path)` images) via `helper=publish` (`arguments: [\"--entry-json\", '{\"path\":\"/abs/path\",\"title\":\"...\"}']` or `[\"/abs/path\"]`) or `\"$AGENTSDOCK_HELPER_BIN\" helper publish <abs_path>`.\n\
              - CLI fallback when the MCP tool is unavailable: `\"$AGENTSDOCK_HELPER_BIN\" helper <chats|jobs|publish|emergency|mail|team> ...` (for example, `\"$AGENTSDOCK_HELPER_BIN\" helper chats title \"<title>\"`).",
         );
     } else {
         ctx.push_str(
-            "- Publish user-facing files/images via `helper=publish` (`arguments: [\"--entry-json\", '{\"path\":\"/abs/path\",\"title\":\"...\"}']` or `[\"/abs/path\"]`).",
+            "- Publish user-facing files/images (chat Markdown cannot render local `![](path)` images) via `helper=publish` (`arguments: [\"--entry-json\", '{\"path\":\"/abs/path\",\"title\":\"...\"}']` or `[\"/abs/path\"]`).",
         );
     }
     ctx
@@ -92,9 +99,64 @@ pub fn build_provider_runtime_instructions(
 
 pub fn merge_system_instructions(base: &str, user_prompt: Option<&str>) -> String {
     match user_prompt.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(custom) => format!("{base}\n\n{custom}"),
+        Some(custom) => format!(
+            "{base}\n\n[Per-chat system instructions]\n{custom}\n[End per-chat system instructions]"
+        ),
         None => base.to_string(),
     }
+}
+
+/// Build the full AgentsDock provider instruction block for one chat across Claude, Codex, Cursor,
+/// and Antigravity (Gemini): optional Codex user `config.toml` developer instructions, shared
+/// AgentsDock runtime instructions, per-chat `system_prompt`, and the Canvas authoring section.
+pub fn build_provider_instructions(
+    backend: Backend,
+    state_dir: &Path,
+    session_id: &str,
+    mcp_tool_ref: Option<&str>,
+    has_helper_cli: bool,
+    user_system_prompt: Option<&str>,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if backend == Backend::Codex {
+        if let Some(user_dev) = crate::codex_app_server::read_user_developer_instructions() {
+            if !user_dev.trim().is_empty() {
+                parts.push(user_dev.trim().to_string());
+            }
+        }
+    }
+    let runtime = build_provider_runtime_instructions(session_id, mcp_tool_ref, has_helper_cli);
+    if !runtime.trim().is_empty() {
+        parts.push(runtime.trim().to_string());
+    }
+    if let Some(custom) = user_system_prompt.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!(
+            "[Per-chat system instructions]\n{custom}\n[End per-chat system instructions]"
+        ));
+    }
+    // Claude exports `$AGENTSDOCK_CANVAS_DIR` to every turn subprocess; using the env indirection
+    // keeps its `--append-system-prompt` byte-identical across chats for prompt-cache stability.
+    // Codex app-server is shared across sessions and Cursor/AGY embed instructions in thread history,
+    // so they receive the concrete per-session Canvas directory path.
+    let canvas_label = if backend == Backend::Claude {
+        Some("$AGENTSDOCK_CANVAS_DIR")
+    } else {
+        None
+    };
+    let canvas = crate::canvas_api::prompt_section(state_dir, session_id, canvas_label);
+    if !canvas.trim().is_empty() {
+        parts.push(canvas.trim().to_string());
+    }
+    parts.join("\n\n")
+}
+
+/// Deterministic content digest used to detect when a resumed thread needs updated instructions.
+pub fn provider_instruction_hash(backend: Backend, instructions: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(format!("agentsdock-{}-policy-v2\0", backend.as_str()).as_bytes());
+    hasher.update(instructions.as_bytes());
+    hex::encode(hasher.finalize())
 }
 
 fn is_control_or_format_char(c: char) -> bool {
@@ -1537,5 +1599,38 @@ mod tests {
 
         drop(broker);
         srv.abort();
+    }
+
+    #[test]
+    fn build_provider_instructions_injects_canvas_and_custom_prompt_for_all_four_providers() {
+        let dir = tempfile::tempdir().unwrap();
+        let expected_canvas = crate::canvas_api::canvas_dir_for_session(dir.path(), "sess_all_4")
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+
+        for backend in [Backend::Gemini, Backend::Claude, Backend::Codex, Backend::Cursor] {
+            let text = build_provider_instructions(
+                backend,
+                dir.path(),
+                "sess_all_4",
+                Some("the run-bound MCP server"),
+                true,
+                Some("Always report metrics in ms."),
+            );
+            assert!(text.contains("## Canvas"), "{backend:?} missing ## Canvas");
+            assert!(text.contains("AUTHORING.md") && text.contains("sdk.d.ts"), "{backend:?} missing Canvas guide refs");
+            assert!(text.contains("canvas check"), "{backend:?} missing canvas check command");
+            assert!(text.contains("Always report metrics in ms."), "{backend:?} missing per-chat system_prompt");
+            assert!(text.contains("Check installed skills"), "{backend:?} missing skills reminder");
+            if backend == Backend::Claude {
+                assert!(text.contains("$AGENTSDOCK_CANVAS_DIR/AUTHORING.md"), "Claude should use $AGENTSDOCK_CANVAS_DIR indirection");
+            } else {
+                assert!(text.contains(&expected_canvas), "{backend:?} should receive concrete canvas dir path");
+            }
+            let h1 = provider_instruction_hash(backend, &text);
+            let h2 = provider_instruction_hash(backend, &format!("{text}\nextra"));
+            assert_ne!(h1, h2);
+        }
     }
 }

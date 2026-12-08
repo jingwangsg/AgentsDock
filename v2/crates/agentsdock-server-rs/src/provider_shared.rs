@@ -21,9 +21,14 @@ use std::sync::Arc;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
-const MAX_PROVIDER_COMMANDS: usize = 256;
+const MAX_PROVIDER_COMMANDS: usize = 512;
 const MAX_OPENCODE_SKILL_BYTES: u64 = 64 * 1024;
+const MAX_LOCAL_SKILL_BYTES: u64 = 256 * 1024;
+const MAX_LOCAL_SKILL_SCAN_DEPTH: usize = 4;
 const MAX_SUBAGENT_LIMIT: usize = 256;
+const SKIP_SKILL_DIRS: &[&str] = &[
+    ".git", ".system", ".trash", "node_modules", "__pycache__", ".venv", ".pytest_cache",
+];
 
 /// Pure RFC 2104 HMAC-SHA256 hex digest using `sha2::Sha256`.
 pub fn hmac_sha256_hex(key: &[u8], msg: &[u8]) -> String {
@@ -101,25 +106,123 @@ fn read_safe_regular_file(root: &StdPath, path: &StdPath, max_bytes: u64) -> Opt
     std::fs::read(path).ok().filter(|b| b.len() as u64 <= max_bytes)
 }
 
+fn collapse_description(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(240)
+        .collect()
+}
+
 fn parse_skill_frontmatter(raw: &[u8]) -> Option<(String, String, String)> {
     let text = std::str::from_utf8(raw).ok()?.trim_start_matches('\u{feff}');
     let rest = text.strip_prefix("---\n").or_else(|| text.strip_prefix("---\r\n"))?;
     let end = rest.find("\n---").or_else(|| rest.find("\r\n---"))?;
+    let fm_lines: Vec<&str> = rest[..end].lines().collect();
     let (mut name, mut desc) = (String::new(), String::new());
-    for line in rest[..end].lines() {
-        if let Some((k, v)) = line.split_once(':') {
-            let val = v.trim().trim_matches('"').trim_matches('\'').to_string();
-            match k.trim() { "name" => name = val, "description" => desc = val, _ => {} }
+    let mut i = 0usize;
+    while i < fm_lines.len() {
+        let line = fm_lines[i];
+        i += 1;
+        if line.trim().is_empty() || line.trim_start().starts_with('#') || line.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let Some((k, v)) = line.split_once(':') else { continue; };
+        let key = k.trim();
+        let val = v.trim();
+        if key == "description" && matches!(val, "|" | "|-" | "|+" | ">" | ">-" | ">+") {
+            let mut block = Vec::new();
+            while i < fm_lines.len() {
+                let next = fm_lines[i];
+                if !next.is_empty() && !next.starts_with(char::is_whitespace) {
+                    break;
+                }
+                i += 1;
+                let trimmed = next.trim();
+                if !trimmed.is_empty() {
+                    block.push(trimmed);
+                }
+            }
+            desc = block.join(" ");
+            continue;
+        }
+        let cleaned = val.trim_matches('"').trim_matches('\'').to_string();
+        match key {
+            "name" => name = cleaned,
+            "description" => desc = cleaned,
+            _ => {}
         }
     }
     let canon = canonical_cmd_name(&name)?;
     let body = rest[end + 4..].trim_start_matches(|c| c == '-' || c == '\r' || c == '\n').trim().to_string();
-    Some((canon, desc.chars().take(240).collect(), body))
+    Some((canon, collapse_description(&desc), body))
 }
 
-fn scan_skill_dir_tree(
-    root: &StdPath, secret: &str, binding_ctx: &str, backend: &str, cwd: &str,
-    strict_opencode: bool, out: &mut Vec<ProviderCommandRecord>, seen: &mut BTreeMap<String, usize>,
+fn read_local_skill_file_following_symlinks(path: &StdPath, max_bytes: u64) -> Option<(PathBuf, Vec<u8>)> {
+    let canon = std::fs::canonicalize(path).ok()?;
+    let meta = std::fs::metadata(&canon).ok()?;
+    if !meta.is_file() || meta.len() > max_bytes { return None; }
+    let bytes = std::fs::read(&canon).ok().filter(|b| b.len() as u64 <= max_bytes)?;
+    Some((canon, bytes))
+}
+
+#[derive(Clone, Copy)]
+struct SkillRootSpec<'a> {
+    root: &'a StdPath,
+    scope: &'a str,
+    source: &'a str,
+    kind: &'a str,
+    allow_md_files: bool,
+}
+
+fn push_discovered_record(
+    secret: &str,
+    binding_ctx: &str,
+    backend: &str,
+    cwd: &str,
+    root: &StdPath,
+    skill_file: &StdPath,
+    name: String,
+    desc: String,
+    sha: String,
+    scope: &str,
+    source: &str,
+    kind: &str,
+    strict_opencode: bool,
+    out: &mut Vec<ProviderCommandRecord>,
+    seen: &mut BTreeMap<String, usize>,
+) {
+    if seen.contains_key(&name) || out.len() >= MAX_PROVIDER_COMMANDS { return; }
+    let native_id = format!("{}:{}", skill_file.to_string_lossy(), &sha[..16]);
+    let id = opaque_command_id(secret, binding_ctx, backend, cwd, &name, &native_id);
+    let rec = ProviderCommandRecord {
+        public: json!({
+            "id": id,
+            "name": name,
+            "label": name,
+            "invocation": format!("/{name}"),
+            "description": desc,
+            "scope": scope,
+            "source": source,
+            "kind": kind,
+        }),
+        native: json!({
+            "root": root.to_string_lossy(),
+            "path": skill_file.to_string_lossy(),
+            "skill_path": skill_file.to_string_lossy(),
+            "name": name,
+            "sha256": sha,
+            "strict_opencode": strict_opencode,
+        }),
+    };
+    seen.insert(name, out.len());
+    out.push(rec);
+}
+
+fn scan_opencode_skill_dir_tree(
+    root: &StdPath, scope: &str, secret: &str, binding_ctx: &str, backend: &str, cwd: &str,
+    out: &mut Vec<ProviderCommandRecord>, seen: &mut BTreeMap<String, usize>,
 ) {
     let Ok(rd) = std::fs::read_dir(root) else { return; };
     if std::fs::symlink_metadata(root).map(|m| m.file_type().is_symlink()).unwrap_or(true) { return; }
@@ -128,38 +231,183 @@ fn scan_skill_dir_tree(
     for entry in entries {
         if out.len() >= MAX_PROVIDER_COMMANDS { break; }
         if std::fs::symlink_metadata(&entry).map(|m| m.file_type().is_symlink()).unwrap_or(true) { continue; }
-        let (skill_file, fallback_name) = if entry.is_dir() {
-            (entry.join("SKILL.md"), entry.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string())
-        } else if !strict_opencode && entry.extension().and_then(|e| e.to_str()) == Some("md") {
-            (entry.clone(), entry.file_stem().and_then(|n| n.to_str()).unwrap_or("").to_string())
-        } else { continue; };
+        if !entry.is_dir() { continue; }
+        let fallback_name = entry.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+        let skill_file = entry.join("SKILL.md");
         let Some(bytes) = read_safe_regular_file(root, &skill_file, MAX_OPENCODE_SKILL_BYTES) else { continue; };
-        let (name, desc, sha) = if strict_opencode {
-            let Some((fm_name, fm_desc, _body)) = parse_skill_frontmatter(&bytes) else { continue; };
-            if fm_name != fallback_name { continue; }
-            (fm_name, fm_desc, hex::encode(Sha256::digest(&bytes)))
-        } else {
-            let parsed = parse_skill_frontmatter(&bytes);
-            let nm = parsed.as_ref().map(|p| p.0.clone()).or_else(|| canonical_cmd_name(&fallback_name));
-            let Some(nm) = nm else { continue; };
-            let ds = parsed.map(|p| p.1).unwrap_or_default();
-            (nm, ds, hex::encode(Sha256::digest(&bytes)))
-        };
-        if seen.contains_key(&name) { continue; }
-        let native_id = format!("{}:{}", skill_file.to_string_lossy(), &sha[..16]);
-        let id = opaque_command_id(secret, binding_ctx, backend, cwd, &name, &native_id);
-        let rec = ProviderCommandRecord {
-            public: json!({ "id": id, "name": name, "invocation": format!("/{name}"), "description": desc, "kind": if strict_opencode { "skill" } else { "command" } }),
-            native: json!({ "root": root.to_string_lossy(), "skill_path": skill_file.to_string_lossy(), "name": name, "sha256": sha, "strict_opencode": strict_opencode }),
-        };
-        seen.insert(name, out.len());
-        out.push(rec);
+        let Some((fm_name, fm_desc, _body)) = parse_skill_frontmatter(&bytes) else { continue; };
+        if fm_name != fallback_name { continue; }
+        let sha = hex::encode(Sha256::digest(&bytes));
+        push_discovered_record(
+            secret, binding_ctx, backend, cwd, root, &skill_file, fm_name, fm_desc, sha,
+            scope, "opencode", "skill", true, out, seen,
+        );
     }
+}
+
+fn scan_local_skill_dir_recursive(
+    spec: SkillRootSpec<'_>,
+    dir: &StdPath,
+    depth: usize,
+    visited: &mut std::collections::HashSet<PathBuf>,
+    secret: &str,
+    binding_ctx: &str,
+    backend: &str,
+    cwd: &str,
+    out: &mut Vec<ProviderCommandRecord>,
+    seen: &mut BTreeMap<String, usize>,
+) {
+    if depth > MAX_LOCAL_SKILL_SCAN_DEPTH || out.len() >= MAX_PROVIDER_COMMANDS { return; }
+    let Ok(canon_dir) = std::fs::canonicalize(dir) else { return; };
+    if !canon_dir.is_dir() || !visited.insert(canon_dir.clone()) { return; }
+    let Ok(rd) = std::fs::read_dir(&canon_dir) else { return; };
+    let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    entries.sort();
+    for entry in entries {
+        if out.len() >= MAX_PROVIDER_COMMANDS { break; }
+        let Some(entry_name) = entry.file_name().and_then(|n| n.to_str()).map(ToString::to_string) else { continue; };
+        if entry_name.starts_with('.') || SKIP_SKILL_DIRS.contains(&entry_name.as_str()) { continue; }
+        let Ok(target) = std::fs::canonicalize(&entry) else { continue; };
+        if target.is_dir() {
+            let skill_file = target.join("SKILL.md");
+            if let Some((canon_skill, bytes)) = read_local_skill_file_following_symlinks(&skill_file, MAX_LOCAL_SKILL_BYTES) {
+                let parsed = parse_skill_frontmatter(&bytes);
+                let nm = parsed.as_ref().map(|p| p.0.clone()).or_else(|| canonical_cmd_name(&entry_name));
+                if let Some(nm) = nm {
+                    let ds = parsed.map(|p| p.1).unwrap_or_default();
+                    let sha = hex::encode(Sha256::digest(&bytes));
+                    push_discovered_record(
+                        secret, binding_ctx, backend, cwd, spec.root, &canon_skill, nm, ds, sha,
+                        spec.scope, spec.source, spec.kind, false, out, seen,
+                    );
+                }
+            }
+            scan_local_skill_dir_recursive(
+                spec, &target, depth + 1, visited, secret, binding_ctx, backend, cwd, out, seen,
+            );
+        } else if depth == 0 && spec.allow_md_files && target.is_file() {
+            let ext = entry.extension().and_then(|e| e.to_str()).unwrap_or("");
+            if matches!(ext, "md" | "mdc") {
+                if let Some((canon_file, bytes)) = read_local_skill_file_following_symlinks(&target, MAX_LOCAL_SKILL_BYTES) {
+                    let fallback = entry.file_stem().and_then(|n| n.to_str()).unwrap_or("");
+                    let parsed = parse_skill_frontmatter(&bytes);
+                    let nm = parsed.as_ref().map(|p| p.0.clone()).or_else(|| canonical_cmd_name(fallback));
+                    if let Some(nm) = nm {
+                        let ds = parsed.map(|p| p.1).unwrap_or_default();
+                        let sha = hex::encode(Sha256::digest(&bytes));
+                        push_discovered_record(
+                            secret, binding_ctx, backend, cwd, spec.root, &canon_file, nm, ds, sha,
+                            spec.scope, spec.source, "command", false, out, seen,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn env_dir_or(key: &str, fallback: PathBuf) -> PathBuf {
+    std::env::var(key)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or(fallback)
+}
+
+fn resolved_cursor_config_dir(home: &StdPath) -> PathBuf {
+    if let Ok(explicit) = std::env::var("CURSOR_CONFIG_DIR") {
+        if !explicit.trim().is_empty() { return PathBuf::from(explicit.trim()); }
+    }
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        if !xdg.trim().is_empty() { return PathBuf::from(xdg.trim()).join("cursor"); }
+    }
+    home.join(".cursor")
+}
+
+/// Project Codex app-server's native `skills/list` RPC payload into a session-scoped inventory.
+pub fn codex_inventory_from_rpc(
+    value: &Value, secret: &str, session_id: &str, cwd: &str,
+) -> Option<(Value, ProviderCommandInventory)> {
+    let entries = value.get("data")?.as_array()?;
+    let norm_cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| PathBuf::from(cwd));
+    let matching = entries.iter().take(32).find(|entry| {
+        entry.get("cwd").and_then(Value::as_str).map(|raw| {
+            std::fs::canonicalize(raw).unwrap_or_else(|_| PathBuf::from(raw)) == norm_cwd
+        }).unwrap_or(false)
+    }).or_else(|| entries.first())?;
+    let raw_skills = matching.get("skills").and_then(Value::as_array)?;
+    let (mut records, mut seen_ids) = (Vec::new(), std::collections::HashSet::new());
+    for raw in raw_skills.iter().take(MAX_PROVIDER_COMMANDS) {
+        if raw.get("enabled").and_then(Value::as_bool) == Some(false) { continue; }
+        let Some(name) = raw.get("name").and_then(Value::as_str).and_then(canonical_cmd_name) else { continue; };
+        let Some(raw_path) = raw.get("path").and_then(Value::as_str).filter(|p| !p.is_empty() && StdPath::new(p).is_absolute() && !p.contains('\0')) else { continue; };
+        let interface = raw.get("interface").and_then(Value::as_object);
+        let label = interface
+            .and_then(|m| m.get("displayName"))
+            .and_then(Value::as_str)
+            .map(collapse_description)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| name.clone());
+        let desc = interface
+            .and_then(|m| m.get("shortDescription"))
+            .and_then(Value::as_str)
+            .or_else(|| raw.get("description").and_then(Value::as_str))
+            .map(collapse_description)
+            .unwrap_or_default();
+        let scope = raw
+            .get("scope")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| matches!(s.as_str(), "project" | "user" | "admin" | "system"));
+        let source = if raw.get("pluginId").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
+            "plugin"
+        } else {
+            "codex"
+        };
+        let id = opaque_command_id(secret, session_id, "codex", cwd, &name, raw_path);
+        if !seen_ids.insert(id.clone()) { continue; }
+        records.push(ProviderCommandRecord {
+            public: json!({
+                "id": id,
+                "name": name,
+                "label": label,
+                "invocation": format!("/{name}"),
+                "description": desc,
+                "scope": scope,
+                "source": source,
+                "kind": "skill",
+            }),
+            native: json!({
+                "name": name,
+                "path": raw_path,
+                "skill_path": raw_path,
+                "strict_opencode": false,
+            }),
+        });
+    }
+    let truncated = raw_skills.len() > MAX_PROVIDER_COMMANDS;
+    let rev = inventory_revision(secret, session_id, "codex", cwd, &records, truncated);
+    let inv = ProviderCommandInventory { backend: "codex".into(), revision: rev.clone(), records: records.clone(), truncated };
+    let snapshot = json!({
+        "backend": "codex",
+        "revision": rev,
+        "truncated": truncated,
+        "commands": records.iter().map(|r| r.public.clone()).collect::<Vec<_>>(),
+        "support": { "available": true, "mode": "native", "version": 1 },
+    });
+    Some((snapshot, inv))
 }
 
 /// Discover session-scoped commands & skills across Claude, Codex, Cursor, Gemini, and OpenCode.
 pub fn discover_provider_commands(
     secret: &str, session_id: &str, backend: Backend, cwd: &str, home_dir: Option<&StdPath>,
+) -> (Value, ProviderCommandInventory) {
+    discover_provider_commands_with_state_dir(secret, session_id, backend, cwd, home_dir, None)
+}
+
+pub fn discover_provider_commands_with_state_dir(
+    secret: &str, session_id: &str, backend: Backend, cwd: &str, home_dir: Option<&StdPath>, state_dir: Option<&StdPath>,
 ) -> (Value, ProviderCommandInventory) {
     let bstr = backend.as_str();
     let home = home_dir.map(StdPath::to_path_buf)
@@ -171,25 +419,105 @@ pub fn discover_provider_commands(
             let id = opaque_command_id(secret, session_id, bstr, cwd, name, &format!("builtin:{name}"));
             seen.insert(name.to_string(), records.len());
             records.push(ProviderCommandRecord {
-                public: json!({ "id": id, "name": name, "invocation": format!("/{name}"), "description": desc, "kind": "builtin" }),
+                public: json!({ "id": id, "name": name, "label": name, "invocation": format!("/{name}"), "description": desc, "scope": "system", "source": "claude", "kind": "builtin" }),
                 native: json!({ "builtin": true, "name": name }),
             });
         }
     }
-    let (roots, strict_oc): (Vec<PathBuf>, bool) = match backend {
-        Backend::Claude => (vec![cwd_path.join(".claude/commands"), cwd_path.join(".claude/skills"), home.join(".claude/commands"), home.join(".claude/skills")], false),
-        Backend::Codex => (vec![cwd_path.join(".codex/skills"), cwd_path.join(".agents/skills"), home.join(".codex/skills")], false),
-        Backend::Cursor => (vec![cwd_path.join(".cursor/commands"), cwd_path.join(".cursor/rules"), home.join(".cursor/commands")], false),
-        Backend::Gemini => (vec![cwd_path.join(".gemini/skills"), home.join(".gemini/skills")], false),
-        Backend::OpenCode => {
-            let mut dirs = vec![cwd_path.join(".opencode/skills"), cwd_path.join(".agents/skills")];
-            if let Some(parent) = cwd_path.parent() { dirs.push(parent.join(".opencode/skills")); }
-            dirs.push(home.join(".config/opencode/skills"));
-            (dirs, true)
+    if backend == Backend::OpenCode {
+        let mut dirs: Vec<(PathBuf, &str)> = vec![
+            (cwd_path.join(".opencode/skills"), "project"),
+            (cwd_path.join(".agents/skills"), "project"),
+        ];
+        if let Some(parent) = cwd_path.parent() {
+            dirs.push((parent.join(".opencode/skills"), "project"));
         }
-    };
-    for root in roots {
-        if root.is_dir() { scan_skill_dir_tree(&root, secret, session_id, bstr, cwd, strict_oc, &mut records, &mut seen); }
+        let xdg = env_dir_or("XDG_CONFIG_HOME", home.join(".config"));
+        dirs.push((xdg.join("opencode/skills"), "user"));
+        dirs.push((home.join(".claude/skills"), "user"));
+        dirs.push((home.join(".agents/skills"), "user"));
+        for (root, scope) in dirs {
+            if root.is_dir() {
+                scan_opencode_skill_dir_tree(&root, scope, secret, session_id, bstr, cwd, &mut records, &mut seen);
+            }
+        }
+    } else {
+        let claude_cfg = if home_dir.is_some() { home.join(".claude") } else { env_dir_or("CLAUDE_CONFIG_DIR", home.join(".claude")) };
+        let codex_cfg = if home_dir.is_some() { home.join(".codex") } else { env_dir_or("CODEX_HOME", home.join(".codex")) };
+        let cursor_cfg = if home_dir.is_some() { home.join(".cursor") } else { resolved_cursor_config_dir(&home) };
+        let roots: Vec<(PathBuf, &str, &str, &str, bool)> = match backend {
+            Backend::Claude => vec![
+                (cwd_path.join(".claude/commands"), "project", "claude", "command", true),
+                (cwd_path.join(".claude/skills"), "project", "claude", "command", false),
+                (cwd_path.join(".agents/skills"), "project", "claude", "command", false),
+                (claude_cfg.join("commands"), "user", "claude", "command", true),
+                (claude_cfg.join("skills"), "user", "claude", "command", false),
+                (home.join(".agents/skills"), "user", "claude", "command", false),
+            ],
+            Backend::Codex => vec![
+                (cwd_path.join(".codex/skills"), "project", "codex", "skill", false),
+                (cwd_path.join(".agents/skills"), "project", "codex", "skill", false),
+                (codex_cfg.join("skills"), "user", "codex", "skill", false),
+                (home.join(".agents/skills"), "user", "codex", "skill", false),
+            ],
+            Backend::Cursor => vec![
+                (cwd_path.join(".cursor/skills"), "project", "cursor", "skill", false),
+                (cwd_path.join(".cursor/commands"), "project", "cursor", "command", true),
+                (cwd_path.join(".cursor/rules"), "project", "cursor", "command", true),
+                (cwd_path.join(".claude/skills"), "project", "cursor", "skill", false),
+                (cwd_path.join(".agents/skills"), "project", "cursor", "skill", false),
+                (cursor_cfg.join("skills"), "user", "cursor", "skill", false),
+                (cursor_cfg.join("skills-cursor"), "system", "cursor", "skill", false),
+                (cursor_cfg.join("commands"), "user", "cursor", "command", true),
+                (claude_cfg.join("skills"), "user", "cursor", "skill", false),
+                (home.join(".agents/skills"), "user", "cursor", "skill", false),
+            ],
+            Backend::Gemini => {
+                let mut v = vec![
+                    (cwd_path.join(".gemini/skills"), "project", "gemini", "skill", false),
+                    (cwd_path.join(".agents/skills"), "project", "gemini", "skill", false),
+                    (home.join(".gemini/skills"), "user", "gemini", "skill", false),
+                    (home.join(".agents/skills"), "user", "gemini", "skill", false),
+                ];
+                if let Some(sd) = state_dir {
+                    v.push((sd.join(crate::gemini_skills::SYNCED_DIR_NAME).join(".agents/skills"), "user", "gemini", "skill", false));
+                    v.push((sd.join(crate::gemini_skills::LOCAL_EXTRA_DIR_NAME).join(".agents/skills"), "user", "gemini", "skill", false));
+                }
+                v
+            }
+            Backend::OpenCode => Vec::new(),
+        };
+        let mut visited = std::collections::HashSet::new();
+        for (root, scope, source, kind, allow_md) in roots {
+            if std::fs::canonicalize(&root).map(|p| p.is_dir()).unwrap_or(false) {
+                scan_local_skill_dir_recursive(
+                    SkillRootSpec { root: &root, scope, source, kind, allow_md_files: allow_md },
+                    &root, 0, &mut visited, secret, session_id, bstr, cwd, &mut records, &mut seen,
+                );
+            }
+        }
+        // Also pick up Antigravity skills configured via `~/.gemini/config/skills.json` and peer Hub dirs.
+        if backend == Backend::Gemini {
+            let sd_fallback = home.join(".agentsdock");
+            let sd = state_dir.unwrap_or(&sd_fallback);
+            let (hub_skills, _) = crate::gemini_skills::discover_hub_skills(&home, sd);
+            for (skill_name, skill_dir) in hub_skills {
+                if seen.contains_key(&skill_name) || records.len() >= MAX_PROVIDER_COMMANDS { continue; }
+                let skill_file = skill_dir.join("SKILL.md");
+                if let Some((canon_skill, bytes)) = read_local_skill_file_following_symlinks(&skill_file, MAX_LOCAL_SKILL_BYTES) {
+                    let parsed = parse_skill_frontmatter(&bytes);
+                    let nm = parsed.as_ref().map(|p| p.0.clone()).or_else(|| canonical_cmd_name(&skill_name));
+                    if let Some(nm) = nm {
+                        let ds = parsed.map(|p| p.1).unwrap_or_default();
+                        let sha = hex::encode(Sha256::digest(&bytes));
+                        push_discovered_record(
+                            secret, session_id, bstr, cwd, &skill_dir, &canon_skill, nm, ds, sha,
+                            "user", "gemini", "skill", false, &mut records, &mut seen,
+                        );
+                    }
+                }
+            }
+        }
     }
     let truncated = records.len() >= MAX_PROVIDER_COMMANDS;
     let rev = inventory_revision(secret, session_id, bstr, cwd, &records, truncated);
@@ -197,7 +525,7 @@ pub fn discover_provider_commands(
     let snapshot = json!({
         "backend": bstr, "revision": rev, "truncated": truncated,
         "commands": records.iter().map(|r| r.public.clone()).collect::<Vec<_>>(),
-        "support": { "available": true, "version": 1 },
+        "support": { "available": true, "mode": "native", "version": 1 },
     });
     (snapshot, inv)
 }
@@ -221,6 +549,38 @@ pub fn validate_skill_selection(inv: &ProviderCommandInventory, selection_id: &s
         }
     }
     Ok(rec.clone())
+}
+
+pub fn provider_command_prompt_matches(prompt: &str, invocation: &str) -> bool {
+    if invocation.is_empty() || !prompt.starts_with(invocation) {
+        return false;
+    }
+    let suffix = &prompt[invocation.len()..];
+    suffix.is_empty() || suffix.starts_with(char::is_whitespace)
+}
+
+/// Translate a slash-palette skill selection into Codex app-server's native structured turn input
+/// (`$skill` text item + `{ "type": "skill", "name": ..., "path": ... }`), matching Python's
+/// `codex_provider_command_turn_input`.
+pub fn codex_skill_turn_input(prompt: &str, record: Option<&ProviderCommandRecord>) -> Vec<Value> {
+    if let Some(rec) = record {
+        let name = rec.native.get("name").and_then(Value::as_str).unwrap_or("");
+        let path = rec
+            .native
+            .get("path")
+            .or_else(|| rec.native.get("skill_path"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let invocation = rec.public.get("invocation").and_then(Value::as_str).unwrap_or("");
+        if !name.is_empty() && !path.is_empty() && provider_command_prompt_matches(prompt, invocation) {
+            let suffix = &prompt[invocation.len()..];
+            return vec![
+                json!({ "type": "text", "text": format!("${name}{suffix}"), "text_elements": [] }),
+                json!({ "type": "skill", "name": name, "path": path }),
+            ];
+        }
+    }
+    vec![json!({ "type": "text", "text": prompt })]
 }
 
 pub fn usage_unavailable(backend: &str, reason: &str, account_kind: &str) -> Value {
@@ -455,6 +815,124 @@ impl ProviderSharedState {
         let _ = self.usage_ws_tx.send(build_provider_usage_changed_event_for_session(session_id, backend, usage));
     }
     pub fn subscribe_usage_ws(&self) -> broadcast::Receiver<Value> { self.usage_ws_tx.subscribe() }
+
+    /// Resolve a turn's `skill_selection` (`{ id, revision }`) against the session's cached
+    /// inventory (or fresh local discovery if uncached), revalidating OpenCode files fail-closed.
+    pub fn resolve_skill_selection(
+        &self,
+        store: &ServerStore,
+        sess: &agentsdock_proto::Session,
+        selection: &Value,
+    ) -> Result<ProviderCommandRecord, String> {
+        let sel_id = selection.get("id").and_then(Value::as_str).unwrap_or("").trim();
+        let sel_rev = selection.get("revision").and_then(Value::as_str).unwrap_or("").trim();
+        if !sel_id.starts_with("pcmd_") || sel_rev.is_empty() {
+            return Err("Selected provider command is invalid.".into());
+        }
+        if let Some((_, inv)) = self.command_cache.read().get(&sess.id) {
+            if inv.backend == sess.backend.as_str() {
+                if let Some(rec) = inv.records.iter().find(|r| r.public.get("id").and_then(Value::as_str) == Some(sel_id)) {
+                    if rec.native.get("strict_opencode").and_then(Value::as_bool) == Some(true) {
+                        return validate_skill_selection(inv, sel_id, sel_rev);
+                    }
+                    return Ok(rec.clone());
+                }
+            }
+        }
+        let cwd = sess.cwd.as_deref().unwrap_or(".");
+        let (snap, inv) = discover_provider_commands_with_state_dir(
+            &self.selector_secret,
+            &sess.id,
+            sess.backend,
+            cwd,
+            self.home_override.as_deref(),
+            Some(store.state_dir()),
+        );
+        let res = if sess.backend == Backend::OpenCode {
+            validate_skill_selection(&inv, sel_id, sel_rev)
+        } else {
+            inv.records
+                .iter()
+                .find(|r| r.public.get("id").and_then(Value::as_str) == Some(sel_id))
+                .cloned()
+                .ok_or_else(|| "Selected provider command is no longer available.".to_string())
+        };
+        self.command_cache.write().insert(sess.id.clone(), (snap, inv));
+        res
+    }
+}
+
+/// Discover session-scoped provider commands/skills asynchronously: uses Codex app-server's native
+/// `skills/list` RPC when available (falling back cleanly to local filesystem discovery) and runs
+/// filesystem scans on a blocking worker thread.
+pub async fn discover_session_provider_commands_live(
+    shared: &Arc<ProviderSharedState>,
+    store: &Arc<ServerStore>,
+    sess: &agentsdock_proto::Session,
+    refresh: bool,
+) -> (Value, ProviderCommandInventory) {
+    let cwd = sess.cwd.as_deref().unwrap_or(".").to_string();
+    if sess.backend == Backend::Codex
+        && shared.home_override.is_none()
+        && crate::providers::codex_app_server_enabled()
+    {
+        let manager_opt = match crate::codex_app_server::active_codex_manager() {
+            Some(m) => Some(m),
+            None => crate::providers::resolve_provider_binary(Backend::Codex).map(|bin| {
+                let created = crate::codex_app_server::CodexAppServerSupervisor::new(
+                    bin,
+                    Vec::new(),
+                    PathBuf::from(&cwd),
+                    16,
+                );
+                crate::codex_app_server::set_active_codex_manager(created.clone());
+                created
+            }),
+        };
+        if let Some(mgr) = manager_opt {
+            let rpc_res = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                mgr.list_skills(&cwd, refresh),
+            )
+            .await;
+            if let Ok(Ok(raw)) = rpc_res {
+                if let Some((snap, inv)) =
+                    codex_inventory_from_rpc(&raw, &shared.selector_secret, &sess.id, &cwd)
+                {
+                    shared.command_cache.write().insert(sess.id.clone(), (snap.clone(), inv.clone()));
+                    return (snap, inv);
+                }
+            }
+        }
+    }
+    let secret = shared.selector_secret.clone();
+    let sid = sess.id.clone();
+    let backend = sess.backend;
+    let home = shared.home_override.clone();
+    let state_dir = store.state_dir().to_path_buf();
+    let (snap, inv) = tokio::task::spawn_blocking(move || {
+        discover_provider_commands_with_state_dir(
+            &secret,
+            &sid,
+            backend,
+            &cwd,
+            home.as_deref(),
+            Some(&state_dir),
+        )
+    })
+    .await
+    .unwrap_or_else(|_| {
+        discover_provider_commands_with_state_dir(
+            &shared.selector_secret,
+            &sess.id,
+            sess.backend,
+            sess.cwd.as_deref().unwrap_or("."),
+            shared.home_override.as_deref(),
+            Some(store.state_dir()),
+        )
+    });
+    shared.command_cache.write().insert(sess.id.clone(), (snap.clone(), inv.clone()));
+    (snap, inv)
 }
 
 #[derive(Clone)]
@@ -483,9 +961,7 @@ async fn get_provider_commands(
     if !q.refresh {
         if let Some((snap, _)) = st.shared.command_cache.read().get(&id) { return (StatusCode::OK, Json(snap.clone())).into_response(); }
     }
-    let cwd = sess.cwd.as_deref().unwrap_or(".");
-    let (snap, inv) = discover_provider_commands(&st.shared.selector_secret, &id, sess.backend, cwd, st.shared.home_override.as_deref());
-    st.shared.command_cache.write().insert(id, (snap.clone(), inv));
+    let (snap, _inv) = discover_session_provider_commands_live(&st.shared, &st.store, &sess, q.refresh).await;
     (StatusCode::OK, Json(snap)).into_response()
 }
 
@@ -496,10 +972,8 @@ async fn post_provider_reload(State(st): State<SharedRouterState>, headers: Head
     if sess.running {
         return json_error(StatusCode::CONFLICT, "Wait for or stop the active provider work before reloading this chat.");
     }
-    let cwd = sess.cwd.as_deref().unwrap_or(".");
-    let (snap, inv) = discover_provider_commands(&st.shared.selector_secret, &id, sess.backend, cwd, st.shared.home_override.as_deref());
+    let (_snap, inv) = discover_session_provider_commands_live(&st.shared, &st.store, &sess, true).await;
     let rev = inv.revision.clone();
-    st.shared.command_cache.write().insert(id.clone(), (snap, inv));
     let diagnostics = runtime_diagnostics_snapshot();
     (StatusCode::OK, Json(json!({
         "reloaded": true, "session_id": id, "backend": sess.backend.as_str(),
@@ -658,5 +1132,101 @@ mod tests {
         assert_eq!(bg["items"].as_array().unwrap().len(), 1);
         let stp = cli.post(format!("http://{addr}/api/sessions/{}/background-activity/stop", sess.id)).header("X-AgentsDock-Token", "tok").json(&json!({"id":"bg1"})).send().await.unwrap().json::<Value>().await.unwrap();
         assert_eq!(stp["stopped"], true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_and_nested_skills_multiline_frontmatter_and_codex_skill_input_work() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let cwd = root.path().join("repo");
+        let real_skills = root.path().join("real-skills");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        // Top-level skill with folded YAML block description (`>-`)
+        let gear_dir = real_skills.join("gear");
+        std::fs::create_dir_all(&gear_dir).unwrap();
+        std::fs::write(
+            gear_dir.join("SKILL.md"),
+            "---\nname: gear\ndescription: >-\n  Manage OCI GB300 clusters\n  and SkyPilot jobs.\n---\nBody\n",
+        )
+        .unwrap();
+
+        // Nested skill two levels deep (`engineering/tools/visualize`)
+        let viz_dir = real_skills.join("engineering/tools/visualize");
+        std::fs::create_dir_all(&viz_dir).unwrap();
+        std::fs::write(
+            viz_dir.join("SKILL.md"),
+            "---\nname: visualize\ndescription: >\n  Turn verified data into\n  interactive dashboards.\n---\nBody\n",
+        )
+        .unwrap();
+
+        // Symlinked skill roots mirroring ~/.claude/skills, ~/.codex/skills, ~/.gemini/skills, ~/.cursor/skills
+        for rel in [".claude", ".codex", ".gemini", ".cursor"] {
+            std::fs::create_dir_all(home.join(rel)).unwrap();
+            symlink(&real_skills, home.join(rel).join("skills")).unwrap();
+        }
+
+        for backend in [Backend::Claude, Backend::Codex, Backend::Cursor, Backend::Gemini] {
+            let (snap, inv) = discover_provider_commands_with_state_dir(
+                "sec",
+                "sess_sym",
+                backend,
+                cwd.to_str().unwrap(),
+                Some(&home),
+                None,
+            );
+            let names: Vec<&str> = inv
+                .records
+                .iter()
+                .filter_map(|r| r.public["name"].as_str())
+                .collect();
+            assert!(names.contains(&"gear"), "{backend:?} missed symlinked skill 'gear': {names:?}");
+            assert!(names.contains(&"visualize"), "{backend:?} missed nested skill 'visualize': {names:?}");
+            let gear_rec = inv.records.iter().find(|r| r.public["name"] == "gear").unwrap();
+            assert_eq!(
+                gear_rec.public["description"].as_str().unwrap(),
+                "Manage OCI GB300 clusters and SkyPilot jobs."
+            );
+            assert_eq!(snap["support"]["available"], true);
+        }
+
+        // Verify Codex RPC skills/list projection & native structured skill turn input
+        let rpc_payload = json!({
+            "data": [{
+                "cwd": cwd.to_string_lossy(),
+                "skills": [{
+                    "name": "gear",
+                    "path": gear_dir.join("SKILL.md").to_string_lossy(),
+                    "description": "Manage GEAR clusters",
+                    "scope": "user",
+                    "enabled": true
+                }]
+            }]
+        });
+        let (_snap, rpc_inv) = codex_inventory_from_rpc(&rpc_payload, "sec", "sess_sym", cwd.to_str().unwrap()).unwrap();
+        assert_eq!(rpc_inv.records.len(), 1);
+        let input = codex_skill_turn_input("/gear check pods", Some(&rpc_inv.records[0]));
+        assert_eq!(input.len(), 2);
+        assert_eq!(input[0]["type"], "text");
+        assert_eq!(input[0]["text"], "$gear check pods");
+        assert_eq!(input[1]["type"], "skill");
+        assert_eq!(input[1]["name"], "gear");
+        assert_eq!(input[1]["path"], gear_dir.join("SKILL.md").to_string_lossy().as_ref());
+
+        // Non-matching prompt falls back to plain text input.
+        let plain = codex_skill_turn_input("just hello", Some(&rpc_inv.records[0]));
+        assert_eq!(plain.len(), 1);
+        assert_eq!(plain[0]["text"], "just hello");
+
+        // OpenCode MUST still fail closed on symlinked skill roots!
+        let oc_link_dir = cwd.join(".opencode");
+        std::fs::create_dir_all(&oc_link_dir).unwrap();
+        symlink(&real_skills, oc_link_dir.join("skills")).unwrap();
+        let (_oc_snap, oc_inv) = discover_provider_commands("sec", "sess_oc", Backend::OpenCode, cwd.to_str().unwrap(), Some(&home));
+        assert!(oc_inv.records.is_empty(), "OpenCode must reject symlinked skill roots");
     }
 }

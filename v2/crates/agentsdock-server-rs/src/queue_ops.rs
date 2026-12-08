@@ -59,16 +59,14 @@ pub struct QueueCoordinator {
     recent_run_now: Mutex<HashMap<(String, String), (Instant, TurnReceipt)>>,
     mailbox: RwLock<Option<Arc<crate::mailbox_cross_chat::CrossChatMailbox>>>,
     cross_server_mail: RwLock<Option<Arc<crate::cross_server_mail::CrossServerMailService>>>,
-    launcher: TurnLauncher,
+    provider_shared: RwLock<Option<Arc<crate::provider_shared::ProviderSharedState>>>,
+    custom_launcher: Option<TurnLauncher>,
     steer_hook: Mutex<Option<SteerHook>>,
     stop_timeout: Duration,
 }
 
 impl QueueCoordinator {
     pub fn new(store: Arc<ServerStore>, state_dir: PathBuf) -> Self {
-        let launcher: TurnLauncher = Arc::new(|st, sess, run_id, prompt| {
-            crate::providers::spawn_provider_turn(st, sess, run_id, prompt);
-        });
         Self {
             store, state_dir,
             admission_locks: Mutex::new(HashMap::new()), stop_locks: Mutex::new(HashMap::new()),
@@ -78,13 +76,14 @@ impl QueueCoordinator {
             recent_run_now: Mutex::new(HashMap::new()),
             mailbox: RwLock::new(None),
             cross_server_mail: RwLock::new(None),
-            launcher, steer_hook: Mutex::new(None),
+            provider_shared: RwLock::new(None),
+            custom_launcher: None, steer_hook: Mutex::new(None),
             stop_timeout: Duration::from_secs(DEFAULT_STOP_TIMEOUT_SECS),
         }
     }
 
     pub fn from_store(store: Arc<ServerStore>) -> Self { let sd = default_state_dir(&store); Self::new(store, sd) }
-    pub fn with_launcher(mut self, launcher: TurnLauncher) -> Self { self.launcher = launcher; self }
+    pub fn with_launcher(mut self, launcher: TurnLauncher) -> Self { self.custom_launcher = Some(launcher); self }
     pub fn with_stop_timeout(mut self, timeout: Duration) -> Self { self.stop_timeout = timeout; self }
     pub fn set_steer_hook(&self, hook: Option<SteerHook>) { *self.steer_hook.lock() = hook; }
     pub fn set_mailbox(&self, mailbox: Arc<crate::mailbox_cross_chat::CrossChatMailbox>) {
@@ -92,6 +91,9 @@ impl QueueCoordinator {
     }
     pub fn set_cross_server_mail(&self, cs: Arc<crate::cross_server_mail::CrossServerMailService>) {
         *self.cross_server_mail.write() = Some(cs);
+    }
+    pub fn set_provider_shared(&self, shared: Arc<crate::provider_shared::ProviderSharedState>) {
+        *self.provider_shared.write() = Some(shared);
     }
 
     fn admission_lock(&self, sid: &str) -> Result<Arc<AsyncMutex<()>>, (StatusCode, Value)> {
@@ -462,6 +464,18 @@ impl QueueCoordinator {
         if let Some(ref irid) = steer_interrupted_run_id {
             ev_extra.insert("steer_interrupted_run_id".into(), Value::String(irid.clone()));
         }
+        let resolved_skill = match (req.skill_selection.as_ref(), self.provider_shared.read().clone()) {
+            (Some(sk), Some(shared)) => match shared.resolve_skill_selection(&self.store, sess, sk) {
+                Ok(rec) => Some(rec),
+                Err(msg) => {
+                    if matches!(sess.backend, Backend::Codex | Backend::OpenCode) {
+                        return Err((StatusCode::CONFLICT, Value::String(msg)));
+                    }
+                    None
+                }
+            },
+            _ => None,
+        };
         let provider_prompt = self.build_provider_prompt(sess, &req.prompt, &req.file_ids, &req.chat_references);
         // Snapshot readers must see the dequeue at the same boundary as its durable start event.
         let mut queues = queued_id.as_ref().map(|_| self.queues.lock());
@@ -488,7 +502,17 @@ impl QueueCoordinator {
             let _ = self.store.adopt_prompt_title(&sess.id, &raw_user_prompt);
         }
         let updated_sess = self.store.get_session(&sess.id).ok().flatten().unwrap_or_else(|| sess.clone());
-        (self.launcher)(self.store.clone(), updated_sess.clone(), run_id, provider_prompt);
+        if let Some(ref custom) = self.custom_launcher {
+            (custom)(self.store.clone(), updated_sess.clone(), run_id, provider_prompt);
+        } else {
+            crate::providers::spawn_provider_turn_with_skill(
+                self.store.clone(),
+                updated_sess.clone(),
+                run_id,
+                provider_prompt,
+                resolved_skill,
+            );
+        }
 
         let mut body = serde_json::json!({ "session": updated_sess, "event": ev, "queued": false });
         if let Some(cid) = req_id { body.as_object_mut().unwrap().insert("client_request_id".into(), Value::String(cid)); }

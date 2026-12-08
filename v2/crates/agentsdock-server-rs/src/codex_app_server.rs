@@ -83,6 +83,83 @@ fn codex_home_dir(override_dir: Option<&Path>) -> Option<PathBuf> {
     if let Ok(loc) = std::env::var("CODEX_HOME") { if !loc.trim().is_empty() { return Some(PathBuf::from(loc.trim())); } }
     std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex"))
 }
+
+/// Extract optional top-level `developer_instructions` from `$CODEX_HOME/config.toml` so
+/// passing `developerInstructions` to Codex never silently drops the user's own config.
+pub fn read_user_developer_instructions() -> Option<String> {
+    read_user_developer_instructions_from(&codex_home_dir(None)?.join("config.toml"))
+}
+
+pub fn read_user_developer_instructions_from(config_path: &Path) -> Option<String> {
+    let raw = read_bounded_private(config_path, 128 * 1024)?;
+    let text = String::from_utf8(raw).ok()?;
+    let mut lines = text.lines().peekable();
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            // Top-level keys only; stop at the first TOML table header.
+            break;
+        }
+        let Some((key, rest)) = trimmed.split_once('=') else { continue; };
+        if key.trim() != "developer_instructions" {
+            continue;
+        }
+        let rhs = rest.trim();
+        if let Some(after_open) = rhs.strip_prefix("\"\"\"") {
+            if let Some(end) = after_open.find("\"\"\"") {
+                return Some(after_open[..end].trim().to_string()).filter(|s| !s.is_empty());
+            }
+            let mut acc = String::from(after_open);
+            for next_line in lines.by_ref() {
+                if let Some(end) = next_line.find("\"\"\"") {
+                    if !acc.is_empty() { acc.push('\n'); }
+                    acc.push_str(&next_line[..end]);
+                    return Some(acc.trim().to_string()).filter(|s| !s.is_empty());
+                }
+                if !acc.is_empty() { acc.push('\n'); }
+                acc.push_str(next_line);
+            }
+            return None;
+        }
+        if let Some(after_open) = rhs.strip_prefix("'''") {
+            if let Some(end) = after_open.find("'''") {
+                return Some(after_open[..end].trim().to_string()).filter(|s| !s.is_empty());
+            }
+            let mut acc = String::from(after_open);
+            for next_line in lines.by_ref() {
+                if let Some(end) = next_line.find("'''") {
+                    if !acc.is_empty() { acc.push('\n'); }
+                    acc.push_str(&next_line[..end]);
+                    return Some(acc.trim().to_string()).filter(|s| !s.is_empty());
+                }
+                if !acc.is_empty() { acc.push('\n'); }
+                acc.push_str(next_line);
+            }
+            return None;
+        }
+        if rhs.starts_with('"') {
+            if let Ok(decoded) = serde_json::from_str::<String>(rhs) {
+                return Some(decoded.trim().to_string()).filter(|s| !s.is_empty());
+            }
+        }
+        if let Some(inner) = rhs.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+            return Some(inner.trim().to_string()).filter(|s| !s.is_empty());
+        }
+        return None;
+    }
+    None
+}
+
+pub fn codex_raw_developer_message(text: &str) -> serde_json::Value {
+    serde_json::json!({
+        "type": "message",
+        "role": "developer",
+        "content": [{ "type": "input_text", "text": text }],
+    })
+}
 fn decode_b64url(input: &str) -> Option<Vec<u8>> {
     let (mut out, mut buf, mut bits) = (Vec::with_capacity((input.len() * 3) / 4), 0u32, 0u32);
     for b in input.bytes() {
@@ -527,6 +604,15 @@ impl CodexAppServerSupervisor {
         let tid = res.pointer("/thread/id").or_else(|| res.get("threadId")).and_then(|v| v.as_str()).ok_or_else(|| anyhow!("missing fork thread id"))?.to_string();
         if let Some(evict) = self.touch_thread_lru(&tid) { let _ = self.unsubscribe_thread(&evict).await; }
         Ok(tid)
+    }
+
+    pub async fn inject_items(self: &Arc<Self>, thread_id: &str, items: Vec<serde_json::Value>) -> Result<()> {
+        self.request("thread/inject_items", serde_json::json!({ "threadId": thread_id, "items": items })).await?;
+        Ok(())
+    }
+
+    pub async fn list_skills(self: &Arc<Self>, cwd: &str, force_reload: bool) -> Result<serde_json::Value> {
+        Ok(self.request("skills/list", serde_json::json!({ "cwds": [cwd], "forceReload": force_reload })).await?)
     }
 
     pub async fn rollback_thread(self: &Arc<Self>, thread_id: &str, num_turns: u32) -> Result<serde_json::Value> {
@@ -1535,5 +1621,21 @@ while True:
         sup.close().await;
         let _ = relay.join();
         let _ = std::fs::remove_dir_all(&sock_dir);
+    }
+
+    #[test]
+    fn read_user_developer_instructions_parses_top_level_toml_strings() {
+        let dir = tempfile::tempdir().unwrap();
+        let single = dir.path().join("single.toml");
+        std::fs::write(&single, "model = \"gpt-5\"\ndeveloper_instructions = \"Keep answers short.\"\n[features]\nfoo = true\n").unwrap();
+        assert_eq!(read_user_developer_instructions_from(&single).as_deref(), Some("Keep answers short."));
+
+        let multi = dir.path().join("multi.toml");
+        std::fs::write(&multi, "developer_instructions = \"\"\"\nLine 1\nLine 2\n\"\"\"\n[other]\ndeveloper_instructions = \"ignored\"\n").unwrap();
+        assert_eq!(read_user_developer_instructions_from(&multi).as_deref(), Some("Line 1\nLine 2"));
+
+        let nested_only = dir.path().join("nested.toml");
+        std::fs::write(&nested_only, "[section]\ndeveloper_instructions = \"not top-level\"\n").unwrap();
+        assert_eq!(read_user_developer_instructions_from(&nested_only), None);
     }
 }

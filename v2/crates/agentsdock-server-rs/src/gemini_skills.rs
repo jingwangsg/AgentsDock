@@ -24,6 +24,7 @@ use std::sync::{Arc, OnceLock};
 use uuid::Uuid;
 
 pub const SYNCED_DIR_NAME: &str = "hub-antigravity-skills";
+pub const LOCAL_EXTRA_DIR_NAME: &str = "hub-antigravity-skills-local";
 pub const MANIFEST_FILENAME: &str = "manifest.json";
 pub const MAX_COMPRESSED_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_UNCOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
@@ -104,15 +105,19 @@ fn resolve_path(raw: &str, base: &Path, home: &Path) -> Option<PathBuf> {
     std::fs::canonicalize(cand).ok()
 }
 
-fn register_dir_skills(
+const MAX_NESTED_SKILL_DEPTH: usize = 3;
+
+fn register_dir_skills_recursive(
     directory: &Path,
     skills: &mut BTreeMap<String, PathBuf>,
-    mut native_names: Option<&mut BTreeSet<String>>,
+    native_names: &mut Option<&mut BTreeSet<String>>,
     include_only: Option<&HashSet<String>>,
     exclude: &HashSet<String>,
+    visited: &mut HashSet<PathBuf>,
+    depth: usize,
 ) {
     let Ok(resolved) = std::fs::canonicalize(directory) else { return; };
-    if !resolved.is_dir() { return; }
+    if !resolved.is_dir() || !visited.insert(resolved.clone()) { return; }
     if resolved.join("SKILL.md").is_file() {
         let name = directory.file_name().and_then(|n| n.to_str()).filter(|n| is_safe_skill_name(n))
             .or_else(|| resolved.file_name().and_then(|n| n.to_str()))
@@ -123,25 +128,42 @@ fn register_dir_skills(
             && !exclude.contains(&name)
             && skills.len() < MAX_SKILLS
         {
-            skills.entry(name.clone()).or_insert(resolved);
-            if let Some(ref mut set) = native_names { set.insert(name); }
+            skills.entry(name.clone()).or_insert(resolved.clone());
+            if let Some(set) = native_names.as_deref_mut() { set.insert(name); }
         }
-        return;
     }
+    if depth >= MAX_NESTED_SKILL_DEPTH || skills.len() >= MAX_SKILLS { return; }
     let Ok(rd) = std::fs::read_dir(&resolved) else { return; };
     let mut children: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
     children.sort();
     for child in children {
-        let Some(name) = child.file_name().and_then(|n| n.to_str()).map(ToString::to_string) else { continue };
-        if !is_safe_skill_name(&name) || include_only.map(|inc| !inc.contains(&name)).unwrap_or(false) || exclude.contains(&name) {
-            continue;
-        }
-        let Ok(target) = std::fs::canonicalize(&child) else { continue };
-        if !target.is_dir() || !target.join("SKILL.md").is_file() { continue; }
         if skills.len() >= MAX_SKILLS { break; }
-        skills.entry(name.clone()).or_insert(target);
-        if let Some(ref mut set) = native_names { set.insert(name); }
+        let Some(name) = child.file_name().and_then(|n| n.to_str()).map(ToString::to_string) else { continue };
+        if name.starts_with('.') || SKIP_DIR_NAMES.contains(&name.as_str()) { continue; }
+        let Ok(target) = std::fs::canonicalize(&child) else { continue };
+        if !target.is_dir() { continue; }
+        if target.join("SKILL.md").is_file() {
+            if is_safe_skill_name(&name)
+                && include_only.map(|inc| inc.contains(&name)).unwrap_or(true)
+                && !exclude.contains(&name)
+            {
+                skills.entry(name.clone()).or_insert(target.clone());
+                if let Some(set) = native_names.as_deref_mut() { set.insert(name); }
+            }
+        }
+        register_dir_skills_recursive(&child, skills, native_names, include_only, exclude, visited, depth + 1);
     }
+}
+
+fn register_dir_skills(
+    directory: &Path,
+    skills: &mut BTreeMap<String, PathBuf>,
+    mut native_names: Option<&mut BTreeSet<String>>,
+    include_only: Option<&HashSet<String>>,
+    exclude: &HashSet<String>,
+) {
+    let mut visited = HashSet::new();
+    register_dir_skills_recursive(directory, skills, &mut native_names, include_only, exclude, &mut visited, 0);
 }
 
 fn load_skills_json(
@@ -483,15 +505,99 @@ pub fn synced_skills_status(state_dir: &Path) -> SkillsManifest {
     m
 }
 
-/// Return `additionalDirectories` roots giving `agy acp` access to synced Hub skills.
-pub fn runtime_skill_directories(state_dir: &Path) -> Vec<String> {
-    let synced = state_dir.join(SYNCED_DIR_NAME);
-    if synced_skills_status(state_dir).count > 0 && synced.join(".agents/skills").is_dir() {
-        if let Ok(c) = std::fs::canonicalize(&synced) {
-            return vec![c.to_string_lossy().to_string()];
+fn materialize_extra_skills(state_dir: &Path, extra_skills: &BTreeMap<String, PathBuf>) -> Option<PathBuf> {
+    let target = state_dir.join(LOCAL_EXTRA_DIR_NAME);
+    if extra_skills.is_empty() {
+        if target.exists() {
+            let _guard = install_lock().lock();
+            let _ = std::fs::remove_dir_all(&target);
+        }
+        return None;
+    }
+    let (mut entries, mut total_bytes, mut included) = (Vec::new(), 0usize, BTreeSet::new());
+    for (skill_name, root) in extra_skills {
+        for (arcname, path, mode) in collect_skill_files(skill_name, root) {
+            if entries.len() >= MAX_FILES { break; }
+            let Ok(data) = std::fs::read(&path) else { continue };
+            if data.len() > MAX_FILE_BYTES || total_bytes + data.len() > MAX_UNCOMPRESSED_BYTES { continue; }
+            total_bytes += data.len();
+            if arcname == format!(".agents/skills/{skill_name}/SKILL.md") { included.insert(skill_name.clone()); }
+            entries.push((arcname, mode, data));
         }
     }
-    Vec::new()
+    if included.is_empty() { return None; }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let digest = compute_canonical_digest(&entries);
+    let mp = target.join(MANIFEST_FILENAME);
+    let _guard = install_lock().lock();
+    if target.join(".agents/skills").is_dir() && mp.is_file() {
+        if let Ok(existing) = std::fs::read_to_string(&mp).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).ok_or(()) {
+            if existing.get("digest").and_then(|v| v.as_str()) == Some(digest.as_str()) {
+                return std::fs::canonicalize(&target).ok();
+            }
+        }
+    }
+    let _ = std::fs::create_dir_all(state_dir);
+    let staging = state_dir.join(format!(".{LOCAL_EXTRA_DIR_NAME}-stage-{}", Uuid::new_v4().simple()));
+    let res = (|| -> Result<()> {
+        std::fs::create_dir_all(staging.join(".agents/skills"))?;
+        for (arcname, mode, data) in &entries {
+            let parts = validate_archive_member_path(arcname)?;
+            let mut dest = staging.clone();
+            for p in &parts { dest.push(p); }
+            if let Some(parent) = dest.parent() { std::fs::create_dir_all(parent)?; }
+            std::fs::write(&dest, data)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(*mode));
+            }
+        }
+        let skill_list: Vec<String> = included.into_iter().collect();
+        let manifest_json = serde_json::json!({ "digest": digest, "skills": skill_list });
+        std::fs::write(staging.join(MANIFEST_FILENAME), format!("{}\n", serde_json::to_string_pretty(&manifest_json)?))?;
+        atomic_swap_directory(&staging, &target)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_dir_all(&staging);
+        return None;
+    }
+    std::fs::canonicalize(&target).ok()
+}
+
+/// Return `additionalDirectories` roots giving `agy acp` access to synced Hub skills and
+/// (on the local Hub) non-native peer CLI skills (`~/.claude/skills`, `~/.codex/skills`,
+/// `~/.cursor/skills`, `~/.config/opencode/skills`), mirroring `server/hub_antigravity_skills.py`.
+pub fn runtime_skill_directories_for(home: Option<&Path>, state_dir: &Path, is_remote: bool) -> Vec<String> {
+    let mut dirs = Vec::new();
+    let synced = state_dir.join(SYNCED_DIR_NAME);
+    let synced_status = synced_skills_status(state_dir);
+    if synced_status.count > 0 && synced.join(".agents/skills").is_dir() {
+        if let Ok(c) = std::fs::canonicalize(&synced) {
+            dirs.push(c.to_string_lossy().to_string());
+        }
+    }
+    if !is_remote {
+        if let Some(h) = home {
+            let (all_skills, native_names) = discover_hub_skills(h, state_dir);
+            let synced_names: HashSet<&str> = synced_status.skills.iter().map(String::as_str).collect();
+            let extra: BTreeMap<String, PathBuf> = all_skills
+                .into_iter()
+                .filter(|(name, _)| !native_names.contains(name) && !synced_names.contains(name.as_str()))
+                .collect();
+            if let Some(extra_dir) = materialize_extra_skills(state_dir, &extra) {
+                let s = extra_dir.to_string_lossy().to_string();
+                if !dirs.contains(&s) { dirs.push(s); }
+            }
+        }
+    }
+    dirs
+}
+
+/// Return `additionalDirectories` roots giving `agy acp` access to synced Hub skills.
+pub fn runtime_skill_directories(state_dir: &Path) -> Vec<String> {
+    runtime_skill_directories_for(None, state_dir, true)
 }
 
 #[derive(Clone)]
@@ -609,5 +715,40 @@ mod tests {
         assert_eq!(status.digest.as_deref(), Some(bundle.digest.as_str()));
         assert_eq!(status.skills, vec!["demo-skill".to_string()]);
         assert_eq!(runtime_skill_directories(dst_state.path()).len(), 1);
+    }
+
+    #[test]
+    fn runtime_skill_directories_materializes_local_peer_and_nested_skills_on_hub() {
+        let home = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+
+        // Native Antigravity skill + nested peer skill under ~/.claude/skills/engineering/tools/visualize
+        let native = home.path().join(".gemini/skills/native-one");
+        std::fs::create_dir_all(&native).unwrap();
+        std::fs::write(native.join("SKILL.md"), b"---\nname: native-one\ndescription: native\n---\n").unwrap();
+
+        let peer = home.path().join(".cursor/skills/cursor-only");
+        std::fs::create_dir_all(&peer).unwrap();
+        std::fs::write(peer.join("SKILL.md"), b"---\nname: cursor-only\ndescription: from cursor\n---\n").unwrap();
+
+        let nested = home.path().join(".gemini/skills/engineering/tools/nested-viz");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("SKILL.md"), b"---\nname: nested-viz\ndescription: nested\n---\n").unwrap();
+
+        let (discovered, native_set) = discover_hub_skills(home.path(), state.path());
+        assert!(discovered.contains_key("native-one") && native_set.contains("native-one"));
+        assert!(discovered.contains_key("nested-viz") && native_set.contains("nested-viz"));
+        assert!(discovered.contains_key("cursor-only") && !native_set.contains("cursor-only"));
+
+        // Local hub materializes only non-native peer skills into hub-antigravity-skills-local.
+        let dirs = runtime_skill_directories_for(Some(home.path()), state.path(), false);
+        assert_eq!(dirs.len(), 1);
+        let extra_root = PathBuf::from(&dirs[0]);
+        assert!(extra_root.join(".agents/skills/cursor-only/SKILL.md").is_file());
+        assert!(!extra_root.join(".agents/skills/native-one").exists());
+
+        // Remote mode ignores local peer materialization and only returns synced hub-antigravity-skills.
+        let remote_dirs = runtime_skill_directories_for(Some(home.path()), state.path(), true);
+        assert!(remote_dirs.is_empty());
     }
 }
