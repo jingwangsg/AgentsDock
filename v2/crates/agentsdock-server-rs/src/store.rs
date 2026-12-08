@@ -198,10 +198,13 @@ fn reasoning_stream_key(ev: &Event) -> (String, String) {
 struct ActiveRunEntry {
     run_id: String,
     backend: Backend,
-    cancel_tx: oneshot::Sender<()>,
+    cancel_tx: Option<oneshot::Sender<()>>,
     /// Present for real spawned provider tasks; becomes `true` once the runner task finishes
     /// (after emitting its terminal event and cleaning up).
     done_rx: Option<watch::Receiver<bool>>,
+    /// Set when an explicit stop/interrupt has been signaled so `finish_active_run` cleans up
+    /// without auto-draining the queue ahead of the caller's own stop/promotion flow.
+    stopping: bool,
 }
 
 /// RAII completion handle owned by a spawned provider turn task.
@@ -2197,7 +2200,9 @@ impl ServerStore {
                 return Ok(false);
             }
             if let Some(entry) = self.active_runs.lock().remove(session_id) {
-                let _ = entry.cancel_tx.send(());
+                if let Some(tx) = entry.cancel_tx {
+                    let _ = tx.send(());
+                }
             }
             crate::session_titles::cancel_generated_title(session_id);
             self.close_pty(session_id);
@@ -2706,11 +2711,14 @@ impl ServerStore {
             ActiveRunEntry {
                 run_id: run_id.to_string(),
                 backend,
-                cancel_tx,
+                cancel_tx: Some(cancel_tx),
                 done_rx: None,
+                stopping: false,
             },
         ) {
-            let _ = old.cancel_tx.send(());
+            if let Some(tx) = old.cancel_tx {
+                let _ = tx.send(());
+            }
         }
         let _ = self.set_session_running(session_id, true);
     }
@@ -2735,11 +2743,14 @@ impl ServerStore {
             ActiveRunEntry {
                 run_id: run_id.to_string(),
                 backend,
-                cancel_tx,
+                cancel_tx: Some(cancel_tx),
                 done_rx: Some(done_rx),
+                stopping: false,
             },
         ) {
-            let _ = old.cancel_tx.send(());
+            if let Some(tx) = old.cancel_tx {
+                let _ = tx.send(());
+            }
         }
         let _ = self.set_session_running(session_id, true);
         ActiveRunCompletion {
@@ -2752,26 +2763,30 @@ impl ServerStore {
 
     pub fn finish_active_run(&self, session_id: &str, run_id: &str) {
         let mut runs = self.active_runs.lock();
-        let matches = runs
+        let removed = if runs
             .get(session_id)
             .map(|entry| entry.run_id == run_id)
-            .unwrap_or(false);
-        if matches {
-            runs.remove(session_id);
-        }
+            .unwrap_or(false)
+        {
+            runs.remove(session_id)
+        } else {
+            None
+        };
         drop(runs);
         self.scheduled_run_meta
             .lock()
             .remove(&(session_id.to_string(), run_id.to_string()));
-        if matches {
+        if let Some(entry) = removed {
             let _ = self.set_session_running(session_id, false);
-            if let Some(queue) = self.queue_owner.read().upgrade() {
-                let session_id = session_id.to_owned();
-                tokio::spawn(async move {
-                    if let Err((status, detail)) = queue.drain_next_queued_turn(&session_id).await {
-                        tracing::warn!(%session_id, %status, %detail, "Could not start the next queued turn");
-                    }
-                });
+            if !entry.stopping {
+                if let Some(queue) = self.queue_owner.read().upgrade() {
+                    let session_id = session_id.to_owned();
+                    tokio::spawn(async move {
+                        if let Err((status, detail)) = queue.drain_next_queued_turn(&session_id).await {
+                            tracing::warn!(%session_id, %status, %detail, "Could not start the next queued turn");
+                        }
+                    });
+                }
             }
             if let Some(jobs) = self.jobs_owner.read().upgrade() {
                 jobs.notify_wakeup();
@@ -2780,14 +2795,31 @@ impl ServerStore {
     }
 
     pub fn stop_active_run(&self, session_id: &str) -> bool {
-        let stopped = if let Some(entry) = self.active_runs.lock().remove(session_id) {
-            let _ = entry.cancel_tx.send(());
-            true
-        } else {
-            false
+        let (stopped, has_completion) = {
+            let mut runs = self.active_runs.lock();
+            if let Some(entry) = runs.get_mut(session_id) {
+                if entry.done_rx.is_some() {
+                    entry.stopping = true;
+                    if let Some(tx) = entry.cancel_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    (true, true)
+                } else {
+                    if let Some(removed) = runs.remove(session_id) {
+                        if let Some(tx) = removed.cancel_tx {
+                            let _ = tx.send(());
+                        }
+                    }
+                    (true, false)
+                }
+            } else {
+                (false, false)
+            }
         };
         let _ = self.record_manual_stop_fence(session_id);
-        let _ = self.set_session_running(session_id, false);
+        if !has_completion {
+            let _ = self.set_session_running(session_id, false);
+        }
         stopped
     }
 
@@ -2799,11 +2831,30 @@ impl ServerStore {
         timeout: Duration,
         record_manual_fence: bool,
     ) -> StopActiveRunOutcome {
-        let entry = self.active_runs.lock().remove(session_id);
+        let stop_target = {
+            let mut runs = self.active_runs.lock();
+            if let Some(entry) = runs.get_mut(session_id) {
+                let run_id = entry.run_id.clone();
+                let cancel_tx = entry.cancel_tx.take();
+                if let Some(done_rx) = entry.done_rx.clone() {
+                    // load-bearing: keep real runner entries in `active_runs` until the runner
+                    // exits (`finish_active_run` / `ActiveRunCompletion::drop`). Removing early
+                    // lets a follow-up stop or Run Now after a timeout/disconnect see no active
+                    // run and spawn a second colliding turn concurrently.
+                    entry.stopping = true;
+                    Some((run_id, cancel_tx, Some(done_rx)))
+                } else {
+                    runs.remove(session_id);
+                    Some((run_id, cancel_tx, None))
+                }
+            } else {
+                None
+            }
+        };
         if record_manual_fence {
             let _ = self.record_manual_stop_fence(session_id);
         }
-        let Some(entry) = entry else {
+        let Some((run_id, cancel_tx, done_rx)) = stop_target else {
             if !self.active_runs.lock().contains_key(session_id) {
                 let _ = self.set_session_running(session_id, false);
             }
@@ -2814,9 +2865,11 @@ impl ServerStore {
                 interrupted_run_id: None,
             };
         };
-        let interrupted_run_id = Some(entry.run_id);
-        let _ = entry.cancel_tx.send(());
-        match entry.done_rx {
+        let interrupted_run_id = Some(run_id);
+        if let Some(tx) = cancel_tx {
+            let _ = tx.send(());
+        }
+        match done_rx {
             Some(mut done_rx) => {
                 let completed = tokio::time::timeout(timeout, async {
                     if *done_rx.borrow() {

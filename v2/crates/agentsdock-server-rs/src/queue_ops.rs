@@ -656,7 +656,18 @@ impl QueueCoordinator {
             return Ok(receipt);
         };
         match self.run_queued_turn_now(session_id, &queued_id).await {
-            Ok(promoted) => Ok(promoted),
+            Ok(promoted) => {
+                if promoted.body.get("deferred").and_then(|v| v.as_bool()) == Some(true) {
+                    let _ = self.delete_queued_turn(session_id, &queued_id).await;
+                    let msg = promoted
+                        .body
+                        .get("message")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("The current turn did not stop in time.");
+                    return Err((StatusCode::CONFLICT, Value::String(msg.to_string())));
+                }
+                Ok(promoted)
+            }
             Err((StatusCode::NOT_FOUND, _)) => {
                 // Active turn may have finished and auto-drained this queued command first.
                 Ok(receipt)

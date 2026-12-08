@@ -1,5 +1,23 @@
 # Public development log
 
+## 2026-12-08 — Fix Hub remote proxy errors and Antigravity goal Clear & stop stalls in Rust v2 server
+
+- **Hub remote HTTP proxy (`v2/crates/agentsdock-server-rs/src/remote_proxy.rs`):**
+  - Removed the hardcoded 30-second total read timeout on default `RemoteProxyState::new` HTTP/SSH tunnel proxying (matching Python `remote_servers.py`: 5-second connect timeout, no artificial total read timeout so client disconnects cancel the upstream future cleanly, `.no_proxy()`, and 2-second idle pool keepalive expiry for SSH-tunneled writes).
+  - Stopped wrapping bodyless write requests (`DELETE /api/sessions/:id/gemini/goal` and empty `POST`/`PUT`/`PATCH` without `Content-Length > 0` or `Transfer-Encoding`) in `reqwest::Body::wrap_stream`, eliminating spurious `Transfer-Encoding: chunked` framing on empty `DELETE` requests.
+  - Replaced raw `reqwest::Error::to_string()` responses (`error sending request for url (http://127.0.0.1:<port>/...)`) with structured, path-scoped timeout/connect/proxy error messages that never expose internal loopback tunnel ports, and added `tracing::warn!` logs on Hub proxy failures.
+- **Stop ownership and goal Force Send safety (`store.rs`, `queue_ops.rs`):**
+  - Updated `ServerStore::stop_active_run_and_wait` and `stop_active_run` to keep real `ActiveRunCompletion`-backed runs registered in `active_runs` (with `stopping: true` and `cancel_tx` taken) until the runner actually exits via `finish_active_run` / `ActiveRunCompletion::drop`. Previously, removing the entry before waiting allowed a follow-up stop or Run Now after a timeout/disconnect to see no active run and launch a second colliding turn concurrently.
+  - Updated `QueueCoordinator::force_send_command` to withdraw the queued goal command and return `409 Conflict` when `run_queued_turn_now` defers instead of reporting `200 {"accepted": true}`.
+- **Bounded, cancellable turn startup (`workspace_git_api.rs`, `providers.rs`, `gemini_history.rs`, `gemini_acp.rs`):**
+  - Replaced unbounded `git add -A -- .` turn baseline/diff snapshots with Python-parity bounded snapshots (seeding the temporary index from `.git/index` or `read-tree`, discovering only unstaged tracked/untracked non-ignored paths, enforcing 15s timeout, 20,000-path, 64 MiB per-file, and 200 MiB aggregate limits, and killing child `git` processes immediately on timeout or cancellation).
+  - Raced `providers.rs` pre-turn git baseline capture and `gemini_acp.rs` Hub route resolution and isolated SQLite conversation copy (`backup_conversation_file_cancellable` in `spawn_blocking`) against turn cancellation, and moved `sync_conversation_back` off Tokio workers (skipping it when cancelled during startup).
+- **Verification:**
+  - Source / branch: `fix/gemini-goal-proxy` (fast-forward merged into local `main`; Rust `agentsdock-server-rs`).
+  - Automated suites: `agentsdock-server-rs` (`205/205` unit tests including new `remote_proxy`, `workspace_git_api`, and `gemini_history` regressions; `9/9` `queue_completion` integration tests including Hub-proxied `DELETE /gemini/goal` and stop-timeout fence regression; `1/1` `cursor_side_chat` test) passed with zero warnings in `agentsdock-server-rs`.
+  - Real isolated binary verification: compiled `agentsdock-server-rs` binary exercised as a live Hub + Remote pair over loopback HTTP with a disposable git repository containing a 65 MiB sparse untracked file and a stub `agy` ACP CLI. Verified `PUT /api/remote/:id/api/sessions/:sid/gemini/goal` activates the goal promptly, bodyless `DELETE /api/remote/:id/api/sessions/:sid/gemini/goal` while running stops the active turn cleanly (`1` `turn_stopped`, zero colliding runs) and runs `/goal clear` to clear the goal, and a remote-down `DELETE` returns `502` with a clean error message containing no `127.0.0.1:<port>` loopback URL.
+  - Remaining boundaries and availability: source only on local `main`; live Hub and remote servers were not restarted or redeployed (not requested) and require rebuilding/redeploying `agentsdock-server-rs` (e.g., via Hub Restart / Redeploy) to take effect on running hosts.
+
 ## 2026-12-08 — Harden Update & redeploy all error reporting, hub progress ordering, and SkyPilot SSH egress fallback
 
 - **Update & redeploy all (`server/remote_servers.py`, `mobile-react/src/lib/server-profile-ui.ts`):**

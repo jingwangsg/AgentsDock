@@ -32,7 +32,7 @@ use crate::runtime_catalog::{
     record_runtime_failure, record_runtime_success, runtime_error_state,
 };
 use crate::store::ServerStore;
-use crate::workspace_git_api::{capture_turn_git_baseline, record_turn_code_diff};
+use crate::workspace_git_api::{capture_turn_git_baseline_cancellable, record_turn_code_diff};
 use agentsdock_proto::{Backend, Event, Session};
 use parking_lot::RwLock;
 use std::collections::BTreeMap;
@@ -1663,15 +1663,44 @@ fn spawn_provider_turn_inner(
         .unwrap_or_else(|_| (resolved_cwd(&sess), false));
 
         // Capture pre-turn git baseline off Tokio workers when session cwd is a git repo.
+        // Race against `cancel_rx` so Stop / Clear & stop interrupts startup immediately instead
+        // of waiting on slow NFS git snapshots.
         let git_baseline = {
             let st_b = store.clone();
             let sid_b = session_id.clone();
             let rid_b = run_id.clone();
             let cwd_b = effective_cwd.clone();
-            tokio::task::spawn_blocking(move || capture_turn_git_baseline(&st_b, &sid_b, &rid_b, &cwd_b))
-                .await
-                .ok()
-                .flatten()
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            let cancel_flag_bg = Arc::clone(&cancel_flag);
+            let mut baseline_task = tokio::task::spawn_blocking(move || {
+                capture_turn_git_baseline_cancellable(
+                    &st_b,
+                    &sid_b,
+                    &rid_b,
+                    &cwd_b,
+                    Some(cancel_flag_bg.as_ref()),
+                )
+            });
+            tokio::select! {
+                biased;
+                _ = &mut cancel_rx => {
+                    cancel_flag.store(true, Ordering::Release);
+                    let _ = store.append_event(
+                        &session_id,
+                        Event {
+                            event_type: "turn_stopped".into(),
+                            run_id: Some(run_id.clone()),
+                            backend: Some(backend),
+                            message: Some("Stopped by user".into()),
+                            ..Default::default()
+                        },
+                        4096,
+                    );
+                    store.finish_active_run(&session_id, &run_id);
+                    return;
+                }
+                res = &mut baseline_task => res.ok().flatten(),
+            }
         };
 
         // Provision session canvas dir & mint per-run loopback provider authority lease

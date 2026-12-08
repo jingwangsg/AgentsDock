@@ -224,17 +224,72 @@ pub struct RemoteProxyState {
     pub tunnels: Arc<SshTunnelPool>,
     pub http: reqwest::Client,
     pub skills_sync_hook: Option<SkillsSyncHook>,
-    pub request_timeout: Duration,
+    pub request_timeout: Option<Duration>,
+}
+
+fn build_proxy_http_client() -> reqwest::Client {
+    // Match Python `remote_servers.py`: 5s connect timeout, no total read timeout (the downstream
+    // client controls request timeout and Axum drops the upstream future on disconnect), bypass
+    // ambient HTTP_PROXY env vars for loopback tunnels, and 2s idle keepalive so writes do not
+    // hit stale SSH-tunneled / 5s-keepalive upstream sockets.
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(5))
+        .pool_idle_timeout(Duration::from_secs(2))
+        .no_proxy()
+        .build()
+        .unwrap()
+}
+
+fn format_upstream_proxy_error(err: &reqwest::Error, clean_path: &str) -> String {
+    let path_label = if clean_path.starts_with('/') {
+        clean_path.to_string()
+    } else {
+        format!("/{clean_path}")
+    };
+    if err.is_timeout() {
+        return format!("Remote server timed out handling {path_label}.");
+    }
+    let mut leaf: Option<String> = None;
+    let mut src = std::error::Error::source(err);
+    while let Some(cur) = src {
+        let text = cur.to_string();
+        if !text.trim().is_empty() && !text.contains("127.0.0.1:") {
+            leaf = Some(text);
+        }
+        src = cur.source();
+    }
+    if err.is_connect() {
+        match leaf {
+            Some(reason) => format!("Could not connect to remote server for {path_label}: {reason}"),
+            None => format!("Could not connect to remote server for {path_label}."),
+        }
+    } else {
+        match leaf {
+            Some(reason) => format!("Remote proxy request failed for {path_label}: {reason}"),
+            None => format!("Remote proxy request failed for {path_label}."),
+        }
+    }
 }
 
 impl RemoteProxyState {
     pub fn new(manager: Arc<RemoteServerManager>) -> Arc<Self> {
-        let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
-        Arc::new(Self { manager, tunnels: SshTunnelPool::new(), http, skills_sync_hook: None, request_timeout: Duration::from_secs(30) })
+        Arc::new(Self {
+            manager,
+            tunnels: SshTunnelPool::new(),
+            http: build_proxy_http_client(),
+            skills_sync_hook: None,
+            request_timeout: None,
+        })
     }
     pub fn with_skills_hook(manager: Arc<RemoteServerManager>, tunnels: Arc<SshTunnelPool>, hook: SkillsSyncHook, request_timeout: Duration) -> Arc<Self> {
-        let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
-        Arc::new(Self { manager, tunnels, http, skills_sync_hook: Some(hook), request_timeout })
+        Arc::new(Self {
+            manager,
+            tunnels,
+            http: build_proxy_http_client(),
+            skills_sync_hook: Some(hook),
+            request_timeout: (!request_timeout.is_zero()).then_some(request_timeout),
+        })
     }
     fn target_base_http(&self, s: &RemoteServerRecord, lane: TunnelLane) -> String {
         if s.ssh_host.starts_with("http://") || s.ssh_host.starts_with("https://") { s.ssh_host.trim_end_matches('/').to_string() }
@@ -320,11 +375,18 @@ async fn handle_http_proxy(state: Arc<RemoteProxyState>, remote_id: String, path
             }
         }
     }
-    // Stream request bodies directly on the HTTP/SSH tunnel path when QUIC is unavailable and
-    // no Bulk->Main retry is needed; otherwise buffer bounded up to MAX_PROXY_BODY_BYTES so QUIC
-    // and lane fallback share the payload cleanly.
-    let can_stream_req_body =
-        quic_target.is_none() && lane != TunnelLane::Bulk && !matches!(parts.method, Method::GET | Method::HEAD);
+    // Stream request bodies directly on the HTTP/SSH tunnel path only when the request actually
+    // carries a body (`Content-Length > 0` or `Transfer-Encoding`), QUIC is unavailable, and no
+    // Bulk->Main retry is needed. Bodyless requests (such as `DELETE /gemini/goal`) must NOT wrap
+    // an empty stream, which forces `Transfer-Encoding: chunked` and blocks clean connection reuse.
+    let has_req_body = !matches!(parts.method, Method::GET | Method::HEAD)
+        && (parts
+            .headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim() != "0" && !v.trim().is_empty())
+            || parts.headers.contains_key(header::TRANSFER_ENCODING));
+    let can_stream_req_body = quic_target.is_none() && lane != TunnelLane::Bulk && has_req_body;
     let (mut streamed_body, body_bytes) = if can_stream_req_body {
         (Some(body), bytes::Bytes::new())
     } else {
@@ -358,7 +420,11 @@ async fn handle_http_proxy(state: Arc<RemoteProxyState>, remote_id: String, path
             },
         };
         match FederationQuicPool::global()
-            .proxy_http_with_timeout(target, fed_req, state.request_timeout)
+            .proxy_http_with_timeout(
+                target,
+                fed_req,
+                state.request_timeout.unwrap_or(Duration::from_secs(120)),
+            )
             .await
         {
             Ok(fed_resp) => {
@@ -435,7 +501,8 @@ async fn handle_http_proxy(state: Arc<RemoteProxyState>, remote_id: String, path
         let base = state.target_base_http(&server, lane);
         let url = if up_query.is_empty() { format!("{base}/{clean_path}") } else { format!("{base}/{clean_path}?{up_query}") };
         let method = reqwest::Method::from_bytes(parts.method.as_str().as_bytes()).unwrap_or(reqwest::Method::GET);
-        let mut rb = state.http.request(method, url).timeout(state.request_timeout);
+        let mut rb = state.http.request(method, url);
+        if let Some(timeout) = state.request_timeout { rb = rb.timeout(timeout); }
         for (k, v) in &up_headers { rb = rb.header(k.as_str(), v.as_str()); }
         rb = rb.body(reqwest::Body::wrap_stream(req_body.into_data_stream()));
         rb.send().await
@@ -444,7 +511,8 @@ async fn handle_http_proxy(state: Arc<RemoteProxyState>, remote_id: String, path
             let base = state.target_base_http(&server, target_lane);
             let url = if up_query.is_empty() { format!("{base}/{clean_path}") } else { format!("{base}/{clean_path}?{up_query}") };
             let method = reqwest::Method::from_bytes(parts.method.as_str().as_bytes()).unwrap_or(reqwest::Method::GET);
-            let mut rb = state.http.request(method, url).timeout(state.request_timeout);
+            let mut rb = state.http.request(method, url);
+            if let Some(timeout) = state.request_timeout { rb = rb.timeout(timeout); }
             for (k, v) in &up_headers { rb = rb.header(k.as_str(), v.as_str()); }
             if !body_bytes.is_empty() && !matches!(parts.method, Method::GET | Method::HEAD) { rb = rb.body(body_bytes.clone()); }
             rb.send()
@@ -457,9 +525,21 @@ async fn handle_http_proxy(state: Arc<RemoteProxyState>, remote_id: String, path
     };
     let upstream = match upstream_res {
         Ok(r) => r,
-        Err(e) if e.is_timeout() => return proxy_err(StatusCode::GATEWAY_TIMEOUT, "remote_timeout", &remote_id, e.to_string(), true, None),
-        Err(e) if e.is_connect() => return proxy_err(StatusCode::BAD_GATEWAY, "remote_unreachable", &remote_id, e.to_string(), true, state.manager.tunnel_status(&server.id)),
-        Err(e) => return proxy_err(StatusCode::BAD_GATEWAY, "remote_proxy_error", &remote_id, e.to_string(), true, None),
+        Err(e) if e.is_timeout() => {
+            let msg = format_upstream_proxy_error(&e, clean_path);
+            tracing::warn!(remote_id = %remote_id, method = %parts.method, path = %clean_path, error = %e, "Remote HTTP proxy timed out");
+            return proxy_err(StatusCode::GATEWAY_TIMEOUT, "remote_timeout", &remote_id, msg, true, None);
+        }
+        Err(e) if e.is_connect() => {
+            let msg = format_upstream_proxy_error(&e, clean_path);
+            tracing::warn!(remote_id = %remote_id, method = %parts.method, path = %clean_path, error = %e, "Remote HTTP proxy connection failed");
+            return proxy_err(StatusCode::BAD_GATEWAY, "remote_unreachable", &remote_id, msg, true, state.manager.tunnel_status(&server.id));
+        }
+        Err(e) => {
+            let msg = format_upstream_proxy_error(&e, clean_path);
+            tracing::warn!(remote_id = %remote_id, method = %parts.method, path = %clean_path, error = %e, "Remote HTTP proxy error");
+            return proxy_err(StatusCode::BAD_GATEWAY, "remote_proxy_error", &remote_id, msg, true, None);
+        }
     };
     let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     if status == StatusCode::UNAUTHORIZED && has_upstream_credential(&up_headers, &up_query) {
@@ -1096,5 +1176,115 @@ mod tests {
         quic_task_b.abort();
         http_srv_a.abort();
         http_srv_b.abort();
+    }
+
+    #[tokio::test]
+    async fn delete_goal_proxy_avoids_chunked_empty_body_and_redacts_internal_tunnel_url_on_error() {
+        use axum::routing::delete;
+        let up_tok = "remote-secret-token-0123456789abcdef";
+        let up_app = Router::new()
+            .route("/api/sessions/s1/gemini/goal", delete(|h: HeaderMap| async move {
+                Json(json!({
+                    "accepted": true,
+                    "cl": h.get("content-length").and_then(|v| v.to_str().ok()),
+                    "te": h.get("transfer-encoding").and_then(|v| v.to_str().ok()),
+                }))
+            }))
+            .route("/api/sessions/s_slow/gemini/goal", delete(|| async {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                Json(json!({ "accepted": true }))
+            }));
+        let up_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_l.local_addr().unwrap();
+        let up_srv = tokio::spawn(async move { let _ = axum::serve(up_l, up_app).await; });
+
+        let dir = tempfile::tempdir().unwrap();
+        let hub_tok = "hub-secret-token-0123456789abcdef0123";
+        let store = Arc::new(ServerStore::open(dir.path().join("s.sqlite3").to_str().unwrap(), "hub".into(), hub_tok.into()).unwrap());
+        let mgr = RemoteServerManager::new(store, dir.path().to_path_buf());
+        let tunnels = SshTunnelPool::new();
+        // 1. Default RemoteProxyState::new has no hardcoded 30s total request timeout (matching Python).
+        let default_state = RemoteProxyState::new(mgr.clone());
+        assert!(default_state.request_timeout.is_none());
+        let l_def = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_def = l_def.local_addr().unwrap();
+        let srv_def = tokio::spawn(async move { let _ = axum::serve(l_def, admin_router(mgr.clone()).merge(router_with_state(default_state))).await; });
+
+        let c = reqwest::Client::new();
+        let good: Value = c.post(format!("http://{addr_def}{ADMIN_PATH}")).header("X-AgentsDock-Token", hub_tok)
+            .json(&json!({"ssh_host": format!("http://{up_addr}"), "install_dir": "~/.agentsdock-server", "remote_port": 7850, "token": up_tok}))
+            .send().await.unwrap().json().await.unwrap();
+        let gid = good["id"].as_str().unwrap();
+
+        // Bodyless DELETE without Content-Length must NOT add `Transfer-Encoding: chunked`.
+        let r1: Value = c.delete(format!("http://{addr_def}{PROXY_PREFIX}/{gid}/api/sessions/s1/gemini/goal"))
+            .header("X-AgentsDock-Token", hub_tok)
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r1["accepted"], true);
+        assert!(r1["te"].is_null(), "bodyless DELETE must not send Transfer-Encoding: chunked: {r1}");
+
+        // Bodyless DELETE with explicit Content-Length: 0 also succeeds without chunked framing.
+        let r2: Value = c.delete(format!("http://{addr_def}{PROXY_PREFIX}/{gid}/api/sessions/s1/gemini/goal"))
+            .header("X-AgentsDock-Token", hub_tok)
+            .header("Content-Length", "0")
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(r2["accepted"], true);
+        assert!(r2["te"].is_null());
+
+        // Slow DELETE succeeds through default proxy state (no premature proxy read timeout).
+        let r_slow = c.delete(format!("http://{addr_def}{PROXY_PREFIX}/{gid}/api/sessions/s_slow/gemini/goal"))
+            .header("X-AgentsDock-Token", hub_tok)
+            .send().await.unwrap();
+        assert_eq!(r_slow.status(), StatusCode::OK);
+
+        // 2. When an explicit timeout is configured and expires, the error must never leak `127.0.0.1:<port>`
+        //    or raw `reqwest` `"error sending request for url (...)"`.
+        let dir2 = tempfile::tempdir().unwrap();
+        let store2 = Arc::new(ServerStore::open(dir2.path().join("s2.sqlite3").to_str().unwrap(), "hub2".into(), hub_tok.into()).unwrap());
+        let mgr2 = RemoteServerManager::new(store2, dir2.path().to_path_buf());
+        let timed_state = RemoteProxyState::with_skills_hook(mgr2.clone(), tunnels, Arc::new(|_| {}), Duration::from_millis(80));
+        let l_to = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_to = l_to.local_addr().unwrap();
+        let srv_to = tokio::spawn(async move { let _ = axum::serve(l_to, admin_router(mgr2).merge(router_with_state(timed_state))).await; });
+
+        let reg2: Value = c.post(format!("http://{addr_to}{ADMIN_PATH}")).header("X-AgentsDock-Token", hub_tok)
+            .json(&json!({"ssh_host": format!("http://{up_addr}"), "install_dir": "~/.agentsdock-server", "remote_port": 7850, "token": up_tok}))
+            .send().await.unwrap().json().await.unwrap();
+        let gid2 = reg2["id"].as_str().unwrap();
+
+        let r_to = c.delete(format!("http://{addr_to}{PROXY_PREFIX}/{gid2}/api/sessions/s_slow/gemini/goal"))
+            .header("X-AgentsDock-Token", hub_tok)
+            .send().await.unwrap();
+        assert_eq!(r_to.status(), StatusCode::GATEWAY_TIMEOUT);
+        let to_body: Value = r_to.json().await.unwrap();
+        assert_eq!(to_body["detail"]["code"], "remote_timeout");
+        let to_msg = to_body["detail"]["message"].as_str().unwrap_or("");
+        assert!(!to_msg.contains("127.0.0.1"), "proxy timeout must not leak internal loopback URL: {to_msg}");
+        assert!(!to_msg.contains("error sending request for url"), "proxy timeout must use clear message: {to_msg}");
+        assert!(to_msg.contains("timed out") && to_msg.contains("/api/sessions/s_slow/gemini/goal"), "unexpected timeout message: {to_msg}");
+
+        // 3. Connect failure on a closed loopback port must return 502 `remote_unreachable` without
+        //    leaking `http://127.0.0.1:<port>` or raw `reqwest` `"error sending request for url (...)"`.
+        let closed_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_l.local_addr().unwrap();
+        drop(closed_l);
+        let dead_reg: Value = c.post(format!("http://{addr_to}{ADMIN_PATH}")).header("X-AgentsDock-Token", hub_tok)
+            .json(&json!({"ssh_host": format!("http://{closed_addr}"), "install_dir": "~/.agentsdock-server", "remote_port": 7850, "token": up_tok}))
+            .send().await.unwrap().json().await.unwrap();
+        let dead_id = dead_reg["id"].as_str().unwrap();
+        let r_unr = c.delete(format!("http://{addr_to}{PROXY_PREFIX}/{dead_id}/api/sessions/s1/gemini/goal"))
+            .header("X-AgentsDock-Token", hub_tok)
+            .send().await.unwrap();
+        assert_eq!(r_unr.status(), StatusCode::BAD_GATEWAY);
+        let unr_body: Value = r_unr.json().await.unwrap();
+        assert_eq!(unr_body["detail"]["code"], "remote_unreachable");
+        let unr_msg = unr_body["detail"]["message"].as_str().unwrap_or("");
+        assert!(!unr_msg.contains("127.0.0.1"), "proxy connect error must not leak internal loopback URL: {unr_msg}");
+        assert!(!unr_msg.contains("error sending request for url"), "proxy connect error must use clear message: {unr_msg}");
+        assert!(unr_msg.contains("/api/sessions/s1/gemini/goal"), "unexpected connect error message: {unr_msg}");
+
+        srv_def.abort();
+        srv_to.abort();
+        up_srv.abort();
     }
 }

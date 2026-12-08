@@ -777,3 +777,173 @@ async fn recurring_chat_job_defers_silently_when_chat_busy_without_piling_queue(
     assert!(coordinator.list_queue(&sess.id).is_empty());
     assert_eq!(jobs.get_job(&created.id).unwrap().run_count, 1);
 }
+
+#[tokio::test]
+async fn stop_timeout_keeps_active_run_fenced_and_hub_proxied_delete_gemini_goal_clears_cleanly() {
+    use agentsdock_server_rs::remote_proxy::{router_with_state as proxy_router, RemoteProxyState};
+    use agentsdock_server_rs::remote_servers_api::{router_with_manager as admin_router, RemoteServerManager, ADMIN_PATH, PROXY_PREFIX};
+
+    // 1. Remote server with a Gemini session and short stop_timeout to exercise stop-timeout safety.
+    let rem_dir = tempfile::tempdir().unwrap();
+    let rem_tok = "remote-goal-secret-0123456789abcdef01";
+    let rem_store = Arc::new(
+        ServerStore::open(
+            rem_dir.path().join("rem.sqlite3").to_str().unwrap(),
+            "remote".into(),
+            rem_tok.into(),
+        )
+        .unwrap(),
+    );
+    let sess = rem_store
+        .create_session(None, "AGY Remote Goal".into(), Backend::Gemini, None, None, None, None)
+        .unwrap();
+    let _ = rem_store.record_provider_session_id(
+        &sess.id,
+        Backend::Gemini,
+        "75440685-4cb6-4a15-b34f-2db9353280f8",
+    );
+    let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+    let release_stuck = Arc::new(tokio::sync::Notify::new());
+    let release_for_launcher = Arc::clone(&release_stuck);
+    let first_run = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let first_for_launcher = Arc::clone(&first_run);
+    let rem_coord = Arc::new(
+        QueueCoordinator::new(rem_store.clone(), rem_dir.path().into())
+            .with_stop_timeout(Duration::from_millis(80))
+            .with_launcher(Arc::new(move |st, s, rid, prompt| {
+                let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+                let completion = st.register_active_run_with_completion(&s.id, &rid, cancel_tx);
+                let is_first = first_for_launcher.swap(false, std::sync::atomic::Ordering::SeqCst);
+                let release = Arc::clone(&release_for_launcher);
+                let _ = started_tx.send((rid.clone(), prompt));
+                tokio::spawn(async move {
+                    let _completion = completion;
+                    let _ = cancel_rx.await;
+                    if is_first {
+                        // Simulate a turn stuck in pre-turn I/O past the first stop timeout.
+                        release.notified().await;
+                    }
+                    let _ = st.append_event(
+                        &s.id,
+                        Event {
+                            event_type: "turn_stopped".into(),
+                            run_id: Some(rid.clone()),
+                            message: Some("Stopped by user".into()),
+                            ..Default::default()
+                        },
+                        4096,
+                    );
+                    st.finish_active_run(&s.id, &rid);
+                });
+            })),
+    );
+    let rem_app = agentsdock_server_rs::gemini_history::router_with_queue(rem_store.clone(), rem_coord.clone());
+    let rem_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rem_addr = rem_l.local_addr().unwrap();
+    let rem_srv = tokio::spawn(async move { let _ = axum::serve(rem_l, rem_app).await; });
+
+    // 2. Hub server proxying `/api/remote/:id/*` to the remote server.
+    let hub_dir = tempfile::tempdir().unwrap();
+    let hub_tok = "hub-goal-secret-0123456789abcdef0123";
+    let hub_store = Arc::new(
+        ServerStore::open(
+            hub_dir.path().join("hub.sqlite3").to_str().unwrap(),
+            "hub".into(),
+            hub_tok.into(),
+        )
+        .unwrap(),
+    );
+    let mgr = RemoteServerManager::new(hub_store, hub_dir.path().to_path_buf());
+    let proxy_state = RemoteProxyState::new(mgr.clone());
+    let hub_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hub_addr = hub_l.local_addr().unwrap();
+    let hub_srv = tokio::spawn(async move {
+        let _ = axum::serve(hub_l, admin_router(mgr).merge(proxy_router(proxy_state))).await;
+    });
+
+    let cli = reqwest::Client::new();
+    let reg: serde_json::Value = cli
+        .post(format!("http://{hub_addr}{ADMIN_PATH}"))
+        .header("X-AgentsDock-Token", hub_tok)
+        .json(&json!({
+            "ssh_host": format!("http://{rem_addr}"),
+            "install_dir": "~/.agentsdock-server",
+            "remote_port": 7850,
+            "token": rem_tok,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let remote_id = reg["id"].as_str().unwrap();
+    let goal_url = format!("http://{hub_addr}{PROXY_PREFIX}/{remote_id}/api/sessions/{}/gemini/goal", sess.id);
+
+    // Start run1 via Hub-proxied PUT /gemini/goal.
+    let put_resp = cli
+        .put(&goal_url)
+        .header("X-AgentsDock-Token", hub_tok)
+        .json(&json!({ "objective": "达到 7/7" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_resp.status(), 200);
+    let (run1, prompt1) = tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(prompt1, "/goal 达到 7/7");
+
+    // First DELETE /gemini/goal hits the 80ms stop timeout while run1 is still stuck:
+    // - must return 409 Conflict (truthful failure, NOT false 200 accepted)
+    // - must withdraw the queued `/goal clear` so it does not linger
+    // - must keep run1 registered in `active_runs` so a second DELETE CANNOT launch a colliding run!
+    let del1 = cli
+        .delete(&goal_url)
+        .header("X-AgentsDock-Token", hub_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del1.status(), 409, "timed-out goal clear must return 409 instead of fake 200");
+    assert!(rem_coord.list_queue(&sess.id).is_empty(), "failed force_send_command must withdraw queued /goal clear");
+    assert!(rem_store.is_session_running(&sess.id), "run1 must remain registered in active_runs until it actually exits");
+
+    // Second DELETE /gemini/goal while run1 is STILL alive must STILL see run1 (409, ZERO colliding run!).
+    let del2 = cli
+        .delete(&goal_url)
+        .header("X-AgentsDock-Token", hub_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del2.status(), 409, "second DELETE while run1 is still exiting must NOT spawn a colliding run");
+    assert!(started_rx.try_recv().is_err(), "no second turn may start while run1 is still alive");
+
+    // Now let run1 finish cleanly; active_runs clears, and a third DELETE through the Hub proxy succeeds!
+    release_stuck.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while rem_store.is_session_running(&sess.id) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let del3 = cli
+        .delete(&goal_url)
+        .header("X-AgentsDock-Token", hub_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del3.status(), 200);
+    let (run2, prompt2) = tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(run2, run1);
+    assert_eq!(prompt2, "/goal clear");
+
+    let _ = rem_coord.stop_session_fenced(&sess.id).await;
+    hub_srv.abort();
+    rem_srv.abort();
+}

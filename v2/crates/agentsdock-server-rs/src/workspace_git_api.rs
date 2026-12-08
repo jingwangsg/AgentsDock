@@ -14,8 +14,12 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
@@ -24,6 +28,13 @@ const MAX_TEXT: usize = 2 * 1024 * 1024;
 const MAX_COMPARE_FILES: usize = 5000;
 const POINT_WORKTREE: &str = "WORKTREE";
 const POINT_INDEX: &str = "INDEX";
+const DEFAULT_SNAPSHOT_TIMEOUT_SECS: f64 = 15.0;
+const SNAPSHOT_MAX_PATHS: usize = 20_000;
+const SNAPSHOT_MAX_BYTES: u64 = 200 * 1024 * 1024;
+const SNAPSHOT_MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const SNAPSHOT_DISCOVERY_MAX_BYTES: usize = 8 * 1024 * 1024;
+const SNAPSHOT_INDEX_MAX_BYTES: u64 = 32 * 1024 * 1024;
+const SNAPSHOT_MAX_PATH_BYTES: usize = 4096 * 4;
 
 #[cfg(target_os = "macos")]
 const O_NOFOLLOW_FLAG: i32 = 0x0100;
@@ -383,6 +394,95 @@ impl Repo {
         let mut data = out.stdout;
         if clipped { data.truncate(limit); }
         Ok((data, code, clipped))
+    }
+
+    /// Bounded, cancellable `git` execution used by turn snapshot/baseline capture so huge
+    /// repositories or slow NFS mounts cannot stall turn startup or ignore user Stop / Clear & stop.
+    fn git_bounded(
+        &self,
+        args: &[&str],
+        limit: usize,
+        extra_env: &[(&str, String)],
+        deadline: Instant,
+        cancel: Option<&AtomicBool>,
+    ) -> Option<(Vec<u8>, i32)> {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) || Instant::now() >= deadline {
+            return None;
+        }
+        let mut cmd = Command::new("git");
+        cmd.current_dir(&self.root);
+        for (k, _) in std::env::vars() {
+            if k.starts_with("GIT_") && !matches!(k.as_str(), "GIT_CONFIG_GLOBAL" | "GIT_CONFIG_SYSTEM" | "GIT_CONFIG_NOSYSTEM") {
+                cmd.env_remove(&k);
+            }
+        }
+        cmd.envs([
+            ("GIT_TERMINAL_PROMPT", "0"),
+            ("GIT_EDITOR", "true"),
+            ("GIT_SEQUENCE_EDITOR", "true"),
+            ("GIT_OPTIONAL_LOCKS", "0"),
+            ("GIT_NO_LAZY_FETCH", "1"),
+            ("LC_ALL", "C"),
+        ]);
+        if let Some(ref idx) = self.index_override {
+            cmd.env("GIT_INDEX_FILE", idx);
+        }
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.args([
+            "--literal-pathspecs",
+            "-c", "core.fsmonitor=false",
+            "-c", "core.untrackedCache=false",
+            "-c", "gc.auto=0",
+            "-c", "maintenance.auto=false",
+            "-c", "credential.interactive=false",
+            "-c", "core.pager=cat",
+            "-c", "core.hooksPath=/dev/null",
+        ]);
+        cmd.args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = cmd.spawn().ok()?;
+        let stdout = child.stdout.take()?;
+        let exceeded = Arc::new(AtomicBool::new(false));
+        let exceeded_reader = Arc::clone(&exceeded);
+        let reader = std::thread::spawn(move || {
+            let mut out = Vec::new();
+            let mut limited = stdout.take((limit + 1) as u64);
+            let _ = limited.read_to_end(&mut out);
+            if out.len() > limit {
+                exceeded_reader.store(true, Ordering::Release);
+            }
+            out
+        });
+        let status = loop {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire))
+                || Instant::now() >= deadline
+                || exceeded.load(Ordering::Acquire)
+            {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return None;
+            }
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => std::thread::sleep(Duration::from_millis(15)),
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader.join();
+                    return None;
+                }
+            }
+        };
+        let out = reader.join().ok()?;
+        if exceeded.load(Ordering::Acquire) {
+            return None;
+        }
+        Some((out, status.code().unwrap_or(1)))
     }
 
     fn validate_path(&self, val: &str) -> Result<String, GitErr> {
@@ -1266,35 +1366,213 @@ pub fn code_diffs_dir(store: &ServerStore, sid: &str) -> PathBuf {
     base.join("code_diffs").join(safe_name(sid))
 }
 
-fn capture_tree(repo: &Repo, obj: &Path, alt: &Path, tmp_idx: &Path) -> Option<String> {
+fn snapshot_timeout() -> Duration {
+    let raw = std::env::var("AGENTSDOCK_CODE_DIFF_SNAPSHOT_TIMEOUT_SECONDS")
+        .or_else(|_| std::env::var("CODE_DIFF_SNAPSHOT_TIMEOUT_SECONDS"))
+        .ok();
+    let secs = raw
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(DEFAULT_SNAPSHOT_TIMEOUT_SECS)
+        .max(0.1);
+    Duration::from_secs_f64(secs)
+}
+
+fn raw_git_path_to_pathbuf(raw: &[u8]) -> Option<PathBuf> {
+    if raw.is_empty() || raw.len() > SNAPSHOT_MAX_PATH_BYTES || raw.contains(&0) {
+        return None;
+    }
+    let decoded = String::from_utf8_lossy(raw);
+    if decoded.starts_with('/') || decoded.split(['/', '\\']).any(|part| part == "..") {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        Some(PathBuf::from(std::ffi::OsStr::from_bytes(raw)))
+    }
+    #[cfg(not(unix))]
+    {
+        Some(PathBuf::from(decoded.as_ref()))
+    }
+}
+
+fn capture_tree_bounded(
+    repo: &Repo,
+    obj: &Path,
+    alt: &Path,
+    tmp_idx: &Path,
+    deadline: Instant,
+    cancel: Option<&AtomicBool>,
+) -> Option<String> {
+    struct TempCleanup {
+        files: Vec<PathBuf>,
+    }
+    impl Drop for TempCleanup {
+        fn drop(&mut self) {
+            for p in &self.files {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+
+    let pathspec_path = tmp_idx.with_extension("paths");
+    let lock_path = PathBuf::from(format!("{}.lock", tmp_idx.display()));
+    let _cleanup = TempCleanup {
+        files: vec![tmp_idx.to_path_buf(), lock_path, pathspec_path.clone()],
+    };
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) || Instant::now() >= deadline {
+        return None;
+    }
     let _ = fs::create_dir_all(obj);
-    let r = Repo { root: repo.root.clone(), gitdir: repo.gitdir.clone(), index: repo.index.clone(), index_override: Some(tmp_idx.to_path_buf()), gix_shared: None };
-    let env = [("GIT_OBJECT_DIRECTORY", obj.to_string_lossy().to_string()), ("GIT_ALTERNATE_OBJECT_DIRECTORIES", alt.to_string_lossy().to_string())];
-    let _ = r.git(&["add", "-A", "--", "."], false, None, 1024, true, &env);
-    let (out, code, _) = r.git(&["write-tree"], false, None, 256, false, &env).ok()?;
-    let _ = fs::remove_file(tmp_idx);
+    let r = Repo {
+        root: repo.root.clone(),
+        gitdir: repo.gitdir.clone(),
+        index: repo.index.clone(),
+        index_override: Some(tmp_idx.to_path_buf()),
+        gix_shared: None,
+    };
+    let env = [
+        ("GIT_OBJECT_DIRECTORY", obj.to_string_lossy().to_string()),
+        ("GIT_ALTERNATE_OBJECT_DIRECTORIES", alt.to_string_lossy().to_string()),
+    ];
+
+    // 1. Seed tmp_idx from `.git/index` (when small enough) or `read-tree HEAD/--empty` so we
+    //    never re-stat and re-hash every unchanged tracked file on every turn.
+    let mut seeded = false;
+    if let Ok(meta) = fs::symlink_metadata(&repo.index) {
+        if meta.is_file() && meta.len() <= SNAPSHOT_INDEX_MAX_BYTES {
+            if fs::copy(&repo.index, tmp_idx).is_ok() {
+                #[cfg(unix)]
+                let _ = fs::set_permissions(tmp_idx, fs::Permissions::from_mode(0o600));
+                seeded = true;
+            }
+        }
+    }
+    if !seeded {
+        let head = repo
+            .git_bounded(&["rev-parse", "--verify", "HEAD"], 256, &[], deadline, cancel)
+            .and_then(|(out, code)| {
+                let s = String::from_utf8_lossy(&out).trim().to_string();
+                (code == 0 && !s.is_empty()).then_some(s)
+            });
+        let read_res = match head.as_deref() {
+            Some(h) => r.git_bounded(&["read-tree", h], 256, &env, deadline, cancel),
+            None => r.git_bounded(&["read-tree", "--empty"], 256, &env, deadline, cancel),
+        };
+        if read_res.map(|(_, code)| code != 0).unwrap_or(true) {
+            return None;
+        }
+    }
+
+    // 2. Discover only unstaged tracked changes and untracked non-ignored files, enforcing
+    //    Python `server/agent_server.py`'s path, per-file, and aggregate byte limits so huge
+    //    untracked ML/sim artifacts on NFS cannot stall turn startup.
+    let mut seen: HashSet<Vec<u8>> = HashSet::new();
+    let mut paths: Vec<Vec<u8>> = Vec::new();
+    for args in [
+        &["diff", "--no-ext-diff", "--name-only", "-z", "--"][..],
+        &["ls-files", "--others", "--exclude-standard", "-z", "--"][..],
+    ] {
+        let (payload, code) = r.git_bounded(args, SNAPSHOT_DISCOVERY_MAX_BYTES, &env, deadline, cancel)?;
+        if code != 0 || (!payload.is_empty() && !payload.ends_with(&[0])) {
+            return None;
+        }
+        for raw in payload.split(|&b| b == 0) {
+            if raw.is_empty() {
+                continue;
+            }
+            if seen.insert(raw.to_vec()) {
+                paths.push(raw.to_vec());
+                if paths.len() > SNAPSHOT_MAX_PATHS {
+                    return None;
+                }
+            }
+        }
+    }
+
+    let mut aggregate_bytes = 0u64;
+    for raw in &paths {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) || Instant::now() >= deadline {
+            return None;
+        }
+        let rel = raw_git_path_to_pathbuf(raw)?;
+        match fs::symlink_metadata(repo.root.join(&rel)) {
+            Ok(meta) => {
+                let size = meta.len();
+                if size > SNAPSHOT_MAX_FILE_BYTES {
+                    return None;
+                }
+                aggregate_bytes = aggregate_bytes.saturating_add(size);
+                if aggregate_bytes > SNAPSHOT_MAX_BYTES {
+                    return None;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Tracked deletion: zero-byte snapshot input.
+            }
+            Err(_) => return None,
+        }
+    }
+
+    // 3. Stage only the discovered paths into tmp_idx, then write the tree.
+    if !paths.is_empty() {
+        let mut buf = Vec::with_capacity(paths.iter().map(|p| p.len() + 1).sum());
+        for p in &paths {
+            buf.extend_from_slice(p);
+            buf.push(0);
+        }
+        fs::write(&pathspec_path, &buf).ok()?;
+        let pathspec_arg = format!("--pathspec-from-file={}", pathspec_path.display());
+        let (_, add_code) = r.git_bounded(
+            &["add", "-A", &pathspec_arg, "--pathspec-file-nul"],
+            1024,
+            &env,
+            deadline,
+            cancel,
+        )?;
+        if add_code != 0 {
+            return None;
+        }
+    }
+
+    let (out, code) = r.git_bounded(&["write-tree"], 256, &env, deadline, cancel)?;
     let tree = String::from_utf8_lossy(&out).trim().to_string();
     if code == 0 && is_hex(&tree, 40, 64) { Some(tree) } else { None }
 }
 
 pub fn capture_turn_git_baseline(store: &ServerStore, sid: &str, run_id: &str, cwd: &Path) -> Option<TurnGitBaseline> {
+    capture_turn_git_baseline_cancellable(store, sid, run_id, cwd, None)
+}
+
+pub fn capture_turn_git_baseline_cancellable(
+    store: &ServerStore,
+    sid: &str,
+    run_id: &str,
+    cwd: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Option<TurnGitBaseline> {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return None;
+    }
+    let deadline = Instant::now() + snapshot_timeout();
     let repo = Repo::from_path(cwd).ok()?;
     let root = code_diffs_dir(store, sid);
     let (obj, alt) = (root.join("checkpoints/objects"), repo.gitdir.join("objects"));
     let _ = fs::create_dir_all(&obj);
     let tmp = root.join(format!(".base-{}-{}.idx", safe_name(run_id), uuid::Uuid::new_v4().simple()));
-    let tree = capture_tree(&repo, &obj, &alt, &tmp)?;
+    let tree = capture_tree_bounded(&repo, &obj, &alt, &tmp, deadline, cancel)?;
     Some(TurnGitBaseline { repo_root: repo.root, tree, object_dir: obj, alternate_object_dir: alt })
 }
 
 pub fn record_turn_code_diff(store: &ServerStore, sid: &str, run_id: &str, backend: Backend, cwd: &Path, base: &TurnGitBaseline, changed: &[String]) -> Option<(serde_json::Value, Option<serde_json::Value>)> {
+    let deadline = Instant::now() + snapshot_timeout();
     let repo = Repo::from_path(cwd).ok()?;
     if repo.root != base.repo_root { return None; }
     let root = code_diffs_dir(store, sid);
     let cp_dir = root.join("checkpoints");
     let _ = fs::create_dir_all(&cp_dir);
     let tmp = root.join(format!(".cur-{}-{}.idx", safe_name(run_id), uuid::Uuid::new_v4().simple()));
-    let cur = capture_tree(&repo, &base.object_dir, &base.alternate_object_dir, &tmp)?;
+    let cur = capture_tree_bounded(&repo, &base.object_dir, &base.alternate_object_dir, &tmp, deadline, None)?;
     if cur == base.tree { return None; }
     let env = [
         ("GIT_OBJECT_DIRECTORY", base.object_dir.to_string_lossy().to_string()),
@@ -2295,5 +2573,42 @@ mod tests {
             assert_eq!(meta_after.ino(), ino_before, "untouched file inode must not change");
         }
         srv.abort();
+    }
+
+    #[test]
+    fn git_baseline_honors_cancellation_and_skips_oversized_untracked_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_dir = dir.path().join("repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+        let run_git = |args: &[&str]| {
+            let st = Command::new("git").current_dir(&repo_dir).args(args).status().unwrap();
+            assert!(st.success(), "git {:?} failed", args);
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.name", "Test"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        fs::write(repo_dir.join("tracked.txt"), "hello\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "init"]);
+
+        let store = Arc::new(ServerStore::open(dir.path().join("s.sqlite3").to_str().unwrap(), "t".into(), "".into()).unwrap());
+        let sess = store.create_session(None, "git-bound".into(), Backend::Gemini, Some(repo_dir.to_string_lossy().into()), None, None, None).unwrap();
+
+        // 1. Pre-cancelled baseline returns None immediately without touching the repo.
+        let cancelled = AtomicBool::new(true);
+        assert!(capture_turn_git_baseline_cancellable(&store, &sess.id, "run_cancel", &repo_dir, Some(&cancelled)).is_none());
+
+        // 2. Normal repo baseline succeeds quickly.
+        assert!(capture_turn_git_baseline(&store, &sess.id, "run_ok", &repo_dir).is_some());
+
+        // 3. Untracked file larger than SNAPSHOT_MAX_FILE_BYTES (64 MiB) is skipped cleanly
+        //    via lstat instead of hashing gigabytes over NFS. Use a sparse file for instant I/O.
+        let big = repo_dir.join("huge_checkpoint.bin");
+        let f = fs::File::create(&big).unwrap();
+        f.set_len(SNAPSHOT_MAX_FILE_BYTES + 1024).unwrap();
+        drop(f);
+        let t0 = Instant::now();
+        assert!(capture_turn_git_baseline(&store, &sess.id, "run_big", &repo_dir).is_none());
+        assert!(t0.elapsed() < Duration::from_secs(5), "oversized untracked file check took {:?}", t0.elapsed());
     }
 }

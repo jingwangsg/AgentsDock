@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, UNIX_EPOCH};
 use uuid::Uuid;
@@ -175,7 +176,20 @@ pub fn check_schema(conn: &Connection) -> Result<()> {
 
 /// Perform a true SQLite Online Backup (`sqlite3_backup_init/step/finish`) safe under WAL writers.
 pub fn sqlite_online_backup(src: &Connection, dst: &mut Connection) -> Result<()> {
+    sqlite_online_backup_cancellable(src, dst, None)
+}
+
+/// Cancellable variant of `sqlite_online_backup`: stops cleanly between 256-page steps when
+/// `cancel` is set, preventing large NFS SQLite copies from stalling turn cancellation.
+pub fn sqlite_online_backup_cancellable(
+    src: &Connection,
+    dst: &mut Connection,
+    cancel: Option<&AtomicBool>,
+) -> Result<()> {
     use rusqlite::ffi;
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        bail!("sqlite backup cancelled");
+    }
     let main_name = CString::new("main").expect("static CString");
     // SAFETY: `src` and `dst` are valid live SQLite connections; `sqlite3_backup_finish` always runs.
     unsafe {
@@ -183,9 +197,14 @@ pub fn sqlite_online_backup(src: &Connection, dst: &mut Connection) -> Result<()
         if backup.is_null() {
             bail!("sqlite3_backup_init failed (code {})", ffi::sqlite3_errcode(dst.handle()));
         }
-        let mut rc;
+        let mut rc = ffi::SQLITE_OK;
         let mut retries = 0u32;
+        let mut cancelled = false;
         loop {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                cancelled = true;
+                break;
+            }
             rc = ffi::sqlite3_backup_step(backup, 256);
             if rc == ffi::SQLITE_DONE { break; }
             if rc == ffi::SQLITE_OK { continue; }
@@ -197,6 +216,7 @@ pub fn sqlite_online_backup(src: &Connection, dst: &mut Connection) -> Result<()
             break;
         }
         let finish_rc = ffi::sqlite3_backup_finish(backup);
+        if cancelled { bail!("sqlite backup cancelled"); }
         if rc != ffi::SQLITE_DONE { bail!("sqlite3_backup_step failed (code {rc})"); }
         if finish_rc != ffi::SQLITE_OK { bail!("sqlite3_backup_finish failed (code {finish_rc})"); }
     }
@@ -217,6 +237,18 @@ fn create_private_file(path: &Path) -> Result<()> {
 
 /// Atomically copy a conversation SQLite DB via online backup (checkpointing WAL frames).
 pub fn backup_conversation_file(source: &Path, target: &Path) -> Result<()> {
+    backup_conversation_file_cancellable(source, target, None)
+}
+
+/// Cancellable variant of `backup_conversation_file` that cleans up its `.tmp` file on abort.
+pub fn backup_conversation_file_cancellable(
+    source: &Path,
+    target: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Result<()> {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        bail!("sqlite backup cancelled");
+    }
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -234,7 +266,10 @@ pub fn backup_conversation_file(source: &Path, target: &Path) -> Result<()> {
             )?;
             src.busy_timeout(Duration::from_secs(10))?;
             let mut dst = Connection::open(&tmp)?;
-            sqlite_online_backup(&src, &mut dst)?;
+            sqlite_online_backup_cancellable(&src, &mut dst, cancel)?;
+        }
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            bail!("sqlite backup cancelled");
         }
         std::fs::rename(&tmp, target)?;
         for suffix in ["-wal", "-shm", "-journal"] {
@@ -786,5 +821,23 @@ mod tests {
         let recovered = get_gemini_goal(&store, &sess.id).expect("persisted gemini_goal must survive cache clear");
         assert_eq!(recovered.objective, "达到 7/7");
         assert_eq!(recovered.status, "active");
+    }
+
+    #[test]
+    fn backup_conversation_file_cancellable_aborts_cleanly_without_tmp_leftover() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_id = "11111111-1111-4111-8111-111111111111";
+        create_fake_conv_db(dir.path(), src_id, 2);
+        let src = conversation_path(dir.path(), src_id).unwrap();
+        let dst_dir = dir.path().join("dst");
+        let dst = dst_dir.join(format!("{src_id}.db"));
+
+        let cancelled = AtomicBool::new(true);
+        let err = backup_conversation_file_cancellable(&src, &dst, Some(&cancelled));
+        assert!(err.is_err(), "cancelled sqlite backup must abort with error");
+        assert!(!dst.exists(), "cancelled sqlite backup must not create target file");
+        if dst_dir.exists() {
+            assert_eq!(std::fs::read_dir(&dst_dir).unwrap().count(), 0, "no .tmp files left behind");
+        }
     }
 }

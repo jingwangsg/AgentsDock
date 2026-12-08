@@ -1086,6 +1086,14 @@ fn checkpoint_and_copy_sqlite(source: &Path, target: &Path) -> anyhow::Result<()
     gemini_history::backup_conversation_file(source, target)
 }
 
+fn checkpoint_and_copy_sqlite_cancellable(
+    source: &Path,
+    target: &Path,
+    cancel: Option<&AtomicBool>,
+) -> anyhow::Result<()> {
+    gemini_history::backup_conversation_file_cancellable(source, target, cancel)
+}
+
 /// Sanitize a single path segment strictly: rejects empty strings, `.`, `..`, control chars,
 /// and path separators so a crafted `session_id` can never traverse out of `.agentsdock-sessions/`.
 pub fn sanitize_path_segment(id: &str) -> anyhow::Result<String> {
@@ -1119,6 +1127,18 @@ fn prepare_isolated_app_data(
     rel_app_data: &str,
     resume_id: Option<&str>,
 ) -> anyhow::Result<PathBuf> {
+    prepare_isolated_app_data_cancellable(home, rel_app_data, resume_id, None)
+}
+
+fn prepare_isolated_app_data_cancellable(
+    home: &Path,
+    rel_app_data: &str,
+    resume_id: Option<&str>,
+    cancel: Option<&AtomicBool>,
+) -> anyhow::Result<PathBuf> {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        anyhow::bail!("Isolated app-data preparation cancelled.");
+    }
     let rel_path = Path::new(rel_app_data);
     let mut comps = Vec::new();
     for comp in rel_path.components() {
@@ -1191,7 +1211,11 @@ fn prepare_isolated_app_data(
     if let Some(rid) = resume_id {
         if let Some(src) = conversation_db_path(home, rid) {
             if src.is_file() {
-                let _ = checkpoint_and_copy_sqlite(&src, &canon_conv.join(format!("{rid}.db")));
+                let _ = checkpoint_and_copy_sqlite_cancellable(
+                    &src,
+                    &canon_conv.join(format!("{rid}.db")),
+                    cancel,
+                );
             }
         }
     }
@@ -2173,21 +2197,27 @@ pub async fn run_gemini_acp_turn(
             }
         } else if let Some(install) = crate::hub_provider_auth::hub_provider_install() {
             let install_req = install.clone();
-            let route = match tokio::task::spawn_blocking(move || {
+            let mut route_task = tokio::task::spawn_blocking(move || {
                 crate::hub_provider_auth::resolve_hub_gemini_route(&install_req, false)
-            })
-            .await
-            {
-                Ok(Ok(r)) => r,
-                Ok(Err(e)) => {
-                    emit_terminal_error(&store, &session_id, &run_id, &e.to_string());
-                    store.finish_active_run(&session_id, &run_id);
-                    return;
+            });
+            let route = tokio::select! {
+                biased;
+                _ = wait_cancelled(&mut cancel_watch_rx) => {
+                    stopped = true;
+                    break;
                 }
-                Err(_) => {
-                    emit_terminal_error(&store, &session_id, &run_id, crate::hub_provider_auth::FAILURE);
-                    store.finish_active_run(&session_id, &run_id);
-                    return;
+                res = &mut route_task => match res {
+                    Ok(Ok(r)) => r,
+                    Ok(Err(e)) => {
+                        emit_terminal_error(&store, &session_id, &run_id, &e.to_string());
+                        store.finish_active_run(&session_id, &run_id);
+                        return;
+                    }
+                    Err(_) => {
+                        emit_terminal_error(&store, &session_id, &run_id, crate::hub_provider_auth::FAILURE);
+                        store.finish_active_run(&session_id, &run_id);
+                        return;
+                    }
                 }
             };
             let refresh_cb: RefreshRouteCallback = Arc::new(move || {
@@ -2244,16 +2274,43 @@ pub async fn run_gemini_acp_turn(
         }
         if isolate {
             if let (Some(ref h), Some(ref rel)) = (&home, &rel_app_data) {
-                match prepare_isolated_app_data(h, rel, current_resume.as_deref()) {
-                    Ok(dir) => {
+                let h_bg = h.clone();
+                let rel_bg = rel.clone();
+                let resume_bg = current_resume.clone();
+                let prep_cancel = Arc::new(AtomicBool::new(false));
+                let prep_cancel_bg = Arc::clone(&prep_cancel);
+                let mut prep_task = tokio::task::spawn_blocking(move || {
+                    prepare_isolated_app_data_cancellable(
+                        &h_bg,
+                        &rel_bg,
+                        resume_bg.as_deref(),
+                        Some(prep_cancel_bg.as_ref()),
+                    )
+                });
+                let prep_res = tokio::select! {
+                    biased;
+                    _ = wait_cancelled(&mut cancel_watch_rx) => {
+                        prep_cancel.store(true, Ordering::Release);
+                        let _ = tokio::time::timeout(Duration::from_secs(2), &mut prep_task).await;
+                        gateway.revoke();
+                        stopped = true;
+                        break;
+                    }
+                    res = &mut prep_task => res,
+                };
+                match prep_res {
+                    Ok(Ok(dir)) => {
                         args.push("--gemini-dir".to_string());
                         args.push(h.join(".gemini").to_string_lossy().to_string());
                         args.push("--app-data-dir".to_string());
                         args.push(rel.clone());
                         isolated_app_dir = Some(dir);
                     }
-                    Err(e) => {
+                    Ok(Err(e)) => {
                         tracing::warn!("Could not prepare isolated Antigravity app-data dir: {e}");
+                    }
+                    Err(e) => {
+                        tracing::warn!("Isolated Antigravity app-data task failed: {e}");
                     }
                 }
             }
@@ -3031,9 +3088,17 @@ pub async fn run_gemini_acp_turn(
         };
         gateway.revoke();
 
-        if let (Some(ref h), Some(ref app_dir), Some(ref nid)) = (&home, &isolated_app_dir, &native_id)
-        {
-            sync_conversation_back(h, app_dir, nid);
+        if !(stopped && startup_phase) {
+            if let (Some(ref h), Some(ref app_dir), Some(ref nid)) = (&home, &isolated_app_dir, &native_id)
+            {
+                let h_bg = h.clone();
+                let app_dir_bg = app_dir.clone();
+                let nid_bg = nid.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    sync_conversation_back(&h_bg, &app_dir_bg, &nid_bg);
+                })
+                .await;
+            }
         }
 
         if stopped {
