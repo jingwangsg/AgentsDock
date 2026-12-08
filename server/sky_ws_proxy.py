@@ -21,9 +21,11 @@ import subprocess
 import sys
 import time
 from contextlib import suppress
+from pathlib import Path
 from urllib.parse import urlsplit
 
 SSH_HOST_RE = re.compile(r"^[A-Za-z0-9_.@%+:\[\]-]+$")
+SKY_CA_BUNDLE = Path.home() / ".sky" / "certs" / "requests-ca-bundle.pem"
 DIRECT_PROBE_TIMEOUT_SECONDS = 2.0
 JUMP_CONNECT_TIMEOUT_SECONDS = 8
 
@@ -86,6 +88,10 @@ def main(argv: list[str] | None = None) -> None:
     if direct_tcp_reachable(expected_host, expected_port):
         os.execv(native_ws_proxy, [native_ws_proxy, api_url, *rest])
         return
+
+    if SKY_CA_BUNDLE.is_file():
+        os.environ.setdefault("SSL_CERT_FILE", str(SKY_CA_BUNDLE))
+        os.environ.setdefault("REQUESTS_CA_BUNDLE", str(SKY_CA_BUNDLE))
 
     from websockets.asyncio import client as ws_client
 

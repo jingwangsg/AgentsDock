@@ -5119,11 +5119,17 @@ sys.stdout.buffer.flush()
         def fake_run_module(name: str, run_name: str):
             captured["module"] = name
             captured["argv"] = list(sys.argv)
+            captured["ssl_cert_file"] = os.environ.get("SSL_CERT_FILE")
             with self.assertRaises(OSError):
                 FakeWsClient.connect("wss://other.example/ws")
             captured["result"] = FakeWsClient.connect("wss://sky.example/kubernetes-pod-ssh-proxy")
 
+        ca_bundle = self.tmp_path / "requests-ca-bundle.pem"
+        ca_bundle.write_text("ca", encoding="utf-8")
+        clean_env = {k: v for k, v in os.environ.items() if k not in ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE")}
         with (
+            mock.patch.dict(os.environ, clean_env, clear=True),
+            mock.patch.object(sky_ws_proxy, "SKY_CA_BUNDLE", ca_bundle),
             mock.patch.object(sky_ws_proxy, "direct_tcp_reachable", return_value=False),
             mock.patch.object(shutil, "which", return_value=str(fake_ssh)),
             mock.patch.dict(sys.modules, {"websockets": fake_pkg, "websockets.asyncio": fake_asyncio}),
@@ -5133,6 +5139,7 @@ sys.stdout.buffer.flush()
 
         self.assertEqual(captured["module"], "sky.templates.websocket_proxy")
         self.assertEqual(captured["argv"], ["/opt/sky/ws-proxy", "https://sky.example", "c1", "kubernetes-pod-ssh-proxy"])
+        self.assertEqual(captured["ssl_cert_file"], str(ca_bundle))
         self.assertEqual(captured["result"], "connected")
         self.assertIsNone(captured["kwargs"]["proxy"])
         self.assertIsInstance(captured["kwargs"]["sock"], socket.socket)
