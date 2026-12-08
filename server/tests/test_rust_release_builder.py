@@ -448,6 +448,72 @@ class RemoteServersAutoBuildIntegrationTests(unittest.TestCase):
         # In the simulated single-process test, the hub didn't actually die after kick, so UPDATE_ALL_RESTART_SECONDS fires.
         self.assertIn("did not restart within", ok_job.error or "")
 
+    def test_update_all_hub_first_records_restart_timestamp_after_slow_hub_build(self) -> None:
+        state_dir = self.tmp_path / "state-update-all-slow-build"
+        hub_bin = self.tmp_path / "rust-hub-slow" / "agentsdock-server-rs"
+        state_dir.mkdir()
+        saved_records: list[dict] = []
+        fake_now = [1_000.0]
+
+        async def slow_hub_build(**_kwargs):
+            # Simulate a 250s Hub compile (> UPDATE_ALL_RESTART_SECONDS=190s).
+            fake_now[0] += 250.0
+            return rrb.BuildResult(
+                binary_path=hub_bin,
+                rebuilt=True,
+                source_fingerprint="fp",
+                binary_sha256="a" * 64,
+                repo_root=self.repo,
+                git_rev="abc12345",
+            )
+
+        async def fake_hub_restart(*, kick: bool = True) -> str | None:
+            return None
+
+        env_patch = {
+            rrb.AUTO_BUILD_ENV: "1",
+            rrb.SOURCE_DIR_ENV: str(self.repo),
+            rrb.HUB_BIN_ENV: str(hub_bin),
+        }
+
+        async def run() -> None:
+            manager = rs.RemoteServerManager(
+                state_dir,
+                source_dir=rs.SERVER_DIR,
+                manage_tunnels=False,
+            )
+            orig_save = manager._save_update_all
+
+            def spy_save(job, state, force, requested_at, targets=None):
+                saved_records.append({"state": state, "restart_requested_at": requested_at})
+                return orig_save(job, state, force, requested_at, targets)
+
+            manager._save_update_all = spy_save  # type: ignore[method-assign]
+            await manager.start()
+            try:
+                job = manager.start_update_all(
+                    hub_update_cli=mock.AsyncMock(return_value=("1.0", False)),
+                    hub_restart=fake_hub_restart,
+                    force=True,
+                    hub_first=True,
+                )
+                assert job.task is not None
+                await job.task
+            finally:
+                await manager.stop()
+
+        with (
+            mock.patch.dict(os.environ, env_patch),
+            mock.patch.object(rs.rust_release_builder, "ensure_local_hub_binary", side_effect=slow_hub_build),
+            mock.patch.object(rs.time, "time", side_effect=lambda: fake_now[0]),
+            mock.patch.object(rs, "HUB_RESTART_DELAY_SECONDS", 0.0),
+            mock.patch.object(rs, "UPDATE_ALL_RESTART_SECONDS", 0.02),
+        ):
+            asyncio.run(run())
+
+        restart_record = next(rec for rec in saved_records if rec["state"] == "restart")
+        self.assertGreaterEqual(restart_record["restart_requested_at"], 1_250.0)
+
 
 if __name__ == "__main__":
     unittest.main()

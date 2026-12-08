@@ -3030,6 +3030,9 @@ class RemoteServerManager:
                             fallback_repo_root=self.source_dir.parent,
                             on_progress=lambda msg: hub.progress("hub-restart", msg),
                         )
+                    # Refresh after the Hub build completes so a multi-minute compile does not
+                    # consume UPDATE_ALL_RESTART_SECONDS before launchd even kicks the new process.
+                    restart_requested_at = time.time()
                     job.progress("hub-restart", "Restarting the hub…")
                     # Before launchd is asked: the process it starts has to find the record.
                     self._save_update_all(job, "restart", force, restart_requested_at, targets)
