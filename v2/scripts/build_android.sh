@@ -1,14 +1,32 @@
 #!/bin/zsh
+# Builds the Android APK (Rust JNI core + mobile-react UI):
+#   v2/dist/AgentsDock-2.0.0-android-arm64.apk
+#
+# Usage: v2/scripts/build_android.sh [--bump]
+#   --bump   Increment mobile-react/app.json expo.android.versionCode and its two contract tests.
+#   BUILD_SO_ONLY=1  Only cross-compile and verify libagentsdock_core.so.
 set -euo pipefail
+
+BUMP=0
+case "${1:-}" in
+  '') ;;
+  --bump) BUMP=1 ;;
+  *) echo "Usage: $0 [--bump]" >&2; exit 2 ;;
+esac
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 MOBILE="$ROOT/../mobile-react"
+GRADLE_FILE="$MOBILE/android/app/build.gradle"
+TESTS=(tests/android-platform-contract.test.mjs tests/android-updater-contract.test.mjs)
 DIST="$ROOT/dist"
 APK_OUT="$DIST/AgentsDock-2.0.0-android-arm64.apk"
 
+CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
+RUSTUP_HOME_DIR="${RUSTUP_HOME:-$HOME/.rustup}"
+# Fixed JDK and Android SDK paths so another JAVA_HOME cannot alter the build.
 export JAVA_HOME="/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home"
 export ANDROID_HOME="/opt/homebrew/share/android-commandlinetools"
-export PATH="$JAVA_HOME/bin:$ANDROID_HOME/platform-tools:$PATH"
+export PATH="${CARGO_HOME_DIR}/bin:/opt/homebrew/bin:$JAVA_HOME/bin:$ANDROID_HOME/platform-tools:$PATH"
 
 NDK="$ANDROID_HOME/ndk/27.1.12297006"
 TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/darwin-x86_64/bin"
@@ -23,8 +41,6 @@ echo "==> [1/4] Cross-compiling Rust JNI libagentsdock_core.so (aarch64-linux-an
   export AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar"
   export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android24-clang"
   export CARGO_TARGET_AARCH64_LINUX_ANDROID_AR="$TOOLCHAIN/llvm-ar"
-  CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
-  RUSTUP_HOME_DIR="${RUSTUP_HOME:-$HOME/.rustup}"
   export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C link-arg=-Wl,-z,max-page-size=16384 --remap-path-prefix=${ROOT}=/workspace --remap-path-prefix=${CARGO_HOME_DIR}=/cargo --remap-path-prefix=${RUSTUP_HOME_DIR}=/rustup --remap-path-prefix=${HOME}=/src"
   cargo build --profile release-client --target aarch64-linux-android -p agentsdock-android-jni
 )
@@ -66,24 +82,62 @@ if [[ "${BUILD_SO_ONLY:-0}" == "1" ]]; then
   exit 0
 fi
 
-echo "==> Building the React Native sideload UI with the Rust JNI library..."
+[[ -f "$GRADLE_FILE" ]] || {
+  echo "mobile-react/android is not generated: run \`pnpm exec expo prebuild --platform android\` in mobile-react first." >&2
+  exit 2
+}
+
+echo "==> [2/4] Syncing Android version code and signing config..."
+cd "$MOBILE"
+CODE="$(node -p "require('./app.json').expo.android.versionCode")"
+[[ "$CODE" == <-> ]] || { echo "mobile-react/app.json has no numeric expo.android.versionCode: $CODE" >&2; exit 1; }
+if (( BUMP )); then
+  NEXT=$(( CODE + 1 ))
+  /usr/bin/sed -i '' "s/\"versionCode\": $CODE,/\"versionCode\": $NEXT,/" app.json
+  [[ "$(node -p "require('./app.json').expo.android.versionCode")" == "$NEXT" ]] || {
+    echo "Could not set the version code to $NEXT in mobile-react/app.json" >&2
+    exit 1
+  }
+  /usr/bin/sed -i '' "s/assert.equal(config.android.versionCode, $CODE)/assert.equal(config.android.versionCode, $NEXT)/" $TESTS
+  CODE="$NEXT"
+fi
+for TEST in $TESTS; do
+  grep -qF "assert.equal(config.android.versionCode, $CODE)" "$TEST" || {
+    echo "mobile-react/$TEST does not pin version code $CODE: it needs assert.equal(config.android.versionCode, $CODE)." >&2
+    exit 1
+  }
+done
+VERSION="$(node -p "require('./app.json').expo.version")"
+# load-bearing: gradle reads versionCode from the git-ignored generated build.gradle, which app.json edits do not reach.
+/usr/bin/sed -i '' -E "s/^([[:space:]]+versionCode) [0-9]+$/\1 $CODE/" "$GRADLE_FILE"
+
 if [[ -n "${AGENTSDOCK_RELEASE_STORE_FILE:-}" ]]; then
   export AGENTSDOCK_ANDROID_KEYSTORE_PATH="$AGENTSDOCK_RELEASE_STORE_FILE"
   export AGENTSDOCK_ANDROID_KEYSTORE_PASSWORD="$AGENTSDOCK_RELEASE_STORE_PASSWORD"
   export AGENTSDOCK_ANDROID_KEY_ALIAS="$AGENTSDOCK_RELEASE_KEY_ALIAS"
   export AGENTSDOCK_ANDROID_KEY_PASSWORD="$AGENTSDOCK_RELEASE_KEY_PASSWORD"
 elif [[ -z "${AGENTSDOCK_ANDROID_KEYSTORE_PATH:-}" ]]; then
-  # Local v2 build 200 used Gradle's default debug certificate; retain its upgrade path.
+  # Local v2 build 200+ uses Gradle's default debug certificate; keep it for in-place upgrades.
   export AGENTSDOCK_ANDROID_KEYSTORE_PATH="${ANDROID_USER_HOME:-$HOME/.android}/debug.keystore"
   export AGENTSDOCK_ANDROID_KEYSTORE_PASSWORD=android AGENTSDOCK_ANDROID_KEY_PASSWORD=android
   export AGENTSDOCK_ANDROID_KEY_ALIAS=androiddebugkey
 fi
-"$ROOT/../scripts/build_android_sideload_apk.sh" --no-bump
+
+echo "==> [3/4] Building the React Native sideload UI with the Rust JNI library..."
+# React Native's bundle task omits app.json and Expo's inlined env from its cache inputs; --rerun forces a fresh bundle.
+(cd "$MOBILE/android" && ./gradlew --no-daemon -q :app:createBundleSideloadReleaseJsAndAssets --rerun :app:assembleSideloadRelease)
+
+echo "==> [4/4] Verifying APK signature, manifest, bundle, and privacy..."
 BUILT_APK="$MOBILE/android/app/build/outputs/apk/sideload/release/app-sideload-release.apk"
 BUILD_TOOLS=("$ANDROID_HOME"/build-tools/*)
 "${BUILD_TOOLS[-1]}/apksigner" verify "$BUILT_APK"
-# Both clients ship the Rust library. Only the original UI ships the RN bundle and launcher.
-"${BUILD_TOOLS[-1]}/aapt2" dump badging "$BUILT_APK" | grep -F "launchable-activity: name='com.zhengyiluo.agentsdock.MainActivity'"
+BADGING="$("${BUILD_TOOLS[-1]}/aapt2" dump badging "$BUILT_APK")"
+FIRST_LINE="$(printf '%s\n' "$BADGING" | /usr/bin/sed -n 1p)"
+[[ "$FIRST_LINE" == *"versionCode='$CODE' versionName='$VERSION'"* ]] || {
+  echo "Expected versionName='$VERSION' versionCode='$CODE', got: $FIRST_LINE" >&2
+  exit 1
+}
+printf '%s\n' "$BADGING" | grep -F "launchable-activity: name='com.zhengyiluo.agentsdock.MainActivity'"
 unzip -t "$BUILT_APK" assets/index.android.bundle lib/arm64-v8a/libagentsdock_core.so
 if strings "$SO_OUT" | grep '/Users/' >/dev/null; then
   echo "Personal build path in Rust JNI library" >&2

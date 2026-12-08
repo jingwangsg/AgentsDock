@@ -24,20 +24,13 @@ signed production release. Direct desktop releases are built and notarized in
 CI, then pass through a reviewed GitHub draft. See
 [`../docs/DIRECT_RELEASES.md`](../docs/DIRECT_RELEASES.md).
 
-For an installer package instead of an app bundle, on an Apple-silicon Mac:
+For the local macOS `.pkg` installer (native Swift `WKWebView` + Rust desktop host reusing `electron/out/renderer`), on an Apple-silicon Mac:
 
 ```bash
-./scripts/build_electron_local_pkg.sh
+./v2/scripts/build_macos.sh
 ```
 
-The script takes the next build number in `electron/package.json`, runs the
-production build and writes
-`electron/dist/AgentsDock-<version>-<build number>-mac-arm64.pkg`. The package
-is not notarized, and its app is signed ad hoc unless the keychain holds a
-Developer ID Application identity. Its app carries no update-disable marker.
-The script checks the signature and the build number of the app inside the
-package. `--no-bump` builds the current build number again. The script does not
-commit the build number.
+The script compiles `electron/out/renderer`, builds the Rust host and Swift shell, checks signatures and privacy paths, and writes `v2/dist/AgentsDock-2.0.0-mac-arm64.pkg`.
 
 On Windows 10/11 x64, use PowerShell 7 from the repository root:
 
