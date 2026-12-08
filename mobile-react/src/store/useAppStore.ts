@@ -5,6 +5,7 @@ import { newIdempotencyKey } from '../lib/team-network'
 import { remoteChatTitlesFrom } from '../lib/live-chat-title'
 import { clearAllTerminalStatuses, clearProfileTerminalRuntime, clearTerminalTabRuntime } from '../lib/terminalStatus'
 import { isImportedHistoryRecord, isImportedProviderControlMetadata } from '../lib/provider-origin'
+import { shouldAcceptReasoningStream } from '../lib/reasoning-stream'
 import { AppState as NativeAppState, Linking } from 'react-native'
 import NetInfo from '@react-native-community/netinfo'
 import * as Notifications from 'expo-notifications'
@@ -40,6 +41,7 @@ import type {
   QueuedRunNowResponse,
   QueuedRunStatus,
   QueuedTurn,
+  ReasoningSummaryStreamSnapshot,
   RemoteServer,
   DelegatedHubInfo,
   DelegatedHubStatus,
@@ -847,6 +849,8 @@ interface AppState {
   activeSessionIds: Set<string>
   /** Latest `subagent_state` record per subagent id, per chat; fed by the stream and the snapshot route, never the timeline. */
   subagentsBySession: Record<string, Record<string, Event>>
+  /** Ephemeral live reasoning stream snapshot per chat; never persisted to offline cache. */
+  reasoningStreams: Record<string, ReasoningSummaryStreamSnapshot>
   /** Completeness / 64-item truncation floor from the latest `/subagents` snapshot per chat. */
   subagentSnapshotMetaBySession: Record<string, SubagentSnapshotMeta>
   turnAdmissionTokens: Record<string, string>
@@ -1096,6 +1100,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   activeSessionIds: new Set(),
   onScreenSessionId: null,
   subagentsBySession: {},
+  reasoningStreams: {},
   subagentSnapshotMetaBySession: {},
   turnAdmissionTokens: {},
   sendingSessionIds: new Set(),
@@ -5209,6 +5214,7 @@ async function prepareServerProfileActivation(
       selectedSessionId: selected,
       snapshots: selected && snapshot ? { [selected]: snapshot } : {},
       subagentsBySession: {},
+      reasoningStreams: {},
       subagentSnapshotMetaBySession: {},
       historyWindow: null,
       loadingSessionId: null,
@@ -5653,6 +5659,7 @@ async function acceptHealthIdentity(
         selectedSessionId: selected,
         snapshots: selected && snapshot ? { [selected]: snapshot } : {},
         subagentsBySession: {},
+        reasoningStreams: {},
         subagentSnapshotMetaBySession: {},
         historyWindow: null,
         loadingOlder: {},
@@ -7146,6 +7153,17 @@ function startSelectedStream(
       if (event.type === 'raw_event') return
       applyLiveEvent(scope, event, set, get)
     }),
+    onReasoningStream: guarded(stream => {
+      if (stream.session_id !== sessionId) return
+      const previous = get().reasoningStreams[sessionId]
+      if (!shouldAcceptReasoningStream(previous, stream)) return
+      set(state => {
+        const next = { ...state.reasoningStreams }
+        if (stream.items.length === 0) delete next[sessionId]
+        else next[sessionId] = stream
+        return { reasoningStreams: next }
+      })
+    }),
     onState: guarded((connected, detail) => {
       if (connected) {
         cancelSyncRecovery(set)
@@ -7166,20 +7184,34 @@ function startSelectedStream(
         }
         cancelSyncRecovery(set)
         stopSelectedStream()
-        set(state => ({
-          liveConnected: false,
-          syncSessionId: sessionId,
-          syncStatus: 'error',
-          syncError: message,
-          error: message,
-          ...(detail.code === 4401 ? {
-            connected: false,
-            profiles: updateProfileRuntime(state.profiles, scope.profileId, { connectionState: 'offline', lastConnectionError: message, lastConnectionCheckedAt: Date.now() }),
-          } : {}),
-        }))
+        set(state => {
+          const nextReasoning = { ...state.reasoningStreams }
+          delete nextReasoning[sessionId]
+          return {
+            liveConnected: false,
+            syncSessionId: sessionId,
+            syncStatus: 'error',
+            syncError: message,
+            error: message,
+            reasoningStreams: nextReasoning,
+            ...(detail.code === 4401 ? {
+              connected: false,
+              profiles: updateProfileRuntime(state.profiles, scope.profileId, { connectionState: 'offline', lastConnectionError: message, lastConnectionCheckedAt: Date.now() }),
+            } : {}),
+          }
+        })
         if (detail.code === 4404) void get().refreshSessions()
       } else {
-        set({ liveConnected: false, syncSessionId: sessionId, syncStatus: 'reconnecting' })
+        set(state => {
+          const nextReasoning = { ...state.reasoningStreams }
+          delete nextReasoning[sessionId]
+          return {
+            liveConnected: false,
+            syncSessionId: sessionId,
+            syncStatus: 'reconnecting',
+            reasoningStreams: nextReasoning,
+          }
+        })
       }
     }),
     onProviderRuntime: guarded(event => {

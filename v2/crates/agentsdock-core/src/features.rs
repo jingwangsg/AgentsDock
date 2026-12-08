@@ -642,13 +642,16 @@ fn days_in_month(year: i32, month: u32) -> u32 {
 }
 
 #[derive(Debug, Clone)]
-enum CronTimeZone {
+pub struct CronTimeZone(CronTimeZoneInner);
+
+#[derive(Debug, Clone)]
+enum CronTimeZoneInner {
     Fixed(FixedOffset),
     Tzif(TzifZone),
 }
 
 impl CronTimeZone {
-    fn resolve(timezone: Option<&str>) -> Result<Self> {
+    pub fn resolve(timezone: Option<&str>) -> Result<Self> {
         let raw = timezone.unwrap_or("").trim();
         if raw.is_empty()
             || raw.eq_ignore_ascii_case("UTC")
@@ -657,23 +660,25 @@ impl CronTimeZone {
             || raw.eq_ignore_ascii_case("Etc/GMT")
             || raw.eq_ignore_ascii_case("Z")
         {
-            return Ok(Self::Fixed(FixedOffset::east_opt(0).unwrap()));
+            return Ok(Self(CronTimeZoneInner::Fixed(
+                FixedOffset::east_opt(0).unwrap(),
+            )));
         }
         if let Some(fixed) = parse_fixed_offset(raw) {
-            return Ok(Self::Fixed(fixed));
+            return Ok(Self(CronTimeZoneInner::Fixed(fixed)));
         }
         let tzif = TzifZone::load_system_iana(raw)?;
-        Ok(Self::Tzif(tzif))
+        Ok(Self(CronTimeZoneInner::Tzif(tzif)))
     }
 
-    fn offset_at_utc(&self, unix_sec: i64) -> i32 {
-        match self {
-            Self::Fixed(off) => off.local_minus_utc(),
-            Self::Tzif(zone) => zone.offset_at_utc(unix_sec),
+    pub fn offset_at_utc(&self, unix_sec: i64) -> i32 {
+        match &self.0 {
+            CronTimeZoneInner::Fixed(off) => off.local_minus_utc(),
+            CronTimeZoneInner::Tzif(zone) => zone.offset_at_utc(unix_sec),
         }
     }
 
-    fn utc_to_local(&self, unix_sec: i64) -> Result<NaiveDateTime> {
+    pub fn utc_to_local(&self, unix_sec: i64) -> Result<NaiveDateTime> {
         let off = self.offset_at_utc(unix_sec) as i64;
         let local_sec = unix_sec
             .checked_add(off)
@@ -685,14 +690,14 @@ impl CronTimeZone {
 
     /// Converts a local wall clock `naive` to its earliest valid UTC instant (`fold == 0`).
     /// Returns `None` if `naive` falls in a nonexistent DST spring-forward gap.
-    fn local_to_utc_first(&self, naive: NaiveDateTime) -> Option<DateTime<Utc>> {
+    pub fn local_to_utc_first(&self, naive: NaiveDateTime) -> Option<DateTime<Utc>> {
         let local_sec = naive.and_utc().timestamp();
-        match self {
-            Self::Fixed(off) => {
+        match &self.0 {
+            CronTimeZoneInner::Fixed(off) => {
                 let utc_sec = local_sec.checked_sub(off.local_minus_utc() as i64)?;
                 DateTime::from_timestamp(utc_sec, 0)
             }
-            Self::Tzif(zone) => {
+            CronTimeZoneInner::Tzif(zone) => {
                 let mut candidates = Vec::with_capacity(6);
                 for probe in [local_sec - 86_400, local_sec, local_sec + 86_400] {
                     let off = zone.offset_at_utc(probe);

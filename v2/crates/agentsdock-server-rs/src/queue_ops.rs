@@ -304,7 +304,11 @@ impl QueueCoordinator {
         Ok(TurnReceipt { status_code: StatusCode::ACCEPTED.as_u16(), body })
     }
 
-    fn build_provider_prompt(
+    pub(crate) fn mailbox(&self) -> Option<Arc<crate::mailbox_cross_chat::CrossChatMailbox>> {
+        self.mailbox.read().clone()
+    }
+
+    pub(crate) fn build_provider_prompt(
         &self,
         sess: &Session,
         prompt: &str,

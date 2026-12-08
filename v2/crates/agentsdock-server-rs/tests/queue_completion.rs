@@ -736,6 +736,7 @@ async fn recurring_chat_job_defers_silently_when_chat_busy_without_piling_queue(
                 model: None,
                 effort: None,
                 chat_references: Some(Vec::new()),
+                chat_routes: None,
                 team_references: Some(Vec::new()),
             },
             None,

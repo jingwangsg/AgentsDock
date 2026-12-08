@@ -1152,6 +1152,8 @@ pub struct AgentsDockEngine {
     /// Pending optimistic events held strictly in memory (never written as synthetic positive-seq rows
     /// into `LocalStore.events`, preventing `max_local_event_seq()` poisoning).
     pending_optimistic: Mutex<HashMap<(String, String), Vec<PendingOptimisticEvent>>>,
+    /// Active ephemeral `reasoning_summary_stream` snapshots held strictly in memory per `(ns, session_id)`.
+    live_reasoning_streams: Mutex<HashMap<(String, String), Event>>,
     /// Per-outbox-item retry backoff deadlines for transient errors.
     outbox_backoff: Mutex<HashMap<String, Instant>>,
     peer_identity: Mutex<DurablePeerIdentity>,
@@ -1284,6 +1286,7 @@ impl AgentsDockEngine {
             terminals: Arc::new(Mutex::new(HashMap::new())),
             surface_ws_terminals: Mutex::new(HashMap::new()),
             pending_optimistic: Mutex::new(HashMap::new()),
+            live_reasoning_streams: Mutex::new(HashMap::new()),
             outbox_backoff: Mutex::new(HashMap::new()),
             peer_identity: Mutex::new(peer_identity),
         })
@@ -1394,6 +1397,9 @@ impl AgentsDockEngine {
         self.pending_optimistic
             .lock()
             .remove(&(ns.to_string(), session_id.to_string()));
+        self.live_reasoning_streams
+            .lock()
+            .remove(&(ns.to_string(), session_id.to_string()));
     }
 
     fn prune_profile_caches(&self, pid: &str, ns: &str) {
@@ -1408,6 +1414,7 @@ impl AgentsDockEngine {
             }
         });
         self.pending_optimistic.lock().retain(|(n, _), _| n != ns);
+        self.live_reasoning_streams.lock().retain(|(n, _), _| n != ns);
         self.transport.clear_profile_etags(pid);
     }
 
@@ -1631,11 +1638,26 @@ impl AgentsDockEngine {
         map.retain(|_, list| !list.is_empty());
     }
 
+    fn update_live_reasoning_stream(&self, ns: &str, session_id: &str, snap: Option<Event>) {
+        let key = (ns.to_string(), session_id.to_string());
+        let has_items = snap
+            .as_ref()
+            .and_then(|ev| ev.extra.get("items").and_then(|v| v.as_array()))
+            .is_some_and(|arr| !arr.is_empty());
+        let mut streams = self.live_reasoning_streams.lock();
+        if let Some(ev) = snap.filter(|_| has_items) {
+            streams.insert(key, ev);
+        } else {
+            streams.remove(&key);
+        }
+    }
+
     fn merge_optimistic_events(
         &self,
         ns: &str,
         session_id: &str,
         mut events: Vec<Event>,
+        session_running: bool,
     ) -> Vec<Event> {
         let pending = self
             .pending_optimistic
@@ -1649,6 +1671,16 @@ impl AgentsDockEngine {
                 let mut ev = item.event;
                 ev.seq = next_seq;
                 events.push(ev);
+            }
+        }
+        if session_running {
+            if let Some(snap) = self
+                .live_reasoning_streams
+                .lock()
+                .get(&(ns.to_string(), session_id.to_string()))
+                .cloned()
+            {
+                events.push(snap);
             }
         }
         events
@@ -1869,29 +1901,33 @@ impl AgentsDockEngine {
                             .get_session(&ns, sid)
                             .ok()
                             .flatten()
-                            .map(|s| s.latest_event_seq > after || after == 0)
+                            .map(|s| s.latest_event_seq > after || after == 0 || s.running)
                             .unwrap_or(true);
                         if need_fetch {
-                            if let Ok(mut evs) = self.rt.block_on(
-                                self.transport
-                                    .fetch_session_events_legacy(&profile, sid, after, 200),
+                            if let Ok((mut evs, reasoning_snap)) = self.rt.block_on(
+                                self.transport.fetch_session_events_with_reasoning_legacy(
+                                    &profile, sid, after, 200,
+                                ),
                             ) {
-                                if fence.matches(&self.state.lock().scope) && !evs.is_empty() {
-                                    let threshold = self
-                                        .transport
-                                        .bw
-                                        .lock()
-                                        .skeleton_threshold_bytes()
-                                        as usize;
-                                    for ev in &mut evs {
-                                        if let Some((_sha, blob)) =
-                                            compact_event_for_bandwidth(ev, threshold)
-                                        {
-                                            let _ =
-                                                self.store.put_blob(&blob, Some("text/plain"));
+                                if fence.matches(&self.state.lock().scope) {
+                                    self.update_live_reasoning_stream(&ns, sid, reasoning_snap);
+                                    if !evs.is_empty() {
+                                        let threshold = self
+                                            .transport
+                                            .bw
+                                            .lock()
+                                            .skeleton_threshold_bytes()
+                                            as usize;
+                                        for ev in &mut evs {
+                                            if let Some((_sha, blob)) =
+                                                compact_event_for_bandwidth(ev, threshold)
+                                            {
+                                                let _ =
+                                                    self.store.put_blob(&blob, Some("text/plain"));
+                                            }
                                         }
+                                        let _ = self.store.upsert_events(&ns, &evs);
                                     }
-                                    let _ = self.store.upsert_events(&ns, &evs);
                                 }
                             }
                         }
@@ -3175,7 +3211,7 @@ impl AgentsDockEngine {
                     .ok_or_else(|| anyhow!("session not found"))?;
                 // Load full ascending session history (no 5000-event tail truncation).
                 let persisted = self.store.load_events_range_asc(&ns, &session_id, None)?;
-                let events = self.merge_optimistic_events(&ns, &session_id, persisted);
+                let events = self.merge_optimistic_events(&ns, &session_id, persisted, false);
                 let content = match format.as_str() {
                     "html" => export_session_html(&sess, &events),
                     "jsonl" => export_session_jsonl(&events),
@@ -5347,6 +5383,7 @@ impl AgentsDockEngine {
         let mut events_synced = 0usize;
         let mut pages_fetched = 0usize;
         let mut rewound = false;
+        let mut seen_reasoning_sids: HashSet<String> = HashSet::new();
         let threshold = self.transport.bw.lock().skeleton_threshold_bytes() as usize;
 
         for _ in 0..200 {
@@ -5440,6 +5477,12 @@ impl AgentsDockEngine {
             let mut parsed_events = Vec::new();
             for raw_e in &delta.events_json {
                 if let Ok(mut ev) = serde_json::from_slice::<Event>(raw_e) {
+                    if ev.event_type == "reasoning_summary_stream" {
+                        let sid = ev.session_id.clone();
+                        seen_reasoning_sids.insert(sid.clone());
+                        self.update_live_reasoning_stream(ns, &sid, Some(ev));
+                        continue;
+                    }
                     if !is_cold_catchup
                         && ev.event_type == "turn_finished"
                         && self.should_notify_persisted(
@@ -5481,6 +5524,11 @@ impl AgentsDockEngine {
                 && delta.events_json.is_empty()
                 && cur_lsn == prev_page_lsn;
             if !delta.has_more || no_progress {
+                for sid in cursor_map.keys() {
+                    if !seen_reasoning_sids.contains(sid) {
+                        self.update_live_reasoning_stream(ns, sid, None);
+                    }
+                }
                 break;
             }
         }
@@ -5526,6 +5574,10 @@ impl AgentsDockEngine {
                         let mut max_seq = after;
                         for raw_e in &ev_delta.events_json {
                             if let Ok(mut ev) = serde_json::from_slice::<Event>(raw_e) {
+                                if ev.event_type == "reasoning_summary_stream" {
+                                    self.update_live_reasoning_stream(ns, &first.id, Some(ev));
+                                    continue;
+                                }
                                 if ev.seq > max_seq {
                                     max_seq = ev.seq;
                                 }
@@ -5665,13 +5717,14 @@ impl AgentsDockEngine {
         let mut events_synced = 0usize;
         for sid in &sync_targets {
             let after = self.store.max_local_event_seq(ns, sid).unwrap_or(0);
-            let mut evs = self
+            let (mut evs, reasoning_snap) = self
                 .transport
-                .fetch_session_events_legacy(profile, sid, after, 200)
+                .fetch_session_events_with_reasoning_legacy(profile, sid, after, 200)
                 .await?;
             if !fence.matches(&self.state.lock().scope) {
                 return Ok(serde_json::json!({ "dropped_stale_scope": true }));
             }
+            self.update_live_reasoning_stream(ns, sid, reasoning_snap);
             for ev in &mut evs {
                 if let Some((_sha, blob)) = compact_event_for_bandwidth(ev, threshold) {
                     let _ = self.store.put_blob(&blob, Some("text/plain"));
@@ -5981,13 +6034,11 @@ impl AgentsDockEngine {
 
         if !ns.is_empty() {
             if let Some(ref sid) = active_sid {
-                let backend = sessions
-                    .iter()
-                    .find(|s| &s.id == sid)
-                    .map(|s| s.backend)
-                    .unwrap_or(Backend::Claude);
+                let active_sess = sessions.iter().find(|s| &s.id == sid);
+                let backend = active_sess.map(|s| s.backend).unwrap_or(Backend::Claude);
+                let running = active_sess.is_some_and(|s| s.running);
                 let persisted = self.store.load_events_page(&ns, sid, None, 200)?;
-                let events = self.merge_optimistic_events(&ns, sid, persisted);
+                let events = self.merge_optimistic_events(&ns, sid, persisted, running);
                 timeline = project_semantic_timeline(&events, backend);
 
                 let mut caches = self.md_caches.lock();
@@ -6030,13 +6081,11 @@ impl AgentsDockEngine {
             }
 
             if let Some(ref sid2) = secondary_sid {
-                let backend2 = sessions
-                    .iter()
-                    .find(|s| &s.id == sid2)
-                    .map(|s| s.backend)
-                    .unwrap_or(Backend::Claude);
+                let sec_sess = sessions.iter().find(|s| &s.id == sid2);
+                let backend2 = sec_sess.map(|s| s.backend).unwrap_or(Backend::Claude);
+                let running2 = sec_sess.is_some_and(|s| s.running);
                 let persisted2 = self.store.load_events_page(&ns, sid2, None, 200)?;
-                let events2 = self.merge_optimistic_events(&ns, sid2, persisted2);
+                let events2 = self.merge_optimistic_events(&ns, sid2, persisted2, running2);
                 secondary_timeline = project_semantic_timeline(&events2, backend2);
                 let mut caches = self.md_caches.lock();
                 for row in &secondary_timeline.rows {

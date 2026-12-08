@@ -2082,6 +2082,25 @@ export interface TimelineIndexLandmark {
 export interface TimelineIndex { session_id: string; landmarks: TimelineIndexLandmark[]; latest_seq: number; event_count: number }
 export interface FilesPage { files: AgentFile[]; total: number; offset: number; limit: number; has_more: boolean }
 
+export interface ReasoningSummaryStreamItem {
+  run_id: string
+  item_id: string
+  backend: 'codex' | 'gemini'
+  phase: 'summary' | 'reasoning'
+  text: string
+  after_seq: number
+  ts: string
+  text_truncated?: boolean
+}
+
+export interface ReasoningSummaryStreamSnapshot {
+  type: 'reasoning_summary_stream'
+  session_id: string
+  instance_id: string
+  revision: number
+  items: ReasoningSummaryStreamItem[]
+}
+
 export interface Snapshot {
   cacheVersion?: number
   session: Session

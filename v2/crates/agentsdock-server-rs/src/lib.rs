@@ -810,4 +810,203 @@ mod tests {
         assert_eq!(events.len(), 1, "canary mode must not append job_started/turn_started events");
         srv.shutdown_and_wait(Duration::from_secs(5)).await;
     }
+
+    #[tokio::test]
+    async fn end_to_end_engine_quic_reasoning_stream_and_session_archive_pauses_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let tok = "e2e-tok-0123456789";
+        let srv = RunningServer::start(ServerOptions {
+            bind_http: "127.0.0.1:0".parse().unwrap(),
+            bind_quic: "127.0.0.1:0".parse().unwrap(),
+            state_dir: dir.path().join("srv"),
+            auth_token: tok.into(),
+            server_name: "E2EHub".into(),
+        })
+        .await
+        .unwrap();
+        srv.services.jobs_store.set_guards(Some(4096));
+
+        let client = reqwest::Client::new();
+        let sess = srv
+            .store
+            .create_session(None, "LiveReasoning".into(), agentsdock_proto::Backend::Gemini, None, Some("/tmp".into()), None, None)
+            .unwrap();
+
+        // 1. Real AgentsDockEngine syncing over QUIC receives ephemeral reasoning_summary_stream
+        //    and projects it into timeline without persisting seq=0 into client SQLite.
+        let engine_db = dir.path().join("client.sqlite3");
+        let engine = Arc::new(agentsdock_core::engine::AgentsDockEngine::new(engine_db.to_str().unwrap()).unwrap());
+        let profile = agentsdock_proto::ServerProfile {
+            id: "p_e2e".into(),
+            name: "E2E".into(),
+            server_url: format!("http://{}", srv.http_addr),
+            quic_addr: Some(srv.quic_addr.to_string()),
+            cert_fingerprint_sha256: Some(srv.quic_cert_fingerprint.clone()),
+            access_token: tok.into(),
+            server_identity: None,
+            ssh_host: None,
+            hidden: false,
+            preferred_transport: agentsdock_proto::TransportKind::Adk2Quic,
+            bandwidth_mode: agentsdock_proto::BandwidthMode::Auto,
+        };
+        use agentsdock_core::engine::EngineCommand;
+        use agentsdock_core::timeline::TimelineRow;
+        assert!(engine.dispatch(EngineCommand::UpsertProfile { profile }).ok);
+        assert!(engine.dispatch(EngineCommand::SelectProfile { profile_id: "p_e2e".into() }).ok);
+        assert!(engine
+            .dispatch(EngineCommand::SelectSession {
+                session_id: Some(sess.id.clone()),
+                secondary_pane: false,
+            })
+            .ok);
+
+        let (_cancel_tx, _cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        srv.store.register_active_run(&sess.id, "run_q1", _cancel_tx);
+        srv.store
+            .append_event(
+                &sess.id,
+                agentsdock_proto::Event {
+                    event_type: "turn_started".into(),
+                    run_id: Some("run_q1".into()),
+                    backend: Some(agentsdock_proto::Backend::Gemini),
+                    prompt: Some("go on".into()),
+                    ..Default::default()
+                },
+                4096,
+            )
+            .unwrap();
+        let after_seq = srv.store.max_event_seq(&sess.id).unwrap();
+        srv.store
+            .emit_runner_event(
+                &sess.id,
+                agentsdock_proto::Event {
+                    event_type: "reasoning_delta".into(),
+                    run_id: Some("run_q1".into()),
+                    item_id: Some("gemini-thought-1".into()),
+                    backend: Some(agentsdock_proto::Backend::Gemini),
+                    text: Some("**Drafting jobs daemon**\n\nWiring wakeup notify.".into()),
+                    reasoning_after_seq: Some(after_seq),
+                    ..Default::default()
+                },
+                4096,
+            )
+            .unwrap();
+
+        let eng_bg = engine.clone();
+        let sync1 = tokio::task::spawn_blocking(move || eng_bg.dispatch(EngineCommand::SyncNow))
+            .await
+            .unwrap();
+        assert!(sync1.ok, "sync1 failed: {:?}", sync1.error);
+        assert_eq!(sync1.data["transport"], "adk2_quic");
+
+        let snap1 = engine.snapshot().unwrap();
+        assert!(
+            snap1.timeline.rows.iter().any(|r| matches!(
+                r,
+                TimelineRow::ReasoningTrace { summary, partial, .. }
+                if summary == "Drafting jobs daemon" && *partial
+            )),
+            "expected live ephemeral reasoning_trace in engine snapshot: {:?}",
+            snap1.timeline.rows
+        );
+        assert_eq!(
+            snap1.timeline.latest_seq, after_seq,
+            "ephemeral stream must not advance latest_seq"
+        );
+
+        // Complete the turn -> next SyncNow replaces live stream with durable reasoning_summary cleanly.
+        srv.store
+            .emit_runner_event(
+                &sess.id,
+                agentsdock_proto::Event {
+                    event_type: "reasoning_summary".into(),
+                    run_id: Some("run_q1".into()),
+                    item_id: Some("gemini-thought-1".into()),
+                    backend: Some(agentsdock_proto::Backend::Gemini),
+                    text: Some("**Drafting jobs daemon**\n\nCompleted cleanly.".into()),
+                    reasoning_after_seq: Some(after_seq),
+                    ..Default::default()
+                },
+                4096,
+            )
+            .unwrap();
+        srv.store
+            .append_event(
+                &sess.id,
+                agentsdock_proto::Event {
+                    event_type: "turn_finished".into(),
+                    run_id: Some("run_q1".into()),
+                    backend: Some(agentsdock_proto::Backend::Gemini),
+                    result_text: Some("All done.".into()),
+                    ..Default::default()
+                },
+                4096,
+            )
+            .unwrap();
+        srv.store.finish_active_run(&sess.id, "run_q1");
+
+        let eng_bg2 = engine.clone();
+        let sync2 = tokio::task::spawn_blocking(move || eng_bg2.dispatch(EngineCommand::SyncNow))
+            .await
+            .unwrap();
+        assert!(sync2.ok, "sync2 failed: {:?}", sync2.error);
+        let snap2 = engine.snapshot().unwrap();
+        let trace_rows2: Vec<&TimelineRow> = snap2
+            .timeline
+            .rows
+            .iter()
+            .filter(|r| matches!(r, TimelineRow::ReasoningTrace { .. }))
+            .collect();
+        assert_eq!(trace_rows2.len(), 1, "trace rows: {trace_rows2:?}");
+        assert!(matches!(
+            trace_rows2[0],
+            TimelineRow::ReasoningTrace { partial: false, .. }
+        ));
+        tokio::task::spawn_blocking(move || drop(engine))
+            .await
+            .unwrap();
+
+        // 2. Real HTTP PATCH /api/sessions/:id {archived: true} pauses active jobs;
+        //    DELETE /api/sessions/:id deletes them cleanly.
+        let created: serde_json::Value = client
+            .post(format!("http://{}/api/sessions/{}/jobs", srv.http_addr, sess.id))
+            .header("X-AgentsDock-Token", tok)
+            .json(&serde_json::json!({
+                "title": "Hourly Check",
+                "prompt": "check health",
+                "interval_seconds": 3600
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let jid = created["job"]["id"].as_str().unwrap().to_string();
+        assert_eq!(created["job"]["enabled"], true);
+
+        let arch_resp = client
+            .patch(format!("http://{}/api/sessions/{}", srv.http_addr, sess.id))
+            .header("X-AgentsDock-Token", tok)
+            .json(&serde_json::json!({ "archived": true }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(arch_resp.status(), reqwest::StatusCode::OK);
+        let paused = srv.services.jobs_store.get_job(&jid).unwrap();
+        assert!(!paused.enabled, "archiving chat over HTTP must pause its scheduled jobs");
+        assert!(paused.next_run_at.is_none());
+
+        let del_resp = client
+            .delete(format!("http://{}/api/sessions/{}", srv.http_addr, sess.id))
+            .header("X-AgentsDock-Token", tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_resp.status(), reqwest::StatusCode::OK);
+        assert!(srv.services.jobs_store.get_job(&jid).is_none(), "deleting chat over HTTP must delete its jobs");
+        assert!(srv.store.list_jobs().unwrap().is_empty());
+
+        srv.shutdown_and_wait(Duration::from_secs(5)).await;
+    }
 }

@@ -69,6 +69,7 @@ impl ServerServices {
             state_dir.clone(),
         ));
         jobs_store.set_queue_coordinator(queue_coord.clone());
+        store.set_jobs_owner(Arc::downgrade(&jobs_store));
 
         let mailbox = crate::mailbox_cross_chat::CrossChatMailbox::from_store(store.clone())
             .expect("open cross_chat.sqlite3");
@@ -748,6 +749,8 @@ struct SessionPageQuery {
     limit: usize,
     #[serde(default)]
     skeleton: bool,
+    #[serde(default)]
+    reasoning_stream: bool,
 }
 fn default_limit() -> usize {
     200
@@ -982,6 +985,14 @@ async fn get_session(
                     out.push_str(&pins_json);
                     out.push_str(r#","latest_seq":"#);
                     out.push_str(&latest_seq.to_string());
+                    if q.reasoning_stream {
+                        let rs_json = store
+                            .reasoning_stream_snapshot_if_active(&session_id)
+                            .and_then(|snap| serde_json::to_string(&snap).ok())
+                            .unwrap_or_else(|| "null".into());
+                        out.push_str(r#","reasoning_stream":"#);
+                        out.push_str(&rs_json);
+                    }
                     out.push('}');
                     return (
                         StatusCode::OK,
@@ -1007,7 +1018,7 @@ async fn get_session(
                 let events = sanitize_session_events_for_read(raw_events);
                 let queued_turns = store.list_queued(&session_id).unwrap_or_default();
                 let pins = store.list_pins(&session_id).unwrap_or_default();
-                Json(serde_json::json!({
+                let mut resp = serde_json::json!({
                     "session": session,
                     "events": events,
                     "total": events.len(),
@@ -1019,8 +1030,17 @@ async fn get_session(
                     "files": files,
                     "pins": pins,
                     "latest_seq": latest_seq
-                }))
-                .into_response()
+                });
+                if q.reasoning_stream {
+                    resp.as_object_mut().unwrap().insert(
+                        "reasoning_stream".into(),
+                        store
+                            .reasoning_stream_snapshot_if_active(&session_id)
+                            .and_then(|snap| serde_json::to_value(&snap).ok())
+                            .unwrap_or(serde_json::Value::Null),
+                    );
+                }
+                Json(resp).into_response()
             }
             Err(e) => ApiError::detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
         }
@@ -1070,6 +1090,9 @@ async fn patch_session(
                 }
                 if archiving {
                     store_bg.close_pty(&sid_bg);
+                    if let Some(jobs) = store_bg.jobs_owner() {
+                        jobs.pause_for_session(&sid_bg);
+                    }
                 }
                 Ok((s, archiving))
             }
@@ -1101,8 +1124,12 @@ async fn delete_session(
         return resp;
     }
     let sid_bg = session_id.clone();
-    match tokio::task::spawn_blocking(move || store.delete_session_checked(&sid_bg)).await {
+    let store_bg = store.clone();
+    match tokio::task::spawn_blocking(move || store_bg.delete_session_checked(&sid_bg)).await {
         Ok(Ok(true)) => {
+            if let Some(jobs) = store.jobs_owner() {
+                jobs.delete_for_session(&session_id);
+            }
             let _ = crate::port_tunnel::retire_session_tunnels(&session_id).await;
             (StatusCode::OK, Json(serde_json::json!({ "ok": true, "deleted": true }))).into_response()
         }
@@ -2473,7 +2500,7 @@ mod tests {
             State(store.clone()),
             headers.clone(),
             Path(sess.id.clone()),
-            Query(SessionPageQuery { after: 0, before: None, limit: 4, skeleton: false }),
+            Query(SessionPageQuery { after: 0, before: None, limit: 4, skeleton: false, reasoning_stream: false }),
         )
         .await;
         assert_eq!(resp.status(), StatusCode::OK);
@@ -2493,7 +2520,7 @@ mod tests {
             State(store.clone()),
             headers.clone(),
             Path(sess.id.clone()),
-            Query(SessionPageQuery { after: 2, before: None, limit: 3, skeleton: false }),
+            Query(SessionPageQuery { after: 2, before: None, limit: 3, skeleton: false, reasoning_stream: false }),
         )
         .await;
         assert_eq!(resp.status(), StatusCode::OK);
@@ -2513,7 +2540,7 @@ mod tests {
             State(store.clone()),
             headers,
             Path(sess.id.clone()),
-            Query(SessionPageQuery { after: 7, before: None, limit: 10, skeleton: false }),
+            Query(SessionPageQuery { after: 7, before: None, limit: 10, skeleton: false, reasoning_stream: false }),
         )
         .await;
         assert_eq!(resp.status(), StatusCode::OK);

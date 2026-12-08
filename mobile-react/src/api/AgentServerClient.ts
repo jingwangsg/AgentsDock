@@ -1,5 +1,6 @@
 import { File } from 'expo-file-system'
 import { rustCoreAvailable, rustFleetRemoveSession, rustQuicSyncDeltaAsync } from 'agentsdock-rust-core'
+import { isReasoningSummaryStream } from '../lib/reasoning-stream'
 
 import type {
   AgentFile,
@@ -8,6 +9,7 @@ import type {
   BulkImportSessionResult,
   LocalSessionCandidate,
   AgentCrossChatRoutesSnapshot,
+  ReasoningSummaryStreamSnapshot,
   CodexKillWritersResult,
   DeleteAgentCrossChatRouteResponse,
   QueuedCrossChatDeliveryIdentity,
@@ -223,6 +225,7 @@ export interface WebSocketStateDetail {
 export interface TimelineStreamHandlers {
   onEvent: (event: Event) => void
   onState: (connected: boolean, detail?: WebSocketStateDetail) => void
+  onReasoningStream?: (snapshot: ReasoningSummaryStreamSnapshot) => void
   onProviderRuntime?: (event: ProviderRuntimeChanged) => void
   onProviderUsage?: (backend: UsageBackend) => void
   onSideChatChanged?: (revision: number) => void
@@ -1526,7 +1529,7 @@ export class AgentServerClient {
   }
 
   stream(sessionId: string, after: number, handlers: TimelineStreamHandlers): () => void {
-    const { onEvent, onState, onProviderRuntime, onProviderUsage, onSideChatChanged, onCanvasCommentsChanged } = handlers
+    const { onEvent, onState, onReasoningStream, onProviderRuntime, onProviderUsage, onSideChatChanged, onCanvasCommentsChanged } = handlers
     const scope = this.captureScope()
     const endpoint = new URL(buildURL(scope.configuration.baseURL, `/api/sessions/${encodeURIComponent(sessionId)}/events`))
     endpoint.protocol = endpoint.protocol === 'https:' ? 'wss:' : 'ws:'
@@ -1578,6 +1581,8 @@ export class AgentServerClient {
       const url = new URL(endpoint)
       url.searchParams.set('after', String(lastSeq))
       url.searchParams.set('visible', 'true')
+      url.searchParams.set('reasoning_stream', 'true')
+      url.searchParams.set('reasoning_text', 'true')
       // Once /api/health advertised websocket_auth_v1 the token travels as a
       // subprotocol, in the desktop client's exact `agentsdock-token.<base64url>`
       // form, instead of a query parameter that proxies and access logs see.
@@ -1619,6 +1624,12 @@ export class AgentServerClient {
         if (stopped || socket !== connectingSocket) return
         try {
           const packet = JSON.parse(String(message.data)) as unknown
+          if (packet && typeof packet === 'object' && 'type' in packet && (packet as Record<string, unknown>).type === 'reasoning_summary_stream') {
+            if (isReasoningSummaryStream(packet) && packet.session_id === sessionId) {
+              onReasoningStream?.(packet)
+            }
+            return
+          }
           if (isProviderUsageChanged(packet)) {
             if (packet.session_id === sessionId) onProviderUsage?.(packet.backend)
             return

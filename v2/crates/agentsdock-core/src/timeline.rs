@@ -517,7 +517,9 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
         .collect();
 
     for ev in events {
-        latest_seq = latest_seq.max(ev.seq);
+        if ev.event_type != "reasoning_summary_stream" {
+            latest_seq = latest_seq.max(ev.seq);
+        }
 
         if is_internal_hidden_event(ev) {
             continue;
@@ -1164,6 +1166,86 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
                 }
             }
 
+            "reasoning_summary_stream" if ev.extra.get("items").and_then(|v| v.as_array()).is_some() => {
+                open_assistant_idx = None;
+                open_reasoning_idx = None;
+                let items = ev.extra.get("items").and_then(|v| v.as_array()).unwrap();
+                let mut synth_seq = latest_seq;
+                for item in items {
+                    let text = item.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                    if text.trim().is_empty() {
+                        continue;
+                    }
+                    let rid = item
+                        .get("run_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+                    // Durable terminal or durable reasoning_summary always wins over a stale live snapshot.
+                    if let Some(ref r) = rid {
+                        if runs_map.get(r).is_some_and(|run| !run.active) {
+                            continue;
+                        }
+                    }
+                    let iid = item
+                        .get("item_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+                    if let Some(ref key_iid) = iid {
+                        if reasoning_rows_by_key.contains_key(&(rid.clone(), key_iid.clone())) {
+                            continue;
+                        }
+                    }
+                    let item_backend = item
+                        .get("backend")
+                        .and_then(|v| v.as_str())
+                        .and_then(|b| serde_json::from_value::<Backend>(serde_json::Value::String(b.to_string())).ok())
+                        .unwrap_or(effective_backend);
+                    let after_seq = item
+                        .get("after_seq")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(latest_seq)
+                        .max(0);
+                    let ts = item
+                        .get("ts")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&ev.ts)
+                        .to_string();
+                    synth_seq += 1;
+                    let body = text.to_string();
+                    let summary_line = reasoning_summary_line(&body);
+                    if let Some(ref r) = rid {
+                        if let Some(run) = runs_map.get_mut(r) {
+                            run.reasoning_count += 1;
+                        }
+                    }
+                    let placement_seq = if matches!(item_backend, Backend::Codex | Backend::Gemini) {
+                        after_seq
+                    } else {
+                        synth_seq
+                    };
+                    let idx = rows.len();
+                    rows.push(TimelineRow::ReasoningTrace {
+                        seq: synth_seq,
+                        placement_seq,
+                        ts,
+                        run_id: rid.clone(),
+                        backend: Some(item_backend),
+                        summary: summary_line,
+                        body,
+                        partial: true,
+                        collapsed_by_default: true,
+                    });
+                    if let Some(key_iid) = iid {
+                        reasoning_rows_by_key.insert((rid, key_iid), idx);
+                    }
+                }
+            }
+
             "reasoning" | "thinking" | "reasoning_summary" | "reasoning_summary_stream" => {
                 open_assistant_idx = None;
                 open_reasoning_idx = None;
@@ -1552,23 +1634,39 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
                 });
             }
 
-            "job_started" | "job_ran" => {
+            "job_started" | "job_ran" | "job_finished" | "job_deferred" | "job_created" => {
                 open_assistant_idx = None;
                 open_reasoning_idx = None;
-                let fallback = if ev_type == "job_started" {
-                    "Scheduled job started"
+                let fallback = match ev_type {
+                    "job_started" => "Scheduled job started",
+                    "job_finished" => "Scheduled job finished",
+                    "job_deferred" => "Scheduled job deferred",
+                    "job_created" => "Scheduled job created",
+                    _ => "Scheduled job ran",
+                };
+                let level = if ev_type == "job_finished"
+                    && (ev.is_error == Some(true)
+                        || ev.extra.get("status").and_then(|v| v.as_str()) == Some("failed"))
+                {
+                    "error"
                 } else {
-                    "Scheduled job ran"
+                    "info"
                 };
                 let msg = ev
-                    .message
+                    .result_text
                     .clone()
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| ev_type == "job_finished" && !s.trim().is_empty())
+                    .or_else(|| ev.message.clone().filter(|s| !s.is_empty()))
                     .or_else(|| {
                         ev.extra
-                            .get("job")
-                            .and_then(|j| j.get("title"))
+                            .get("job_title")
                             .and_then(|v| v.as_str())
+                            .or_else(|| {
+                                ev.extra
+                                    .get("job")
+                                    .and_then(|j| j.get("title"))
+                                    .and_then(|v| v.as_str())
+                            })
                             .filter(|s| !s.is_empty())
                             .map(|title| format!("{}: {}", fallback, title))
                     })
@@ -1576,7 +1674,7 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
                 rows.push(TimelineRow::SystemNotice {
                     seq: ev.seq,
                     ts: ev.ts.clone(),
-                    level: "info".into(),
+                    level: level.into(),
                     message: msg,
                 });
             }
@@ -3038,5 +3136,90 @@ mod tests {
             user_msgs,
             vec![(1, "First question", true), (4, "Steered follow-up", false)]
         );
+    }
+
+    #[test]
+    fn projects_ephemeral_reasoning_summary_stream_items_without_advancing_latest_seq() {
+        let mut snap_extra = BTreeMap::new();
+        snap_extra.insert("revision".into(), serde_json::json!(4));
+        snap_extra.insert(
+            "items".into(),
+            serde_json::json!([{
+                "run_id": "run_live",
+                "item_id": "gemini-thought-1",
+                "backend": "gemini",
+                "phase": "summary",
+                "text": "**Writing jobs_daemon.rs**\n\nDrafting RRULE.",
+                "after_seq": 2,
+                "ts": "2026-12-08T09:10:00Z"
+            }]),
+        );
+        let stream_ev = Event {
+            seq: 0,
+            session_id: "s1".into(),
+            event_type: "reasoning_summary_stream".into(),
+            ts: "2026-12-08T09:10:00Z".into(),
+            extra: snap_extra,
+            ..Default::default()
+        };
+        let live_events = vec![
+            Event {
+                seq: 1,
+                session_id: "s1".into(),
+                event_type: "turn_started".into(),
+                run_id: Some("run_live".into()),
+                backend: Some(Backend::Gemini),
+                prompt: Some("go on".into()),
+                ..Default::default()
+            },
+            Event {
+                seq: 2,
+                session_id: "s1".into(),
+                event_type: "process_started".into(),
+                run_id: Some("run_live".into()),
+                backend: Some(Backend::Gemini),
+                ..Default::default()
+            },
+            stream_ev.clone(),
+        ];
+        let tl = project_semantic_timeline(&live_events, Backend::Gemini);
+        assert_eq!(tl.latest_seq, 2, "ephemeral stream must never advance latest_seq");
+        let traces: Vec<(&str, &str, i64, bool)> = tl
+            .rows
+            .iter()
+            .filter_map(|r| match r {
+                TimelineRow::ReasoningTrace { summary, body, placement_seq, partial, .. } => {
+                    Some((summary.as_str(), body.as_str(), *placement_seq, *partial))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(traces.len(), 1);
+        assert_eq!(traces[0].0, "Writing jobs_daemon.rs");
+        assert!(traces[0].1.contains("Drafting RRULE."));
+        assert_eq!(traces[0].2, 2);
+        assert!(traces[0].3);
+
+        // Durable reasoning_summary for same (run_id, item_id) wins and avoids duplicate rows.
+        let mut settled = live_events[..2].to_vec();
+        settled.push(Event {
+            seq: 3,
+            session_id: "s1".into(),
+            event_type: "reasoning_summary".into(),
+            run_id: Some("run_live".into()),
+            item_id: Some("gemini-thought-1".into()),
+            backend: Some(Backend::Gemini),
+            text: Some("**Writing jobs_daemon.rs**\n\nFinal persisted.".into()),
+            reasoning_after_seq: Some(2),
+            ..Default::default()
+        });
+        settled.push(stream_ev);
+        let tl_settled = project_semantic_timeline(&settled, Backend::Gemini);
+        let count = tl_settled
+            .rows
+            .iter()
+            .filter(|r| matches!(r, TimelineRow::ReasoningTrace { .. }))
+            .count();
+        assert_eq!(count, 1, "durable summary must suppress stale ephemeral stream duplicate");
     }
 }

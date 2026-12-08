@@ -5,6 +5,7 @@ import { ArrowDown, ArrowUp, RefreshCw } from 'lucide-react-native'
 import { codexLifecycleSemanticKey, isHandoffDigestEvent, isTimelineError, projectPresentableHistory, projectTimeline, type TimelineRow } from '../lib/timeline'
 import { liveTimelineAdvanced, shouldShowTimelineLatest, timelineMaintainVisiblePosition, timelineTargetRowIndex } from '../lib/timeline-history-navigation'
 import { mergeHistoryWithLiveSnapshot } from '../lib/timeline-memory'
+import { mergeReasoningStreamEvents } from '../lib/reasoning-stream'
 import { reuseStableTimelineRows } from '../lib/timeline-row-reuse'
 import { noteUserScroll, useAppStore } from '../store/useAppStore'
 import { usePalette } from '../theme'
@@ -50,6 +51,7 @@ export function Timeline({ sessionId, scrollRequest, keyboardVisible, keyboardSe
     [activeHistoryWindow, liveSnapshot],
   )
   const loading = useAppStore(state => state.loadingSessionId === sessionId)
+  const liveReasoningStream = useAppStore(state => state.reasoningStreams[sessionId])
   const loadingOlder = useAppStore(state => Boolean(state.loadingOlder[sessionId]))
   const hasSubagentSnapshot = useAppStore(state => Boolean(state.subagentSnapshotMetaBySession[sessionId]))
   const loadOlder = useAppStore(state => state.loadOlder)
@@ -73,8 +75,14 @@ export function Timeline({ sessionId, scrollRequest, keyboardVisible, keyboardSe
       // The live snapshot can replace the session while both arrays stay the same.
       && snapshot?.session.backend === activeHistoryWindow.snapshot.session.backend
       ? projectedHistoryRows
-      : projectTimeline(snapshot?.events ?? [], snapshot?.files ?? [], snapshot?.session.backend),
-    [activeHistoryWindow, projectedHistoryRows, snapshot?.events, snapshot?.files, snapshot?.session.backend],
+      : projectTimeline(
+        activeHistoryWindow?.detached
+          ? (snapshot?.events ?? [])
+          : mergeReasoningStreamEvents(snapshot?.events ?? [], liveReasoningStream, sessionId),
+        snapshot?.files ?? [],
+        snapshot?.session.backend,
+      ),
+    [activeHistoryWindow, projectedHistoryRows, snapshot?.events, snapshot?.files, snapshot?.session.backend, liveReasoningStream, sessionId],
   )
   const rows = useMemo(() => {
     const next = reuseStableTimelineRows(stableRows.current, projectedRows)

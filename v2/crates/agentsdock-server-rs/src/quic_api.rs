@@ -298,6 +298,14 @@ async fn handle_quic_stream(
                             events_json.push(safe.into_bytes());
                         }
                     }
+                    if req.include_reasoning_stream {
+                        if let Some(snap) = store_bg.reasoning_stream_snapshot_if_active(&cursor.session_id) {
+                            let serialized = serde_json::to_string(&snap)?;
+                            if let Some(safe) = client_safe_event_json(&serialized, &cursor.session_id) {
+                                events_json.push(safe.into_bytes());
+                            }
+                        }
+                    }
                 }
 
                 let mut deleted_set: BTreeSet<String> = store_bg
@@ -591,6 +599,30 @@ async fn handle_subscribe_events_stream(
     )
     .await?;
 
+    // Immediately deliver any active ephemeral reasoning streams for subscribed sessions.
+    for sid in &session_filter {
+        if let Some(snap) = store.reasoning_stream_snapshot_if_active(sid) {
+            if let Ok(serialized) = serde_json::to_string(&snap) {
+                if let Some(safe) = client_safe_event_json(&serialized, sid) {
+                    if write_push_event(
+                        writer,
+                        PushEvent {
+                            kind: "timeline_event".into(),
+                            server_global_lsn: store.global_lsn(),
+                            session_id: sid.clone(),
+                            payload_json: safe.into_bytes(),
+                        },
+                    )
+                    .await
+                    .is_err()
+                    {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+
     let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(25));
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     heartbeat.tick().await; // consume immediate first tick
@@ -607,6 +639,28 @@ async fn handle_subscribe_events_stream(
                             session_filter = upd.session_ids.into_iter().filter(|s| !s.trim().is_empty()).collect();
                             include_summaries = upd.include_summaries;
                             threshold = upd.skeleton_threshold_bytes as usize;
+                            for sid in &session_filter {
+                                if let Some(snap) = store.reasoning_stream_snapshot_if_active(sid) {
+                                    if let Ok(serialized) = serde_json::to_string(&snap) {
+                                        if let Some(safe) = client_safe_event_json(&serialized, sid) {
+                                            if write_push_event(
+                                                writer,
+                                                PushEvent {
+                                                    kind: "event".into(),
+                                                    server_global_lsn: store.global_lsn(),
+                                                    session_id: sid.clone(),
+                                                    payload_json: safe.into_bytes(),
+                                                },
+                                            )
+                                            .await
+                                            .is_err()
+                                            {
+                                                return Ok(());
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                     Ok(None) | Err(_) => break,
@@ -957,6 +1011,21 @@ async fn execute_control_cmd(
                 .map_err(|e| (500, e.to_string()))
         }
         "create_job" => {
+            if let Some(jobs) = store.jobs_owner() {
+                let body: crate::jobs_daemon::CreateJobBody = serde_json::from_value(parsed.clone())
+                    .map_err(|e| (422, format!("invalid job payload: {e}")))?;
+                let forced_sid = if body.session_id.as_deref().map(str::trim).unwrap_or("").is_empty()
+                    && !cmd.session_id.trim().is_empty()
+                {
+                    Some(cmd.session_id.as_str())
+                } else {
+                    None
+                };
+                let created = jobs
+                    .create_job(body, forced_sid)
+                    .map_err(|(code, msg)| (code.as_u16() as u32, msg))?;
+                return serde_json::to_vec(&created).map_err(|e| (500, e.to_string()));
+            }
             let mut job: Job = serde_json::from_value(parsed.clone())
                 .map_err(|e| (422, format!("invalid job payload: {e}")))?;
             if job.session_id.is_empty() {
@@ -976,6 +1045,15 @@ async fn execute_control_cmd(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| (400, "job_id is required".into()))?;
+            if let Some(jobs) = store.jobs_owner() {
+                let deleted = match jobs.delete_job(job_id, None) {
+                    Ok(d) => d,
+                    Err((axum::http::StatusCode::NOT_FOUND, _)) => false,
+                    Err((code, msg)) => return Err((code.as_u16() as u32, msg)),
+                };
+                return serde_json::to_vec(&serde_json::json!({ "deleted": deleted, "job_id": job_id }))
+                    .map_err(|e| (500, e.to_string()));
+            }
             let deleted = delete_job_in_sqlite(db_path, job_id).map_err(|e| (500, e.to_string()))?;
             if deleted > 0 {
                 store.refresh_jobs_count();
@@ -1488,6 +1566,148 @@ mod tests {
         }
         assert!(saw_summary, "expected live session_summary over ADK2 QUIC push");
         assert!(saw_event, "expected live timeline_event over ADK2 QUIC push");
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn quic_sync_and_push_deliver_live_reasoning_summary_stream_without_persisting() {
+        let (store, _db_path, addr, fp, srv) = spawn_quic_fixture("rs-tok").await;
+        let sess = store
+            .create_session(None, "ReasoningChat".into(), Backend::Gemini, None, None, None, None)
+            .unwrap();
+        store
+            .append_event(
+                &sess.id,
+                agentsdock_proto::Event {
+                    event_type: "turn_started".into(),
+                    run_id: Some("run_live".into()),
+                    backend: Some(Backend::Gemini),
+                    prompt: Some("go on".into()),
+                    ..Default::default()
+                },
+                4096,
+            )
+            .unwrap();
+        let after_seq = store.max_event_seq(&sess.id).unwrap();
+        // Emit ephemeral reasoning_delta -> must NOT persist to SQLite, MUST appear in QUIC SyncReq & push.
+        let persisted = store
+            .emit_runner_event(
+                &sess.id,
+                agentsdock_proto::Event {
+                    event_type: "reasoning_delta".into(),
+                    run_id: Some("run_live".into()),
+                    item_id: Some("gemini-thought-1".into()),
+                    backend: Some(Backend::Gemini),
+                    text: Some("**Writing jobs_daemon.rs**\n\nDrafting RRULE.".into()),
+                    reasoning_after_seq: Some(after_seq),
+                    ..Default::default()
+                },
+                4096,
+            )
+            .unwrap();
+        assert!(persisted.is_none());
+
+        let client = QuicClient::new_pinned(&fp).unwrap();
+        let conn = client.connect(addr, "agentsdock.local").await.unwrap();
+
+        // 1. SyncReq with include_reasoning_stream=false omits ephemeral stream.
+        let req_off = WireEnvelope {
+            body: Some(wire_envelope::Body::SyncReq(SyncRequest {
+                auth_token: "rs-tok".into(),
+                client_global_lsn: 0,
+                open_sessions: vec![SessionCursor { session_id: sess.id.clone(), after_seq }],
+                max_bytes_per_sec: 0,
+                skeleton_threshold_bytes: 0,
+                include_reasoning_stream: false,
+            })),
+        };
+        let Some(wire_envelope::Body::SyncDelta(delta_off)) = send_envelope(&conn, &req_off).await.unwrap().body else {
+            panic!("expected SyncDelta");
+        };
+        assert!(delta_off.events_json.is_empty());
+
+        // 2. SyncReq with include_reasoning_stream=true returns active reasoning_summary_stream snapshot.
+        let req_on = WireEnvelope {
+            body: Some(wire_envelope::Body::SyncReq(SyncRequest {
+                auth_token: "rs-tok".into(),
+                client_global_lsn: 0,
+                open_sessions: vec![SessionCursor { session_id: sess.id.clone(), after_seq }],
+                max_bytes_per_sec: 0,
+                skeleton_threshold_bytes: 0,
+                include_reasoning_stream: true,
+            })),
+        };
+        let Some(wire_envelope::Body::SyncDelta(delta_on)) = send_envelope(&conn, &req_on).await.unwrap().body else {
+            panic!("expected SyncDelta");
+        };
+        assert_eq!(delta_on.events_json.len(), 1);
+        let snap: serde_json::Value = serde_json::from_slice(&delta_on.events_json[0]).unwrap();
+        assert_eq!(snap["type"], "reasoning_summary_stream");
+        assert_eq!(snap["seq"], 0);
+        assert_eq!(snap["items"][0]["run_id"], "run_live");
+        assert_eq!(snap["items"][0]["item_id"], "gemini-thought-1");
+        assert!(snap["items"][0]["text"].as_str().unwrap().contains("Writing jobs_daemon.rs"));
+
+        // 3. QUIC push stream delivers the active snapshot immediately upon subscribing.
+        let sync_client = agentsdock_core::sync::DualTransportClient::new().unwrap();
+        let profile = agentsdock_proto::ServerProfile {
+            id: "p_rs".into(),
+            name: "Local".into(),
+            server_url: "http://127.0.0.1:1".into(),
+            quic_addr: Some(addr.to_string()),
+            cert_fingerprint_sha256: Some(fp),
+            access_token: "rs-tok".into(),
+            server_identity: None,
+            ssh_host: None,
+            hidden: false,
+            preferred_transport: agentsdock_proto::TransportKind::Adk2Quic,
+            bandwidth_mode: agentsdock_proto::BandwidthMode::Auto,
+        };
+        let mut sub = sync_client
+            .open_quic_push_stream(&profile, addr, vec![sess.id.clone()], false, 0)
+            .await
+            .unwrap();
+        let push_ev = tokio::time::timeout(std::time::Duration::from_secs(2), sub.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("expected initial reasoning_summary_stream push frame");
+        assert_eq!(push_ev.kind, "timeline_event");
+        let push_json: serde_json::Value = serde_json::from_slice(&push_ev.payload_json).unwrap();
+        assert_eq!(push_json["type"], "reasoning_summary_stream");
+        assert_eq!(push_json["items"][0]["item_id"], "gemini-thought-1");
+
+        // 4. Persisting durable reasoning_summary clears the active stream from SyncReq.
+        store
+            .emit_runner_event(
+                &sess.id,
+                agentsdock_proto::Event {
+                    event_type: "reasoning_summary".into(),
+                    run_id: Some("run_live".into()),
+                    item_id: Some("gemini-thought-1".into()),
+                    backend: Some(Backend::Gemini),
+                    text: Some("**Writing jobs_daemon.rs**\n\nFinal.".into()),
+                    reasoning_after_seq: Some(after_seq),
+                    ..Default::default()
+                },
+                4096,
+            )
+            .unwrap();
+        let new_after = store.max_event_seq(&sess.id).unwrap();
+        let req_cleared = WireEnvelope {
+            body: Some(wire_envelope::Body::SyncReq(SyncRequest {
+                auth_token: "rs-tok".into(),
+                client_global_lsn: 0,
+                open_sessions: vec![SessionCursor { session_id: sess.id.clone(), after_seq: new_after }],
+                max_bytes_per_sec: 0,
+                skeleton_threshold_bytes: 0,
+                include_reasoning_stream: true,
+            })),
+        };
+        let Some(wire_envelope::Body::SyncDelta(delta_cleared)) = send_envelope(&conn, &req_cleared).await.unwrap().body else {
+            panic!("expected SyncDelta");
+        };
+        assert!(delta_cleared.events_json.is_empty(), "cleared reasoning stream must not be resent");
         srv.abort();
     }
 }

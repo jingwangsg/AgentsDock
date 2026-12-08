@@ -534,6 +534,48 @@ impl DualTransportClient {
         Ok(out)
     }
 
+    /// Fetches a session's timeline page AND any active ephemeral `reasoning_summary_stream`
+    /// snapshot over Legacy HTTP/1.1 (`reasoning_stream=true`).
+    pub async fn fetch_session_events_with_reasoning_legacy(
+        &self,
+        profile: &ServerProfile,
+        session_id: &str,
+        after_seq: i64,
+        limit: usize,
+    ) -> Result<(Vec<Event>, Option<Event>)> {
+        let sid_enc = encode_path_segment(session_id);
+        let path = if after_seq > 0 {
+            format!(
+                "/api/sessions/{}?after={}&limit={}&reasoning_stream=true",
+                sid_enc, after_seq, limit
+            )
+        } else {
+            format!(
+                "/api/sessions/{}?after=0&limit={}&tail=true&reasoning_stream=true",
+                sid_enc, limit
+            )
+        };
+        let raw = self.get_revalidated(profile, &path).await?;
+        let val: serde_json::Value = serde_json::from_slice(&raw)?;
+        let arr = val
+            .get("events")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            if let Ok(ev) = serde_json::from_value::<Event>(item) {
+                out.push(ev);
+            }
+        }
+        let reasoning_stream = val
+            .get("reasoning_stream")
+            .filter(|v| v.is_object())
+            .and_then(|v| serde_json::from_value::<Event>(v.clone()).ok())
+            .filter(|ev| ev.event_type == "reasoning_summary_stream");
+        Ok((out, reasoning_stream))
+    }
+
     /// Fetches older events (`seq < before_seq`) over Legacy HTTP/1.1 for upward history pagination.
     pub async fn fetch_session_events_before_legacy(
         &self,

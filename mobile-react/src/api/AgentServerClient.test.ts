@@ -1603,7 +1603,52 @@ try {
     hubSocket.url.startsWith('ws://hub.example:7850/api/remote/abc123/api/sessions/session-hub/events'),
     `A hub-proxied WS URL must swap only the protocol and keep the proxy prefix, got ${hubSocket.url}`,
   )
+  assert(
+    new URL(hubSocket.url).searchParams.get('reasoning_stream') === 'true'
+      && new URL(hubSocket.url).searchParams.get('reasoning_text') === 'true',
+    `Timeline stream must request live reasoning stream snapshots, got ${hubSocket.url}`,
+  )
   hubProxied.dispose()
+
+  // Transient reasoning_summary_stream snapshots carry seq=0 and must route to
+  // onReasoningStream without being dropped by lastSeq or advancing the durable cursor.
+  FakeWebSocket.instances = []
+  const streamClient = new AgentServerClient('http://stream.example:7850', 'stream-token', { requireValidation: false })
+  const receivedEvents: number[] = []
+  const receivedStreams: number[] = []
+  streamClient.stream('session-live', 407, {
+    onEvent: ev => receivedEvents.push(ev.seq),
+    onState: () => undefined,
+    onReasoningStream: snap => receivedStreams.push(snap.revision),
+  })
+  const liveSocket = FakeWebSocket.instances[0]
+  assert(liveSocket, 'Expected timeline socket for reasoning stream test')
+  liveSocket.onmessage?.({
+    data: JSON.stringify({
+      type: 'reasoning_summary_stream',
+      seq: 0,
+      session_id: 'session-live',
+      instance_id: 'srv-1',
+      revision: 7,
+      items: [{
+        run_id: 'run-1',
+        item_id: 'gemini-thought-1',
+        backend: 'gemini',
+        phase: 'summary',
+        text: '**Writing jobs_daemon.rs**\n\nDrafting RRULE.',
+        after_seq: 407,
+        ts: '2026-12-08T09:10:00Z',
+      }],
+    }),
+  })
+  liveSocket.onmessage?.({ data: JSON.stringify({ type: 'reasoning_summary_stream', seq: 999 }) })
+  liveSocket.onmessage?.({ data: JSON.stringify({ id: 'e408', session_id: 'session-live', seq: 408, type: 'assistant_text', ts: '2026-12-08T09:11:00Z', text: 'ok' }) })
+  assert(
+    JSON.stringify(receivedStreams) === JSON.stringify([7])
+      && JSON.stringify(receivedEvents) === JSON.stringify([408]),
+    `Expected reasoning stream rev [7] and durable seq [408], got streams=${JSON.stringify(receivedStreams)} events=${JSON.stringify(receivedEvents)}`,
+  )
+  streamClient.dispose()
 
   // Token subprotocol negotiation follows the desktop client: query token until
   // /api/health advertises websocket_auth_v1, then `agentsdock-token.<base64url>`.

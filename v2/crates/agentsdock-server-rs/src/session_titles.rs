@@ -74,6 +74,9 @@ pub fn build_provider_runtime_instructions(
     ctx.push_str(
         "- Cross-chat DMs/handoffs: match each @Title to its exact `route_id` in `[AgentsDock chat reference routes]` and use `chats list|send|ask|inbox|read|new|respond-current`.\n",
     );
+    ctx.push_str(
+        "- Scheduled jobs: manage recurring or one-shot jobs for this chat with `jobs list|get|runs|create|update|delete` (do not replace scheduled jobs with ad-hoc `/loop` or shell `sleep` polling loops).\n",
+    );
     if has_helper_cli {
         ctx.push_str(
             "- Publish user-facing files/images via `helper=publish` (`arguments: [\"--entry-json\", '{\"path\":\"/abs/path\",\"title\":\"...\"}']` or `[\"/abs/path\"]`) or `\"$AGENTSDOCK_HELPER_BIN\" helper publish <abs_path>`.\n\

@@ -68,6 +68,7 @@ pub fn is_agent_visible_event(ev: &Event) -> bool {
         | "emergency_alert_raised"
         | "artifact_created"
         | "job_ran"
+        | "job_finished"
         | "job_error"
         | "handoff_digest_received"
         | "codex_interaction_requested"
@@ -95,12 +96,16 @@ pub fn should_bump_session_updated_at(ev: &Event) -> bool {
             | "user_message"
             | "file_uploaded"
             | "job_started"
+            | "job_deferred"
             | "history_rewound"
     )
 }
 
 pub fn is_summary_push_event(event_type: &str) -> bool {
-    matches!(event_type, "turn_started" | "turn_finished" | "turn_stopped")
+    matches!(
+        event_type,
+        "turn_started" | "turn_finished" | "turn_stopped" | "job_ran" | "job_finished" | "job_error"
+    )
 }
 
 pub fn is_hidden_from_session_list(sess: &Session) -> bool {
@@ -146,6 +151,14 @@ pub fn resume_interrupted_turns_from_env() -> bool {
         .ok()
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
         .unwrap_or(false)
+}
+
+#[derive(Debug, Clone)]
+pub struct ScheduledRunMeta {
+    pub job_id: String,
+    pub job_title: String,
+    pub job_scheduled_run_at: Option<f64>,
+    pub manual_run: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -246,9 +259,13 @@ pub struct ServerStore {
     deleted_sessions: Mutex<Vec<(u64, String)>>,
     /// Live subprocess cancellation channels keyed by session_id.
     active_runs: Mutex<HashMap<String, ActiveRunEntry>>,
+    /// Per-run scheduled-job metadata (parity with Python `RUN_METADATA`), inherited onto
+    /// run-scoped provider events so desktop/mobile job cards fold completed runs accurately.
+    scheduled_run_meta: Mutex<HashMap<(String, String), ScheduledRunMeta>>,
     /// Sessions explicitly stopped by the user; automatic scheduled jobs wait until user acts.
     scheduled_job_stop_holds: Mutex<HashSet<String>>,
     pub(crate) queue_owner: RwLock<Weak<crate::queue_ops::QueueCoordinator>>,
+    pub(crate) jobs_owner: RwLock<Weak<crate::jobs_daemon::JobsStore>>,
     /// In-memory per-session queued-turn counts mirrored from QueueCoordinator mutations so
     /// `/api/health` never scans `state_dir/queues` on disk (prevents Lustre/NFS metadata stalls
     /// from freezing the HTTP server).
@@ -387,7 +404,7 @@ impl ServerStore {
                     && !s.archived
                     && !s.needs_user_action
                     && s.goal.as_ref().map(|g| g.status.as_str()) != Some("paused")
-                    && !s.extra.contains_key("scheduled_job_run")
+                    && !crate::session_titles::is_scheduled_job_run(&s)
                     && !is_hidden_from_session_list(&s)
                 {
                     if let (Some(start), Some(nid), Some(cwd_str)) =
@@ -519,8 +536,10 @@ impl ServerStore {
             deleting_sessions: Mutex::new(HashSet::new()),
             deleted_sessions: Mutex::new(Vec::new()),
             active_runs: Mutex::new(HashMap::new()),
+            scheduled_run_meta: Mutex::new(HashMap::new()),
             scheduled_job_stop_holds: Mutex::new(HashSet::new()),
             queue_owner: RwLock::new(Weak::new()),
+            jobs_owner: RwLock::new(Weak::new()),
             queued_counts: RwLock::new(initial_queued_counts),
             jobs_count: AtomicUsize::new(initial_jobs_count),
             default_cwd,
@@ -608,6 +627,10 @@ impl ServerStore {
 
     pub fn is_session_running(&self, session_id: &str) -> bool {
         self.active_runs.lock().contains_key(session_id)
+    }
+
+    pub fn active_run_id(&self, session_id: &str) -> Option<String> {
+        self.active_runs.lock().get(session_id).map(|e| e.run_id.clone())
     }
 
     pub fn surfaces_revision(&self) -> u64 {
@@ -897,12 +920,48 @@ impl ServerStore {
             "scheduled_jobs".into(),
             serde_json::json!({
                 "available": true,
-                "version": 1,
+                "required": false,
+                "message": "Scheduled jobs run in their chat or, when standalone, each in a new chat.",
+                "action": null,
+                "version": 6,
                 "context_modes": ["chat", "standalone"],
-                "features": { "rrule": true, "one_shot": true, "manual_run": true }
+                "default_context_mode": "chat",
+                "features": {
+                    "rrule": true,
+                    "one_shot": true,
+                    "manual_run": true,
+                    "chat_references": true,
+                    "team_references": true,
+                    "direct_message_mentions": false,
+                    "route_mentions": true,
+                    "route_hint_mentions": true,
+                    "next_run_reset": true,
+                    "interval_next_run_reanchors": true,
+                    "standalone_runs_open_new_chat": true,
+                    "archive_successful_runs": true
+                }
             }),
         );
-        caps.insert("provider_jobs_access_control_v1".into(), serde_json::json!({ "available": true, "version": 1 }));
+        caps.insert(
+            "provider_jobs_access_control_v1".into(),
+            serde_json::json!({
+                "available": self.has_auth_token(),
+                "required": false,
+                "message": if self.has_auth_token() {
+                    "Per-chat provider scheduled-jobs access control is available."
+                } else {
+                    "Provider scheduled-jobs access control requires an authenticated AgentsServer configuration."
+                },
+                "action": if self.has_auth_token() {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::Value::String("Configure an AgentsServer client token.".into())
+                },
+                "version": 1,
+                "modes": ["full", "read_only", "blocked"],
+                "default": "full"
+            }),
+        );
         caps.insert(
             "session_rewind_v1".into(),
             serde_json::json!({
@@ -1785,7 +1844,7 @@ impl ServerStore {
             "opencode_permission_mode", "codex_sandbox_mode", "codex_approval_policy",
             "claude_session_id", "codex_thread_id", "cursor_session_id",
             "gemini_session_id", "opencode_session_id", "provider_jobs_access",
-            "auto_title_enabled", "gemini_goal_cancel_pending",
+            "auto_title_enabled", "gemini_goal_cancel_pending", "codex_approvals_reviewer",
             "_fork_initializing", "_group_chat_internal", "_reconfiguring", "_server_maintenance",
         ] {
             if let Some(val) = patch.get(key) {
@@ -1820,9 +1879,17 @@ impl ServerStore {
         if let Some(sjr) = patch.get("scheduled_job_run") {
             sess.scheduled_job_run = if sjr.is_null() { None } else { Some(sjr.clone()) };
             sess.extra.remove("scheduled_job_run");
+            if !sjr.is_null() && sjr.as_bool() != Some(false) {
+                cancel_auto_title = true;
+            }
         }
         if let Some(sp) = patch.get("system_prompt") {
             sess.system_prompt = sp.as_str().filter(|s| !s.is_empty()).map(ToString::to_string);
+            sess.extra.remove("system_prompt");
+        }
+        if let Some(cp) = patch.get("codex_provider") {
+            sess.codex_provider = cp.as_str().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string);
+            sess.extra.remove("codex_provider");
         }
         if let Some(b_val) = patch.get("backend") {
             if !sess.backend_locked {
@@ -2296,6 +2363,34 @@ impl ServerStore {
         self.scheduled_job_stop_holds.lock().contains(session_id)
     }
 
+    pub fn set_jobs_owner(&self, jobs: Weak<crate::jobs_daemon::JobsStore>) {
+        *self.jobs_owner.write() = jobs;
+    }
+
+    pub fn jobs_owner(&self) -> Option<Arc<crate::jobs_daemon::JobsStore>> {
+        self.jobs_owner.read().upgrade()
+    }
+
+    pub fn register_scheduled_run_meta(&self, session_id: &str, run_id: &str, meta: ScheduledRunMeta) {
+        self.scheduled_run_meta
+            .lock()
+            .insert((session_id.to_string(), run_id.to_string()), meta);
+    }
+
+    pub fn run_purpose(&self, session_id: &str, run_id: &str) -> Option<String> {
+        self.scheduled_run_meta
+            .lock()
+            .contains_key(&(session_id.to_string(), run_id.to_string()))
+            .then(|| "scheduled_job".to_string())
+    }
+
+    pub fn is_run_active(&self, session_id: &str, run_id: &str) -> bool {
+        self.active_runs
+            .lock()
+            .get(session_id)
+            .is_some_and(|e| e.run_id == run_id)
+    }
+
     pub fn emit_runner_event(
         &self,
         session_id: &str,
@@ -2441,6 +2536,91 @@ impl ServerStore {
             .get_session(PROFILE_LOCAL, session_id)?
             .ok_or_else(|| anyhow!("session not found: {}", session_id))?
             .updated_at;
+        // Inherit scheduled-job run metadata onto run-scoped provider events (parity with
+        // Python `RUN_METADATA`) so completed runs fold cleanly into the job card even if
+        // individual provider runners don't thread `job_id`/`purpose` manually.
+        if let Some(run_id) = ev.run_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let key = (session_id.to_string(), run_id.to_string());
+            if ev.event_type == "turn_started"
+                && (ev.purpose.as_deref() == Some("scheduled_job")
+                    || ev.extra.get("job_id").and_then(|v| v.as_str()).is_some_and(|s| !s.is_empty()))
+            {
+                if let Some(job_id) = ev
+                    .extra
+                    .get("job_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let job_title = ev
+                        .extra
+                        .get("job_title")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(job_id)
+                        .to_string();
+                    let job_scheduled_run_at = ev
+                        .extra
+                        .get("job_scheduled_run_at")
+                        .and_then(|v| v.as_f64());
+                    let manual_run = ev
+                        .extra
+                        .get("manual_run")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    self.scheduled_run_meta.lock().insert(
+                        key,
+                        ScheduledRunMeta {
+                            job_id: job_id.to_string(),
+                            job_title,
+                            job_scheduled_run_at,
+                            manual_run,
+                        },
+                    );
+                }
+            } else {
+                let et = ev.event_type.as_str();
+                let excluded = matches!(
+                    et,
+                    "turn_steered"
+                        | "emergency_alert_raised"
+                        | "emergency_alert_acknowledged"
+                        | "team_message_sent"
+                        | "provider_session_reset"
+                ) || et.starts_with("cross_chat_")
+                    || et.starts_with("chat_conversation_")
+                    || et.starts_with("handoff_digest_")
+                    || et.starts_with("job_");
+                if !excluded {
+                    let is_terminal = matches!(et, "turn_finished" | "turn_stopped" | "turn_interrupted");
+                    let meta = {
+                        let mut guard = self.scheduled_run_meta.lock();
+                        if is_terminal {
+                            guard.remove(&key)
+                        } else {
+                            guard.get(&key).cloned()
+                        }
+                    };
+                    if let Some(meta) = meta {
+                        if ev.purpose.is_none() {
+                            ev.purpose = Some("scheduled_job".into());
+                        }
+                        ev.extra
+                            .entry("job_id".into())
+                            .or_insert_with(|| serde_json::Value::String(meta.job_id));
+                        if !meta.job_title.is_empty() {
+                            ev.extra
+                                .entry("job_title".into())
+                                .or_insert_with(|| serde_json::Value::String(meta.job_title));
+                        }
+                        if let Some(ts) = meta.job_scheduled_run_at {
+                            ev.extra
+                                .entry("job_scheduled_run_at".into())
+                                .or_insert_with(|| serde_json::json!(ts));
+                        }
+                    }
+                }
+            }
+        }
         if let Some((_sha, raw_bytes)) = compact_event_for_bandwidth(&mut ev, skeleton_threshold) {
             self.local.put_blob(&raw_bytes, Some("text/plain"))?;
         }
@@ -2580,6 +2760,9 @@ impl ServerStore {
             runs.remove(session_id);
         }
         drop(runs);
+        self.scheduled_run_meta
+            .lock()
+            .remove(&(session_id.to_string(), run_id.to_string()));
         if matches {
             let _ = self.set_session_running(session_id, false);
             if let Some(queue) = self.queue_owner.read().upgrade() {
@@ -2589,6 +2772,9 @@ impl ServerStore {
                         tracing::warn!(%session_id, %status, %detail, "Could not start the next queued turn");
                     }
                 });
+            }
+            if let Some(jobs) = self.jobs_owner.read().upgrade() {
+                jobs.notify_wakeup();
             }
         }
     }

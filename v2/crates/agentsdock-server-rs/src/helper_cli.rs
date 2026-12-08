@@ -759,6 +759,7 @@ fn load_authority_context(
 #[derive(Default)]
 struct ParsedFlags {
     flags: HashMap<String, String>,
+    multi_flags: HashMap<String, Vec<String>>,
     bools: HashMap<String, bool>,
     positionals: Vec<String>,
 }
@@ -781,6 +782,7 @@ fn parse_args(args: &[String], bool_flags: &[&str]) -> std::result::Result<Parse
                     out.bools.insert(k.to_string(), parse_bool_val(v)?);
                 } else {
                     out.flags.insert(k.to_string(), v.to_string());
+                    out.multi_flags.entry(k.to_string()).or_default().push(v.to_string());
                 }
                 i += 1;
                 continue;
@@ -793,7 +795,9 @@ fn parse_args(args: &[String], bool_flags: &[&str]) -> std::result::Result<Parse
             if i + 1 >= args.len() {
                 return Err(CliErr::usage(format!("option --{trimmed} requires a value")));
             }
-            out.flags.insert(trimmed.to_string(), args[i + 1].clone());
+            let v = args[i + 1].clone();
+            out.flags.insert(trimmed.to_string(), v.clone());
+            out.multi_flags.entry(trimmed.to_string()).or_default().push(v);
             i += 2;
             continue;
         }
@@ -1017,12 +1021,12 @@ fn handle_jobs(
             api_json(ctx, "GET", &path, None)
         }
         "create" => {
-            let p = parse_args(rest, &["enabled", "loop", "archive-successful-runs"])?;
+            let p = parse_args(rest, &["enabled", "disabled", "loop", "archive-successful-runs"])?;
             let payload = build_job_payload(&p, stdin, true)?;
             api_json(ctx, "POST", &format!("/api/agent/sessions/{sid}/jobs"), Some(payload))
         }
         "update" => {
-            let p = parse_args(rest, &["enabled", "loop", "archive-successful-runs"])?;
+            let p = parse_args(rest, &["enabled", "disabled", "loop", "unlimited", "archive-successful-runs", "clear-chat-routes"])?;
             let job_id = p
                 .positionals
                 .first()
@@ -1083,6 +1087,16 @@ fn build_job_payload(
     if let Some(tz) = p.flags.get("timezone") {
         obj.insert("timezone".into(), json!(tz));
     }
+    if let Some(fr) = p.flags.get("first-run-at") {
+        obj.insert("first_run_at".into(), json!(fr));
+    }
+    if let Some(nr) = p.flags.get("next-run-at") {
+        if nr.trim().eq_ignore_ascii_case("null") || nr.trim().is_empty() {
+            obj.insert("next_run_at".into(), Value::Null);
+        } else {
+            obj.insert("next_run_at".into(), json!(nr));
+        }
+    }
     if let Some(cm) = p.flags.get("context-mode") {
         obj.insert("context_mode".into(), json!(cm));
     }
@@ -1100,15 +1114,42 @@ fn build_job_payload(
             .parse::<u64>()
             .map_err(|_| CliErr::usage("invalid --max-runs value"))?;
         obj.insert("max_runs".into(), json!(n));
+    } else if p.bools.get("unlimited") == Some(&true) {
+        obj.insert("max_runs".into(), Value::Null);
+        if !obj.contains_key("cron_expression") && !obj.contains_key("rrule") {
+            obj.insert("loop".into(), json!(true));
+        }
     }
     if let Some(&en) = p.bools.get("enabled") {
         obj.insert("enabled".into(), json!(en));
+    } else if p.bools.get("disabled") == Some(&true) {
+        obj.insert("enabled".into(), json!(false));
     }
     if let Some(&lp) = p.bools.get("loop") {
         obj.insert("loop".into(), json!(lp));
     }
     if let Some(&ar) = p.bools.get("archive-successful-runs") {
         obj.insert("archive_successful_runs".into(), json!(ar));
+    }
+    if let Some(raw_routes) = p.multi_flags.get("chat-route") {
+        let mut parsed_routes = Vec::with_capacity(raw_routes.len());
+        for raw in raw_routes {
+            let trimmed = raw.trim();
+            let (rid, act) = match trimmed.split_once('=') {
+                Some((r, a)) => (r.trim(), a.trim()),
+                None => (trimmed, "instruction"),
+            };
+            if !rid.starts_with("route_") || rid.len() < 8 {
+                return Err(CliErr::usage("--chat-route must use an opaque route ID returned by the chats helper"));
+            }
+            if act != "instruction" && act != "request_reply" {
+                return Err(CliErr::usage("--chat-route action must be instruction or request_reply"));
+            }
+            parsed_routes.push(json!({ "route_id": rid, "action": act }));
+        }
+        obj.insert("chat_routes".into(), Value::Array(parsed_routes));
+    } else if p.bools.get("clear-chat-routes") == Some(&true) {
+        obj.insert("chat_routes".into(), Value::Array(Vec::new()));
     }
     if require_title_prompt && (!obj.contains_key("title") || !obj.contains_key("prompt")) {
         return Err(CliErr::usage(

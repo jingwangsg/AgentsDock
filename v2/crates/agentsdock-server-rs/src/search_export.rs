@@ -500,6 +500,8 @@ pub fn compute_timeline_index(session_id: &str, events: &[Event]) -> TimelineInd
     let mut map: BTreeMap<String, Acc> = BTreeMap::new();
     let mut latest_seq = 0i64;
     let mut visible_total = 0usize;
+    let mut active_job_group: Option<(String, String)> = None;
+    let mut job_segment_counts: HashMap<String, usize> = HashMap::new();
 
     for ev in events {
         latest_seq = latest_seq.max(ev.seq);
@@ -508,22 +510,58 @@ pub fn compute_timeline_index(session_id: &str, events: &[Event]) -> TimelineInd
         }
         visible_total += 1;
         let t = ev.event_type.as_str();
-        let job_id = ev.extra.get("job_id").and_then(|v| v.as_str()).map(ToString::to_string);
-        let job_group = ev.extra.get("job_timeline_group_id").and_then(|v| v.as_str()).map(ToString::to_string);
-        let (key, kind) = if let Some(ref jid) = job_id {
-            let rid = ev.run_id.as_deref().unwrap_or("job");
-            (format!("job:{}:{}", jid, rid), "job")
-        } else if t.starts_with("handoff_digest_") {
-            (format!("digest:{}", ev.handoff_id.as_deref().unwrap_or(&ev.id)), "digest")
-        } else if t.starts_with("cross_chat_") || t.starts_with("chat_conversation_") {
-            let cid = ev.handoff_id.as_deref().or(ev.run_id.as_deref()).unwrap_or(&ev.id);
-            (format!("cross_chat:{}", cid), "cross_chat")
-        } else if matches!(t, "file_uploaded" | "artifact_created") && ev.run_id.is_none() {
-            (format!("media:{}", ev.seq), "media")
-        } else if let Some(ref rid) = ev.run_id {
-            (format!("turn:{}", rid), "turn")
+        let job_id = ev
+            .extra
+            .get("job_id")
+            .and_then(|v| v.as_str())
+            .or_else(|| ev.extra.get("job").and_then(|j| j.get("id")).and_then(|v| v.as_str()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let explicit_job_group = ev
+            .extra
+            .get("job_timeline_group_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let top_level_non_job = matches!(t, "emergency_alert_raised" | "team_message_sent" | "turn_steered")
+            || t.starts_with("handoff_digest_")
+            || t.starts_with("cross_chat_")
+            || t.starts_with("chat_conversation_");
+        let (key, kind, job_group) = if !top_level_non_job && job_id.is_some() {
+            let jid = job_id.as_ref().unwrap();
+            let grp = if let Some(explicit) = explicit_job_group {
+                explicit
+            } else if active_job_group.as_ref().is_some_and(|(cur_jid, _)| cur_jid == jid) {
+                active_job_group.as_ref().unwrap().1.clone()
+            } else {
+                let seg = job_segment_counts.entry(jid.clone()).or_insert(0);
+                let g = if *seg == 0 {
+                    format!("job:{}", jid)
+                } else {
+                    format!("job:{}:segment:{}", jid, ev.seq)
+                };
+                *seg += 1;
+                g
+            };
+            active_job_group = Some((jid.clone(), grp.clone()));
+            (grp.clone(), "job", Some(grp))
         } else {
-            (format!("trace:{}", ev.seq), "trace")
+            active_job_group = None;
+            let (k, knd) = if t.starts_with("handoff_digest_") {
+                (format!("digest:{}", ev.handoff_id.as_deref().unwrap_or(&ev.id)), "digest")
+            } else if t.starts_with("cross_chat_") || t.starts_with("chat_conversation_") {
+                let cid = ev.handoff_id.as_deref().or(ev.run_id.as_deref()).unwrap_or(&ev.id);
+                (format!("cross_chat:{}", cid), "cross_chat")
+            } else if matches!(t, "file_uploaded" | "artifact_created") && ev.run_id.is_none() {
+                (format!("media:{}", ev.seq), "media")
+            } else if let Some(ref rid) = ev.run_id {
+                (format!("turn:{}", rid), "turn")
+            } else {
+                (format!("trace:{}", ev.seq), "trace")
+            };
+            (k, knd, explicit_job_group)
         };
 
         let entry = map.entry(key.clone()).or_insert_with(|| {
@@ -557,7 +595,28 @@ pub fn compute_timeline_index(session_id: &str, events: &[Event]) -> TimelineInd
             "file_uploaded" | "artifact_created" => entry.files += 1,
             _ => {}
         }
-        if entry.title.is_empty() {
+        if entry.kind == "job" {
+            if let Some(jt) = ev
+                .extra
+                .get("job_title")
+                .and_then(|v| v.as_str())
+                .or_else(|| ev.extra.get("job").and_then(|j| j.get("title")).and_then(|v| v.as_str()))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                entry.title = derive_landmark_title(jt);
+            }
+            if let Some(s) = ev
+                .result_text
+                .as_deref()
+                .or(ev.text.as_deref())
+                .or(ev.message.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                entry.preview = s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(160).collect();
+            }
+        } else if entry.title.is_empty() {
             let raw = match t {
                 "turn_started" | "turn_steered" => ev.prompt.as_deref(),
                 "assistant_text" | "assistant_message" | "result" => ev.text.as_deref().or(ev.result_text.as_deref()),

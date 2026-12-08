@@ -1701,11 +1701,14 @@ fn spawn_provider_turn_inner(
                 &run_id,
                 scopes.iter().copied(),
             );
-            mint_req.purpose = sess
-                .extra
-                .get("turn_purpose")
-                .and_then(|v| v.as_str())
-                .map(ToString::to_string);
+            mint_req.purpose = store
+                .run_purpose(&session_id, &run_id)
+                .or_else(|| {
+                    sess.extra
+                        .get("turn_purpose")
+                        .and_then(|v| v.as_str())
+                        .map(ToString::to_string)
+                });
             mint_req.provider_jobs_access = jobs_access.map(ToString::to_string);
             mint_req.server_origin = Some(server_origin.clone());
             let helper_root = std::env::var_os("AGENTSDOCK_SERVER_ROOT")
