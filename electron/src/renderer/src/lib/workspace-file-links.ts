@@ -1,3 +1,4 @@
+import { agentFileCanvasName, canvasNameFromPath } from '@shared/canvas'
 import type { AgentFile } from '@shared/types'
 
 export interface OpenWorkspacePathDetail {
@@ -101,6 +102,14 @@ export function requestOpenAgentFile(
       }
     }
   ))
+}
+
+export function requestOpenCanvasFile(sessionId: string, file: Pick<AgentFile, 'filename' | 'source_path' | 'session_id'>): boolean {
+  const canvasName = agentFileCanvasName(file, sessionId)
+  if (!canvasName) return false
+  const path = file.source_path && canvasNameFromPath(file.source_path) === canvasName ? file.source_path : file.filename
+  window.dispatchEvent(new CustomEvent('agentsdock:open-canvas', { detail: { sessionId, path } }))
+  return true
 }
 
 /**

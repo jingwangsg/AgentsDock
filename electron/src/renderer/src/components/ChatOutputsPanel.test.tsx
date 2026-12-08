@@ -219,4 +219,34 @@ describe('ChatOutputsPanel', () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(400) })
     expect(outputs).toHaveBeenCalledTimes(2)
   })
+
+  it('opens a published .canvas.tsx artifact row in the Canvas pane', async () => {
+    const canvasArtifact: AgentFile = {
+      id: 'art_canvas',
+      session_id: 'chat',
+      filename: 'handover.canvas.tsx',
+      title: 'Handover Guide',
+      content_type: 'application/octet-stream',
+      source_path: '/srv/canvases/chat/handover.canvas.tsx'
+    }
+    await renderPanel(vi.fn(), {
+      outputs: [{ kind: 'artifact', label: 'Handover Guide', eventId: 'e-canvas', filename: canvasArtifact.filename, contentType: canvasArtifact.content_type ?? null, file: canvasArtifact }],
+      sources: []
+    })
+    const openCanvas = vi.fn()
+    const openEditor = vi.fn()
+    window.addEventListener('agentsdock:open-canvas', openCanvas)
+    window.addEventListener('agentsdock:open-agent-file', openEditor)
+
+    await userEvent.setup().click(screen.getByRole('button', { name: /^Handover GuideCanvas$/ }))
+
+    expect(openCanvas).toHaveBeenCalledOnce()
+    expect((openCanvas.mock.calls[0][0] as CustomEvent).detail).toEqual({
+      sessionId: 'chat',
+      path: canvasArtifact.source_path
+    })
+    expect(openEditor).not.toHaveBeenCalled()
+    window.removeEventListener('agentsdock:open-canvas', openCanvas)
+    window.removeEventListener('agentsdock:open-agent-file', openEditor)
+  })
 })

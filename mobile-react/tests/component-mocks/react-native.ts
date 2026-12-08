@@ -97,3 +97,16 @@ export const AppState = {
     for (const callback of appStateListeners) callback(state)
   },
 }
+
+const deviceEventListeners = new Map<string, Set<(payload: unknown) => void>>()
+export const DeviceEventEmitter = {
+  addListener(event: string, callback: (payload: unknown) => void) {
+    let listeners = deviceEventListeners.get(event)
+    if (!listeners) deviceEventListeners.set(event, listeners = new Set())
+    listeners.add(callback)
+    return { remove() { listeners.delete(callback) } }
+  },
+  emit(event: string, payload?: unknown) {
+    for (const callback of deviceEventListeners.get(event) ?? []) callback(payload)
+  },
+}

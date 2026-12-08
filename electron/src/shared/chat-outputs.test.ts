@@ -29,6 +29,19 @@ describe('collectChatOutputs outputs', () => {
     ])
   })
 
+  it('dedupes published .canvas.tsx artifacts against listed canvases and uses their title as fallback', () => {
+    const publishedCanvas = { id: 'art_c1', filename: 'handover.canvas.tsx', title: 'Handover Guide', source_path: '/c/handover.canvas.tsx' }
+    const zip = { id: 'art_z1', filename: 'evidence.zip', title: 'Evidence' }
+    const events = [
+      event('artifact_created', { artifact: publishedCanvas }),
+      event('artifact_created', { artifact: zip })
+    ]
+    expect(collectChatOutputs(events, [canvas('handover')]).outputs).toEqual([
+      { kind: 'canvas', label: 'Handover Guide', path: 'canvases/handover.canvas.tsx' },
+      { kind: 'artifact', label: 'Evidence', eventId: 'e2', filename: 'evidence.zip', contentType: null, file: zip }
+    ])
+  })
+
   it('keeps only the newest artifact published from each path, in the newest position', () => {
     const v1 = { id: 'art_1', filename: 'resume.pdf', source_path: '/work/resume.pdf' }
     const other = { id: 'art_2', filename: 'resume.pdf', source_path: '/work/old/resume.pdf' }

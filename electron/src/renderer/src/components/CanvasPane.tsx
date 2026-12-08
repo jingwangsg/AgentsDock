@@ -1,4 +1,5 @@
-import { CANVAS_HOST_MESSAGE_SOURCE, CANVAS_NAME_PATTERN, CANVAS_PAGE_MESSAGE_SOURCE, canvasPageURL, sameCanvasState, type CanvasHostTheme } from '@shared/canvas'
+import { CANVAS_HOST_MESSAGE_SOURCE, CANVAS_PAGE_MESSAGE_SOURCE, canvasNameFromPath, canvasPageURL, sameCanvasState, type CanvasHostTheme } from '@shared/canvas'
+export { canvasNameFromPath }
 import { t } from '@shared/i18n'
 import type { CanvasCommentMode, CanvasCommentThread, CanvasRecord, CanvasSummary, Session } from '@shared/types'
 import { ChevronDown, ChevronUp, Crosshair, Eye, FileCode2, FileDown, MessageSquare, RefreshCw, Search, TableOfContents, X } from 'lucide-react'
@@ -56,20 +57,9 @@ type PageMessage =
 /** The in-iframe find reports over the same channel keyed on `type`, so it never collides with a runtime `kind`. */
 interface FindResult { type: 'find-result'; total: number; active: number }
 
-const CANVAS_SUFFIX = '.canvas.tsx'
 const STATE_SAVE_DELAY_MS = 400
 const CANVAS_WIDTH_KEY = 'agentsdock:canvas-width'
 const CANVAS_TOC_KEY = 'agentsdock:canvas-toc'
-
-/** "…/report.canvas.tsx" (path, URL or file: link) -> "report"; null when it is not a Canvas path. */
-export function canvasNameFromPath(value: string | null | undefined): string | null {
-  if (!value) return null
-  const clean = value.replace(/^file:\/\/(?:localhost)?/i, '').replace(/^\/(?=[A-Za-z]:\/)/, '').split(/[?#]/)[0]
-  if (!clean.endsWith(CANVAS_SUFFIX)) return null
-  let name: string
-  try { name = decodeURIComponent(clean.slice(clean.lastIndexOf('/') + 1, -CANVAS_SUFFIX.length)) } catch { return null }
-  return CANVAS_NAME_PATTERN.test(name) ? name : null
-}
 
 function hostTheme(): CanvasHostTheme {
   const style = getComputedStyle(document.documentElement)

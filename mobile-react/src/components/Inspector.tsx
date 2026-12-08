@@ -10,6 +10,7 @@ import { dismissAppKeyboard } from '../lib/app-keyboard'
 import { conversationTransferRequest, type ConversationExportFormat } from '../lib/file-transfer'
 import { backendLabel, filesNewestFirst } from '../lib/format'
 import { mobileFileViewerKind } from '../lib/file-viewer'
+import { agentFileCanvasName, openCanvas } from '../lib/canvas-links'
 import { runtimeCatalogOptions, runtimeEffortAfterModelChange, runtimeEffortOptions, runtimeSelectionError } from '../lib/runtime-catalog'
 import { PROVIDER_JOBS_ACCESS_MODES, providerJobsAccessDescription, providerJobsAccessLabel, providerJobsAccessState } from '../lib/provider-jobs-access'
 import { selectConnectionNotice } from '../lib/server-profile-ui'
@@ -28,7 +29,7 @@ type JobRunFeedback = {
   message: string
 }
 
-export function Inspector({ sessionId, onDigest, onJob, onTerminal, onProcesses, onTmux, onChanges, onFileViewerRequested }: { sessionId: string; onDigest: () => void; onJob: (jobId?: string) => void; onTerminal: () => void; onProcesses: () => void; onTmux: () => void; onChanges: () => void; onFileViewerRequested?: () => void }) {
+export function Inspector({ sessionId, onDigest, onJob, onTerminal, onProcesses, onTmux, onChanges, onFileViewerRequested, onOpenCanvas }: { sessionId: string; onDigest: () => void; onJob: (jobId?: string) => void; onTerminal: () => void; onProcesses: () => void; onTmux: () => void; onChanges: () => void; onFileViewerRequested?: () => void; onOpenCanvas?: (name: string) => void }) {
   const colors = usePalette()
   const { openArtifacts } = useFileViewer()
   const activeProfileId = useAppStore(state => state.activeProfileId)
@@ -141,6 +142,15 @@ export function Inspector({ sessionId, onDigest, onJob, onTerminal, onProcesses,
   const openPinnedItem = (pinId: string) => {
     const pin = pins.find(value => value.id === pinId)
     const file = pin?.fileId ? snapshotFiles?.find(value => value.id === pin.fileId) : null
+    const canvasName = file ? agentFileCanvasName(file, sessionId) : null
+    if (canvasName) {
+      if (onOpenCanvas) onOpenCanvas(canvasName)
+      else {
+        onFileViewerRequested?.()
+        openCanvas(canvasName, sessionId)
+      }
+      return
+    }
     if (file && mobileFileViewerKind(file.filename, file.content_type) !== 'unsupported') {
       onFileViewerRequested?.()
       openArtifacts({ sessionId, files: [file], initialId: file.id, ownerKey: `pin:${pinId}` })
@@ -267,7 +277,7 @@ export function Inspector({ sessionId, onDigest, onJob, onTerminal, onProcesses,
     <View style={[styles.card, { backgroundColor: colors.raised }]}>
       <Pressable accessibilityRole="button" accessibilityLabel="Media and files" accessibilityState={{ expanded: mediaOpen }} onPress={() => setMediaOpen(value => !value)} style={styles.disclosure}><SectionHeader title={`Media & files ${snapshotFiles?.length ?? 0}/${filesTotal}`} /><ChevronDown size={15} color={colors.muted} /></Pressable>
       {mediaOpen ? <>
-        {newestFiles.length ? <MediaGrid files={newestFiles} sessionId={sessionId} compact onViewerRequested={onFileViewerRequested} /> : null}
+        {newestFiles.length ? <MediaGrid files={newestFiles} sessionId={sessionId} compact onViewerRequested={onFileViewerRequested} onOpenCanvas={onOpenCanvas} /> : null}
         {filePaging?.loading ? <View testID="file-page-loading" accessibilityLiveRegion="polite" style={styles.filePageStatus}><ActivityIndicator size="small" color={colors.blue} /><Text style={{ color: colors.muted, fontSize: 11 }}>Loading files…</Text></View> : null}
         {filePaging?.error ? <View testID="file-page-error" accessibilityLiveRegion="polite" style={[styles.filePageError, { borderColor: colors.red }]}><Text style={{ flex: 1, color: colors.red, fontSize: 11 }}>{filePaging.error}</Text><Pressable testID="file-page-retry" accessibilityRole="button" accessibilityLabel="Retry loading media and files" onPress={() => { if (scopeIsCurrent()) void refreshFiles(sessionId, filePaging.retryAppend, profileGeneration) }} style={[styles.filePageRetry, { backgroundColor: colors.surface }]}><Text style={{ color: colors.blue, fontSize: 11, fontWeight: '800' }}>Retry</Text></Pressable></View> : null}
         {!filePaging?.loading && !filePaging?.error && filesHasMore ? <Pressable testID="file-page-load-more" accessibilityRole="button" accessibilityLabel="Load more media and files" onPress={() => { if (scopeIsCurrent()) void refreshFiles(sessionId, true, profileGeneration) }} style={[styles.loadMore, { backgroundColor: colors.surface }]}><Text style={{ color: colors.muted, fontSize: 11 }}>Load more</Text></Pressable> : null}
@@ -311,7 +321,7 @@ export function Inspector({ sessionId, onDigest, onJob, onTerminal, onProcesses,
         </View>
       })}
     </View>
-    <Modal visible={pinPreviewId != null} transparent animationType="fade" onRequestClose={() => setPinPreviewId(null)}><View style={styles.modalBackdrop}><Pressable accessibilityRole="button" accessibilityLabel="Dismiss pinned item" style={StyleSheet.absoluteFill} onPress={() => setPinPreviewId(null)} /><View style={[styles.pinPreview, { backgroundColor: colors.surface, borderColor: colors.border }]}>{(() => { const pin = pins.find(value => value.id === pinPreviewId); const file = pin?.fileId ? snapshotFiles?.find(value => value.id === pin.fileId) : null; return <><View style={styles.pinPreviewHeader}><Text style={[styles.pinPreviewTitle, { color: colors.text }]} numberOfLines={2}>{pin?.title ?? 'Pinned item'}</Text>{pin?.body ? <IconButton icon={Copy} size={15} onPress={() => void Clipboard.setStringAsync(pin.body ?? '')} label="Copy full text" /> : null}<IconButton icon={X} size={15} onPress={() => setPinPreviewId(null)} label="Close" /></View>{pin?.body ? <ScrollView style={{ maxHeight: 480 }}><Text selectable style={{ color: colors.text, fontSize: 14, lineHeight: 20 }}>{pin.body}</Text></ScrollView> : file ? <MediaGrid files={[file]} sessionId={sessionId} onViewerRequested={() => { setPinPreviewId(null); onFileViewerRequested?.() }} /> : <Text style={{ color: colors.muted }}>This file is not in the loaded media page yet.</Text>}</> })()}</View></View></Modal>
+    <Modal visible={pinPreviewId != null} transparent animationType="fade" onRequestClose={() => setPinPreviewId(null)}><View style={styles.modalBackdrop}><Pressable accessibilityRole="button" accessibilityLabel="Dismiss pinned item" style={StyleSheet.absoluteFill} onPress={() => setPinPreviewId(null)} /><View style={[styles.pinPreview, { backgroundColor: colors.surface, borderColor: colors.border }]}>{(() => { const pin = pins.find(value => value.id === pinPreviewId); const file = pin?.fileId ? snapshotFiles?.find(value => value.id === pin.fileId) : null; return <><View style={styles.pinPreviewHeader}><Text style={[styles.pinPreviewTitle, { color: colors.text }]} numberOfLines={2}>{pin?.title ?? 'Pinned item'}</Text>{pin?.body ? <IconButton icon={Copy} size={15} onPress={() => void Clipboard.setStringAsync(pin.body ?? '')} label="Copy full text" /> : null}<IconButton icon={X} size={15} onPress={() => setPinPreviewId(null)} label="Close" /></View>{pin?.body ? <ScrollView style={{ maxHeight: 480 }}><Text selectable style={{ color: colors.text, fontSize: 14, lineHeight: 20 }}>{pin.body}</Text></ScrollView> : file ? <MediaGrid files={[file]} sessionId={sessionId} onViewerRequested={() => { setPinPreviewId(null); onFileViewerRequested?.() }} onOpenCanvas={name => { setPinPreviewId(null); if (onOpenCanvas) onOpenCanvas(name); else { onFileViewerRequested?.(); openCanvas(name, sessionId) } }} /> : <Text style={{ color: colors.muted }}>This file is not in the loaded media page yet.</Text>}</> })()}</View></View></Modal>
   </ScrollView>
 }
 

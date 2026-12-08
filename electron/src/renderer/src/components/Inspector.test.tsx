@@ -2,7 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AgentsDockAPI } from '@shared/ipc'
-import type { Event, Health, RuntimeCatalog, Session } from '@shared/types'
+import type { AgentFile, Event, Health, RuntimeCatalog, Session } from '@shared/types'
 import { useAppStore } from '../store/app-store'
 import { Inspector } from './Inspector'
 
@@ -468,6 +468,85 @@ describe('Inspector', () => {
     })
     expect(screen.getByTitle('Open in Editor')).toBeInTheDocument()
     window.removeEventListener('agentsdock:open-agent-file', open)
+  })
+
+  it('opens pinned and listed .canvas.tsx artifacts in the Canvas pane instead of raw text', async () => {
+    const session = {
+      id: 'chat-1',
+      title: 'Canvas check',
+      cwd: '/work/project',
+      backend: 'codex' as const
+    }
+    const canvasFile: AgentFile = {
+      id: 'canvas-pin',
+      session_id: 'chat-1',
+      filename: 'handover.canvas.tsx',
+      title: 'Handover Canvas',
+      size: 4096,
+      content_type: 'application/octet-stream',
+      source_path: '/Users/me/.agentsdock/canvases/chat-1/handover.canvas.tsx'
+    }
+    Object.defineProperty(window, 'agentsDock', {
+      configurable: true,
+      value: {
+        pins: {
+          list: vi.fn().mockResolvedValue([{
+            id: `file:${canvasFile.id}`,
+            sessionId: 'chat-1',
+            kind: 'file',
+            fileId: canvasFile.id,
+            fileSessionId: 'chat-1',
+            filename: canvasFile.filename,
+            source_path: canvasFile.source_path,
+            title: 'Handover Canvas',
+            createdAt: 1
+          }]),
+          remove: vi.fn().mockResolvedValue([])
+        },
+        files: {
+          list: vi.fn().mockResolvedValue({ files: [canvasFile], total: 1, offset: 0, limit: 60, has_more: false }),
+          open: vi.fn(),
+          save: vi.fn(),
+          reveal: vi.fn()
+        }
+      } as unknown as AgentsDockAPI
+    })
+    useAppStore.setState({
+      sessions: [session],
+      snapshots: {
+        'chat-1': {
+          session,
+          events: [],
+          queuedTurns: [],
+          files: [canvasFile],
+          hasMoreEvents: false,
+          filesTotal: 1,
+          cachedAt: 1
+        }
+      }
+    })
+    const openCanvas = vi.fn()
+    const openEditor = vi.fn()
+    window.addEventListener('agentsdock:open-canvas', openCanvas)
+    window.addEventListener('agentsdock:open-agent-file', openEditor)
+    render(<Inspector />)
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Open Handover Canvas' }))
+    fireEvent.click(screen.getByRole('button', { name: /Media & files/i }))
+    fireEvent.click(await screen.findByRole('button', { name: /handover\.canvas\.tsx/i }))
+
+    expect(openCanvas).toHaveBeenCalledTimes(2)
+    expect((openCanvas.mock.calls[0][0] as CustomEvent).detail).toEqual({
+      sessionId: 'chat-1',
+      path: canvasFile.source_path
+    })
+    expect((openCanvas.mock.calls[1][0] as CustomEvent).detail).toEqual({
+      sessionId: 'chat-1',
+      path: canvasFile.source_path
+    })
+    expect(openEditor).not.toHaveBeenCalled()
+    window.removeEventListener('agentsdock:open-canvas', openCanvas)
+    window.removeEventListener('agentsdock:open-agent-file', openEditor)
   })
 
   it('edits the per-chat system prompt from the session inspector', () => {

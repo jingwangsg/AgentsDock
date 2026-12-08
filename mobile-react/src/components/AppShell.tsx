@@ -10,6 +10,7 @@ import { AlertCircle, PanelLeftOpen, Settings, X } from 'lucide-react-native'
 import type { Backend, SurfaceKind } from '../types'
 import { trackEvent } from '../lib/analytics'
 import { dismissAppKeyboard, useAppKeyboardLifecycle } from '../lib/app-keyboard'
+import { openCanvas } from '../lib/canvas-links'
 import { chatWorkspaceLayout, sidebarWidth } from '../lib/chat-layout'
 import { isServerSetupRequired, shouldPresentServerSetup } from '../lib/first-launch'
 import { fullscreenModalTopPadding } from '../lib/fullscreen-modal-layout'
@@ -41,10 +42,10 @@ import { FileViewerProvider } from './file-viewer/FileViewerHost'
 import { useFileViewer } from './file-viewer/FileViewerContext'
 import { TEAM_NETWORK_UI_ENABLED } from '../lib/team-network-ui'
 
-type InspectorAction = {
-  kind: 'digest' | 'job' | 'terminal' | 'processes' | 'tmux' | 'changes'
-  jobId?: string
-}
+type InspectorAction =
+  | { kind: 'digest' | 'terminal' | 'processes' | 'tmux' | 'changes' }
+  | { kind: 'job'; jobId?: string }
+  | { kind: 'canvas'; name: string; sessionId: string }
 
 const IOS_INSPECTOR_HANDOFF_FALLBACK_MS = 1_000
 // Terminal tabs kept connected while hidden: the most recently shown ones, at most eight and 80,000
@@ -289,13 +290,15 @@ function AppShellContent() {
     setChanges(false)
     requestAnimationFrame(dismissAppKeyboard)
   }, [])
-  const openInspectorAction = useCallback((kind: InspectorAction['kind'], jobId?: string) => {
-    if (kind === 'digest') { setDigest(true); trackEvent('digest_opened') }
-    else if (kind === 'job') { setJobEditor(jobId ?? 'new'); trackEvent('job_schedule_opened') }
-    else if (kind === 'terminal') { setTerminal(true); trackEvent('terminal_opened') }
-    else if (kind === 'processes') setProcesses(true)
-    else if (kind === 'changes') setChanges(true)
-    else setTmux(true)
+  const openInspectorAction = useCallback((action: InspectorAction) => {
+    if (action.kind === 'digest') { setDigest(true); trackEvent('digest_opened') }
+    else if (action.kind === 'job') { setJobEditor(action.jobId ?? 'new'); trackEvent('job_schedule_opened') }
+    else if (action.kind === 'terminal') { setTerminal(true); trackEvent('terminal_opened') }
+    else if (action.kind === 'processes') setProcesses(true)
+    else if (action.kind === 'changes') setChanges(true)
+    else if (action.kind === 'canvas') {
+      if (useAppStore.getState().selectedSessionId === action.sessionId) openCanvas(action.name, action.sessionId)
+    } else setTmux(true)
     requestAnimationFrame(dismissAppKeyboard)
   }, [])
   const clearInspectorFallback = useCallback(() => {
@@ -308,11 +311,11 @@ function AppShellContent() {
     setPresentationBlocked(false)
     const action = pendingInspectorAction.current
     pendingInspectorAction.current = null
-    if (action) openInspectorAction(action.kind, action.jobId)
+    if (action) openInspectorAction(action)
   }, [clearInspectorFallback, openInspectorAction, setPresentationBlocked])
-  const queueInspectorAction = useCallback((kind: InspectorAction['kind'], jobId?: string) => {
+  const queueInspectorAction = useCallback((action: InspectorAction) => {
     clearInspectorFallback()
-    pendingInspectorAction.current = { kind, jobId }
+    pendingInspectorAction.current = action
     closeOptions()
     if (Platform.OS !== 'ios') {
       requestAnimationFrame(finishOptionsDismissal)
@@ -366,7 +369,7 @@ function AppShellContent() {
   }, [closeMobileChat, compact, mobileChatOpen])
   useEffect(() => {
     const openDeepLink = ({ url }: { url: string }) => {
-      if (/:\/\/terminal(?:[/?#]|$)/i.test(url)) openInspectorAction('terminal')
+      if (/:\/\/terminal(?:[/?#]|$)/i.test(url)) openInspectorAction({ kind: 'terminal' })
     }
     const subscription = Linking.addEventListener('url', openDeepLink)
     void Linking.getInitialURL().then(url => { if (url) openDeepLink({ url }) })
@@ -473,7 +476,7 @@ function AppShellContent() {
   // the accessibility tree or screen readers land on invisible controls.
   const sidebarRail = <View style={{ width: sidebarWidth(width, sidebarCollapsed), overflow: 'hidden' }} accessibilityElementsHidden={sidebarCollapsed} importantForAccessibility={sidebarCollapsed ? 'no-hide-descendants' : 'auto'}>{sidebar}</View>
   const chat = selected
-    ? <ChatScreen key={`${connectionKey}:${selected.id}`} sessionId={selected.id} compact={compact} inlineInspectorAvailable={chatLayout.inlineInspectorAvailable} sidebarCollapsed={sidebarCollapsed} onToggleSidebar={toggleSidebar} onBack={closeMobileChat} onOptions={openOptions} onSearch={openSearch} onToggleInspector={() => setInspectorVisible(value => !value)} onReview={openReview} onChanges={() => openInspectorAction('changes')} onSetupServer={() => openServers('edit-active')} onOpenMcp={() => openClaudeMcp(selected.id)} onShellAction={action => { if (action === 'details') openOptions(); else if (action === 'new-chat') void quickNewChat(); else openInspectorAction(action) }} />
+    ? <ChatScreen key={`${connectionKey}:${selected.id}`} sessionId={selected.id} compact={compact} inlineInspectorAvailable={chatLayout.inlineInspectorAvailable} sidebarCollapsed={sidebarCollapsed} onToggleSidebar={toggleSidebar} onBack={closeMobileChat} onOptions={openOptions} onSearch={openSearch} onToggleInspector={() => setInspectorVisible(value => !value)} onReview={openReview} onChanges={() => openInspectorAction({ kind: 'changes' })} onSetupServer={() => openServers('edit-active')} onOpenMcp={() => openClaudeMcp(selected.id)} onShellAction={action => { if (action === 'details') openOptions(); else if (action === 'new-chat') void quickNewChat(); else openInspectorAction({ kind: action }) }} />
     : <NoChat connecting={connecting} onSettings={() => openServers('manage')} onShowChatList={!compact && sidebarCollapsed ? toggleSidebar : undefined} />
   // A selected terminal, browser tab, or group chat takes the chat's place until a chat is opened again.
   const content = selectedSurface
@@ -495,7 +498,7 @@ function AppShellContent() {
     <AndroidUpdateCoordinator />
     {error && !showServerSetup ? <View testID="global-error-slot" style={styles.errorSlot}><View style={[styles.error, { backgroundColor: colors.surface, borderColor: colors.red }]}><AlertCircle size={17} color={colors.red} /><View style={styles.errorContent}><Text style={[styles.errorText, { color: colors.text }]} numberOfLines={canCancelPendingServerUpdate ? 4 : 3}>{error}</Text>{canCancelPendingServerUpdate ? <Pressable accessibilityRole="button" accessibilityLabel="Cancel scheduled server update" accessibilityHint="Cancels the pending update so messages can be sent again" accessibilityState={{ disabled: cancelingServerUpdate, busy: cancelingServerUpdate }} testID="error-cancel-server-update" disabled={cancelingServerUpdate} onPress={() => { void cancelCurrentServerUpdate() }} style={({ pressed }) => [styles.errorAction, { backgroundColor: colors.raised, borderColor: colors.border, opacity: cancelingServerUpdate ? 0.45 : pressed ? 0.68 : 1 }]}>{cancelingServerUpdate ? <ActivityIndicator size="small" color={colors.blue} /> : <Text style={[styles.errorActionText, { color: colors.blue }]}>Cancel update</Text>}</Pressable> : null}</View>{!canCancelPendingServerUpdate ? <IconButton icon={Settings} size={15} onPress={openSettings} label="Settings" testID="error-settings" /> : null}<IconButton icon={X} size={15} onPress={clearError} disabled={cancelingServerUpdate} label="Dismiss" testID="error-dismiss" /></View></View> : null}
     {!showServerSetup ? <WaitingForYouBanner onScreenSessionId={onScreenSessionId} onOpen={sessionId => { void useAppStore.getState().selectSession(sessionId); openMobileChat() }} /> : null}
-    {compact ? <View style={styles.fill}>{sidebar}{modalScopeCurrent && (mobilePaneOpen || terminalLayer.length) ? <MobileChatPane open={mobilePaneOpen} width={width} backgroundColor={colors.background} onClose={closeMobileChat}>{mobilePaneOpen ? content : null}{terminalLayer}</MobileChatPane> : null}</View> : <View style={styles.workspace}>{sidebarRail}<View style={styles.chat}>{content}{terminalLayer}</View>{showInspector && selected && !selectedSurface && !selectedGroupChat && !isWelcomeSession(selected.id) ? <View style={{ width: Math.min(350, width * 0.29) }}><Inspector key={`inspector:${connectionKey}:${selected.id}`} sessionId={selected.id} onDigest={() => openInspectorAction('digest')} onJob={jobId => openInspectorAction('job', jobId)} onTerminal={() => openInspectorAction('terminal')} onProcesses={() => openInspectorAction('processes')} onTmux={() => openInspectorAction('tmux')} onChanges={() => openInspectorAction('changes')} /></View> : null}</View>}
+    {compact ? <View style={styles.fill}>{sidebar}{modalScopeCurrent && (mobilePaneOpen || terminalLayer.length) ? <MobileChatPane open={mobilePaneOpen} width={width} backgroundColor={colors.background} onClose={closeMobileChat}>{mobilePaneOpen ? content : null}{terminalLayer}</MobileChatPane> : null}</View> : <View style={styles.workspace}>{sidebarRail}<View style={styles.chat}>{content}{terminalLayer}</View>{showInspector && selected && !selectedSurface && !selectedGroupChat && !isWelcomeSession(selected.id) ? <View style={{ width: Math.min(350, width * 0.29) }}><Inspector key={`inspector:${connectionKey}:${selected.id}`} sessionId={selected.id} onDigest={() => openInspectorAction({ kind: 'digest' })} onJob={jobId => openInspectorAction({ kind: 'job', jobId })} onTerminal={() => openInspectorAction({ kind: 'terminal' })} onProcesses={() => openInspectorAction({ kind: 'processes' })} onTmux={() => openInspectorAction({ kind: 'tmux' })} onChanges={() => openInspectorAction({ kind: 'changes' })} /></View> : null}</View>}
 
     <ServerSetupDialog
       visible={showServerSetup}
@@ -566,7 +569,7 @@ function AppShellContent() {
     <TmuxDialog visible={modalScopeCurrent && tmux} sessionId={selected?.id ?? null} onClose={() => setTmux(false)} />
     <CodeReview sessionId={selected?.id ?? ''} runId={modalScopeCurrent ? reviewRun : null} onClose={closeReview} />
     <WorkspaceChanges sessionId={selected?.id ?? ''} visible={modalScopeCurrent && changes && Boolean(selected) && !isWelcomeSession(selected?.id)} onClose={closeChanges} />
-    <Modal visible={modalScopeCurrent && options && Boolean(selected) && !isWelcomeSession(selected?.id)} animationType="slide" presentationStyle="fullScreen" onRequestClose={closeOptions} onDismiss={finishOptionsDismissal}>{selected && !isWelcomeSession(selected.id) ? <ModalSafeArea style={[styles.fill, { backgroundColor: colors.background }]} edges={['bottom']}><View style={[styles.modalGrabber, { backgroundColor: colors.selected }]} /><View style={styles.modalTop}><Text style={[styles.modalTitle, { color: colors.text }]}>Chat details</Text><SheetCloseButton onPress={closeOptions} label="Close chat details" testID="chat-details-close" /></View><Inspector key={`options-inspector:${connectionKey}:${selected.id}`} sessionId={selected.id} onDigest={() => queueInspectorAction('digest')} onJob={jobId => queueInspectorAction('job', jobId)} onTerminal={() => queueInspectorAction('terminal')} onProcesses={() => queueInspectorAction('processes')} onTmux={() => queueInspectorAction('tmux')} onChanges={() => queueInspectorAction('changes')} onFileViewerRequested={closeOptions} /></ModalSafeArea> : null}</Modal>
+    <Modal visible={modalScopeCurrent && options && Boolean(selected) && !isWelcomeSession(selected?.id)} animationType="slide" presentationStyle="fullScreen" onRequestClose={closeOptions} onDismiss={finishOptionsDismissal}>{selected && !isWelcomeSession(selected.id) ? <ModalSafeArea style={[styles.fill, { backgroundColor: colors.background }]} edges={['bottom']}><View style={[styles.modalGrabber, { backgroundColor: colors.selected }]} /><View style={styles.modalTop}><Text style={[styles.modalTitle, { color: colors.text }]}>Chat details</Text><SheetCloseButton onPress={closeOptions} label="Close chat details" testID="chat-details-close" /></View><Inspector key={`options-inspector:${connectionKey}:${selected.id}`} sessionId={selected.id} onDigest={() => queueInspectorAction({ kind: 'digest' })} onJob={jobId => queueInspectorAction({ kind: 'job', jobId })} onTerminal={() => queueInspectorAction({ kind: 'terminal' })} onProcesses={() => queueInspectorAction({ kind: 'processes' })} onTmux={() => queueInspectorAction({ kind: 'tmux' })} onChanges={() => queueInspectorAction({ kind: 'changes' })} onFileViewerRequested={closeOptions} onOpenCanvas={name => queueInspectorAction({ kind: 'canvas', name, sessionId: selected.id })} /></ModalSafeArea> : null}</Modal>
     {modalScopeCurrent && terminal && selected && !isWelcomeSession(selected.id) ? <Modal visible animationType="slide" presentationStyle="fullScreen" onRequestClose={closeTerminal}><SafeAreaView
       testID="terminal-modal"
       style={[styles.fill, {

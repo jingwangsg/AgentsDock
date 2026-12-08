@@ -99,6 +99,15 @@ seq = 0
     { kind: 'canvas', label: 'plain', name: 'plain', path: 'canvases/plain.canvas.tsx' },
     { kind: 'canvas', label: 'Q3', name: 'q3-report', path: 'canvases/q3-report.canvas.tsx' },
   ], 'canvases are labelled with the latest Markdown link text the assistant used, decoding file:// stems')
+
+  seq = 0
+  assertEqual(collectChatOutputs([
+    event('artifact_created', { artifact: { id: 'art_c1', filename: 'handover.canvas.tsx', title: 'Handover Guide', source_path: '/c/handover.canvas.tsx' } }),
+    event('artifact_created', { artifact: { id: 'art_z1', filename: 'evidence.zip', title: 'Evidence' } }),
+  ], [canvas('handover')]).outputs, [
+    { kind: 'canvas', label: 'Handover Guide', name: 'handover', path: 'canvases/handover.canvas.tsx' },
+    { kind: 'artifact', label: 'Evidence', eventId: 'e2', filename: 'evidence.zip', contentType: null },
+  ], 'published Canvas artifacts supply a fallback title and are not duplicated beside the Canvas entry')
 }
 
 // --- sources

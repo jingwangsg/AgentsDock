@@ -389,4 +389,58 @@ describe('MediaGrid documents', () => {
     expect(openExternally).not.toHaveBeenCalled()
     window.removeEventListener('agentsdock:open-agent-file', open)
   })
+
+  it('opens published .canvas.tsx artifacts in the Canvas pane and shows file extensions for titled archives', () => {
+    const openExternally = vi.fn()
+    const save = vi.fn().mockResolvedValue('/Users/me/Downloads/file')
+    Object.defineProperty(window, 'agentsDock', {
+      configurable: true,
+      value: {
+        files: {
+          mediaURL: vi.fn(),
+          open: openExternally,
+          save,
+          reveal: vi.fn()
+        },
+        pins: { put: vi.fn(), remove: vi.fn() }
+      } as unknown as AgentsDockAPI
+    })
+    const canvasFile: AgentFile = {
+      id: 'canvas-1',
+      session_id: 'chat-1',
+      filename: 'sim-scaling-handover.canvas.tsx',
+      title: 'Sim Scaling Handover',
+      size: 156_427,
+      source_path: '/Users/me/.agentsdock/canvases/chat-1/sim-scaling-handover.canvas.tsx',
+      content_type: 'application/octet-stream'
+    }
+    const zipFile: AgentFile = {
+      id: 'zip-1',
+      session_id: 'chat-1',
+      filename: 'sim-scaling-evidence.zip',
+      title: 'Sim Scaling Evidence',
+      size: 15_147_203,
+      content_type: 'application/octet-stream'
+    }
+    const openCanvas = vi.fn()
+    const openEditor = vi.fn()
+    window.addEventListener('agentsdock:open-canvas', openCanvas)
+    window.addEventListener('agentsdock:open-agent-file', openEditor)
+    render(<MediaGrid files={[canvasFile, zipFile]} sessionId="chat-1" />)
+
+    expect(screen.getByText('Canvas · 152.8 KB')).toBeInTheDocument()
+    expect(screen.getByText('ZIP · 14.4 MB')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: /Sim Scaling Handover/i }))
+
+    expect(openCanvas).toHaveBeenCalledOnce()
+    expect((openCanvas.mock.calls[0][0] as CustomEvent).detail).toEqual({
+      sessionId: 'chat-1',
+      path: canvasFile.source_path
+    })
+    expect(openEditor).not.toHaveBeenCalled()
+    expect(openExternally).not.toHaveBeenCalled()
+    window.removeEventListener('agentsdock:open-canvas', openCanvas)
+    window.removeEventListener('agentsdock:open-agent-file', openEditor)
+  })
 })

@@ -9,6 +9,8 @@ import { collectChatOutputs, type ChatOutputsSummary } from '../lib/chat-outputs
 import { liveChatTitle } from '../lib/live-chat-title'
 import { artifactTransferRequest } from '../lib/file-transfer'
 import { mobileFileViewerKind } from '../lib/file-viewer'
+import { agentFileCanvasName } from '../lib/canvas-links'
+import { canvasNameFromPath } from '../lib/canvas-page'
 import { agentFileAbsolutePath } from '../lib/format'
 import { capturedConnectionIsCurrent, client, useAppStore } from '../store/useAppStore'
 import { usePalette } from '../theme'
@@ -124,14 +126,19 @@ export function ChatOutputsPanel({ sessionId, visible, onClose, onReview, onChan
               return <Row key={`canvas:${item.path}`} icon={Frame} label={item.label} secondary="Canvas" onPress={() => closeThen(() => onOpenCanvas(item.name))}
                 onLongPress={() => showActionMenu(item.label, [{ text: 'Copy path', onPress: () => copyPath(item.path) }])} />
             case 'artifact': {
+              const file = eventById(item.eventId)?.artifact
+              const canvasName = file ? agentFileCanvasName(file, sessionId) : canvasNameFromPath(item.filename)
               const kind = mobileFileViewerKind(item.filename, item.contentType)
               const media = kind === 'image' || kind === 'video'
               const extension = /\.([a-z0-9]+)$/i.exec(item.filename)?.[1]
-              const file = eventById(item.eventId)?.artifact
               const path = file ? agentFileAbsolutePath(file) : null
-              return <Row key={`artifact:${item.eventId}:${item.filename}`} icon={media ? Image : FileText} label={item.label}
-                secondary={media ? 'Generated image' : extension ? `${extension.toUpperCase()} file` : 'File'}
-                onPress={file ? () => closeThen(() => openArtifacts({ sessionId, files: [file], initialId: file.id, ownerKey: `chat-outputs:${file.id}` })) : undefined}
+              return <Row key={`artifact:${item.eventId}:${item.filename}`} icon={canvasName ? Frame : media ? Image : FileText} label={item.label}
+                secondary={canvasName ? 'Canvas' : media ? 'Generated image' : extension ? `${extension.toUpperCase()} file` : 'File'}
+                onPress={canvasName
+                  ? () => closeThen(() => onOpenCanvas(canvasName))
+                  : file
+                    ? () => closeThen(() => openArtifacts({ sessionId, files: [file], initialId: file.id, ownerKey: `chat-outputs:${file.id}` }))
+                    : undefined}
                 onLongPress={file ? () => showActionMenu(item.label, [
                   ...(path ? [{ text: 'Copy path', onPress: () => copyPath(path) }] : []),
                   { text: 'Download', onPress: () => download(file) },

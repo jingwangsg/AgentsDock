@@ -13,6 +13,7 @@ import {
   ClipboardPaste,
   File as FileIcon,
   FilePen,
+  Frame,
   Globe,
   Image as ImageIcon,
   MessageCircleQuestion,
@@ -30,6 +31,7 @@ import {
 } from 'lucide-react-native'
 import { ActivityIndicator } from './material/ActivityIndicator'
 import { mobileFileViewerKind } from '../lib/file-viewer'
+import { agentFileCanvasName, openCanvas } from '../lib/canvas-links'
 import { formatBytes, isImage } from '../lib/format'
 import {
   SIDE_CHAT_MAX_ATTACHMENTS,
@@ -500,20 +502,26 @@ export function SideChatSheet({ sessionId, onClose }: { sessionId: string; onClo
             <Image source={source} contentFit="cover" style={StyleSheet.absoluteFill} transition={120} />
           </Pressable>
         }
-        const canOpenInViewer = Boolean(fileViewer && mobileFileViewerKind(file.filename, file.content_type) !== 'unsupported')
+        const canvasName = agentFileCanvasName(file, sessionId)
+        const canOpenInViewer = Boolean(canvasName || (fileViewer && mobileFileViewerKind(file.filename, file.content_type) !== 'unsupported'))
         return <Pressable
           key={file.id}
           disabled={!canOpenInViewer}
           accessibilityRole={canOpenInViewer ? 'button' : undefined}
           accessibilityLabel={file.filename}
           onPress={() => {
+            if (canvasName) {
+              onClose()
+              requestAnimationFrame(() => openCanvas(canvasName, sessionId))
+              return
+            }
             if (!fileViewer || !canOpenInViewer) return
             onClose()
             fileViewer.openArtifacts({ sessionId, files: [file], initialId: file.id, ownerKey: `side-chat:${file.id}` })
           }}
           style={[styles.exchangeFileChip, { backgroundColor: colors.surface, borderColor: colors.border }]}
         >
-          <FileIcon size={13} color={colors.muted} />
+          {canvasName ? <Frame size={13} color={colors.blue} /> : <FileIcon size={13} color={colors.muted} />}
           <Text style={[styles.exchangeFileName, { color: colors.text }]} numberOfLines={1}>{file.filename}</Text>
           {file.size ? <Text style={[styles.exchangeFileSize, { color: colors.muted }]}>{formatBytes(file.size)}</Text> : null}
         </Pressable>

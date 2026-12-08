@@ -7,7 +7,8 @@ import { WorkspaceFileViewerModal } from '../src/components/file-viewer/Workspac
 import { FileViewerContext } from '../src/components/file-viewer/FileViewerContext'
 import { useFileTransfer } from '../src/components/file-viewer/useFileTransfer'
 import { FileTransferNotice } from '../src/components/file-viewer/FileTransferNotice'
-import { Alert, Directory, File, Platform, clipboardWrites, nativeTransfer, previewProps, setTestWidth } from './file-transfer-mocks'
+import { Alert, DeviceEventEmitter, Directory, File, Platform, clipboardWrites, nativeTransfer, previewProps, setTestWidth } from './file-transfer-mocks'
+import { OPEN_CANVAS_EVENT, type OpenCanvasRequest } from '../src/lib/canvas-links'
 import { resetComponentStore, setTestClient, useAppStore } from './component-mocks/app-store'
 import type { AgentFile, CanvasSummary, Event, WorkspaceInfo } from '../src/types'
 
@@ -381,4 +382,96 @@ for (const os of ['ios', 'android'] as const) {
   console.log('PASS the artifact text preview retries a hub tunnel failure')
 }
 Platform.OS = 'ios'
+
+// Published .canvas.tsx artifacts open Canvas rendering instead of raw text or download, while
+// titled archives surface their extension in Files & media so they are not mistaken for a Canvas.
+{
+  reset()
+  const openedArtifacts: string[] = []
+  const openedCanvasEvents: OpenCanvasRequest[] = []
+  const subscription = DeviceEventEmitter.addListener(OPEN_CANVAS_EVENT, payload => {
+    openedCanvasEvents.push(payload as OpenCanvasRequest)
+  })
+  const canvasFile: AgentFile = {
+    id: 'art_canvas',
+    session_id: 'session-a',
+    filename: 'sim-scaling-handover.canvas.tsx',
+    title: 'Sim Scaling Handover',
+    size: 156_427,
+    content_type: 'application/octet-stream',
+    source_path: '/Users/me/.agentsdock/canvases/session-a/sim-scaling-handover.canvas.tsx',
+  }
+  const zipFile: AgentFile = {
+    id: 'art_zip',
+    session_id: 'session-a',
+    filename: 'sim-scaling-evidence.zip',
+    title: 'Sim Scaling Evidence Pack',
+    size: 15_147_203,
+    content_type: 'application/octet-stream',
+  }
+  const foreignCanvas: AgentFile = {
+    id: 'art_foreign',
+    session_id: 'session-b',
+    filename: 'other.canvas.tsx',
+    title: 'Other chat canvas',
+    size: 2048,
+    content_type: 'application/octet-stream',
+  }
+  try {
+    await act(async () => {
+      renderer = create(<FileViewerContext.Provider value={{ ...viewerContext, openArtifacts: req => { openedArtifacts.push(req.initialId) } }}>
+        <MediaGrid files={[canvasFile, zipFile, foreignCanvas]} sessionId="session-a" />
+      </FileViewerContext.Provider>)
+    })
+    assert.match(rendered(), /Canvas · 153 KB/, 'Canvas row labels itself as Canvas with size')
+    assert.match(rendered(), /ZIP · 14 MB/, 'Titled archive row surfaces its extension alongside size')
+    await click(label('Open Canvas Sim Scaling Handover'))
+    await click(label('Open Canvas'))
+    assert.deepEqual(openedCanvasEvents, [
+      { sessionId: 'session-a', name: 'sim-scaling-handover' },
+      { sessionId: 'session-a', name: 'sim-scaling-handover' },
+    ], 'tapping a published Canvas row or its Open Canvas button opens Canvas rendering')
+    assert.deepEqual(openedArtifacts, [], 'Canvas artifact does not fall into the raw text artifact viewer')
+    assert.equal(nativeTransfer.pickerCalls, 0, 'opening a Canvas does not start a download')
+    assert.equal(label('Open Canvas Other chat canvas'), undefined, 'foreign-session .canvas.tsx is not opened as this chat\'s Canvas')
+    await close()
+
+    // Inspector modal hands Canvas opening through onOpenCanvas so modal dismissal runs first.
+    const modalCanvases: string[] = []
+    await act(async () => {
+      renderer = create(<FileViewerContext.Provider value={viewerContext}>
+        <MediaGrid files={[canvasFile]} sessionId="session-a" compact onOpenCanvas={name => modalCanvases.push(name)} />
+      </FileViewerContext.Provider>)
+    })
+    await click(label('Open Canvas Sim Scaling Handover'))
+    assert.deepEqual(modalCanvases, ['sim-scaling-handover'])
+    assert.equal(openedCanvasEvents.length, 2, 'modal callback intercepts direct event emission')
+    await close()
+
+    // Outputs & sources routes a published .canvas.tsx artifact straight to Canvas rendering
+    // even before listCanvases arrives, and avoids duplicating it once listCanvases resolves.
+    const outputsCanvases: string[] = []
+    const canvasEvent = { id: 'ev-canvas', seq: 1, session_id: 'session-a', type: 'artifact_created', ts: 't', artifact: canvasFile } as Event
+    useAppStore.setState({ snapshots: { 'session-a': { events: [canvasEvent] } } } as any)
+    setTestClient({ ...connection(), listCanvases: async () => ({ canvases: [{ name: 'sim-scaling-handover', path: canvasFile.source_path! } as CanvasSummary] }) })
+    await act(async () => {
+      renderer = create(<FileViewerContext.Provider value={{ ...viewerContext, openArtifacts: req => { openedArtifacts.push(req.initialId) } }}>
+        <ChatOutputsPanel sessionId="session-a" visible onClose={() => {}} onReview={() => {}} onChanges={() => {}} onOpenCanvas={name => outputsCanvases.push(name)} />
+      </FileViewerContext.Provider>)
+    })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 1_100)) })
+    const canvasRows = renderer.root.findAll(node => node.type === 'Pressable' && node.props.accessibilityLabel === 'Sim Scaling Handover. Canvas')
+    assert.equal(canvasRows.length, 1, 'published Canvas artifact is not duplicated beside the listed Canvas')
+    await click(canvasRows[0])
+    await act(async () => { renderer.root.findByType('Modal').props.onDismiss() })
+    await flush()
+    assert.deepEqual(outputsCanvases, ['sim-scaling-handover'])
+    assert.deepEqual(openedArtifacts, [])
+    await close()
+  } finally {
+    subscription.remove()
+  }
+  console.log('PASS published .canvas.tsx artifacts open Canvas rendering and titled archives surface their extension')
+}
+
 console.log('All rendered file transfer behavioral tests passed')

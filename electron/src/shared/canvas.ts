@@ -4,6 +4,8 @@
  * on the URL layout and the postMessage `source` tags, so they live here once.
  */
 
+import type { AgentFile } from './types'
+
 export interface CanvasHostTheme {
   background: string
   foreground: string
@@ -29,6 +31,26 @@ export const CANVAS_HOST_MESSAGE_SOURCE = 'agentsdock-canvas-host'
 export const CANVAS_PAGE_MESSAGE_SOURCE = 'agentsdock-canvas'
 /** A Canvas name is the stem of `<name>.canvas.tsx`; it is also a URL path segment. */
 export const CANVAS_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
+const CANVAS_SUFFIX = '.canvas.tsx'
+
+/** "…/report.canvas.tsx" (path, URL or file: link) -> "report"; null when it is not a Canvas path. */
+export function canvasNameFromPath(value: string | null | undefined): string | null {
+  if (!value) return null
+  const clean = value.replace(/^file:\/\/(?:localhost)?/i, '').replace(/^\/(?=[A-Za-z]:\/)/, '').split(/[?#]/)[0]
+  if (!clean.endsWith(CANVAS_SUFFIX)) return null
+  let name: string
+  try { name = decodeURIComponent(clean.slice(clean.lastIndexOf('/') + 1, -CANVAS_SUFFIX.length)) } catch { return null }
+  return CANVAS_NAME_PATTERN.test(name) ? name : null
+}
+
+/** Canvas name for a chat artifact when its filename names a Canvas and it belongs to `sessionId`. */
+export function agentFileCanvasName(
+  file: Pick<AgentFile, 'filename' | 'session_id'>,
+  sessionId?: string | null
+): string | null {
+  if (sessionId && file.session_id && file.session_id !== sessionId) return null
+  return canvasNameFromPath(file.filename)
+}
 
 /** Compared without key order: the server stores a state with sorted keys, a page reports its keys in its own order. */
 export function sameCanvasState(a: Record<string, unknown> | undefined, b: Record<string, unknown> | undefined): boolean {

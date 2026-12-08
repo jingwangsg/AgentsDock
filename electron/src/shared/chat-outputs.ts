@@ -1,3 +1,4 @@
+import { canvasNameFromPath } from './canvas'
 import { LOCAL_URL_PATTERN } from './local-url'
 import type { AgentFile, CanvasSummary, CodeDiffFileSummary, Event } from './types'
 
@@ -37,6 +38,7 @@ export function humanizeServerId(id: string): string {
 
 export function collectChatOutputs(events: readonly Event[], canvases: readonly CanvasSummary[]): ChatOutputsSummary {
   const canvasLinkText = new Map<string, string>()
+  const canvasArtifactTitle = new Map<string, string>()
   const artifacts = new Map<string, ChatOutputItem>()
   const seenArtifactIds = new Set<string>()
   const previews = new Map<string, ChatOutputItem>()
@@ -77,6 +79,8 @@ export function collectChatOutputs(events: readonly Event[], canvases: readonly 
       // same path replaces the older row and takes its position.
       if (seenArtifactIds.has(file.id)) continue
       seenArtifactIds.add(file.id)
+      const canvasName = canvasNameFromPath(file.filename)
+      if (canvasName && file.title?.trim()) canvasArtifactTitle.set(canvasName, file.title.trim())
       const key = file.source_path || file.id
       artifacts.delete(key)
       artifacts.set(key, {
@@ -141,10 +145,18 @@ export function collectChatOutputs(events: readonly Event[], canvases: readonly 
     }
   }
 
+  const listedCanvasNames = new Set(canvases.map(canvas => canvas.name))
   const outputs: ChatOutputItem[] = canvases.map(canvas => ({
-    kind: 'canvas', label: canvasLinkText.get(canvas.name) ?? canvas.name, path: canvas.path
+    kind: 'canvas', label: canvasLinkText.get(canvas.name) ?? canvasArtifactTitle.get(canvas.name) ?? canvas.name, path: canvas.path
   }))
-  outputs.push(...artifacts.values(), ...previews.values())
+  for (const artifact of artifacts.values()) {
+    if (artifact.kind === 'artifact') {
+      const canvasName = canvasNameFromPath(artifact.filename)
+      if (canvasName && listedCanvasNames.has(canvasName)) continue
+    }
+    outputs.push(artifact)
+  }
+  outputs.push(...previews.values())
   if (codeDiffByRun.size) {
     const diffs = [...codeDiffByRun.values()]
     // Paths dedupe across turns when the server listed them; otherwise fall back to the per-turn counts.

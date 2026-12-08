@@ -3,7 +3,8 @@ import { t } from '@shared/i18n'
 import { useLocale } from '../lib/i18n'
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import * as Dialog from '@radix-ui/react-dialog'
-import { Check, ChevronLeft, ChevronRight, Copy, Download, ExternalLink, File, FileCode2, FolderOpen, Maximize2, Pin, Play, Search, X } from 'lucide-react'
+import { Check, ChevronLeft, ChevronRight, Copy, Download, ExternalLink, File, FileCode2, FolderOpen, Frame, Maximize2, Pin, Play, Search, X } from 'lucide-react'
+import { agentFileCanvasName } from '@shared/canvas'
 import { effectiveFileContentType, isInternalViewerFile, isPreviewableFile } from '@shared/file-content-type'
 import { agentFileBelongsToSession } from '@shared/session-files'
 import type { AgentFile, PinnedItem, WorkspaceProfileScope } from '@shared/types'
@@ -12,7 +13,7 @@ import { saveAgentFile } from '../lib/file-actions'
 import { formatBytes } from '../lib/format'
 import { requirePinnedItemsScope } from '../lib/pinned-items'
 import { useTransientClose } from '../lib/transient-close'
-import { requestOpenAgentFile, workspacePathForAgentFile } from '../lib/workspace-file-links'
+import { requestOpenAgentFile, requestOpenCanvasFile, workspacePathForAgentFile } from '../lib/workspace-file-links'
 import { useAppStore } from '../store/app-store'
 import { NativeFileDragSurface } from './NativeFileDragSurface'
 
@@ -54,8 +55,10 @@ const MediaTile = memo(function MediaTile({ file, sessionId, profileScope, works
     : undefined
   const media = (type.startsWith('image/') || type.startsWith('video/')) && (!shared || Boolean(source))
   const workspacePath = workspacePathForAgentFile(file, workspaceRoot)
+  const canvasName = !shared ? agentFileCanvasName(file, sessionId) : null
   const canOpenInEditor = !shared && (Boolean(workspacePath) || isInternalViewerFile(file))
   const openInEditor = () => requestOpenAgentFile(sessionId, file)
+  const openCanvas = () => void requestOpenCanvasFile(sessionId, file)
   // Its absolute path on the server: where the agent wrote it, else the server's stored copy (uploads).
   const absolutePath = file.source_path || file.path || null
   const [pathCopied, setPathCopied] = useState(false)
@@ -108,10 +111,10 @@ const MediaTile = memo(function MediaTile({ file, sessionId, profileScope, works
   </div>
   if (!media) return (
     <NativeFileDragSurface sessionId={sessionId} file={file} className="media-file-row">
-      <span className="compact-file-glyph"><File size={17} /></span>
-      <button type="button" className="media-file-copy" data-native-drag-ignore onClick={() => shared ? void saveAgentFile(sessionId, file) : canOpenInEditor ? openInEditor() : runMediaAction(window.agentsDock.files.open(sessionId, file))}>
+      <span className="compact-file-glyph">{canvasName ? <Frame size={17} /> : <File size={17} />}</span>
+      <button type="button" className="media-file-copy" data-native-drag-ignore onClick={() => shared ? void saveAgentFile(sessionId, file) : canvasName ? openCanvas() : canOpenInEditor ? openInEditor() : runMediaAction(window.agentsDock.files.open(sessionId, file))}>
         <strong title={file.title || file.filename}>{file.title || file.filename}</strong>
-        <small>{formatBytes(file.size)}</small>
+        <small>{fileRowMeta(file, Boolean(canvasName))}</small>
       </button>
       {actions}
     </NativeFileDragSurface>
@@ -216,6 +219,17 @@ export function MediaPreviewDialog({ sessionId, file, files = EMPTY_MEDIA_FILES,
       </Dialog.Portal>
     </Dialog.Root>
   )
+}
+
+function fileRowMeta(file: AgentFile, isCanvas: boolean): string {
+  const size = formatBytes(file.size)
+  if (isCanvas) return size ? `${t('chatOutputs.canvas')} · ${size}` : t('chatOutputs.canvas')
+  const title = file.title?.trim()
+  if (title && title !== file.filename) {
+    const extension = /\.([a-z0-9]+)$/i.exec(file.filename)?.[1]?.toUpperCase()
+    if (extension) return size ? `${extension} · ${size}` : extension
+  }
+  return size
 }
 
 function isEditableTarget(target: EventTarget | null): boolean {

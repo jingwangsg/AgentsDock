@@ -2,7 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useStat
 import { AppState as NativeAppState, Pressable, StyleSheet, View, type LayoutChangeEvent } from 'react-native'
 import { Image } from 'expo-image'
 import type { VideoThumbnail } from 'expo-video'
-import { Download, File, Images, Maximize2, Pin, Play } from 'lucide-react-native'
+import { Download, File, Frame, Images, Maximize2, Pin, Play } from 'lucide-react-native'
 import type { AgentServerClient } from '../api/AgentServerClient'
 import { attachmentImageSource, capturedConnectionIsCurrent, client, useAppStore } from '../store/useAppStore'
 import { usePalette } from '../theme'
@@ -17,6 +17,7 @@ import { dismissAppKeyboard } from '../lib/app-keyboard'
 import { IconButton } from './ui'
 import { CopyTextButton } from './CopyTextButton'
 import { mobileFileViewerKind } from '../lib/file-viewer'
+import { agentFileCanvasName, openCanvas } from '../lib/canvas-links'
 import { useFileViewer } from './file-viewer/FileViewerContext'
 import { artifactTransferRequest } from '../lib/file-transfer'
 import { useFileTransfer } from './file-viewer/useFileTransfer'
@@ -61,9 +62,10 @@ interface MediaGridProps {
   compact?: boolean
   ownerKey?: string
   onViewerRequested?: () => void
+  onOpenCanvas?: (name: string) => void
 }
 
-export function MediaGrid({ files, sessionId, compact = false, ownerKey = 'standalone', onViewerRequested }: MediaGridProps) {
+export function MediaGrid({ files, sessionId, compact = false, ownerKey = 'standalone', onViewerRequested, onOpenCanvas }: MediaGridProps) {
   const thumbnailOwnerInstanceId = useId()
   const colors = usePalette()
   const activeProfileId = useAppStore(state => state.activeProfileId)
@@ -93,12 +95,13 @@ export function MediaGrid({ files, sessionId, compact = false, ownerKey = 'stand
     sessionId={sessionId}
     compact={compact}
     onViewerRequested={onViewerRequested}
+    onOpenCanvas={onOpenCanvas}
     thumbnailOwnerKey={`${compact ? 'compact' : 'timeline'}:${ownerKey}:${thumbnailOwnerInstanceId}`}
     connectionScope={connectionScope}
   />
 }
 
-function ScopedMediaGrid({ files, sessionId, compact, onViewerRequested, thumbnailOwnerKey, connectionScope }: MediaGridProps & { thumbnailOwnerKey: string; connectionScope: MediaConnectionScope }) {
+function ScopedMediaGrid({ files, sessionId, compact, onViewerRequested, onOpenCanvas, thumbnailOwnerKey, connectionScope }: MediaGridProps & { thumbnailOwnerKey: string; connectionScope: MediaConnectionScope }) {
   const colors = usePalette()
   const { openArtifacts, viewerActive } = useFileViewer()
   const connectionKey = connectionScope.key
@@ -120,13 +123,22 @@ function ScopedMediaGrid({ files, sessionId, compact, onViewerRequested, thumbna
     setVisibleFileCount(fileLimit)
   }, [connectionKey, fileLimit, mediaLimit, sessionId])
   const orderedFiles = useMemo(() => filesNewestFirst(files), [files])
-  const viewerFiles = useMemo(() => orderedFiles.filter(file => mobileFileViewerKind(file.filename, file.content_type) !== 'unsupported'), [orderedFiles])
+  const viewerFiles = useMemo(() => orderedFiles.filter(file => !agentFileCanvasName(file, sessionId) && mobileFileViewerKind(file.filename, file.content_type) !== 'unsupported'), [orderedFiles, sessionId])
   const openViewer = useCallback((fileId: string) => {
     if (!viewerFiles.some(file => file.id === fileId)) return
     onViewerRequested?.()
     openArtifacts({ sessionId, files: viewerFiles, initialId: fileId, ownerKey: thumbnailOwnerKey })
     requestAnimationFrame(dismissAppKeyboard)
   }, [onViewerRequested, openArtifacts, sessionId, thumbnailOwnerKey, viewerFiles])
+  const openCanvasFile = useCallback((name: string) => {
+    if (onOpenCanvas) {
+      onOpenCanvas(name)
+    } else {
+      onViewerRequested?.()
+      openCanvas(name, sessionId)
+    }
+    requestAnimationFrame(dismissAppKeyboard)
+  }, [onOpenCanvas, onViewerRequested, sessionId])
   const media = useMemo(() => orderedFiles.filter(isMedia), [orderedFiles])
   const documents = useMemo(() => orderedFiles.filter(file => !isMedia(file)), [orderedFiles])
   const automaticVideoThumbnailIds = useAutomaticVideoThumbnailClaims(
@@ -161,13 +173,20 @@ function ScopedMediaGrid({ files, sessionId, compact, onViewerRequested, thumbna
         <View style={styles.compactMediaList}>
           {compactFiles.map(file => {
             if (!isMedia(file)) {
+              const canvasName = agentFileCanvasName(file, sessionId)
+              const onPreview = canvasName
+                ? () => openCanvasFile(canvasName)
+                : mobileFileViewerKind(file.filename, file.content_type) !== 'unsupported'
+                  ? () => openViewer(file.id)
+                  : undefined
               return <FileRow
                 key={`${connectionKey}:${file.id}`}
                 file={file}
+                isCanvas={Boolean(canvasName)}
                 pinned={pinnedIds.has(file.id)}
                 downloadBusy={transfer.busy}
                 onDownload={() => download(file)}
-                onPreview={mobileFileViewerKind(file.filename, file.content_type) !== 'unsupported' ? () => openViewer(file.id) : undefined}
+                onPreview={onPreview}
                 onPin={() => togglePin(file)}
               />
             }
@@ -205,15 +224,24 @@ function ScopedMediaGrid({ files, sessionId, compact, onViewerRequested, thumbna
 
       {!compact && visibleDocuments.length ? (
         <View style={styles.fileList}>
-          {visibleDocuments.map(file => <FileRow
-            key={`${connectionKey}:${file.id}`}
-            file={file}
-            pinned={pinnedIds.has(file.id)}
-            downloadBusy={transfer.busy}
-            onDownload={() => download(file)}
-            onPreview={mobileFileViewerKind(file.filename, file.content_type) !== 'unsupported' ? () => openViewer(file.id) : undefined}
-            onPin={() => togglePin(file)}
-          />)}
+          {visibleDocuments.map(file => {
+            const canvasName = agentFileCanvasName(file, sessionId)
+            const onPreview = canvasName
+              ? () => openCanvasFile(canvasName)
+              : mobileFileViewerKind(file.filename, file.content_type) !== 'unsupported'
+                ? () => openViewer(file.id)
+                : undefined
+            return <FileRow
+              key={`${connectionKey}:${file.id}`}
+              file={file}
+              isCanvas={Boolean(canvasName)}
+              pinned={pinnedIds.has(file.id)}
+              downloadBusy={transfer.busy}
+              onDownload={() => download(file)}
+              onPreview={onPreview}
+              onPin={() => togglePin(file)}
+            />
+          })}
         </View>
       ) : null}
 
@@ -282,20 +310,33 @@ function MediaTile({ file, connection, generateVideoThumbnail, width, pinned, do
   </View>
 }
 
-function FileRow({ file, pinned, downloadBusy, onPreview, onDownload, onPin }: { file: AgentFile; pinned: boolean; downloadBusy: boolean; onPreview?: () => void; onDownload: () => void; onPin: () => void }) {
+function FileRow({ file, isCanvas = false, pinned, downloadBusy, onPreview, onDownload, onPin }: { file: AgentFile; isCanvas?: boolean; pinned: boolean; downloadBusy: boolean; onPreview?: () => void; onDownload: () => void; onPin: () => void }) {
   const colors = usePalette()
   const path = agentFileAbsolutePath(file)
+  const title = file.title?.trim() || file.filename
+  const meta = fileRowMeta(file, isCanvas)
   return <View style={[styles.fileRow, { borderColor: colors.border, backgroundColor: colors.surface }]}>
-    <View style={[styles.fileIcon, { backgroundColor: colors.raised }]}><File size={18} color={colors.muted} /></View>
-    <Pressable accessibilityRole="button" accessibilityLabel={`${onPreview ? 'Preview' : 'Download'} ${file.title || file.filename}`} disabled={!onPreview && downloadBusy} onPress={onPreview ?? onDownload} style={styles.fileIdentity}>
-      <Text style={[styles.fileRowTitle, { color: colors.text }]} numberOfLines={1}>{file.title || file.filename}</Text>
-      <Text style={[styles.fileMeta, { color: colors.muted }]}>{formatBytes(file.size)}</Text>
+    <View style={[styles.fileIcon, { backgroundColor: colors.raised }]}>{isCanvas ? <Frame size={18} color={colors.blue} /> : <File size={18} color={colors.muted} />}</View>
+    <Pressable accessibilityRole="button" accessibilityLabel={isCanvas ? `Open Canvas ${title}` : `${onPreview ? 'Preview' : 'Download'} ${title}`} disabled={!onPreview && downloadBusy} onPress={onPreview ?? onDownload} style={styles.fileIdentity}>
+      <Text style={[styles.fileRowTitle, { color: colors.text }]} numberOfLines={1}>{title}</Text>
+      <Text style={[styles.fileMeta, { color: colors.muted }]} numberOfLines={1}>{meta}</Text>
     </Pressable>
     <IconButton icon={Download} size={14} label="Download" disabled={downloadBusy} onPress={onDownload} />
     {path ? <CopyTextButton text={path} label="Copy path" touchSize={44} /> : null}
     <IconButton icon={Pin} size={14} selected={pinned} label={pinned ? 'Unpin' : 'Pin'} onPress={onPin} />
-    {onPreview ? <IconButton icon={Maximize2} size={14} label="Preview" onPress={onPreview} /> : null}
+    {onPreview ? <IconButton icon={Maximize2} size={14} label={isCanvas ? 'Open Canvas' : 'Preview'} onPress={onPreview} /> : null}
   </View>
+}
+
+function fileRowMeta(file: AgentFile, isCanvas: boolean): string {
+  const size = formatBytes(file.size)
+  if (isCanvas) return size ? `Canvas · ${size}` : 'Canvas'
+  const title = file.title?.trim()
+  if (title && title !== file.filename) {
+    const extension = /\.([a-z0-9]+)$/i.exec(file.filename)?.[1]?.toUpperCase()
+    if (extension) return size ? `${extension} · ${size}` : extension
+  }
+  return size
 }
 
 function RemoteImagePreview({ file, connection }: { file: AgentFile; connection: MediaConnectionScope }) {

@@ -5,12 +5,13 @@ import { useEffect, useRef, useState, type ComponentType } from 'react'
 import * as ContextMenu from '@radix-ui/react-context-menu'
 import { Copy, Download, FileDiff, FileText, FolderOpen, Frame, Globe, Image, MessageSquare, Paperclip, Plug, Search, Sparkles, X } from 'lucide-react'
 import type { ChatOutputsSummary } from '@shared/chat-outputs'
+import { agentFileCanvasName } from '@shared/canvas'
 import { isPreviewableFile } from '@shared/file-content-type'
 import { saveAgentFile } from '../lib/file-actions'
 import type { CodeReviewTarget } from '../lib/unified-diff'
 import { timelineCount } from '../lib/timeline-labels'
 import { useTransientClose } from '../lib/transient-close'
-import { requestOpenAgentFile } from '../lib/workspace-file-links'
+import { requestOpenAgentFile, requestOpenCanvasFile } from '../lib/workspace-file-links'
 import { liveChatTitle } from '../lib/live-chat-title'
 import { useAppStore } from '../store/app-store'
 import { DEFAULT_SERVER_URL } from '@shared/server-url'
@@ -87,13 +88,14 @@ export function ChatOutputsPanel({ sessionId, onClose }: { sessionId: string; on
                 onClick={() => window.dispatchEvent(new CustomEvent('agentsdock:open-canvas', { detail: { sessionId, path: item.path } }))}
                 actions={[copyPath(item.path)]} onMenuOpenChange={trackMenu} />
             case 'artifact': {
+              const canvasName = agentFileCanvasName(item.file, sessionId)
               const previewable = isPreviewableFile({ filename: item.filename, content_type: item.contentType })
               const extension = /\.([a-z0-9]+)$/i.exec(item.filename)?.[1]
               // Its absolute path on the server, as the timeline card copies it.
               const path = item.file.source_path || item.file.path
-              return <Row key={`artifact:${item.eventId}:${item.filename}`} icon={previewable ? Image : FileText} label={item.label}
-                secondary={previewable ? t('chatOutputs.generatedImage') : extension ? t('chatOutputs.fileWithExt', { ext: extension.toUpperCase() }) : t('chatOutputs.file')}
-                onClick={() => requestOpenAgentFile(sessionId, item.file)}
+              return <Row key={`artifact:${item.eventId}:${item.filename}`} icon={canvasName ? Frame : previewable ? Image : FileText} label={item.label}
+                secondary={canvasName ? t('chatOutputs.canvas') : previewable ? t('chatOutputs.generatedImage') : extension ? t('chatOutputs.fileWithExt', { ext: extension.toUpperCase() }) : t('chatOutputs.file')}
+                onClick={() => canvasName ? void requestOpenCanvasFile(sessionId, item.file) : requestOpenAgentFile(sessionId, item.file)}
                 actions={[
                   ...(path ? [copyPath(path)] : []),
                   { icon: Download, label: t('chatOutputs.download'), onSelect: () => void saveAgentFile(sessionId, item.file) },
