@@ -70,11 +70,12 @@ export interface RemoteDeployProgressEntry {
  * The lines the Servers sheet shows under Update & redeploy all, with `entry` added. An update that redeploys
  * remotes at once names each line's server: every server keeps one line, its latest, so a server with many lines
  * does not push the others out. A server's last line is the hub's "Finished." or "Failed: …" (phase `failed`),
- * written as soon as that server has ended. Lines that name no server (an earlier hub's, or the job's own) keep
- * the last six.
+ * written as soon as that server has ended. Lines that name no server (an earlier hub's, or the job's own
+ * restart milestones) stay at the top, keeping the last six, so a pre-restart `hub` build line does not pin
+ * later `hub: Updating …` lines above "Restarting the hub…" and "The hub restarted.".
  */
 export function withDeployProgress(lines: RemoteDeployProgressEntry[], entry: RemoteDeployProgressEntry): RemoteDeployProgressEntry[] {
-  if (!entry.server) return [...lines.filter(line => line.server), ...lines.filter(line => !line.server).slice(-5), entry]
+  if (!entry.server) return [...lines.filter(line => !line.server).slice(-5), entry, ...lines.filter(line => line.server)]
   return lines.some(line => line.server === entry.server) ? lines.map(line => line.server === entry.server ? entry : line) : [...lines, entry]
 }
 

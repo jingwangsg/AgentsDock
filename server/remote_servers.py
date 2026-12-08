@@ -36,7 +36,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator, Awaitable, Callable, Literal, Mapping
-from urllib.parse import parse_qsl, quote, unquote, urlencode
+from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit
 
 import httpx
 import websockets
@@ -134,6 +134,10 @@ UPLOAD_RETRY_DELAY = 5.0
 
 DEFAULT_INSTALL_DIR = "~/.agentsdock-server"
 SKY_CA_BUNDLE = Path.home() / ".sky" / "certs" / "requests-ca-bundle.pem"
+SKY_CONFIG_FILE = Path.home() / ".sky" / "config.yaml"
+SKY_PROXY_JUMP_ENV = "AGENTSDOCK_SKY_PROXY_JUMP"
+SKY_WS_PROXY_SCRIPT = SERVER_DIR / "sky_ws_proxy.py"
+SKY_DIRECT_PROBE_TIMEOUT = 2.0
 # An aws@ cluster's ssh entry opens an AWS SSM session, which needs AWS credentials: a temporary
 # STS session that the cluster itself mints (see aws_session_file); one credentials file per cluster.
 AWS_SESSION_DIR = Path.home() / ".aws"
@@ -676,11 +680,196 @@ async def resolved_ssh_options(ssh_host: str, config_file: Path | None = None) -
     return options
 
 
+def sky_proxy_jump() -> str | None:
+    """Optional SSH jump host for SkyPilot API/ws-proxy egress fallback when direct TCP fails."""
+    raw = os.environ.get(SKY_PROXY_JUMP_ENV, "").strip()
+    if not raw:
+        return None
+    try:
+        return validate_ssh_host(raw)
+    except ValueError as exc:
+        raise OSError(f"Invalid {SKY_PROXY_JUMP_ENV}: {exc}") from None
+
+
+def sky_api_endpoint() -> tuple[str, str, int] | None:
+    """The configured SkyPilot API server `(scheme, host, port)` from ~/.sky/config.yaml, or None."""
+    try:
+        text = SKY_CONFIG_FILE.read_text("utf-8", errors="replace")
+    except OSError:
+        return None
+    in_api_server = False
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if not raw_line[0].isspace():
+            in_api_server = stripped == "api_server:"
+            continue
+        if in_api_server and stripped.startswith("endpoint:"):
+            value = stripped.split(":", 1)[1].split("#", 1)[0].strip().strip("'\"")
+            parsed = urlsplit(value)
+            if parsed.scheme in ("http", "https") and parsed.hostname:
+                port = parsed.port or (443 if parsed.scheme == "https" else 80)
+                if 1 <= port <= 65535:
+                    return parsed.scheme, parsed.hostname, port
+            return None
+    return None
+
+
+def rewrite_sky_ws_proxy_command(command: str, jump_host: str | None = None) -> str:
+    """Wrap Sky's inner `ws-proxy` ProxyCommand with direct-first + SSH jump fallback when configured."""
+    jump = sky_proxy_jump() if jump_host is None else jump_host
+    if not jump or not command:
+        return command
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        return command
+    for index, token in enumerate(tokens):
+        lower = token.lower()
+        if token == "-o" and index + 1 < len(tokens) and tokens[index + 1].lower().startswith("proxycommand="):
+            target_index = index + 1
+            prefix, inner = tokens[target_index].split("=", 1)
+            prefix += "="
+        elif lower.startswith("-oproxycommand="):
+            target_index = index
+            prefix, inner = token.split("=", 1)
+            prefix += "="
+        else:
+            continue
+        try:
+            inner_tokens = shlex.split(inner)
+        except ValueError:
+            return command
+        if len(inner_tokens) < 2 or Path(inner_tokens[0]).name != "ws-proxy" or not inner_tokens[1].startswith(("https://", "http://")):
+            return command
+        ws_path = Path(inner_tokens[0]).expanduser()
+        sky_python = next(
+            (candidate for candidate in (
+                ws_path.resolve().parent / "sky-python" / "bin" / "python3",
+                ws_path.parent / "sky-python" / "bin" / "python3",
+            ) if candidate.is_file()),
+            None,
+        )
+        if sky_python is None or not SKY_WS_PROXY_SCRIPT.is_file():
+            return command
+        # Escape literal `%` twice because both outer and inner ssh expand `%` tokens on ProxyCommand.
+        wrapper = [part.replace("%", "%%%%") for part in (str(sky_python), str(SKY_WS_PROXY_SCRIPT), jump)]
+        tokens[target_index] = prefix + shlex.join([*wrapper, *inner_tokens])
+        return shlex.join(tokens)
+    return command
+
+
+@asynccontextmanager
+async def sky_cli_env(env: dict[str, str]) -> AsyncIterator[dict[str, str]]:
+    """Run a `sky` CLI call through an ephemeral loopback CONNECT tunnel over `AGENTSDOCK_SKY_PROXY_JUMP` when direct TCP fails."""
+    jump = sky_proxy_jump()
+    endpoint = sky_api_endpoint() if jump else None
+    if not jump or endpoint is None:
+        yield env
+        return
+    scheme, host, port = endpoint
+    try:
+        _, probe_writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=SKY_DIRECT_PROBE_TIMEOUT)
+    except (OSError, asyncio.TimeoutError):
+        pass
+    else:
+        probe_writer.close()
+        with suppress(OSError):
+            await probe_writer.wait_closed()
+        yield env
+        return
+
+    expected_target = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    children: list[asyncio.subprocess.Process] = []
+
+    async def handle_connect(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        proc: asyncio.subprocess.Process | None = None
+        try:
+            request = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=10)
+            first_line = request.splitlines()[0].decode("ascii", "replace").split()
+            if len(first_line) < 2 or first_line[0].upper() != "CONNECT" or first_line[1] != expected_target:
+                writer.write(b"HTTP/1.1 403 Forbidden\r\n\r\n")
+                await writer.drain()
+                return
+            proc = await asyncio.create_subprocess_exec(
+                ssh_binary(), "-T", "-S", "none", *NO_MULTIPLEX,
+                "-o", "BatchMode=yes", "-o", "ForwardAgent=no", "-o", "ConnectTimeout=8",
+                "-W", expected_target, jump,
+                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            )
+            children.append(proc)
+            assert proc.stdin is not None and proc.stdout is not None
+            writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            await writer.drain()
+
+            async def client_to_ssh() -> None:
+                assert proc is not None and proc.stdin is not None
+                try:
+                    while chunk := await reader.read(65536):
+                        proc.stdin.write(chunk)
+                        await proc.stdin.drain()
+                except (OSError, asyncio.CancelledError):
+                    pass
+                finally:
+                    with suppress(OSError):
+                        proc.stdin.close()
+
+            async def ssh_to_client() -> None:
+                assert proc is not None and proc.stdout is not None
+                try:
+                    while chunk := await proc.stdout.read(65536):
+                        writer.write(chunk)
+                        await writer.drain()
+                except (OSError, asyncio.CancelledError):
+                    pass
+                finally:
+                    with suppress(OSError):
+                        writer.close()
+
+            await asyncio.gather(client_to_ssh(), ssh_to_client(), return_exceptions=True)
+        except (OSError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, asyncio.TimeoutError, asyncio.CancelledError):
+            pass
+        finally:
+            with suppress(OSError):
+                writer.close()
+            if proc is not None and proc.returncode is None:
+                with suppress(ProcessLookupError):
+                    proc.terminate()
+
+    server = await asyncio.start_server(handle_connect, "127.0.0.1", 0)
+    proxy_port = server.sockets[0].getsockname()[1]
+    proxy_url = f"http://127.0.0.1:{proxy_port}"
+    call_env = {k: v for k, v in env.items() if k.lower() not in ("no_proxy", "http_proxy", "https_proxy", "all_proxy")}
+    if scheme == "https":
+        call_env["HTTPS_PROXY"] = call_env["https_proxy"] = proxy_url
+    else:
+        call_env["HTTP_PROXY"] = call_env["http_proxy"] = proxy_url
+    try:
+        yield call_env
+    finally:
+        server.close()
+        with suppress(OSError):
+            await server.wait_closed()
+        for child in children:
+            if child.returncode is None:
+                with suppress(ProcessLookupError):
+                    child.terminate()
+                try:
+                    await asyncio.wait_for(child.wait(), timeout=1)
+                except asyncio.TimeoutError:
+                    with suppress(ProcessLookupError):
+                        child.kill()
+                    with suppress(OSError):
+                        await child.wait()
+
+
 async def isolated_proxy_args(ssh_host: str) -> list[str]:
     # Sky-generated aliases have an inner ssh hop; the outer -o options do not isolate it.
     command = await resolved_proxy_command(ssh_host)
     if not command.startswith("ssh "):
         return []
+    command = rewrite_sky_ws_proxy_command(command)
     return ["-o", "ProxyCommand=ssh -S none -o ControlMaster=no -o ControlPath=none -o ConnectTimeout=30 " + command.removeprefix("ssh ")]
 
 
@@ -712,16 +901,17 @@ async def write_sky_ssh_entry(cluster: str, env: dict[str, str]) -> None:
     sky = cluster_cli("sky")
     if sky is None:
         return
-    listing = await asyncio.create_subprocess_exec(
-        sky, "status", "-u", "--", cluster, env=env,
-        stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
-    )
-    try:
-        await asyncio.wait_for(listing.wait(), timeout=90)
-    finally:
-        if listing.returncode is None:  # timed out, or the tunnel or deploy was cancelled
-            listing.kill()
-            await listing.wait()
+    async with sky_cli_env(env) as call_env:
+        listing = await asyncio.create_subprocess_exec(
+            sky, "status", "-u", "--", cluster, env=call_env,
+            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+        )
+        try:
+            await asyncio.wait_for(listing.wait(), timeout=90)
+        finally:
+            if listing.returncode is None:  # timed out, or the tunnel or deploy was cancelled
+                listing.kill()
+                await listing.wait()
 
 
 # Per cluster: the running or last ssh entry listing, and when it started.
@@ -837,27 +1027,28 @@ async def relay_aws_session(cluster: str, path: Path, env: dict[str, str]) -> No
     sky = cluster_cli("sky")
     if sky is None:
         raise OSError("The sky CLI is not installed on this server.")
-    # `sky exec` refuses a cluster outside the active workspace.
-    listing = await cli_output([sky, "status", "-u", "-o", "json", "--", cluster], env, timeout=90)
-    # Sky logs warnings to stdout too; the JSON starts at the line that opens the list.
-    start = re.search(r"^\[", listing, re.MULTILINE)
-    try:
-        records = json.JSONDecoder().raw_decode(listing, start.start())[0] if start else []
-        workspace = next((record["workspace"] for record in records if record["name"] == cluster), None)
-    except (ValueError, LookupError, TypeError):
-        raise OSError(f"`sky status -u` returned an unexpected result for {cluster}.") from None
-    if workspace is None:
-        raise OSError(f"`sky status -u` does not list {cluster}.")
+    async with sky_cli_env(env) as call_env:
+        # `sky exec` refuses a cluster outside the active workspace.
+        listing = await cli_output([sky, "status", "-u", "-o", "json", "--", cluster], call_env, timeout=90)
+        # Sky logs warnings to stdout too; the JSON starts at the line that opens the list.
+        start = re.search(r"^\[", listing, re.MULTILINE)
+        try:
+            records = json.JSONDecoder().raw_decode(listing, start.start())[0] if start else []
+            workspace = next((record["workspace"] for record in records if record["name"] == cluster), None)
+        except (ValueError, LookupError, TypeError):
+            raise OSError(f"`sky status -u` returned an unexpected result for {cluster}.") from None
+        if workspace is None:
+            raise OSError(f"`sky status -u` does not list {cluster}.")
 
-    # --secret takes the key from this environment, so it is in neither argv nor the job log.
-    relay_env = {**env, "AGENTSDOCK_RELAY_KEY": secrets.token_urlsafe(32)}
-    # Measured on 2026-10-11: status and exec took 31 s together and the job itself ran 3 s;
-    # the timeout leaves room for a busy job queue on the cluster.
-    output = await cli_output(
-        [sky, "exec", "--config", f"active_workspace={workspace}", "--name", "agentsdock-aws-session",
-         "--secret", "AGENTSDOCK_RELAY_KEY", "--", cluster, AWS_RELAY_SCRIPT],
-        relay_env, timeout=300,
-    )
+        # --secret takes the key from this environment, so it is in neither argv nor the job log.
+        relay_env = {**call_env, "AGENTSDOCK_RELAY_KEY": secrets.token_urlsafe(32)}
+        # Measured on 2026-10-11: status and exec took 31 s together and the job itself ran 3 s;
+        # the timeout leaves room for a busy job queue on the cluster.
+        output = await cli_output(
+            [sky, "exec", "--config", f"active_workspace={workspace}", "--name", "agentsdock-aws-session",
+             "--secret", "AGENTSDOCK_RELAY_KEY", "--", cluster, AWS_RELAY_SCRIPT],
+            relay_env, timeout=300,
+        )
     sealed = re.search(r"AGENTSDOCK_AWS_SESSION=([A-Za-z0-9+/=]+)", output)
     if sealed is None:
         raise OSError(f"The AWS session relay on {cluster} printed no session.")
@@ -903,8 +1094,32 @@ SKY_API_INFO: tuple[asyncio.Task[str] | None, float] = (None, 0.0)
 SKY_LOGIN: tuple[asyncio.Task[str] | None, float] = (None, 0.0)
 
 
+def _sky_unreachable_error(text: str) -> str | None:
+    lowered = text.lower()
+    markers = ("could not connect to skypilot api server", "cannot reach api server", "timed out", "client.timeout")
+    if not any(marker in lowered for marker in markers):
+        return None
+    match = re.search(r"https?://[^\s'\"<>]+", text)
+    url = match.group(0).rstrip(".,:;") if match else None
+    if url is None and (endpoint := sky_api_endpoint()) is not None:
+        scheme, host, port = endpoint
+        default_port = 443 if scheme == "https" else 80
+        host_part = f"[{host}]" if ":" in host else host
+        url = f"{scheme}://{host_part}" if port == default_port else f"{scheme}://{host_part}:{port}"
+    target = f" ({url})" if url else ""
+    return (
+        f"SkyPilot API server{target} is unreachable from the hub. "
+        f"Check network/VPN connectivity or set {SKY_PROXY_JUMP_ENV} to a reachable SSH jump host."
+    )
+
+
+async def _run_sky_cli(argv: list[str], env: dict[str, str], timeout: float) -> str:
+    async with sky_cli_env(env) as call_env:
+        return await cli_output(argv, call_env, timeout=timeout)
+
+
 async def sky_login_reason(ssh_host: str) -> str | None:
-    """SKY_LOGIN_ERROR if ssh_host is an oci@ or aws@ host and Sky's API server answers needs_auth; else None.
+    """SKY_LOGIN_ERROR when Sky's API server answers needs_auth, an unreachable-API diagnosis when Sky cannot be reached, else None.
 
     Called after a connection to the host failed. On needs_auth it also starts `sky api login`, which opens
     Sky's login page in this machine's browser, at most once per SKY_LOGIN_INTERVAL.
@@ -918,22 +1133,27 @@ async def sky_login_reason(ssh_host: str) -> str | None:
         env["SSL_CERT_FILE"] = env["REQUESTS_CA_BUNDLE"] = str(SKY_CA_BUNDLE)
     probe, started = SKY_API_INFO
     if probe is None or time.monotonic() - started >= SKY_API_INFO_INTERVAL:
-        probe = asyncio.create_task(cli_output([sky, "api", "info", "-o", "json"], env, timeout=20))
+        probe = asyncio.create_task(_run_sky_cli([sky, "api", "info", "-o", "json"], env, timeout=20))
         SKY_API_INFO = (probe, time.monotonic())
     try:
         # A cancelled waiter (a stopped tunnel or deploy) leaves the running probe to the others.
         output = await asyncio.shield(probe)
+        start = output.find("{")
+        if start < 0:
+            return _sky_unreachable_error(output)
         # Sky logs warnings to stdout too.
-        server = json.loads(output[output.find("{"):])["server"]
+        server = json.loads(output[start:])["server"]
         if server["status"] != "needs_auth":
             return None
         url = server["url"]
-    except (OSError, ValueError, LookupError, TypeError):
+    except OSError as exc:
+        return _sky_unreachable_error(str(exc))
+    except (ValueError, LookupError, TypeError):
         return None
     login, started = SKY_LOGIN
     if login is None or (login.done() and time.monotonic() - started >= SKY_LOGIN_INTERVAL):
         logger.warning("SkyPilot needs a new login; opening its login page for %s", url)
-        login = asyncio.create_task(cli_output([sky, "api", "login", "-e", url], env, timeout=SKY_LOGIN_TIMEOUT))
+        login = asyncio.create_task(_run_sky_cli([sky, "api", "login", "-e", url], env, timeout=SKY_LOGIN_TIMEOUT))
         login.add_done_callback(sky_login_finished)
         SKY_LOGIN = (login, time.monotonic())
     return SKY_LOGIN_ERROR
@@ -1042,6 +1262,7 @@ async def ssh_alias_content(name: str, ssh_host: str, route: SSHRoute) -> str:
                 if value == "none" or (key == "serveraliveinterval" and value == "0"):
                     continue
                 if key == "proxycommand":
+                    value = rewrite_sky_ws_proxy_command(value)
                     # Sky's proxy needs the environment the hub's route sets: Sky's CA bundle, and for aws@ the
                     # STS session, relayed again when it nears its end. This file's __main__ sets it up and runs
                     # the command; ssh still expands the command's % tokens.
@@ -2985,9 +3206,10 @@ class RemoteServerManager:
         async def redeploy(server: RemoteServer) -> None:
             child = ChildDeployJob(job_id=f"{job.job_id}:{server.id}", parent=job, label=server.name, server_id=server.id)
             try:
-                # cli_step=False: this job runs each server's CLI step itself, below. It asks a server whose deploy
-                # failed too (it may still run), waits CLI_UPDATE_REQUEST_TIMEOUT for a CLI, and a cancel during the
-                # step ends this job as cancelled, where a deploy of its own stays deployed.
+                # cli_step=False: this job runs each server's CLI step itself, below. When a deploy fails
+                # (for example, running work did not finish in time), the old server may still be reachable
+                # behind its tunnel; skip the CLI step when probe_health confirms the server is unreachable
+                # so update-all does not append a redundant connection error.
                 await self._deploy(child, None, server.id, cli_step=False, force=force, tarball=tarball)
                 # _deploy swallows its own cancellation; a cancelled update-all must not go on to the server's CLIs.
                 task = asyncio.current_task()
@@ -2995,8 +3217,9 @@ class RemoteServerManager:
                     raise asyncio.CancelledError
                 # The entry the deploy saved: it may carry a new token.
                 server = self.servers.get(server.id, server)
-                health = await self.probe_health(server) or {}
-                await self._update_clis(child, lambda backend: self.update_cli(server, backend), gemini=serves_gemini(health))
+                health = await self.probe_health(server)
+                if child.error is None or health is not None:
+                    await self._update_clis(child, lambda backend: self.update_cli(server, backend), gemini=serves_gemini(health or {}))
                 failures = [*([child.error] if child.error else []), *child.cli_failures]
             except Exception as exc:  # noqa: BLE001 - this server's failure: the next one of its group still gets its turn
                 failures = [str(exc) or exc.__class__.__name__]

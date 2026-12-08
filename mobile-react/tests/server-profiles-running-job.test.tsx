@@ -117,6 +117,24 @@ test('an update that redeploys the remotes at once shows one line per server, it
   await act(async () => { tree.unmount() })
 })
 
+test('a pre-restart hub build line stays below Restarting the hub and The hub restarted', async () => {
+  let progress!: (entry: RemoteDeployProgressEntry) => void
+  const tree = await openServers(onProgress => {
+    progress = onProgress
+    return new Promise(() => undefined)
+  })
+  await act(async () => {
+    progress({ phase: 'hub-restart', message: 'hub: Rust darwin-arm64 binary is up to date; skipping rebuild.', server: 'hub' })
+    progress({ phase: 'hub-restart', message: 'Restarting the hub…' })
+    progress({ phase: 'hub-restart', message: 'The hub restarted.' })
+    progress({ phase: 'connect', message: 'r1: Probing r1…', server: 'r1' })
+    progress({ phase: 'cli', message: 'hub: Updating Claude Code…', server: 'hub' })
+  })
+  const shown = texts(tree.root).filter(text => typeof text === 'string' && /^(r1|hub): |hub…$|restarted\.$/.test(text))
+  assert.deepEqual(shown, ['Restarting the hub…', 'The hub restarted.', 'hub: Updating Claude Code…', 'r1: Probing r1…'])
+  await act(async () => { tree.unmount() })
+})
+
 test('a hub that runs no job leaves the list as it is', async () => {
   const tree = await openServers(async () => null)
   assert.equal(texts(tree.root).includes('A deployment or update is running on the hub.'), false)

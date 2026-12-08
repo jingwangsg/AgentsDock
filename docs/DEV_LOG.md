@@ -1,5 +1,19 @@
 # Public development log
 
+## 2026-12-08 — Harden Update & redeploy all error reporting, hub progress ordering, and SkyPilot SSH egress fallback
+
+- **Update & redeploy all (`server/remote_servers.py`, `mobile-react/src/lib/server-profile-ui.ts`):**
+  - Skipped `_update_clis()` for a remote whose `_deploy()` failed when `probe_health(server)` confirms the remote is unreachable behind its tunnel, preventing redundant `; CLI update stopped at Claude Code: All connection attempts failed` suffixes on top of the actual deploy error while still updating CLIs when a failed deploy leaves the previous server running and healthy.
+  - Updated `withDeployProgress()` to place job-level milestones (entries without a `server` tag, such as `Restarting the hub…` and `The hub restarted.`) ahead of per-server lines so a pre-restart `hub` Rust build line no longer pins later `hub: Updating …` lines above the hub restart messages on mobile.
+- **SkyPilot SSH/API egress fallback & unreachable diagnostics (`server/sky_ws_proxy.py`, `server/remote_servers.py`, `server/README.md`):**
+  - Added opt-in `AGENTSDOCK_SKY_PROXY_JUMP` support for `oci@` and `aws@` targets. When set, `isolated_proxy_args()` and `ssh_alias_content()` wrap Sky's `ws-proxy` with `server/sky_ws_proxy.py` (trying direct TCP within a 2 s total budget and execing native `ws-proxy` directly when reachable, otherwise running `sky.templates.websocket_proxy` over a `socketpair` backed by `ssh -W <api_host>:<api_port> <jump_host>` with strict endpoint validation so TLS verification, Sky auth, and SSH keys remain on the hub), and `sky_cli_env()` provides an ephemeral loopback HTTP `CONNECT` tunnel strictly scoped to the configured `api_server.endpoint` for `sky status`, `sky api info`, and `sky exec`.
+  - Updated `sky_login_reason()` to diagnose unreachable or timed-out SkyPilot API servers with an actionable message naming the API endpoint and `AGENTSDOCK_SKY_PROXY_JUMP` rather than surfacing raw `Connection to UNKNOWN port 65535 timed out` alone.
+- **Verification:**
+  - Source / branch: `fix/update-all-sky-proxy-and-progress` (merged into local `main`).
+  - Automated suites: `server/tests/test_remote_servers.py` (`132/133` passed, including all updated `update-all` tests and 5 new regression tests for reachable-vs-unreachable post-deploy CLI updates, `ws-proxy` rewrite + `ssh -G` quoting round-trip, `sky_ws_proxy.py` direct/fallback + SSRF guard, loopback `CONNECT` scoping, and unreachable API diagnosis; 1 pre-existing unrelated failure in `test_a_deploy_ends_by_updating_the_clis_and_a_failed_one_leaves_it_deployed` from commit `e2b19a38`'s `curl: (22)` retry logic), `server/tests/test_rust_release_builder.py` (`7/7`), `mobile-react` `tsc --noEmit`, `server-profiles-running-job.test.tsx` (`5/5` including pre-restart hub build ordering regression), and `server-profiles-redeploy.test.tsx` (`3/3`).
+  - Real-boundary verification: exercised `ssh_route()` + `sky_ws_proxy.py` and `sky_cli_env()` with `AGENTSDOCK_SKY_PROXY_JUMP` against a live SkyPilot cluster and API server when direct TCP was blocked, confirming real SSH command execution and `sky api info` health recovery.
+  - Remaining boundaries and availability: source only on local `main`; mobile rebuild and live hub restart were not performed (not requested).
+
 ## 2026-12-08 — Complete Rust v2 scheduled-jobs parity and end-to-end live reasoning streaming
 
 - **Rust v2 scheduled-jobs parity (`v2/crates/agentsdock-server-rs`, `v2/crates/agentsdock-core`):**

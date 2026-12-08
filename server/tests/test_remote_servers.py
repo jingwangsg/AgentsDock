@@ -18,6 +18,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import types
 import unittest
 import io
 from collections.abc import Callable
@@ -2698,11 +2699,11 @@ time.sleep(30)
                         assert (await client.post("/api/admin/remote-servers/update-all", json={"force": True})).status_code == 409
             finally:
                 await close()
-            # Each CLI once per server: inside update-all a redeploy leaves its CLI step to the job, which asks a
-            # failed one's server too, up to the first CLI that finds no server behind the tunnel.
+            # Each CLI once per reachable server: inside update-all a redeploy leaves its CLI step to the job,
+            # skipping CLIs when both the deploy failed and probe_health confirms the server is unreachable.
             assert order == [
                 ("redeploy", remote.id), ("cli", remote.id, "claude"), ("cli", remote.id, "codex"), ("cli", remote.id, "cursor"), ("cli", remote.id, "gemini"),
-                ("redeploy", dead.id), ("cli", dead.id, "claude"),
+                ("redeploy", dead.id),
                 ("hub-cli", "claude"), ("hub-cli", "codex"), ("hub-cli", "cursor"), ("hub-cli", "gemini"), ("restart",), ("kick",),
             ]
             # With update-all's own wait for a CLI, not a deploy's.
@@ -2721,11 +2722,48 @@ time.sleep(30)
             last = {entry["server"]: (entry["phase"], entry["message"]) for entry in view["log"] if entry.get("server")}
             assert last[remote.id] == ("complete", "osmo: Finished.") and last["hub"] == ("complete", "hub: Finished.")
             assert last[dead.id] == ("failed", "dead: Failed: " + "; ".join(view["results"][dead.id]))
-            # A remote's failures are reported; the hub still restarts.
-            assert view["error"].startswith("dead: The remote server did not answer through the tunnel: no response; dead: CLI update stopped at Claude Code: ")
-            assert view["results"] == {remote.id: [], "hub": [], dead.id: [failure.removeprefix("dead: ") for failure in view["error"].split("; ")]}
+            # A remote's deploy failure is reported without appending a redundant unreachable CLI failure; the hub still restarts.
+            assert view["error"] == "dead: The remote server did not answer through the tunnel: no response"
+            assert view["results"] == {remote.id: [], "hub": [], dead.id: ["The remote server did not answer through the tunnel: no response"]}
             # The hub restart that follows ends the job: its log keeps what failed.
             assert logged.output == [f"WARNING:agents-server:update-all {job.job_id} ended with failures: {view['error']}"]
+
+        asyncio.run(main())
+
+    def test_update_all_keeps_cli_updates_when_deploy_failed_but_server_is_still_reachable(self) -> None:
+        hooks = hub_hooks()
+        cli_calls: list[tuple[str, str]] = []
+
+        async def main() -> None:
+            manager, remote, _dead, hub_port, close = await hub_with_fake(self.tmp_path, hooks=hooks)
+            manager.servers = {remote.id: remote}
+
+            async def failing_deploy(job, request, redeploy_id, **options):
+                job.error = "Running work did not finish within 10 minutes; this server was not redeployed."
+                job.progress("install", job.error)
+
+            async def update_cli(server, backend, *timeout):
+                cli_calls.append((server.id, backend))
+                return (f"{backend}-2.0", False)
+
+            probes = mock.AsyncMock(return_value={"active": [], "capabilities": {"gemini_backend": {"available": True, "version": 1}}})
+            try:
+                async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{hub_port}") as client:
+                    with mock.patch.object(manager, "_deploy", failing_deploy), \
+                            mock.patch.object(manager, "update_cli", update_cli), \
+                            mock.patch.object(manager, "probe_health", probes), \
+                            mock.patch.object(rs, "HUB_RESTART_DELAY_SECONDS", 0.0):
+                        started = await client.post("/api/admin/remote-servers/update-all", json={"force": True})
+                        assert started.status_code == 202, started.text
+                        job = manager.jobs[started.json()["job_id"]]
+                        await asyncio.wait_for(job.task, 30)
+                        if manager._hub_restart is not None:
+                            await manager._hub_restart
+                        view = (await client.get(f"/api/admin/remote-servers/deploy/{job.job_id}")).json()
+            finally:
+                await close()
+            assert cli_calls == [(remote.id, b) for b in ("claude", "codex", "cursor", "gemini")]
+            assert view["results"][remote.id] == ["Running work did not finish within 10 minutes; this server was not redeployed."]
 
         asyncio.run(main())
 
@@ -4875,6 +4913,230 @@ time.sleep(30)
             self.assertEqual(seen_ws_frames, [])
 
         self._run_proxy_regression_case(run)
+
+
+class SkyProxyFallbackTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp_path = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_rewrite_sky_ws_proxy_command_wraps_native_ws_proxy_and_preserves_custom_commands(self) -> None:
+        cli_dir = self.tmp_path / "sky cli dir"
+        ws_proxy = cli_dir / "ws-proxy"
+        sky_python = cli_dir / "sky-python" / "bin" / "python3"
+        sky_python.parent.mkdir(parents=True)
+        ws_proxy.write_text("#!/bin/sh\n", encoding="utf-8")
+        sky_python.write_text("#!/bin/sh\n", encoding="utf-8")
+        ws_proxy.chmod(0o700)
+        sky_python.chmod(0o700)
+
+        native = (
+            "ssh -tt -i '~/.sky/generated/ssh-keys/c1.key' -o StrictHostKeyChecking=no "
+            f"-W '[%h]:%p' sky@127.0.0.1 -o ProxyCommand=\"{shlex.quote(str(ws_proxy))} https://sky.example c1 kubernetes-pod-ssh-proxy\""
+        )
+        # Unset env leaves Sky's command untouched.
+        with mock.patch.dict(os.environ, {rs.SKY_PROXY_JUMP_ENV: ""}):
+            self.assertEqual(rs.rewrite_sky_ws_proxy_command(native), native)
+
+        # Configured jump host wraps only Sky's ws-proxy and preserves %h/%p for outer ssh.
+        with mock.patch.dict(os.environ, {rs.SKY_PROXY_JUMP_ENV: "jump_box"}):
+            rewritten = rs.rewrite_sky_ws_proxy_command(native)
+        self.assertIn(str(sky_python), rewritten)
+        self.assertIn(str(rs.SKY_WS_PROXY_SCRIPT), rewritten)
+        self.assertIn("jump_box", rewritten)
+        self.assertIn("[%h]:%p", rewritten)
+        # Validate ssh_config parsing and shell quoting round-trip with a path containing spaces.
+        cfg = self.tmp_path / "ssh_config"
+        cfg.write_text(f"Host c1\n  HostName 10.0.0.1\n  ProxyCommand {rewritten}\n", encoding="utf-8")
+        resolved = asyncio.run(rs.resolved_ssh_options("c1", cfg))
+        self.assertEqual(resolved["proxycommand"][0], rewritten)
+        tokens = shlex.split(rewritten)
+        inner_opt = tokens[tokens.index("-o", tokens.index("sky@127.0.0.1")) + 1]
+        self.assertTrue(inner_opt.startswith("ProxyCommand="))
+        inner_argv = shlex.split(inner_opt.split("=", 1)[1])
+        self.assertEqual(
+            inner_argv,
+            [str(sky_python.resolve()), str(rs.SKY_WS_PROXY_SCRIPT), "jump_box", str(ws_proxy), "https://sky.example", "c1", "kubernetes-pod-ssh-proxy"],
+        )
+
+        # An explicit non-ws-proxy override (for example a custom transport script) is left untouched.
+        custom = "ssh -W '[%h]:%p' sky@127.0.0.1 -o ProxyCommand=\"/usr/bin/python3 /tmp/custom_proxy.py https://sky.example c1\""
+        with mock.patch.dict(os.environ, {rs.SKY_PROXY_JUMP_ENV: "jump_box"}):
+            self.assertEqual(rs.rewrite_sky_ws_proxy_command(custom), custom)
+
+        # Invalid jump host fails loudly rather than injecting ssh flags.
+        with mock.patch.dict(os.environ, {rs.SKY_PROXY_JUMP_ENV: "-oProxyCommand=evil"}):
+            with self.assertRaises(OSError):
+                rs.sky_proxy_jump()
+
+    def test_sky_login_reason_reports_unreachable_api_server(self) -> None:
+        bin_dir = self.tmp_path / "bin"
+        bin_dir.mkdir()
+        sky = bin_dir / "sky"
+        sky.write_text(
+            f"""#!{sys.executable}
+import sys
+if sys.argv[1:3] == ["api", "info"]:
+    print("Could not connect to SkyPilot API server at https://sky.example")
+    sys.exit(0)
+""",
+            encoding="utf-8",
+        )
+        sky.chmod(0o700)
+        cfg = self.tmp_path / "config.yaml"
+        cfg.write_text("api_server:\n  endpoint: https://sky.example\n", encoding="utf-8")
+        with (
+            mock.patch.dict(os.environ, {"PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}", rs.SKY_PROXY_JUMP_ENV: ""}),
+            mock.patch.object(rs, "SKY_CONFIG_FILE", cfg),
+            mock.patch.object(rs, "SKY_API_INFO", (None, 0.0)),
+            mock.patch.object(rs, "SKY_LOGIN", (None, 0.0)),
+        ):
+            reason = asyncio.run(rs.sky_login_reason("oci@cluster-a"))
+        assert reason is not None
+        self.assertIn("https://sky.example", reason)
+        self.assertIn(rs.SKY_PROXY_JUMP_ENV, reason)
+
+        # Also diagnose timeouts when `sky api info` raises OSError.
+        with (
+            mock.patch.dict(os.environ, {"PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}", rs.SKY_PROXY_JUMP_ENV: ""}),
+            mock.patch.object(rs, "SKY_CONFIG_FILE", cfg),
+            mock.patch.object(rs, "SKY_API_INFO", (None, 0.0)),
+            mock.patch.object(rs, "SKY_LOGIN", (None, 0.0)),
+            mock.patch.object(rs, "cli_output", mock.AsyncMock(side_effect=OSError("sky api timed out."))),
+        ):
+            timeout_reason = asyncio.run(rs.sky_login_reason("oci@cluster-a"))
+        assert timeout_reason is not None
+        self.assertIn("https://sky.example", timeout_reason)
+        self.assertIn(rs.SKY_PROXY_JUMP_ENV, timeout_reason)
+
+    def test_sky_cli_env_connect_tunnel_scopes_to_api_endpoint_when_direct_tcp_fails(self) -> None:
+        cfg = self.tmp_path / "config.yaml"
+        cfg.write_text("api_server:\n  endpoint: https://sky.example:8443\n", encoding="utf-8")
+        fake_ssh = self.tmp_path / "fake-ssh"
+        recorded = self.tmp_path / "ssh-argv.json"
+        fake_ssh.write_text(
+            f"""#!{sys.executable}
+import json, sys
+open({str(recorded)!r}, "w").write(json.dumps(sys.argv[1:]))
+data = sys.stdin.buffer.read(4)
+sys.stdout.buffer.write(b"ECHO:" + data)
+sys.stdout.buffer.flush()
+""",
+            encoding="utf-8",
+        )
+        fake_ssh.chmod(0o700)
+
+        async def run() -> None:
+            with (
+                mock.patch.dict(os.environ, {rs.SKY_PROXY_JUMP_ENV: "jump_box"}),
+                mock.patch.object(rs, "SKY_CONFIG_FILE", cfg),
+                mock.patch.object(rs, "ssh_binary", return_value=str(fake_ssh)),
+                mock.patch.object(asyncio, "open_connection", wraps=asyncio.open_connection) as orig_open,
+            ):
+                real_open = orig_open._mock_wraps
+
+                async def fail_api_only(host, port, *a, **kw):
+                    if host == "sky.example" and port == 8443:
+                        raise OSError("network unreachable")
+                    return await real_open(host, port, *a, **kw)
+
+                with mock.patch.object(asyncio, "open_connection", side_effect=fail_api_only):
+                    async with rs.sky_cli_env({"NO_PROXY": "127.0.0.1", "PATH": "/usr/bin"}) as env:
+                        proxy_url = env["HTTPS_PROXY"]
+                        self.assertNotIn("NO_PROXY", env)
+                        port = int(proxy_url.rsplit(":", 1)[1])
+
+                        # Other targets are refused with 403 Forbidden.
+                        r1, w1 = await real_open("127.0.0.1", port)
+                        w1.write(b"CONNECT evil.example:443 HTTP/1.1\r\nHost: evil.example:443\r\n\r\n")
+                        await w1.drain()
+                        resp1 = await r1.read(64)
+                        w1.close()
+                        await w1.wait_closed()
+                        self.assertTrue(resp1.startswith(b"HTTP/1.1 403"), resp1)
+
+                        # The configured Sky API endpoint is tunneled over ssh -W to jump_box.
+                        r2, w2 = await real_open("127.0.0.1", port)
+                        w2.write(b"CONNECT sky.example:8443 HTTP/1.1\r\nHost: sky.example:8443\r\n\r\n")
+                        await w2.drain()
+                        header = await r2.readuntil(b"\r\n\r\n")
+                        self.assertTrue(header.startswith(b"HTTP/1.1 200"), header)
+                        w2.write(b"PING")
+                        await w2.drain()
+                        payload = await r2.read(16)
+                        w2.close()
+                        await w2.wait_closed()
+                        self.assertEqual(payload, b"ECHO:PING")
+
+        asyncio.run(run())
+        ssh_argv = json.loads(recorded.read_text(encoding="utf-8"))
+        self.assertIn("-W", ssh_argv)
+        self.assertEqual(ssh_argv[ssh_argv.index("-W") + 1], "sky.example:8443")
+        self.assertEqual(ssh_argv[-1], "jump_box")
+
+    def test_sky_ws_proxy_direct_exec_and_jump_fallback(self) -> None:
+        import sky_ws_proxy
+
+        # 1. Direct TCP reachable -> execs native ws-proxy directly.
+        class _Exec(BaseException):
+            pass
+
+        exec_calls: list[tuple[str, list[str]]] = []
+
+        def fake_execv(path: str, argv: list[str]) -> None:
+            exec_calls.append((path, argv))
+            raise _Exec()
+
+        with (
+            mock.patch.object(sky_ws_proxy, "direct_tcp_reachable", return_value=True),
+            mock.patch.object(os, "execv", side_effect=fake_execv),
+            self.assertRaises(_Exec),
+        ):
+            sky_ws_proxy.main(["sky_ws_proxy.py", "jump_box", "/opt/sky/ws-proxy", "https://sky.example", "c1", "kubernetes-pod-ssh-proxy"])
+        self.assertEqual(exec_calls, [("/opt/sky/ws-proxy", ["/opt/sky/ws-proxy", "https://sky.example", "c1", "kubernetes-pod-ssh-proxy"])])
+
+        # 2. Direct TCP unreachable -> tunnels matching wss endpoint over ssh -W and rejects mismatched URIs.
+        fake_ssh = self.tmp_path / "fake-ssh"
+        fake_ssh.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(5)\n", encoding="utf-8")
+        fake_ssh.chmod(0o700)
+        captured: dict[str, object] = {}
+
+        class FakeWsClient:
+            @staticmethod
+            def connect(uri: str, *args, **kwargs):
+                captured["uri"] = uri
+                captured["kwargs"] = kwargs
+                return "connected"
+
+        fake_pkg = types.ModuleType("websockets")
+        fake_asyncio = types.ModuleType("websockets.asyncio")
+        fake_asyncio.client = FakeWsClient  # type: ignore[attr-defined]
+        fake_pkg.asyncio = fake_asyncio  # type: ignore[attr-defined]
+
+        def fake_run_module(name: str, run_name: str):
+            captured["module"] = name
+            captured["argv"] = list(sys.argv)
+            with self.assertRaises(OSError):
+                FakeWsClient.connect("wss://other.example/ws")
+            captured["result"] = FakeWsClient.connect("wss://sky.example/kubernetes-pod-ssh-proxy")
+
+        with (
+            mock.patch.object(sky_ws_proxy, "direct_tcp_reachable", return_value=False),
+            mock.patch.object(shutil, "which", return_value=str(fake_ssh)),
+            mock.patch.dict(sys.modules, {"websockets": fake_pkg, "websockets.asyncio": fake_asyncio}),
+            mock.patch.object(sky_ws_proxy.runpy, "run_module", side_effect=fake_run_module),
+        ):
+            sky_ws_proxy.main(["sky_ws_proxy.py", "jump_box", "/opt/sky/ws-proxy", "https://sky.example", "c1", "kubernetes-pod-ssh-proxy"])
+
+        self.assertEqual(captured["module"], "sky.templates.websocket_proxy")
+        self.assertEqual(captured["argv"], ["/opt/sky/ws-proxy", "https://sky.example", "c1", "kubernetes-pod-ssh-proxy"])
+        self.assertEqual(captured["result"], "connected")
+        self.assertIsNone(captured["kwargs"]["proxy"])
+        self.assertIsInstance(captured["kwargs"]["sock"], socket.socket)
+        captured["kwargs"]["sock"].close()
 
 
 if __name__ == "__main__":
