@@ -39,8 +39,9 @@ def replace(path, data, mode=0o600):
 
 
 def request(port, token, resource="health"):
+    timeout = 6 if resource == "health" else 30
     req = urllib.request.Request(f"http://127.0.0.1:{port}/api/{resource}", headers={"X-AgentsDock-Token": token})
-    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=6) as response:
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=timeout) as response:
         return json.load(response)
 
 
@@ -282,11 +283,28 @@ def check_import(state, port, token):
     return set(sessions)
 
 
-# Immutable/large blob subdirs under rust-state that a throwaway Rust->Rust canary
-# never needs to verify /api/health and /api/sessions, and that offline rollback
-# backups can hard-link on the same filesystem instead of duplicating tens of GB.
-CANARY_SKIP_TOP_DIRS = frozenset({"files", "code_diffs", "canvases", "cross-server-attachments"})
-ROLLBACK_HARDLINK_TOP_DIRS = frozenset({"files", "code_diffs", "cross-server-attachments"})
+# Large/legacy subdirs and retired SQLite sidecars under rust-state that a throwaway
+# Rust->Rust canary never needs to verify /api/health and /api/sessions.
+CANARY_SKIP_TOP_DIRS = frozenset({
+    "files",
+    "code_diffs",
+    "canvases",
+    "cross-server-attachments",
+    "sessions",
+    "events",
+    "claude-native-probe",
+    "cursor-shell",
+    "cross_chat_authority",
+    "chat_shares",
+})
+CANARY_SKIP_FILE_PREFIXES = (
+    "host_health.jsonl",
+    "history_search.sqlite3",
+    "cross_chat.sqlite3",
+    "side_chats.sqlite3",
+    "secure-peer-client.sqlite3",
+    "agents.db",
+)
 PROGRESS_HEARTBEAT_SECONDS = 15.0
 
 
@@ -349,24 +367,60 @@ def copy_state_file(source, dest, heartbeat=None):
     return shutil.copy2(source, dest)
 
 
+def _choose_canary_parent(state_dir, fallback_dir):
+    """Prefer local /tmp for throwaway Rust->Rust canaries so SQLite backup/WAL never stalls on Lustre/NFS."""
+    tmp_dir = Path(tempfile.gettempdir())
+    try:
+        if not tmp_dir.is_dir() or not os.access(tmp_dir, os.W_OK | os.X_OK):
+            return fallback_dir
+        needed = 512 * 1024 * 1024
+        if Path(state_dir).is_dir():
+            db_bytes = sum(
+                entry.stat().st_size
+                for entry in Path(state_dir).iterdir()
+                if entry.is_file() and entry.name.startswith(("agentsdock_v2.sqlite3", "agentsdock_hub_meta.sqlite3"))
+            )
+            needed = max(needed, db_bytes * 2 + 256 * 1024 * 1024)
+        if shutil.disk_usage(tmp_dir).free >= needed:
+            return tmp_dir
+    except OSError:
+        pass
+    return fallback_dir
+
+
 def backup_rust_state(source_dir, dest_dir):
-    """Snapshot stopped rust-state for rollback: real-copy mutable DBs/metadata, hard-link immutable blobs."""
-    source_root = os.path.abspath(os.fspath(source_dir))
+    """Snapshot mutable top-level files (SQLite DBs, WAL/SHM, JSON metadata) of stopped rust-state.
+
+    Avoids walking tens of thousands of immutable files in files/, code_diffs/, or legacy
+    sessions/ on NFS/Lustre; restore_rust_state() restores these exact files in place on rollback.
+    """
+    dest = Path(dest_dir)
+    dest.mkdir(mode=0o700, parents=True, exist_ok=True)
     beat = _make_heartbeat("Backing up state for rollback")
+    for entry in sorted(Path(source_dir).iterdir(), key=lambda p: p.name):
+        try:
+            st = entry.lstat()
+        except OSError:
+            continue
+        if stat.S_ISDIR(st.st_mode) or stat.S_ISSOCK(st.st_mode) or entry.name.endswith(".sock"):
+            continue
+        if entry.name.startswith("host_health.jsonl"):
+            continue
+        _copy_with_heartbeat(entry, dest / entry.name, beat)
 
-    def copy_or_link(source, dest):
-        rel = os.path.relpath(os.path.abspath(os.fspath(source)), source_root)
-        top = rel.split(os.sep, 1)[0]
-        if top in ROLLBACK_HARDLINK_TOP_DIRS and not os.path.islink(source):
-            try:
-                os.link(source, dest)
-                beat(f"linked {top}")
-                return dest
-            except OSError:
-                pass
-        return _copy_with_heartbeat(source, dest, beat)
 
-    shutil.copytree(source_dir, dest_dir, symlinks=True, copy_function=copy_or_link, ignore=shutil.ignore_patterns("*.sock"))
+def restore_rust_state(backup_dir, state_dir):
+    """Restore snapshotted mutable top-level files after a failed Rust->Rust cutover."""
+    backup = Path(backup_dir)
+    state = Path(state_dir)
+    for entry in list(state.iterdir()):
+        if entry.is_file() and entry.name.endswith(("-wal", "-shm")):
+            entry.unlink(missing_ok=True)
+    for entry in backup.iterdir():
+        if entry.is_file() or entry.is_symlink():
+            dest = state / entry.name
+            dest.unlink(missing_ok=True)
+            shutil.copy2(entry, dest, follow_symlinks=False)
 
 
 def stage(binary, legacy, state, token, migrate):
@@ -383,11 +437,7 @@ def stage(binary, legacy, state, token, migrate):
             ignored = set(base_ignore(directory, names))
             if not migrate and os.path.abspath(os.fspath(directory)) == legacy_root:
                 for name in names:
-                    if (
-                        name in CANARY_SKIP_TOP_DIRS
-                        or name.startswith("host_health.jsonl")
-                        or name.startswith("history_search.sqlite3")
-                    ):
+                    if name in CANARY_SKIP_TOP_DIRS or name.startswith(CANARY_SKIP_FILE_PREFIXES):
                         ignored.add(name)
             return ignored
 
@@ -566,7 +616,8 @@ def install():
             log("Verified the current Rust release and retained its live state")
             new = previous
     else:
-        with safe_temp_dir(".rust-stage-", directory) as temp:
+        stage_parent = _choose_canary_parent(state, directory) if was_rust else directory
+        with safe_temp_dir(".rust-stage-", stage_parent) as temp:
             pre, ids = stage(binary, state if was_rust else legacy, Path(temp) / "state", token, not was_rust)
             if ids != old_ids or (previous and previous["server_identity"] != pre["server_identity"]):
                 raise RuntimeError("Canary identity or sessions differ from the incumbent; no cutover performed")
@@ -680,10 +731,11 @@ exec "$PWD/rust-current/agentsdock-server-rs" --state-dir "$PWD/rust-state" --ht
                 link.unlink(missing_ok=True)
                 if was_rust:
                     link.symlink_to(old_link)
-                if state.exists() and (not was_rust or (saved / "rust-state").is_dir()):
-                    state.rename(saved / "failed-state")
-                    if was_rust:
-                        (saved / "rust-state").rename(state)
+                if state.exists():
+                    if was_rust and (saved / "rust-state").is_dir():
+                        restore_rust_state(saved / "rust-state", state)
+                    elif not was_rust:
+                        state.rename(saved / "failed-state")
                 if use_systemd:
                     unit_action("daemon-reload")
                 if had_env:

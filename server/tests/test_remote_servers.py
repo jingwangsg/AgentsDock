@@ -1146,7 +1146,7 @@ time.sleep(30)
         self.assertEqual(json.loads((state / "jobs_state.json").read_text()), {"jobs": [{"id": "j1"}]})
         self.assertEqual((state / "queues" / "sess_a.json").read_text(), '[{"id":"q1"}]')
 
-    def test_rust_bootstrap_skips_blob_dirs_in_upgrade_canary_and_hardlinks_rollback(self) -> None:
+    def test_rust_bootstrap_skips_blob_dirs_in_upgrade_canary_and_restores_rollback_files(self) -> None:
         import remote_rust_bootstrap as rrb
 
         live = self.tmp_path / "rust-state"
@@ -1154,8 +1154,11 @@ time.sleep(30)
         (live / "files" / "sess_a" / "big.bin").write_bytes(b"attachment-bytes")
         (live / "code_diffs").mkdir()
         (live / "code_diffs" / "d1.diff").write_text("diff")
+        (live / "sessions" / "sess_a").mkdir(parents=True)
+        (live / "sessions" / "sess_a" / "events.jsonl").write_text("{}\n")
+        (live / "cross_chat.sqlite3").write_bytes(b"legacy-sidecar")
         (live / "host_health.jsonl").write_text("{}\n")
-        (live / "folder_order.json").write_text('{"order":[]}')
+        (live / "folder_order.json").write_text('{"order":["a"]}')
 
         staged = self.tmp_path / "canary-state"
 
@@ -1184,23 +1187,29 @@ time.sleep(30)
         ):
             rrb.stage("/bin/false", live, staged, "tok", migrate=False)
 
-        # Upgrade canary copies metadata without copying multi-GB blob/log trees.
+        # Upgrade canary copies live Rust metadata without copying multi-GB blob/legacy trees.
         self.assertTrue((staged / "folder_order.json").is_file())
         self.assertFalse((staged / "files").exists())
         self.assertFalse((staged / "code_diffs").exists())
+        self.assertFalse((staged / "sessions").exists())
+        self.assertFalse((staged / "cross_chat.sqlite3").exists())
         self.assertFalse((staged / "host_health.jsonl").exists())
 
-        # Offline rollback snapshot hard-links immutable blobs and real-copies mutable state files.
+        # Offline rollback snapshot copies only top-level mutable files (no NFS directory walks)
+        # and restore_rust_state puts them back cleanly while leaving immutable subdirs intact.
         backup = self.tmp_path / "rollback-state"
         rrb.backup_rust_state(live, backup)
-        self.assertEqual(
-            (live / "files" / "sess_a" / "big.bin").stat().st_ino,
-            (backup / "files" / "sess_a" / "big.bin").stat().st_ino,
-        )
-        self.assertNotEqual(
-            (live / "folder_order.json").stat().st_ino,
-            (backup / "folder_order.json").stat().st_ino,
-        )
+        self.assertFalse((backup / "files").exists())
+        self.assertFalse((backup / "code_diffs").exists())
+        self.assertFalse((backup / "host_health.jsonl").exists())
+        self.assertTrue((backup / "folder_order.json").is_file())
+
+        (live / "folder_order.json").write_text('{"order":["corrupted"]}')
+        (live / "agentsdock_v2.sqlite3-wal").write_bytes(b"stale-wal")
+        rrb.restore_rust_state(backup, live)
+        self.assertEqual((live / "folder_order.json").read_text(), '{"order":["a"]}')
+        self.assertFalse((live / "agentsdock_v2.sqlite3-wal").exists())
+        self.assertEqual((live / "files" / "sess_a" / "big.bin").read_bytes(), b"attachment-bytes")
 
     def test_a_password_installs_the_hubs_key_once_before_the_probe(self) -> None:
         calls = self.fake_host(existing_port=None)
