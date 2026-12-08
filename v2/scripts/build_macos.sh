@@ -17,7 +17,7 @@ RENDERER_OUT="$REPO_ROOT/electron/out/renderer"
 
 CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
 RUSTUP_HOME_DIR="${RUSTUP_HOME:-$HOME/.rustup}"
-export PATH="${CARGO_HOME_DIR}/bin:/opt/homebrew/bin:$PATH"
+export PATH="${CARGO_HOME_DIR}/bin:/opt/homebrew/bin:/usr/sbin:/sbin:$PATH"
 REMAP="--remap-path-prefix=${V2_ROOT}=/workspace --remap-path-prefix=${REPO_ROOT}=/workspace --remap-path-prefix=${CARGO_HOME_DIR}=/cargo --remap-path-prefix=${RUSTUP_HOME_DIR}=/rustup --remap-path-prefix=${HOME}=/src"
 
 CARGO_CMD=(cargo)

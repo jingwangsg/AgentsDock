@@ -123,9 +123,10 @@ elif [[ -z "${AGENTSDOCK_ANDROID_KEYSTORE_PATH:-}" ]]; then
   export AGENTSDOCK_ANDROID_KEY_ALIAS=androiddebugkey
 fi
 
-echo "==> [3/4] Building the React Native sideload UI with the Rust JNI library..."
+echo "==> [3/4] Syncing WebView assets and building the React Native sideload UI with the Rust JNI library..."
+node "$MOBILE/scripts/sync-android-webview-assets.mjs"
 # React Native's bundle task omits app.json and Expo's inlined env from its cache inputs; --rerun forces a fresh bundle.
-(cd "$MOBILE/android" && ./gradlew --no-daemon -q :app:createBundleSideloadReleaseJsAndAssets --rerun :app:assembleSideloadRelease)
+(cd "$MOBILE/android" && ./gradlew --no-daemon -q -PreactNativeArchitectures=arm64-v8a :app:createBundleSideloadReleaseJsAndAssets --rerun :app:assembleSideloadRelease)
 
 echo "==> [4/4] Verifying APK signature, manifest, bundle, and privacy..."
 BUILT_APK="$MOBILE/android/app/build/outputs/apk/sideload/release/app-sideload-release.apk"
@@ -138,7 +139,7 @@ FIRST_LINE="$(printf '%s\n' "$BADGING" | /usr/bin/sed -n 1p)"
   exit 1
 }
 printf '%s\n' "$BADGING" | grep -F "launchable-activity: name='com.zhengyiluo.agentsdock.MainActivity'"
-unzip -t "$BUILT_APK" assets/index.android.bundle lib/arm64-v8a/libagentsdock_core.so
+unzip -t "$BUILT_APK" assets/index.android.bundle lib/arm64-v8a/libagentsdock_core.so assets/webview/mermaid.html assets/webview/pdf-viewer.html assets/webview/monaco-diff.html assets/webview/code-editor.html assets/webview/terminal-page.js assets/webview/xterm.css
 if strings "$SO_OUT" | grep '/Users/' >/dev/null; then
   echo "Personal build path in Rust JNI library" >&2
   exit 1
