@@ -3755,4 +3755,89 @@ mod tests {
         server.close();
         srv_task.abort();
     }
+
+    #[tokio::test]
+    async fn session_ws_reconnect_advances_after_cursor_to_merged_through_seq() {
+        use axum::{
+            extract::{ws::Message as AxMsg, RawQuery, WebSocketUpgrade},
+            routing::get,
+            Router,
+        };
+        use parking_lot::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let seen_queries: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let conn_count = Arc::new(AtomicUsize::new(0));
+        let queries_c = Arc::clone(&seen_queries);
+        let count_c = Arc::clone(&conn_count);
+
+        let app = Router::new().route(
+            "/api/sessions/:sid/events",
+            get(move |RawQuery(q): RawQuery, ws: WebSocketUpgrade| {
+                let queries = Arc::clone(&queries_c);
+                let count = Arc::clone(&count_c);
+                async move {
+                    let idx = count.fetch_add(1, Ordering::SeqCst);
+                    queries.lock().push(q.unwrap_or_default());
+                    ws.protocols(["agentsdock-events-v1"]).on_upgrade(move |mut s| async move {
+                        if idx == 0 {
+                            let _ = s
+                                .send(AxMsg::Text(
+                                    json!({
+                                        "id": "ev-1151",
+                                        "seq": 1151,
+                                        "merged_through_seq": 1189,
+                                        "session_id": "s1",
+                                        "type": "assistant_text",
+                                        "delta": true,
+                                        "item_id": "gemini-text-36",
+                                        "text": "coalesced prefix"
+                                    })
+                                    .to_string(),
+                                ))
+                                .await;
+                            // Drop immediately so subscribe_session_ws reconnects with its updated cursor.
+                            let _ = s.close().await;
+                        } else {
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                        }
+                    })
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = DesktopHostState::new(
+            dir.path().join("userdata"),
+            dir.path().join("renderer"),
+            "bridge-tok-ws".into(),
+            Some(format!("http://{addr}")),
+            Some("tok-ws".into()),
+        )
+        .unwrap();
+        state.subscribe_session_ws("s1".into(), Some(1149));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while tokio::time::Instant::now() < deadline && seen_queries.lock().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let queries = seen_queries.lock().clone();
+        state.unsubscribe_session_ws("s1");
+        state.shutdown();
+        srv.abort();
+
+        assert!(queries.len() >= 2, "expected initial + reconnect query, got {queries:?}");
+        assert!(queries[0].contains("after=1149"), "expected initial after=1149, got {}", queries[0]);
+        assert!(
+            queries[1].contains("after=1189"),
+            "expected reconnect after=1189 from merged_through_seq, got {}",
+            queries[1]
+        );
+    }
 }

@@ -902,6 +902,39 @@ pub fn sanitize_session_events_for_read(events: Vec<Event>) -> Vec<Event> {
     out
 }
 
+/// Sanitize a paginated or streaming read while preserving the final raw sequence
+/// number when the page ends mid-stream or mid-pagination on a coalesced
+/// `assistant_text` delta run. Keeping only the last chunk unmerged ensures
+/// `events.last().seq == raw_max_seq` even for legacy clients whose `?after=`
+/// cursor tracks `event.seq` instead of `merged_through_seq`.
+fn sanitize_session_events_for_paged_read(mut raw_events: Vec<Event>) -> Vec<Event> {
+    let trailing_delta = if raw_events.len() >= 2 {
+        let last = &raw_events[raw_events.len() - 1];
+        let prev = &raw_events[raw_events.len() - 2];
+        let last_item = last.item_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let same_delta_run = last.event_type == "assistant_text"
+            && last.delta == Some(true)
+            && prev.event_type == "assistant_text"
+            && prev.delta == Some(true)
+            && last_item.is_some()
+            && prev.item_id.as_deref().map(str::trim) == last_item
+            && prev.run_id.as_deref().unwrap_or("").trim()
+                == last.run_id.as_deref().unwrap_or("").trim();
+        if same_delta_run {
+            raw_events.pop()
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let mut out = sanitize_session_events_for_read(raw_events);
+    if let Some(last) = trailing_delta {
+        out.push(last);
+    }
+    out
+}
+
 async fn get_session(
     State(store): State<Arc<ServerStore>>,
     headers: HeaderMap,
@@ -943,7 +976,7 @@ async fn get_session(
                             .iter()
                             .filter_map(|s| serde_json::from_str::<Event>(s).ok())
                             .collect();
-                        sanitize_session_events_for_read(parsed)
+                        sanitize_session_events_for_paged_read(parsed)
                             .into_iter()
                             .filter_map(|ev| serde_json::to_string(&ev).ok())
                             .collect()
@@ -1015,7 +1048,7 @@ async fn get_session(
                     .unwrap_or(raw_count);
                 let events_omitted_after = window_count.saturating_sub(raw_count);
                 let has_more = events_omitted_after > 0;
-                let events = sanitize_session_events_for_read(raw_events);
+                let events = sanitize_session_events_for_paged_read(raw_events);
                 let queued_turns = store.list_queued(&session_id).unwrap_or_default();
                 let pins = store.list_pins(&session_id).unwrap_or_default();
                 let mut resp = serde_json::json!({
@@ -2158,7 +2191,7 @@ async fn handle_events_ws(
         }
         let page_len = raw_page.len();
         let raw_max_seq = raw_page.last().map(|e| e.seq).unwrap_or(last_sent_seq);
-        let page = sanitize_session_events_for_read(raw_page);
+        let page = sanitize_session_events_for_paged_read(raw_page);
         for ev in page {
             let ev_end_seq = ev
                 .extra

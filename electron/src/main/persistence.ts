@@ -772,9 +772,20 @@ export class LocalCache {
 
   latestEventSequence(serverId: string, sessionId: string): number {
     const row = this.statement(`
-      SELECT MAX(seq) AS seq
-      FROM events
-      WHERE server_id = ? AND session_id = ?
+      SELECT MAX(
+        CASE
+          WHEN instr(json, '"merged_through_seq"') > 0
+          THEN MAX(seq, COALESCE(CAST(json_extract(json, '$.merged_through_seq') AS INTEGER), seq))
+          ELSE seq
+        END
+      ) AS seq
+      FROM (
+        SELECT seq, json
+        FROM events
+        WHERE server_id = ? AND session_id = ?
+        ORDER BY seq DESC
+        LIMIT ${CACHED_TIMELINE_TAIL_EVENT_LIMIT}
+      )
     `).get(serverId, sessionId) as { seq: number | null }
     return Number(row.seq ?? 0)
   }
@@ -917,12 +928,14 @@ export class LocalCache {
           THEN json_set(excluded.json, '$.trace_counts', json(json_extract(events.json, '$.trace_counts')))
           ELSE excluded.json
         END
-      WHERE events.seq <> excluded.seq OR events.json <> CASE
+      WHERE COALESCE(CAST(json_extract(excluded.json, '$.merged_through_seq') AS INTEGER), excluded.seq)
+          >= COALESCE(CAST(json_extract(events.json, '$.merged_through_seq') AS INTEGER), events.seq)
+        AND (events.seq <> excluded.seq OR events.json <> CASE
         WHEN json_extract(excluded.json, '$.trace_counts') IS NULL
           AND json_extract(events.json, '$.trace_counts') IS NOT NULL
         THEN json_set(excluded.json, '$.trace_counts', json(json_extract(events.json, '$.trace_counts')))
         ELSE excluded.json
-      END
+      END)
     `)
     try {
       this.db.exec('BEGIN')

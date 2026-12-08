@@ -1834,7 +1834,19 @@ pub fn merge_streamed_text(events: &[Event]) -> Vec<Event> {
             let chunk = ev.text.as_deref().unwrap_or("");
             if let Some(ref mut cur) = merged {
                 if cur.run_id == ev.run_id && cur.item_id == ev.item_id {
-                    cur.text.get_or_insert_with(String::new).push_str(chunk);
+                    let mut cur_merged = crate::timeline::event_merged_through_seq(cur);
+                    crate::timeline::merge_delta_text(
+                        cur.text.get_or_insert_with(String::new),
+                        cur.seq,
+                        &mut cur_merged,
+                        ev.seq,
+                        crate::timeline::event_merged_through_seq(ev),
+                        chunk,
+                    );
+                    if let Some(through) = cur_merged {
+                        cur.extra
+                            .insert("merged_through_seq".into(), serde_json::json!(through));
+                    }
                     continue;
                 }
             }

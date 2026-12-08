@@ -4125,6 +4125,18 @@ it('skips cached Gemini delta chunks already covered by merged_through_seq and s
   expect(texts).toEqual(['Hello world!'])
 })
 
+it('heals partially overlapping coalesced delta spans instead of dropping the suffix', () => {
+  const native = { backend: 'gemini' as const, run_id: 'gemini-overlap' }
+  const events = [
+    event(1150, 'turn_started', { ...native, prompt: 'Diagnose' }),
+    event(1151, 'assistant_text', { ...native, delta: true, item_id: 'gemini-text-36', text: '不是逻辑报错：\n- `41819116`（完成）\n- `4fe7', merged_through_seq: 1189 }),
+    event(1152, 'assistant_text', { ...native, delta: true, item_id: 'gemini-text-36', text: '逻辑报错：\n- `41819116`（完成）\n- `4fe7921b-697b`（完成）\n完整收尾。', merged_through_seq: 1217 }),
+    event(1218, 'assistant_text', { ...native, delta: true, item_id: 'gemini-text-36', text: ' 后续。' })
+  ]
+  const texts = renderTimelineItems(projectTimeline(events, [])).flatMap(row => row.kind === 'message' && row.role === 'assistant' ? [messageItemText(row)] : [])
+  expect(texts).toEqual(['不是逻辑报错：\n- `41819116`（完成）\n- `4fe7921b-697b`（完成）\n完整收尾。 后续。'])
+})
+
 it('coalesces Codex delta assistant_text chunks sharing item_id (including whitespace tokens) into one message', () => {
   const codex = { backend: 'codex' as const, run_id: 'codex-delta-run' }
   const chunk = (seq: number, text: string, item_id = 'msg_1') => event(seq, 'assistant_text', { ...codex, delta: true, text, item_id })

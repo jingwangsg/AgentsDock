@@ -1,5 +1,6 @@
 import type { AgentFile, CodexPendingInteraction, Event, JsonValue, Snapshot } from '../types'
 import { stripInjectedProviderAuthority } from './format'
+import { eventEndSeq, eventsEndSeq } from './history'
 import { boundImportedCrossChatDeliveryPrompt } from './imported-cross-chat-delivery'
 import { isNativeSteerEvent } from './timeline'
 import { rollupDroppedTraceCounts } from './trace-detail'
@@ -218,6 +219,7 @@ export function mergeEvents(current: Event[], incoming: Event[]): Event[] {
   const byId = new Map(current.map(event => [event.id, event]))
   for (const event of incoming) {
     const existing = byId.get(event.id)
+    if (existing && eventEndSeq(existing) > eventEndSeq(event)) continue
     byId.set(
       event.id,
       existing?.trace_counts && !event.trace_counts
@@ -272,7 +274,7 @@ export function mergeHistoryWithLiveSnapshot(
     latestSeq: Math.max(
       finiteNumber(history.latestSeq),
       finiteNumber(live.latestSeq),
-      events.at(-1)?.seq ?? 0,
+      eventsEndSeq(events),
     ),
     cachedAt: Math.max(finiteNumber(history.cachedAt), finiteNumber(live.cachedAt)),
   }

@@ -5,6 +5,7 @@ import { ArrowDown, ArrowUp, RefreshCw } from 'lucide-react-native'
 import { codexLifecycleSemanticKey, isHandoffDigestEvent, isTimelineError, projectPresentableHistory, projectTimeline, type TimelineRow } from '../lib/timeline'
 import { liveTimelineAdvanced, shouldShowTimelineLatest, timelineMaintainVisiblePosition, timelineTargetRowIndex } from '../lib/timeline-history-navigation'
 import { mergeHistoryWithLiveSnapshot } from '../lib/timeline-memory'
+import { eventsEndSeq } from '../lib/history'
 import { mergeReasoningStreamEvents } from '../lib/reasoning-stream'
 import { reuseStableTimelineRows } from '../lib/timeline-row-reuse'
 import { noteUserScroll, useAppStore } from '../store/useAppStore'
@@ -89,7 +90,7 @@ export function Timeline({ sessionId, scrollRequest, keyboardVisible, keyboardSe
     stableRows.current = next
     return next
   }, [projectedRows])
-  const latestLiveSeq = liveSnapshot?.latestSeq ?? liveSnapshot?.events.at(-1)?.seq ?? 0
+  const latestLiveSeq = liveSnapshot?.latestSeq ?? (liveSnapshot ? eventsEndSeq(liveSnapshot.events) : 0)
   const lastSession = useRef(sessionId)
   const lastKeyboardVisible = useRef(keyboardVisible)
   const keyboardBottomAnchor = useRef(false)

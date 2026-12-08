@@ -1667,10 +1667,19 @@ describe('AgentServerClient live stream', () => {
     expect(String(second.url)).toContain('after=6')
     expect(second.url.searchParams.get('token')).toBe('token')
     expect(second.protocols).toBeUndefined()
+    second.emit('open')
     second.emit('message', JSON.stringify({ id: 'e6-again', session_id: 'chat', seq: 6, type: 'assistant_text', ts: 'now' }))
     expect(received).toHaveLength(1)
+    second.emit('message', JSON.stringify({
+      id: 'e7', session_id: 'chat', seq: 7, merged_through_seq: 45,
+      type: 'assistant_text', delta: true, item_id: 'g-1', text: 'merged', ts: 'now'
+    }))
+    second.emit('close')
+    vi.advanceTimersByTime(500)
+    const third = FakeWebSocket.instances[2]
+    expect(String(third.url)).toContain('after=45')
     stop()
-    expect(second.closed).toBe(true)
+    expect(third.closed).toBe(true)
   })
 
   it('uses fixed endpoint and token subprotocols only after health advertises websocket auth', async () => {

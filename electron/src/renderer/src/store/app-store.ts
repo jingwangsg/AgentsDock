@@ -22,6 +22,7 @@ import { agentFileBelongsToSession, isolateSessionEvent, isolateSessionSnapshot 
 import { chatMailAttachments } from '@shared/chat-inbox'
 import { isImportedClaudeControlCompanion, isImportedCodexRuntimeContext, isImportedHistoryRecord, isImportedProviderControlMetadata, isImportedProviderInterruption, mergeProviderInterruptionEvent } from '@shared/provider-origin'
 import { isReasoningSummaryStream } from '@shared/reasoning-stream'
+import { eventEndSeq, eventsEndSeq } from '@shared/history'
 import { trackEvent } from '../lib/analytics'
 import { secureRandomUUID } from '../lib/browser-crypto'
 import { nudgeChatFontSize, setChatFontFamily, setChatFontSize } from '../lib/chat-font'
@@ -1082,7 +1083,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           set(state => {
             const previous = state.snapshots[sessionId]
             if (!previous || visibleChatSessionIds(currentChatPaneLayout(state).panes).includes(sessionId)) return state
-            const next = mode === 'merge' && !previous.historyDiscontinuity && (previous.events.at(-1)?.seq ?? 0) >= after
+            const next = mode === 'merge' && !previous.historyDiscontinuity && eventsEndSeq(previous.events) >= after
               ? compactSnapshotEvents(ingestTimeline(previous, {
                   events: snapshot.events, queue: { turns: snapshot.queuedTurns, asOfSeq: snapshot.queuedAsOfSeq ?? 0 }
                 }))
@@ -1485,7 +1486,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       set(state => clearSessionLoading(state, sessionId))
       if (newlyVisible || !timelineSubscriptions.has(sessionId)) {
         const request = nextSelectionLease(sessionId)
-        subscribeToTimeline(sessionId, initialSnapshot.events.at(-1)?.seq ?? 0, request, scope)
+        subscribeToTimeline(sessionId, eventsEndSeq(initialSnapshot.events), request, scope)
       }
       return
     }
@@ -1496,7 +1497,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     const existing = get().snapshots[sessionId]
     if (existing && !force && !snapshotNeedsAuthoritativeTail(existing)) {
       set(state => clearSessionLoading(state, sessionId))
-      subscribeToTimeline(sessionId, existing.events.at(-1)?.seq ?? 0, request, scope)
+      subscribeToTimeline(sessionId, eventsEndSeq(existing.events), request, scope)
       logTimelineSelection('selection painted from memory', { sessionId, pane, request, events: existing.events.length })
       return
     }
@@ -1528,7 +1529,7 @@ export const useAppStore = create<AppState>((set, get) => ({
               : state.pendingTurnSubmissions
           }
         })
-        subscribeToTimeline(sessionId, cached.events.at(-1)?.seq ?? 0, request, scope)
+        subscribeToTimeline(sessionId, eventsEndSeq(cached.events), request, scope)
         logTimelineSelection('selection painted from disk cache', { sessionId, pane, request, events: cached.events.length })
         return
       }
@@ -2681,7 +2682,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     const expectedLatestSeq = Math.max(
       session?.latest_event_seq ?? 0,
       snapshot?.session.latest_event_seq ?? 0,
-      snapshot?.events.at(-1)?.seq ?? 0
+      snapshot ? eventsEndSeq(snapshot.events) : 0
     )
     const scope = captureProfileScope(current)
     try {
@@ -2735,7 +2736,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       const expectedLatestSeq = Math.max(
         session?.latest_event_seq ?? 0,
         snapshot?.session.latest_event_seq ?? 0,
-        snapshot?.events.at(-1)?.seq ?? 0
+        snapshot ? eventsEndSeq(snapshot.events) : 0
       )
       try {
         const result = await window.agentsDock.sessions.rewind(sessionId, runId, expectedLatestSeq, undefined, { restoreCheckpoint: true })
@@ -4642,7 +4643,7 @@ export function ingestTimeline(previous: SessionSnapshot, input: TimelineIngest)
       ? [[event.from_seq!, event.through_seq!] as const]
       : []
   ))
-  const knownTail = previous.events.at(-1)?.seq ?? 0
+  const knownTail = eventsEndSeq(previous.events)
   const arriving = (input.events ?? [])
     .map(event => isolateSessionEvent(event, sessionId))
     .filter((event): event is Event => Boolean(event))
@@ -4659,7 +4660,7 @@ export function ingestTimeline(previous: SessionSnapshot, input: TimelineIngest)
   const carried: AgentFile[] = []
   const cancelledFileIds = new Set<string>()
   for (const event of incoming) {
-    if (event.seq <= knownTail) continue
+    if (eventEndSeq(event) <= knownTail) continue
     if (event.file && agentFileBelongsToSession(event.file, sessionId)) carried.push(event.file)
     if (event.artifact && agentFileBelongsToSession(event.artifact, sessionId)) carried.push(event.artifact)
     // Mail attachments are copies the receiving chat owns; the sender's events carry them too.
@@ -4679,10 +4680,10 @@ export function ingestTimeline(previous: SessionSnapshot, input: TimelineIngest)
   let queuedTurns = base.turns
   let queuedAsOfSeq = base.asOfSeq
   let first = events.length
-  while (first > 0 && events[first - 1].seq > queuedAsOfSeq) first -= 1
+  while (first > 0 && eventEndSeq(events[first - 1]) > queuedAsOfSeq) first -= 1
   for (let index = first; index < events.length; index += 1) {
     queuedTurns = reduceQueuedTurns(queuedTurns, events[index])
-    queuedAsOfSeq = events[index].seq
+    queuedAsOfSeq = Math.max(queuedAsOfSeq, eventEndSeq(events[index]))
   }
   queuedTurns = stableArray(previous.queuedTurns, queuedTurns)
 
@@ -4736,7 +4737,7 @@ export function mergeSnapshots(previous: SessionSnapshot | undefined, next: Sess
   }
   // The page's queue is current as of its latest sequence; rows this renderer already holds
   // beyond it (socket deliveries that overtook the page) fold on top inside the reducer.
-  const asOfSeq = next.queuedAsOfSeq ?? Math.max(previous.events.at(-1)?.seq ?? 0, next.events.at(-1)?.seq ?? 0)
+  const asOfSeq = next.queuedAsOfSeq ?? Math.max(eventsEndSeq(previous.events), eventsEndSeq(next.events))
   const ingested = ingestTimeline(previous, { events: next.events, queue: { turns: next.queuedTurns, asOfSeq } })
   const files = mergeFiles(ingested.files, next.files)
   const session = jsonEquivalent(previous.session, next.session) ? previous.session : next.session
@@ -4810,7 +4811,7 @@ export function replaceSnapshot(
     : []
   // The window is authoritative and its queue current as of the page's latest sequence; the
   // retained prefix passes through the same reducer so tombstones either side knows prune it.
-  const asOfSeq = next.queuedAsOfSeq ?? Math.max(previous?.events.at(-1)?.seq ?? 0, next.events.at(-1)?.seq ?? 0)
+  const asOfSeq = next.queuedAsOfSeq ?? Math.max(previous ? eventsEndSeq(previous.events) : 0, eventsEndSeq(next.events))
   const ingested = ingestTimeline(
     { ...next, events: retainedPrefix, queuedAsOfSeq: asOfSeq },
     { events: next.events, queue: { turns: next.queuedTurns, asOfSeq } }
@@ -5034,6 +5035,7 @@ export function mergeEvents(a: Event[], b: Event[]): Event[] {
   let byId: Map<string, Event> | null = null
   for (const event of b) {
     const previous = (byId ?? existing).get(event.id)
+    if (previous && eventEndSeq(previous) > eventEndSeq(event)) continue
     const merged = previous ? mergeProviderInterruptionEvent(previous, event) : event
     const incoming = previous?.trace_counts && !merged.trace_counts
       ? { ...merged, trace_counts: previous.trace_counts }

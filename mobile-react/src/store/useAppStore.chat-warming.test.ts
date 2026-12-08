@@ -6,6 +6,7 @@ import * as Notifications from 'expo-notifications'
 import { AppState as NativeAppState } from 'react-native'
 import { SNAPSHOT_CACHE_VERSION } from '../lib/history'
 import { isUnread } from '../lib/format'
+import { projectTimeline } from '../lib/timeline'
 import type { Event, Session, Snapshot, StoredProfileSettings } from '../types'
 
 // The chats nobody has open are kept warm in the background: only those with a timeline on this device, newest first,
@@ -41,6 +42,7 @@ let maxInFlightPrefetch = 0
 let holdOpenPage: Promise<void> | null = null
 // A server before session_prefetch_v1 is never warmed.
 let prefetchCapable = false
+let coalescedLaterAfter = Number.POSITIVE_INFINITY
 
 const server = createServer((request: IncomingMessage, response: ServerResponse) => {
   const url = new URL(request.url ?? '/', 'http://127.0.0.1')
@@ -72,8 +74,23 @@ const server = createServer((request: IncomingMessage, response: ServerResponse)
     const tail = url.searchParams.get('tail') !== 'false' && after <= 0
     const rest = Array.from({ length: latest }, (_, index) => index + 1).filter(seq => tail || seq > after)
     const seqs = tail ? rest.slice(-limit) : rest.slice(0, limit)
+    const pageEvents = id === 'later' && !tail && seqs.length > 0 && seqs[0]! > coalescedLaterAfter
+      ? [{
+          id: `later-${seqs[0]}`,
+          seq: seqs[0]!,
+          merged_through_seq: seqs[seqs.length - 1]!,
+          session_id: id,
+          type: 'assistant_text',
+          run_id: 'run-coalesced',
+          backend: 'gemini',
+          delta: true,
+          item_id: 'gemini-text-36',
+          text: seqs.map(seq => `[${seq}]`).join(''),
+          ts: timestamp,
+        } as Event]
+      : seqs.map(seq => eventOf(id, seq))
     const answer = () => reply(200, {
-      session: sessionOf(id), events: seqs.map(seq => eventOf(id, seq)), queued_turns: [],
+      session: sessionOf(id), events: pageEvents, queued_turns: [],
       events_omitted_before: tail ? latest - seqs.length : 0, events_omitted_after: tail ? 0 : rest.length - seqs.length,
       latest_seq: latest, event_count: latest,
     })
@@ -201,6 +218,37 @@ try {
   assert.equal(prefetches(mark).length, 0, 'nothing is warmed while the app is away')
   appState.__emitAppState('active')
   await waitFor(() => prefetches(mark).some(entry => chatOf(entry) === 'later' && entry.query.get('after') === '5'), 'the warming did not resume in the foreground')
+  await waitFor(() => inFlightPrefetch === 0, 'the foreground warming step did not finish')
+
+  // Regression: warming a chat whose partial delta page coalesces 40 raw chunks (seq 10..49) into one
+  // event with merged_through_seq=49 must advance the next cursor to after=49 (not 10) and keep full text.
+  coalescedLaterAfter = 9
+  chats.later.latest = 77
+  chats.later.minute = 59
+  mark = log.length
+  // Allow immediate re-warming after cooldown check by refreshing once later advances past 9.
+  await new Promise(resolve => setTimeout(resolve, 100))
+  await useAppStore.getState().refreshSessions()
+  await waitFor(
+    () => prefetches(mark).filter(entry => chatOf(entry) === 'later').length >= 2 && inFlightPrefetch === 0,
+    'coalesced delta warming did not complete both pages',
+    45_000,
+  )
+  const coalescedRequests = prefetches(mark).filter(entry => chatOf(entry) === 'later')
+  assert.deepEqual(
+    coalescedRequests.map(entry => [entry.query.get('after'), entry.query.get('limit')]),
+    [['9', '40'], ['49', '40']],
+    'second warming page must resume strictly after merged_through_seq=49, never after=10',
+  )
+  const warmedLater = await cache.loadSnapshot('server-a', 'later')
+  assert.equal(warmedLater?.latestSeq, 77)
+  const projectedLater = projectTimeline(warmedLater?.events ?? [], [], 'gemini')
+  const coalescedRow = projectedLater.filter(row => row.kind === 'message' && row.role === 'assistant').at(-1)
+  assert(coalescedRow && coalescedRow.kind === 'message', 'expected projected assistant row')
+  const renderedText = coalescedRow.events.map(ev => ev.text ?? '').join('')
+  const expectedText = Array.from({ length: 68 }, (_, index) => `[${index + 10}]`).join('')
+  assert.equal(renderedText, expectedText, 'coalesced multi-page warmed answer must render without truncation')
+
   // Away again: the open chat's streams stop retrying, so the test process can end.
   appState.__emitAppState('background')
 } finally {

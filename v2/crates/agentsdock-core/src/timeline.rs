@@ -263,6 +263,89 @@ fn event_is_delta(ev: &Event) -> bool {
         .unwrap_or(false)
 }
 
+pub(crate) fn event_merged_through_seq(ev: &Event) -> Option<i64> {
+    ev.extra
+        .get("merged_through_seq")
+        .and_then(|v| v.as_i64())
+        .filter(|&seq| seq > 0)
+}
+
+pub(crate) fn event_end_seq(ev: &Event) -> i64 {
+    event_merged_through_seq(ev).map_or(ev.seq, |through| through.max(ev.seq))
+}
+
+/// Longest byte length `k` where `prev` ends with `next[..k]`, computed in O(|next|) via KMP.
+fn suffix_prefix_overlap(prev: &str, next: &str) -> usize {
+    let p = next.as_bytes();
+    let t = prev.as_bytes();
+    if p.is_empty() || t.is_empty() {
+        return 0;
+    }
+    let mut pi = vec![0usize; p.len()];
+    let mut j = 0usize;
+    for i in 1..p.len() {
+        while j > 0 && p[i] != p[j] {
+            j = pi[j - 1];
+        }
+        if p[i] == p[j] {
+            j += 1;
+            pi[i] = j;
+        }
+    }
+    let start = t.len().saturating_sub(p.len());
+    let mut matched = 0usize;
+    for (offset, &byte) in t[start..].iter().enumerate() {
+        while matched > 0 && byte != p[matched] {
+            matched = pi[matched - 1];
+        }
+        if byte == p[matched] {
+            matched += 1;
+        }
+        if matched == p.len() && start + offset + 1 < t.len() {
+            matched = pi[matched - 1];
+        }
+    }
+    while matched > 0 && !next.is_char_boundary(matched) {
+        matched = pi[matched - 1];
+    }
+    matched
+}
+
+/// Merge a streamed `assistant_text` delta chunk into an existing item while honoring
+/// `merged_through_seq`: skips fully covered chunks, appends disjoint ones, and heals
+/// partially overlapping coalesced spans from legacy caches or interrupted pagination.
+pub(crate) fn merge_delta_text(
+    prev_text: &mut String,
+    prev_start_seq: i64,
+    prev_merged_through: &mut Option<i64>,
+    ev_seq: i64,
+    ev_merged_through: Option<i64>,
+    chunk: &str,
+) {
+    let ev_end = ev_merged_through.map_or(ev_seq, |through| through.max(ev_seq));
+    let Some(prev_through) = *prev_merged_through else {
+        prev_text.push_str(chunk);
+        if ev_merged_through.is_some() {
+            *prev_merged_through = Some(ev_end);
+        }
+        return;
+    };
+    let prev_end = prev_through.max(prev_start_seq);
+    if ev_seq > prev_end {
+        prev_text.push_str(chunk);
+        *prev_merged_through = Some(prev_end.max(ev_end));
+    } else if ev_end > prev_end {
+        if ev_seq == prev_start_seq {
+            prev_text.clear();
+            prev_text.push_str(chunk);
+        } else {
+            let overlap = suffix_prefix_overlap(prev_text, chunk);
+            prev_text.push_str(&chunk[overlap..]);
+        }
+        *prev_merged_through = Some(ev_end);
+    }
+}
+
 fn event_tool_id(ev: &Event) -> Option<&str> {
     let tool_obj = ev.tool.as_ref().or_else(|| ev.extra.get("tool"));
     ev.tool_id
@@ -493,6 +576,8 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
     let mut open_assistant_idx: Option<(Option<String>, Option<String>, usize)> = None;
     // Keep (run_id, item_id) -> row index for streamed assistant items even across interleaved events.
     let mut assistant_rows_by_key: HashMap<(Option<String>, String), usize> = HashMap::new();
+    // Track (start_seq, merged_through_seq) per coalesced assistant row to dedupe and heal overlaps.
+    let mut assistant_seq_bounds: HashMap<usize, (i64, Option<i64>)> = HashMap::new();
     // Track active streaming reasoning delta accumulator per (run_id, item_id).
     let mut open_reasoning_idx: Option<(Option<String>, Option<String>, usize)> = None;
     // Deduplicate reasoning_delta / reasoning_summary / reasoning_done sharing (run_id, item_id).
@@ -517,8 +602,9 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
         .collect();
 
     for ev in events {
+        let ev_end_seq = event_end_seq(ev);
         if ev.event_type != "reasoning_summary_stream" {
-            latest_seq = latest_seq.max(ev.seq);
+            latest_seq = latest_seq.max(ev_end_seq);
         }
 
         if is_internal_hidden_event(ev) {
@@ -537,14 +623,14 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
             let entry = runs_map.entry(rid.clone()).or_insert_with(|| SemanticRun {
                 run_id: rid.clone(),
                 start_seq: ev.seq,
-                end_seq: ev.seq,
+                end_seq: ev_end_seq,
                 backend: Some(effective_backend),
                 active: true,
                 interrupted: false,
                 tool_count: 0,
                 reasoning_count: 0,
             });
-            entry.end_seq = entry.end_seq.max(ev.seq);
+            entry.end_seq = entry.end_seq.max(ev_end_seq);
         }
 
         // Subagent attribution tracking (`subagent_state` + legacy `ev.subagent_id`).
@@ -926,7 +1012,17 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
                         if let Some(TimelineRow::AssistantMessage { text, partial, .. }) =
                             rows.get_mut(idx)
                         {
-                            text.push_str(chunk);
+                            let bounds = assistant_seq_bounds
+                                .entry(idx)
+                                .or_insert((ev.seq, None));
+                            merge_delta_text(
+                                text,
+                                bounds.0,
+                                &mut bounds.1,
+                                ev.seq,
+                                event_merged_through_seq(ev),
+                                chunk,
+                            );
                             *partial = ev.partial;
                             open_assistant_idx =
                                 Some((ev.run_id.clone(), item_id.map(str::to_string), idx));
@@ -942,6 +1038,7 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
                         partial: ev.partial,
                         backend: Some(effective_backend),
                     });
+                    assistant_seq_bounds.insert(idx, (ev.seq, event_merged_through_seq(ev)));
                     if let Some(iid) = item_id {
                         assistant_rows_by_key.insert((ev.run_id.clone(), iid.to_string()), idx);
                     }
@@ -3221,5 +3318,97 @@ mod tests {
             .filter(|r| matches!(r, TimelineRow::ReasoningTrace { .. }))
             .count();
         assert_eq!(count, 1, "durable summary must suppress stale ephemeral stream duplicate");
+    }
+
+    #[test]
+    fn heals_overlapping_coalesced_delta_spans_and_advances_latest_seq() {
+        let mut e1_extra = BTreeMap::new();
+        e1_extra.insert("merged_through_seq".into(), serde_json::json!(1189));
+        let mut e2_extra = BTreeMap::new();
+        e2_extra.insert("merged_through_seq".into(), serde_json::json!(1217));
+
+        let prefix = "不是逻辑报错：\n- `41819116`（完成）\n- `4fe7";
+        let overlapping = "逻辑报错：\n- `41819116`（完成）\n- `4fe7921b-697b`（完成）\n完整收尾。";
+        let events = vec![
+            Event {
+                seq: 1150,
+                event_type: "turn_started".into(),
+                run_id: Some("r1".into()),
+                backend: Some(Backend::Gemini),
+                prompt: Some("Check".into()),
+                ..Default::default()
+            },
+            Event {
+                seq: 1151,
+                event_type: "assistant_text".into(),
+                run_id: Some("r1".into()),
+                item_id: Some("gemini-text-36".into()),
+                delta: Some(true),
+                backend: Some(Backend::Gemini),
+                text: Some(prefix.into()),
+                extra: e1_extra,
+                ..Default::default()
+            },
+            // Covered raw chunk must be skipped without duplication
+            Event {
+                seq: 1160,
+                event_type: "assistant_text".into(),
+                run_id: Some("r1".into()),
+                item_id: Some("gemini-text-36".into()),
+                delta: Some(true),
+                backend: Some(Backend::Gemini),
+                text: Some("STALE".into()),
+                ..Default::default()
+            },
+            // Partially overlapping coalesced catchup starting inside [1151..1189] and ending at 1217
+            Event {
+                seq: 1152,
+                event_type: "assistant_text".into(),
+                run_id: Some("r1".into()),
+                item_id: Some("gemini-text-36".into()),
+                delta: Some(true),
+                backend: Some(Backend::Gemini),
+                text: Some(overlapping.into()),
+                extra: e2_extra,
+                ..Default::default()
+            },
+            // Subsequent live delta strictly after 1217
+            Event {
+                seq: 1218,
+                event_type: "assistant_text".into(),
+                run_id: Some("r1".into()),
+                item_id: Some("gemini-text-36".into()),
+                delta: Some(true),
+                backend: Some(Backend::Gemini),
+                text: Some(" 后续。".into()),
+                ..Default::default()
+            },
+        ];
+
+        let tl = project_semantic_timeline(&events, Backend::Gemini);
+        assert_eq!(tl.latest_seq, 1218);
+        let texts: Vec<&str> = tl
+            .rows
+            .iter()
+            .filter_map(|r| match r {
+                TimelineRow::AssistantMessage { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            vec!["不是逻辑报错：\n- `41819116`（完成）\n- `4fe7921b-697b`（完成）\n完整收尾。 后续。"]
+        );
+
+        let exported = crate::features::merge_streamed_text(&events);
+        let exported_text: String = exported
+            .iter()
+            .filter(|e| e.event_type == "assistant_text")
+            .filter_map(|e| e.text.as_deref())
+            .collect();
+        assert_eq!(
+            exported_text,
+            "不是逻辑报错：\n- `41819116`（完成）\n- `4fe7921b-697b`（完成）\n完整收尾。 后续。"
+        );
     }
 }

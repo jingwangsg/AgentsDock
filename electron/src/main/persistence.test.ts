@@ -1027,4 +1027,28 @@ describe('history rewind cache surgery', () => {
     value.putEvents('server-a', 'chat', [{ ...replay, trace_counts: updatedCounts }])
     expect(value.events('server-a', 'chat').find(item => item.id === 'carrier-10')?.trace_counts).toEqual(updatedCounts)
   })
+
+  it('tracks merged_through_seq in latestEventSequence and rejects shorter coalesced regressions', () => {
+    const value = cache()
+    value.putSession('server-a', session('chat'))
+    const coalesced: Event = {
+      ...event('chat', 1151, 'partial prefix'),
+      id: 'evt-1151',
+      delta: true,
+      item_id: 'gemini-text-36',
+      merged_through_seq: 1189
+    }
+    value.putEvents('server-a', 'chat', [coalesced])
+    expect(value.latestEventSequence('server-a', 'chat')).toBe(1189)
+
+    const extended: Event = { ...coalesced, text: 'full complete answer', merged_through_seq: 1217 }
+    value.putEvents('server-a', 'chat', [extended])
+    expect(value.latestEventSequence('server-a', 'chat')).toBe(1217)
+    expect(value.events('server-a', 'chat').find(item => item.id === 'evt-1151')?.text).toBe('full complete answer')
+
+    // A stale page carrying a shorter merged_through_seq must not overwrite the longer text.
+    value.putEvents('server-a', 'chat', [coalesced])
+    expect(value.latestEventSequence('server-a', 'chat')).toBe(1217)
+    expect(value.events('server-a', 'chat').find(item => item.id === 'evt-1151')?.text).toBe('full complete answer')
+  })
 })

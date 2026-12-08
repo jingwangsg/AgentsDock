@@ -2334,7 +2334,13 @@ impl DesktopHostState {
                                 }
                                 _ if val.get("seq").is_some() || pkt_type == "event" => {
                                     let ev = val.get("event").cloned().unwrap_or(val);
-                                    if let Some(seq) = ev.get("seq").and_then(|s| s.as_u64()) {
+                                    let ev_end_seq = ev
+                                        .get("merged_through_seq")
+                                        .and_then(|s| s.as_u64())
+                                        .into_iter()
+                                        .chain(ev.get("seq").and_then(|s| s.as_u64()))
+                                        .max();
+                                    if let Some(seq) = ev_end_seq {
                                         if seq > last_seq {
                                             last_seq = seq;
                                         }

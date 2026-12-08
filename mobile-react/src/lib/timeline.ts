@@ -1,5 +1,6 @@
 import type { AgentFile, Backend, Event } from '../types'
 import { hasInjectedProviderAuthority, messageText } from './format'
+import { eventEndSeq } from './history'
 import { importedCrossChatDelivery, type ImportedCrossChatDelivery } from './imported-cross-chat-delivery'
 import {
   hasProviderUserProvenance,
@@ -768,12 +769,33 @@ export function projectTimeline(events: Event[], knownFiles: AgentFile[], backen
       if (event.type === 'assistant_text' && event.delta === true && event.item_id && text) {
         const previous = turn.assistant.at(-1)
         if (previous?.delta === true && previous.item_id === event.item_id) {
-          if (previous.merged_through_seq == null || event.seq > previous.merged_through_seq) {
-            const mergedThrough = event.merged_through_seq ?? previous.merged_through_seq
+          const evEnd = eventEndSeq(event)
+          if (previous.merged_through_seq == null) {
             turn.assistant[turn.assistant.length - 1] = {
               ...previous,
               text: (previous.text ?? '') + text,
-              ...(mergedThrough != null ? { merged_through_seq: Math.max(previous.merged_through_seq ?? 0, mergedThrough) } : {}),
+              ...(event.merged_through_seq != null ? { merged_through_seq: evEnd } : {}),
+            }
+          } else {
+            const prevEnd = eventEndSeq(previous)
+            if (event.seq > prevEnd) {
+              turn.assistant[turn.assistant.length - 1] = {
+                ...previous,
+                text: (previous.text ?? '') + text,
+                merged_through_seq: Math.max(prevEnd, evEnd),
+              }
+            } else if (evEnd > prevEnd) {
+              // Partial overlap between coalesced delta spans (e.g. a cached partial page followed by
+              // an overlapping catchup): replace on matching start seq, else splice past the shared overlap.
+              const prevText = previous.text ?? ''
+              const nextText = event.seq === previous.seq
+                ? text
+                : prevText + text.slice(suffixPrefixOverlap(prevText, text))
+              turn.assistant[turn.assistant.length - 1] = {
+                ...previous,
+                text: nextText,
+                merged_through_seq: evEnd,
+              }
             }
           }
         } else if (text.trim()) turn.assistant.push(event)
@@ -1929,4 +1951,26 @@ function digestDisplayPriority(event: Event): number {
   if (event.type === 'handoff_digest_ready' || event.type === 'handoff_digest_submitted') return 30
   if (event.type === 'handoff_digest_started') return 20
   return event.purpose === 'handoff_digest' ? 10 : 0
+}
+
+/** Longest length `k` where `prev` ends with `next.slice(0, k)`, computed in O(|next|) via KMP. */
+function suffixPrefixOverlap(prev: string, next: string): number {
+  if (!prev.length || !next.length) return 0
+  const pi = new Int32Array(next.length)
+  for (let i = 1, j = 0; i < next.length; i += 1) {
+    while (j > 0 && next.charCodeAt(i) !== next.charCodeAt(j)) j = pi[j - 1]!
+    if (next.charCodeAt(i) === next.charCodeAt(j)) {
+      j += 1
+      pi[i] = j
+    }
+  }
+  let matched = 0
+  const start = Math.max(0, prev.length - next.length)
+  for (let i = start; i < prev.length; i += 1) {
+    const code = prev.charCodeAt(i)
+    while (matched > 0 && code !== next.charCodeAt(matched)) matched = pi[matched - 1]!
+    if (code === next.charCodeAt(matched)) matched += 1
+    if (matched === next.length && i + 1 < prev.length) matched = pi[matched - 1]!
+  }
+  return matched
 }

@@ -1981,6 +1981,20 @@ console.log('timeline projection regressions passed')
   const dedupTexts = deduped.filter(row => row.kind === 'message' && row.role === 'assistant').map(rowText)
   assert(JSON.stringify(dedupTexts) === JSON.stringify(['Hello world!']), `expected deduped Gemini delta text, got ${JSON.stringify(dedupTexts)}`)
 
+  // Partially overlapping coalesced delta spans (e.g. a legacy cache that stored [1151..1189]
+  // followed by an overlapping catchup [1152..1217]) must heal into the complete text.
+  const overlapping = projectTimeline([
+    event(1150, 'turn_started', { ...native, prompt: 'Diagnose' }),
+    event(1151, 'assistant_text', { ...native, delta: true, item_id: 'g-overlap', text: '不是逻辑报错：\n- `41819116`（完成）\n- `4fe7', merged_through_seq: 1189 }),
+    event(1152, 'assistant_text', { ...native, delta: true, item_id: 'g-overlap', text: '逻辑报错：\n- `41819116`（完成）\n- `4fe7921b-697b`（完成）\n完整收尾。', merged_through_seq: 1217 }),
+    event(1218, 'assistant_text', { ...native, delta: true, item_id: 'g-overlap', text: ' 后续。' }),
+  ], [], 'gemini')
+  const overlapTexts = overlapping.filter(row => row.kind === 'message' && row.role === 'assistant').map(rowText)
+  assert(
+    JSON.stringify(overlapTexts) === JSON.stringify(['不是逻辑报错：\n- `41819116`（完成）\n- `4fe7921b-697b`（完成）\n完整收尾。 后续。']),
+    `expected healed overlapping Gemini delta text, got ${JSON.stringify(overlapTexts)}`,
+  )
+
   const multiPart = projectTimeline([
     event(1, 'turn_started', { ...native, prompt: 'Write long' }),
     event(2, 'assistant_text', { ...native, delta: true, item_id: 'g-a', text: 'Part A\n' }),

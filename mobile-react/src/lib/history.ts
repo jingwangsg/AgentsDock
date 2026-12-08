@@ -5,9 +5,28 @@ import type { Event, Snapshot } from '../types'
 // complete record; a legacy cache may contain only an unverifiable fragment.
 export const SNAPSHOT_CACHE_VERSION = 5
 
+export function eventEndSeq(event: Pick<Event, 'seq' | 'merged_through_seq'>): number {
+  return typeof event.merged_through_seq === 'number' && Number.isFinite(event.merged_through_seq)
+    ? Math.max(event.seq, event.merged_through_seq)
+    : event.seq
+}
+
+export function eventsEndSeq(events: readonly Pick<Event, 'seq' | 'merged_through_seq'>[]): number {
+  let latest = 0
+  for (const event of events) latest = Math.max(latest, eventEndSeq(event))
+  return latest
+}
+
+/** Raw server-row span represented by a page after delta coalescing. */
+export function rawEventSpan(events: readonly Pick<Event, 'seq' | 'merged_through_seq'>[]): number {
+  let total = 0
+  for (const event of events) total += Math.max(1, eventEndSeq(event) - event.seq + 1)
+  return total
+}
+
 export function snapshotLatestSeq(snapshot?: Snapshot): number {
   let latest = snapshot?.latestSeq ?? 0
-  for (const event of snapshot?.events ?? []) latest = Math.max(latest, event.seq)
+  for (const event of snapshot?.events ?? []) latest = Math.max(latest, eventEndSeq(event))
   return latest
 }
 
@@ -35,5 +54,10 @@ export function shouldReplaceCachedTimeline(
   if (!incoming.length) return !hasMore
 
   const currentSeqs = new Set(current.events.map(event => event.seq))
-  return !incoming.some(event => currentSeqs.has(event.seq))
+  const currentCoalesced = current.events.filter(event => eventEndSeq(event) > event.seq)
+  return !incoming.some(event => {
+    if (currentSeqs.has(event.seq)) return true
+    const inEnd = eventEndSeq(event)
+    return currentCoalesced.some(existing => existing.seq <= inEnd && eventEndSeq(existing) >= event.seq)
+  })
 }

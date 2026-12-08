@@ -1,5 +1,5 @@
 import type { Event, Snapshot } from '../types'
-import { SNAPSHOT_CACHE_VERSION, shouldReplaceCachedTimeline } from './history'
+import { SNAPSHOT_CACHE_VERSION, eventEndSeq, eventsEndSeq, rawEventSpan, shouldReplaceCachedTimeline, snapshotLatestSeq } from './history'
 
 function assertEqual(actual: boolean, expected: boolean): void {
   if (actual !== expected) throw new Error(`Expected ${expected}, received ${actual}`)
@@ -42,5 +42,13 @@ assertEqual(shouldReplaceCachedTimeline(legacy, [event(900), event(950)], 950, t
 assertEqual(shouldReplaceCachedTimeline(snapshot([event(900)]), [event(20)], 20, false, true), true)
 assertEqual(shouldReplaceCachedTimeline(snapshot([event(10)]), [], 0, false, true), true)
 assertEqual(shouldReplaceCachedTimeline(snapshot([event(10)]), [event(20)], 20, true, false), false)
+
+// Coalesced delta events cover [seq, merged_through_seq]: cursor and raw span helpers must use the upper bound.
+const coalesced: Event = { ...event(1151), delta: true, item_id: 'gemini-text-36', merged_through_seq: 1189 }
+if (eventEndSeq(coalesced) !== 1189) throw new Error(`Expected eventEndSeq 1189, got ${eventEndSeq(coalesced)}`)
+if (eventsEndSeq([event(1150), coalesced]) !== 1189) throw new Error('Expected eventsEndSeq 1189')
+if (rawEventSpan([event(1150), coalesced]) !== 40) throw new Error(`Expected rawEventSpan 40, got ${rawEventSpan([event(1150), coalesced])}`)
+if (snapshotLatestSeq(snapshot([event(1150), coalesced], 1151)) !== 1189) throw new Error('Expected snapshotLatestSeq 1189')
+assertEqual(shouldReplaceCachedTimeline(snapshot([coalesced], 1189), [event(1160)], 1217, true, true), false)
 
 console.log('history reconciliation regressions passed')

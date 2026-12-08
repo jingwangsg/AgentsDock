@@ -19,7 +19,7 @@ import {
   summarizeCachedSessions,
   type NamespaceCachePayload,
 } from '../lib/cache-migration'
-import { SNAPSHOT_CACHE_VERSION, snapshotLatestSeq } from '../lib/history'
+import { SNAPSHOT_CACHE_VERSION, eventEndSeq, snapshotLatestSeq } from '../lib/history'
 import { boundLiveTimelineEvents, sanitizeTimelineEvent, sanitizeTimelineFile } from '../lib/timeline-memory'
 import {
   createDefaultProfileSettings,
@@ -479,7 +479,7 @@ export async function loadSnapshot(cacheNamespace: string, sessionId: string): P
       .filter(event => event?.session_id === sessionId && Number.isFinite(event.seq))
       .sort((left, right) => left.seq - right.seq)
     const latestSeq = matchingEvents.reduce(
-      (latest, event) => Math.max(latest, event.seq),
+      (latest, event) => Math.max(latest, eventEndSeq(event)),
       typeof parsed.latestSeq === 'number' && Number.isFinite(parsed.latestSeq) ? parsed.latestSeq : 0,
     )
     const visibleEvents = matchingEvents
@@ -584,7 +584,7 @@ async function writeSnapshot(cacheNamespace: string, snapshot: Snapshot): Promis
     .filter(file => !file.session_id || file.session_id === snapshot.session.id)
     .map(file => sanitizeTimelineFile(file) ?? file)
   const storedCursor = typeof snapshot.latestSeq === 'number' && Number.isFinite(snapshot.latestSeq) ? snapshot.latestSeq : 0
-  const latestSeq = allMatchingEvents.reduce((latest, event) => Math.max(latest, event.seq), storedCursor)
+  const latestSeq = allMatchingEvents.reduce((latest, event) => Math.max(latest, eventEndSeq(event)), storedCursor)
   const visibleTotal = typeof snapshot.total === 'number' && Number.isFinite(snapshot.total) ? snapshot.total : null
   const compact: Snapshot = {
     ...snapshot,

@@ -2,6 +2,7 @@ import { getLocale, t } from '@shared/i18n'
 import { isImportedHistoryRecord, isImportedProviderControlMetadata } from '@shared/provider-origin'
 import { isCompactionStartedEvent } from '@shared/semantic-timeline'
 import { checkpointRestoreAvailable, sessionRewindAvailable, steerRewindAvailable } from '@shared/session-rewind'
+import { eventsEndSeq } from '@shared/history'
 import { useLocale } from '../lib/i18n'
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type WheelEvent } from 'react'
 import { Virtuoso, type VirtuosoHandle } from 'react-virtuoso'
@@ -1160,7 +1161,7 @@ function TimelineSession({ profileId, profileGeneration, serverIdentity, session
     }
     const edgeSequence = direction === 'older'
       ? current.page.events[0]?.seq
-      : current.page.events.at(-1)?.seq
+      : current.page.events.length ? eventsEndSeq(current.page.events) : undefined
     if (edgeSequence == null) return
     const lease = ++historySeekLease.current
     historicalPagingRef.current = direction

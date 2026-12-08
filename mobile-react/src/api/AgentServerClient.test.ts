@@ -1648,6 +1648,21 @@ try {
       && JSON.stringify(receivedEvents) === JSON.stringify([408]),
     `Expected reasoning stream rev [7] and durable seq [408], got streams=${JSON.stringify(receivedStreams)} events=${JSON.stringify(receivedEvents)}`,
   )
+  // A coalesced delta catchup packet advances the reconnect cursor to merged_through_seq, not seq.
+  liveSocket.onmessage?.({
+    data: JSON.stringify({
+      id: 'e409', session_id: 'session-live', seq: 409, merged_through_seq: 447,
+      type: 'assistant_text', delta: true, item_id: 'g-1', ts: '2026-12-08T09:11:01Z', text: 'merged prefix',
+    }),
+  })
+  liveSocket.onclose?.({ code: 1006, reason: '' })
+  const reconnectCountBefore = FakeWebSocket.instances.length
+  await new Promise(resolve => setTimeout(resolve, 1_100))
+  const reconnectedSocket = FakeWebSocket.instances[reconnectCountBefore]
+  assert(
+    reconnectedSocket && new URL(reconnectedSocket.url).searchParams.get('after') === '447',
+    `Expected stream reconnect cursor after=447 from merged_through_seq, got ${reconnectedSocket?.url}`,
+  )
   streamClient.dispose()
 
   // Token subprotocol negotiation follows the desktop client: query token until

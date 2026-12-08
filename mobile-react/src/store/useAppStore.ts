@@ -75,7 +75,7 @@ import { errorMessage, normalizeServerURL } from '../lib/format'
 import { classifyPushedSessionSummary, reconcileHealthActiveSessions } from '../lib/active-sessions'
 import { isSubagentActive, subagentsFromEvents } from '../lib/subagents'
 import { isServerSetupRequired, shouldAutoConnectServer } from '../lib/first-launch'
-import { SNAPSHOT_CACHE_VERSION, shouldReplaceCachedTimeline, snapshotLatestSeq } from '../lib/history'
+import { SNAPSHOT_CACHE_VERSION, eventEndSeq, eventsEndSeq, rawEventSpan, shouldReplaceCachedTimeline, snapshotLatestSeq } from '../lib/history'
 import { crossChatQueueRefreshSessionId, isUserQueuedTurn, queuedDeliverySkipIdentity, queuedMoveCrossesDeliveryBarrier, queuedTurnHasEarlierDeliveryBarrier, resolveNewQueuedTurn, updateQueuedTurns } from '../lib/queue'
 import { isAgentActivityEvent, isTurnEndNotificationEvent } from '../lib/codex-controls'
 import { checkpointRestoreAvailable, sessionRewindAvailable } from '../lib/session-rewind'
@@ -783,7 +783,7 @@ function snapshotFromPage(current: Snapshot | undefined, page: TimelinePage, opt
         hasMore: false, total: current?.total ?? null, latestSeq: null, nextBefore: null, semanticPaging: null, cachedAt: now,
       }
     : { ...current, hasMore: false }
-  const asOfSeq = page.latest_seq ?? Math.max(snapshotLatestSeq(current), ...incomingEvents.map(event => event.seq))
+  const asOfSeq = page.latest_seq ?? Math.max(snapshotLatestSeq(current), eventsEndSeq(incomingEvents))
   const ingested = ingestSnapshot(seed, {
     events: replaceEvents ? [...incomingEvents, ...concurrentEvents] : incomingEvents,
     queue: { turns: page.queued_turns, asOfSeq },
@@ -797,7 +797,7 @@ function snapshotFromPage(current: Snapshot | undefined, page: TimelinePage, opt
     session,
     hasMore: (fetchedFullTail ? page.has_more : current?.hasMore ?? page.has_more) || ingested.hasMore,
     total: fetchedFullTail ? page.total : ingested.total,
-    latestSeq: Math.max(ingested.latestSeq ?? 0, partial ? Math.max(0, ...incomingEvents.map(event => event.seq)) : page.latest_seq ?? 0),
+    latestSeq: Math.max(ingested.latestSeq ?? 0, partial ? eventsEndSeq(incomingEvents) : page.latest_seq ?? 0),
     nextBefore: fetchedFullTail
       ? (page.has_more
           ? timelinePageNextBefore(page)
@@ -3114,7 +3114,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         latestSeq: Math.max(
           older.latest_seq ?? 0,
           newer.latest_seq ?? 0,
-          events.at(-1)?.seq ?? 0,
+          eventsEndSeq(events),
         ),
         nextBefore: older.has_more ? nextBefore : null,
         semanticPaging: older.semantic_paging === true && newer.semantic_paging === true,
@@ -4238,7 +4238,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       // highest event seq this client has received for the chat.
       const expectedLatestSeq = Math.max(
         snapshot?.latestSeq ?? 0,
-        snapshot?.events.at(-1)?.seq ?? 0,
+        snapshot ? eventsEndSeq(snapshot.events) : 0,
         streamSessionId === sessionId ? streamLatestSeq : 0,
       )
       const result = await scope.client.rewindSession(sessionId, runId, expectedLatestSeq, toSeq)
@@ -6296,7 +6296,7 @@ async function warmChat(scope: ConnectionScope, sessionId: string, pace: Warming
   const historyDiverged = timelineHistoryDiverged(cached, page)
   let fetchedFullTail = false
   let fullTailSemanticPaging: boolean | null = null
-  if (historyDiverged || (page.latest_seq ?? after) < after || page.events.length + (page.events_omitted_after ?? 0) > TAIL_LIMIT) {
+  if (historyDiverged || (page.latest_seq ?? after) < after || rawEventSpan(page.events) + (page.events_omitted_after ?? 0) > TAIL_LIMIT) {
     if (NativeAppState.currentState !== 'active') return { bytes, latestSeq: after }
     const semantic = (get().health?.api_contract_version ?? 0) >= SEMANTIC_PAGING_API_CONTRACT
     ;({ page, semanticPaging: fullTailSemanticPaging } = await fetchTimelineTail(scope, sessionId, semantic, true))
@@ -6814,13 +6814,14 @@ function ingestSnapshot(snapshot: Snapshot, input: SnapshotIngest): Snapshot {
   let latestSeq = snapshot.latestSeq
   for (const event of incoming) {
     const stored = !TIMELINE_INTERNAL_EVENT_TYPES.has(event.type)
-    if (event.seq > queuedAsOfSeq) {
+    const endSeq = eventEndSeq(event)
+    if (endSeq > queuedAsOfSeq) {
       const folded = updateQueuedTurns(queuedTurns, event)
-      if (stored || folded !== queuedTurns) queuedAsOfSeq = event.seq
-      if (stored || folded !== queuedTurns) latestSeq = Math.max(latestSeq ?? 0, event.seq)
+      if (stored || folded !== queuedTurns) queuedAsOfSeq = endSeq
+      if (stored || folded !== queuedTurns) latestSeq = Math.max(latestSeq ?? 0, endSeq)
       queuedTurns = folded
     } else if (stored) {
-      latestSeq = Math.max(latestSeq ?? 0, event.seq)
+      latestSeq = Math.max(latestSeq ?? 0, endSeq)
     }
   }
 
@@ -7174,7 +7175,7 @@ function startSelectedStream(
   streamStop = scope.client.stream(sessionId, after, {
     onEvent: guarded(event => {
       if (event.session_id !== sessionId) return
-      streamLatestSeq = Math.max(streamLatestSeq, event.seq)
+      streamLatestSeq = Math.max(streamLatestSeq, eventEndSeq(event))
       if (event.type === 'raw_event') return
       applyLiveEvent(scope, event, set, get)
     }),

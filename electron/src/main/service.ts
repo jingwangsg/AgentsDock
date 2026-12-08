@@ -12,6 +12,7 @@ import { pipeline } from 'node:stream/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, normalize } from 'node:path'
 import { isImportedHistoryRecord, isImportedProviderControlMetadata, mergeProviderInterruptionEvent } from '../shared/provider-origin'
+import { eventEndSeq, eventsEndSeq, rawEventSpan } from '../shared/history'
 import type { ChatShareMode, CreateChatShareInput } from '../shared/chat-shares'
 import type { WorkspaceGitAction, WorkspaceGitStatus, WorkspaceGitView } from '../shared/workspace-git'
 import type { CanvasRecord, CanvasSummary, CodexKillWritersResult, CreateGroupChatInput, CreateSurfaceInput, CursorGoalInput, CursorRuntimeSnapshot, GroupChat, GroupChatDetailSnapshot, GroupChatEvent, GroupChatListSnapshot, GroupChatMember, GroupChatMemberRef, HandoverTemplatePreference, SendGroupMessageInput, SessionExportFormat, Surface, UpdateGroupChatInput, UpdateSurfaceInput } from '../shared/types'
@@ -4268,7 +4269,7 @@ export class AppService {
       compact: false
     })
     this.assertCurrentScope(scope)
-    const scannedThrough = page.events.at(-1)?.seq ?? cursor
+    const scannedThrough = Math.max(cursor, eventsEndSeq(page.events))
     const events = page.events.filter(event => (
       event.session_id === sessionId
       && event.run_id?.trim() === normalizedRunId
@@ -7654,7 +7655,7 @@ export class AppService {
         this.activateTimelineStream(scope, sessionId, cachedLast, lease, event => {
           // Once HTTP has supplied this range, a slower socket replay must not
           // reapply old queue mutations over its newer authoritative snapshot.
-          if (reconciledThrough !== null && event.seq <= reconciledThrough) return false
+          if (reconciledThrough !== null && eventEndSeq(event) <= reconciledThrough) return false
           liveDuringReconcile?.push(event)
           return true
         })
@@ -7722,14 +7723,14 @@ export class AppService {
         // A delayed HTTP snapshot can predate messages or queue changes already
         // delivered by the socket. Retain that newer tail in either merge or
         // replacement mode.
-        const pageThrough = page.latest_seq ?? page.events.at(-1)?.seq ?? cachedLast
+        const pageThrough = page.latest_seq ?? (page.events.length ? eventsEndSeq(page.events) : cachedLast)
         reconciledThrough = pageThrough
-        const newerLive = liveDuringReconcile!.filter(event => event.seq > pageThrough)
+        const newerLive = liveDuringReconcile!.filter(event => eventEndSeq(event) > pageThrough)
         if (newerLive.length) page = {
           ...page,
           events: mergeEventsBySequence(page.events, newerLive),
           queued_turns: newerLive.reduce(updateQueuedTurns, page.queued_turns ?? []),
-          latest_seq: Math.max(pageThrough, ...newerLive.map(event => event.seq))
+          latest_seq: Math.max(pageThrough, eventsEndSeq(newerLive))
         }
       }
       this.cache.putSession(scope.namespace, page.session)
@@ -7759,7 +7760,7 @@ export class AppService {
       const semanticPaging = pageWasSemanticAttempt
         ? semanticAttemptSucceeded(page)
         : before?.semanticPaging ?? null
-      const pageLatestSeq = page.latest_seq ?? page.events.at(-1)?.seq ?? cachedLast
+      const pageLatestSeq = page.latest_seq ?? (page.events.length ? eventsEndSeq(page.events) : cachedLast)
       const snapshot: SessionSnapshot = mode === 'replace' ? { ...(this.cache.snapshot(scope.namespace, sessionId) ?? {
         session: page.session,
         events: page.events,
@@ -7840,10 +7841,11 @@ export class AppService {
     )
     const cached = this.cache.snapshot(scope.namespace, sessionId)
     if (!this.isCurrentTimeline(scope, sessionId, lease)) throw new Error('Timeline selection superseded')
-    this.activateTimelineStream(scope, sessionId, page.latest_seq ?? page.events.at(-1)?.seq ?? 0, lease)
+    const openLatestSeq = page.latest_seq ?? eventsEndSeq(page.events)
+    this.activateTimelineStream(scope, sessionId, openLatestSeq, lease)
     this.scheduleSubagentSnapshotRefresh(scope, sessionId, lease)
     queueMicrotask(() => void this.refreshTimelineFiles(scope, sessionId, true))
-    const queuedAsOfSeq = page.latest_seq ?? page.events.at(-1)?.seq ?? 0
+    const queuedAsOfSeq = openLatestSeq
     return cached ? {
       ...cached,
       session: page.session,
@@ -7985,7 +7987,7 @@ export class AppService {
     const serverRevision = page.session.history_revision ?? 0
     const replace = serverRevision > seenHistoryRevision(this.cache.timelineState(scope.namespace, sessionId)?.historyRevision, page)
       || (page.latest_seq ?? after) < after
-      || page.events.length + (page.events_omitted_after ?? 0) > DELTA_EVENT_LIMIT
+      || rawEventSpan(page.events) + (page.events_omitted_after ?? 0) > DELTA_EVENT_LIMIT
     if (replace && !superseded()) {
       page = await this.semanticTimelinePage(scope, sessionId, { limit: INITIAL_SEMANTIC_ITEM_LIMIT, tail: true, visible: true, prefetch: true })
       bytes += JSON.stringify(page).length
@@ -8000,7 +8002,7 @@ export class AppService {
     }
     // The chat list keeps its own row: the page's session (read state included) is not taken from a warming read.
     this.cache.putQueuedTurns(scope.namespace, sessionId, page.queued_turns ?? [])
-    const lastSeq = page.events.at(-1)?.seq ?? after
+    const lastSeq = Math.max(after, eventsEndSeq(page.events))
     if (replace || page.events.length) this.emit('server:timeline', {
       sessionId, source: 'server', mode: replace ? 'replace' : 'merge', warmed: { after },
       profileId: scope.profileId, profileGeneration: scope.generation,
@@ -10408,6 +10410,7 @@ function mergeEventsBySequence(...pages: Event[][]): Event[] {
   for (const event of pages.flat()) {
     const key = event.id || `seq:${event.seq}`
     const previous = byId.get(key)
+    if (previous && eventEndSeq(previous) > eventEndSeq(event)) continue
     const merged = previous ? mergeProviderInterruptionEvent(previous, event) : event
     byId.set(
       key,

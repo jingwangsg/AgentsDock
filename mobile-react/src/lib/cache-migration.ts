@@ -1,5 +1,5 @@
 import type { PinnedItem, Session, Snapshot, WorkspacePreferences } from '../types'
-import { SNAPSHOT_CACHE_VERSION } from './history'
+import { SNAPSHOT_CACHE_VERSION, eventEndSeq } from './history'
 import { normalizeWorkspacePreferences } from './server-profiles'
 import { unreadCount } from './session-order'
 
@@ -261,7 +261,7 @@ function mergeCompatibleSnapshots(source: Snapshot, target: Snapshot): Snapshot 
   const events = matchingEvents.slice(-CACHE_SNAPSHOT_EVENT_LIMIT)
   const eventsTruncated = matchingEvents.length > events.length
   const latestSeq = [...sourceEvents, ...targetEvents].reduce(
-    (latest, event) => Math.max(latest, event.seq),
+    (latest, event) => Math.max(latest, eventEndSeq(event)),
     Math.max(finiteCursor(source.latestSeq), finiteCursor(target.latestSeq)),
   )
   const total = maxNullable(source.total, target.total)
@@ -292,7 +292,7 @@ function normalizeSnapshotForCache(value: Snapshot | undefined): Snapshot | null
   const matchingEvents = allMatchingEvents.filter(event => event.type !== 'raw_event')
   const events = matchingEvents.slice(-(trusted ? CACHE_SNAPSHOT_EVENT_LIMIT : CACHE_LEGACY_EVENT_LIMIT))
   const eventsTruncated = matchingEvents.length > events.length
-  const latestSeq = allMatchingEvents.reduce((latest, event) => Math.max(latest, event.seq), finiteCursor(value.latestSeq))
+  const latestSeq = allMatchingEvents.reduce((latest, event) => Math.max(latest, eventEndSeq(event)), finiteCursor(value.latestSeq))
   const total = typeof value.total === 'number' && Number.isFinite(value.total) ? value.total : null
   const normalized: Snapshot = {
     ...value,

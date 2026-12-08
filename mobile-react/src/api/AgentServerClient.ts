@@ -1,6 +1,7 @@
 import { File } from 'expo-file-system'
 import { rustCoreAvailable, rustFleetRemoveSession, rustQuicSyncDeltaAsync } from 'agentsdock-rust-core'
 import { isReasoningSummaryStream } from '../lib/reasoning-stream'
+import { eventEndSeq, eventsEndSeq } from '../lib/history'
 
 import type {
   AgentFile,
@@ -970,7 +971,7 @@ export class AgentServerClient {
         ? nextSemanticBefore
         : response.next_before ?? response.events[0]?.seq ?? null,
       total: response.event_count ?? null,
-      latest_seq: response.latest_seq ?? response.events.at(-1)?.seq ?? null,
+      latest_seq: response.latest_seq ?? (response.events.length ? eventsEndSeq(response.events) : null),
       events_omitted_before: response.events_omitted_before ?? 0,
       events_omitted_after: response.events_omitted_after ?? 0,
       semantic_item_count: response.semantic_item_count ?? null,
@@ -1647,7 +1648,8 @@ export class AgentServerClient {
             return
           }
           const event = packet as Event
-          if (Number.isFinite(event.seq) && event.seq > lastSeq) { lastSeq = event.seq; onEvent(event) }
+          const endSeq = eventEndSeq(event)
+          if (Number.isFinite(event.seq) && endSeq > lastSeq) { lastSeq = endSeq; onEvent(event) }
         } catch { /* malformed packets are ignored */ }
       }
       socket.onclose = event => {

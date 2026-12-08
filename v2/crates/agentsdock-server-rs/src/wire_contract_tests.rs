@@ -3498,3 +3498,161 @@ async fn queue_ops_injects_attached_files_into_provider_prompt_preserving_displa
     );
     assert_eq!(once, launched[0]);
 }
+
+#[tokio::test]
+async fn paged_delta_read_and_ws_catchup_preserve_trailing_seq_for_legacy_and_modern_clients() {
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("delta_paging.sqlite3");
+    let store = Arc::new(ServerStore::open(db.to_str().unwrap(), "hub".into(), "tok-d".into()).unwrap());
+    let sess = store
+        .create_session(None, "Streaming Gemini".into(), Backend::Gemini, None, None, None, None)
+        .unwrap();
+
+    // seq 1: turn_started, seq 2: reasoning_summary, seq 3..=69: 67 assistant_text delta chunks (still running)
+    store
+        .append_event_raw_for_test(
+            &sess.id,
+            Event {
+                event_type: "turn_started".into(),
+                run_id: Some("r_stream".into()),
+                prompt: Some("Diagnose".into()),
+                ..Default::default()
+            },
+            4096,
+        )
+        .unwrap();
+    store
+        .append_event_raw_for_test(
+            &sess.id,
+            Event {
+                event_type: "reasoning_summary".into(),
+                run_id: Some("r_stream".into()),
+                item_id: Some("thought-1".into()),
+                phase: Some("summary".into()),
+                text: Some("Inspecting".into()),
+                ..Default::default()
+            },
+            4096,
+        )
+        .unwrap();
+    let mut expected_full = String::new();
+    for idx in 0..67usize {
+        let chunk = if idx == 38 {
+            "fa6cf`（`15:54:19 UTC` 完成）\n     - `4fe7".to_string()
+        } else {
+            format!("[chunk-{idx:02}]")
+        };
+        expected_full.push_str(&chunk);
+        store
+            .append_event_raw_for_test(
+                &sess.id,
+                Event {
+                    event_type: "assistant_text".into(),
+                    run_id: Some("r_stream".into()),
+                    item_id: Some("gemini-text-36".into()),
+                    delta: Some(true),
+                    text: Some(chunk),
+                    ..Default::default()
+                },
+                4096,
+            )
+            .unwrap();
+    }
+
+    let (addr, base) = spawn_router(http_compat::build_router(store.clone())).await;
+    let client = reqwest::Client::new();
+
+    // Partial forward warming page (limit=40 after seq 1): covers seq 2..=41 (1 reasoning + 39 deltas),
+    // leaving 28 deltas omitted after. The trailing delta chunk (seq 41) stays unmerged so legacy
+    // clients reading events.last().seq advance cleanly to after=41 instead of looping back to 3.
+    let page1: Value = client
+        .get(format!("{base}/api/sessions/{}?after=1&limit=40&tail=false&visible=true", sess.id))
+        .header("X-AgentsDock-Token", "tok-d")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(page1["events_omitted_after"], 28);
+    let evs1 = page1["events"].as_array().unwrap();
+    assert_eq!(evs1.last().unwrap()["seq"], 41);
+    assert_eq!(evs1.len(), 3, "expected reasoning(2) + coalesced(3..=40) + trailing(41)");
+    assert_eq!(evs1[1]["seq"], 3);
+    assert_eq!(evs1[1]["merged_through_seq"], 40);
+
+    // Second page starting strictly after seq 41 receives seq 42..=69 with zero overlap.
+    let page2: Value = client
+        .get(format!("{base}/api/sessions/{}?after=41&limit=40&tail=false&visible=true", sess.id))
+        .header("X-AgentsDock-Token", "tok-d")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(page2["events_omitted_after"], 0);
+    let evs2 = page2["events"].as_array().unwrap();
+    assert_eq!(evs2[0]["seq"], 42);
+    assert_eq!(evs2[0]["merged_through_seq"], 68);
+    assert_eq!(evs2.last().unwrap()["seq"], 69);
+
+    let reassembled: String = evs1
+        .iter()
+        .chain(evs2.iter())
+        .filter(|e| e["type"] == "assistant_text")
+        .filter_map(|e| e["text"].as_str())
+        .collect();
+    assert_eq!(reassembled, expected_full);
+
+    // Mid-stream WS catchup also ends with seq=69 so legacy WS reconnect cursors stay at 69.
+    let ws_url = format!("ws://{addr}/api/sessions/{}/events?after=1&visible=true", sess.id);
+    let mut ws_req = ws_url.into_client_request().unwrap();
+    ws_req.headers_mut().insert("Authorization", "Bearer tok-d".parse().unwrap());
+    let (mut ws, _) = tokio_tungstenite::connect_async(ws_req).await.unwrap();
+    let mut ws_seqs = Vec::new();
+    while let Ok(Some(Ok(msg))) = tokio::time::timeout(std::time::Duration::from_millis(250), ws.next()).await {
+        if let tokio_tungstenite::tungstenite::Message::Text(txt) = msg {
+            if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                if let Some(seq) = v["seq"].as_i64() {
+                    ws_seqs.push(seq);
+                }
+            }
+        }
+    }
+    assert_eq!(ws_seqs.last().copied(), Some(69));
+
+    // Once turn_finished lands at seq 70, the completed delta run coalesces into one event again.
+    store
+        .append_event_raw_for_test(
+            &sess.id,
+            Event {
+                event_type: "turn_finished".into(),
+                run_id: Some("r_stream".into()),
+                ..Default::default()
+            },
+            4096,
+        )
+        .unwrap();
+    let done: Value = client
+        .get(format!("{base}/api/sessions/{}?limit=200&tail=true&visible=true", sess.id))
+        .header("X-AgentsDock-Token", "tok-d")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let done_assistant: Vec<&Value> = done["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["type"] == "assistant_text")
+        .collect();
+    assert_eq!(done_assistant.len(), 1);
+    assert_eq!(done_assistant[0]["merged_through_seq"], 69);
+    assert_eq!(done_assistant[0]["text"], expected_full);
+}

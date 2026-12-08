@@ -9,6 +9,7 @@ import { request as httpsRequest } from 'node:https'
 import { basename } from 'node:path'
 import { Readable } from 'node:stream'
 import { compactTimelineEvent, compactTimelineEvents } from '../shared/event-compaction'
+import { eventEndSeq, eventsEndSeq } from '../shared/history'
 import { parseSyncedSideChat, type SyncedSideChat, parseSideQuestionAnswer, validateSideChatRewindInput, validateSideQuestionInput, type SideChatRewindInput, type SideQuestionAnswer, type SideQuestionCancellation, type SideQuestionInput } from '../shared/side-questions'
 import { parseChatInboxDelete, parseChatInboxPage } from '../shared/chat-inbox'
 import { parseWorkspaceGitStatus, validateWorkspaceGitAction, workspaceGitPath, workspaceGitSessionId,
@@ -1483,7 +1484,7 @@ export class AgentServerClient {
       before: response.events[0]?.seq ?? null,
       next_before: response.next_before ?? null,
       total: response.event_count ?? null,
-      latest_seq: response.latest_seq ?? response.events.at(-1)?.seq ?? null,
+      latest_seq: response.latest_seq ?? (response.events.length ? eventsEndSeq(response.events) : null),
       events_omitted_before: response.events_omitted_before ?? 0,
       events_omitted_after: response.events_omitted_after ?? 0,
       semantic_item_count: response.semantic_item_count ?? null,
@@ -2865,8 +2866,9 @@ export class AgentServerClient {
             return
           }
           const event = packet as Event
-          if (!Number.isFinite(event.seq) || event.seq <= lastSeq) return
-          lastSeq = event.seq
+          const endSeq = eventEndSeq(event)
+          if (!Number.isFinite(event.seq) || endSeq <= lastSeq) return
+          lastSeq = endSeq
           onEvent(compactTimelineEvent(event))
         } catch { /* ignore malformed packets */ }
       },

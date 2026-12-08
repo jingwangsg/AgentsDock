@@ -1,4 +1,5 @@
 import type { Event, TimelinePage } from '@shared/types'
+import { eventEndSeq, eventsEndSeq } from '@shared/history'
 import { mergeProviderInterruptionEvent } from '@shared/provider-origin'
 
 export type HistoricalEdgeAction = 'load' | 'return-live' | 'none'
@@ -19,7 +20,7 @@ export function historicalPageHasOlder(page: TimelinePage): boolean {
 }
 
 export function historicalPageHasNewer(page: TimelinePage): boolean {
-  const lastSequence = page.events.at(-1)?.seq ?? 0
+  const lastSequence = eventsEndSeq(page.events)
   return (page.events_omitted_after ?? Math.max(0, (page.latest_seq ?? lastSequence) - lastSequence)) > 0
 }
 
@@ -36,12 +37,12 @@ export function mergeHistoricalPages(
   const mergedEvents = mergeEvents(current.events, incoming.events)
   const currentFirst = current.events[0]?.seq ?? Number.MAX_SAFE_INTEGER
   const incomingFirst = incoming.events[0]?.seq ?? Number.MAX_SAFE_INTEGER
-  const currentLast = current.events.at(-1)?.seq ?? 0
-  const incomingLast = incoming.events.at(-1)?.seq ?? 0
+  const currentLast = eventsEndSeq(current.events)
+  const incomingLast = eventsEndSeq(incoming.events)
   const beginning = incomingFirst <= currentFirst ? incoming : current
   const ending = incomingLast >= currentLast ? incoming : current
   let eventsOmittedBefore = beginning.events_omitted_before ?? (beginning.has_more ? 1 : 0)
-  let eventsOmittedAfter = ending.events_omitted_after ?? Math.max(0, (ending.latest_seq ?? incoming.latest_seq ?? current.latest_seq ?? 0) - (mergedEvents.at(-1)?.seq ?? 0))
+  let eventsOmittedAfter = ending.events_omitted_after ?? Math.max(0, (ending.latest_seq ?? incoming.latest_seq ?? current.latest_seq ?? 0) - eventsEndSeq(mergedEvents))
   const retainedDirection = direction ?? (incomingFirst < currentFirst ? 'older' : 'newer')
   let events = mergedEvents
   if (mergedEvents.length > HISTORICAL_RETAINED_EVENT_LIMIT) {
@@ -71,7 +72,7 @@ export function mergeHistoricalPages(
 
 export function bridgeHistoricalPageToLive(page: TimelinePage, liveEvents: Event[]): TimelinePage {
   if (!liveEvents.length) return page
-  const historicalLast = page.events.at(-1)?.seq ?? 0
+  const historicalLast = eventsEndSeq(page.events)
   const liveFirst = liveEvents[0]?.seq ?? Number.MAX_SAFE_INTEGER
   if (historicalPageHasNewer(page) && historicalLast < liveFirst) return page
   const mergedEvents = mergeEvents(page.events, liveEvents)
@@ -81,7 +82,7 @@ export function bridgeHistoricalPageToLive(page: TimelinePage, liveEvents: Event
     ...page,
     events,
     before: events[0]?.seq ?? null,
-    latest_seq: Math.max(page.latest_seq ?? 0, events.at(-1)?.seq ?? 0) || null,
+    latest_seq: Math.max(page.latest_seq ?? 0, eventsEndSeq(events)) || null,
     events_omitted_before: (page.events_omitted_before ?? (page.has_more ? 1 : 0)) + trimmed,
     has_more: (page.events_omitted_before ?? (page.has_more ? 1 : 0)) + trimmed > 0,
     events_omitted_after: 0
@@ -92,6 +93,7 @@ function mergeEvents(current: Event[], incoming: Event[]): Event[] {
   const byId = new Map(current.map(event => [event.id, event]))
   for (const event of incoming) {
     const previous = byId.get(event.id)
+    if (previous && eventEndSeq(previous) > eventEndSeq(event)) continue
     byId.set(event.id, previous ? mergeProviderInterruptionEvent(previous, event) : event)
   }
   return [...byId.values()].sort((left, right) => left.seq - right.seq)

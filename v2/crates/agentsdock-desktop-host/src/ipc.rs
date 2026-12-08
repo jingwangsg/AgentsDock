@@ -64,6 +64,19 @@ fn build_query(pairs: &[(&str, Option<String>)]) -> String {
     }
 }
 
+fn json_events_max_end_seq(events: &[Value]) -> Option<u64> {
+    events
+        .iter()
+        .filter_map(|e| {
+            e.get("merged_through_seq")
+                .and_then(|s| s.as_u64())
+                .into_iter()
+                .chain(e.get("seq").and_then(|s| s.as_u64()))
+                .max()
+        })
+        .max()
+}
+
 fn derive_has_more(obj: &serde_json::Map<String, Value>) -> bool {
     obj.get("hasMoreEvents").and_then(|v| v.as_bool()).unwrap_or(false)
         || obj.get("has_more").and_then(|v| v.as_bool()).unwrap_or(false)
@@ -2369,9 +2382,7 @@ async fn dispatch_sessions_and_workspace(state: &Arc<DesktopHostState>, channel:
                 .or_else(|| {
                     snap.get("events")
                         .and_then(|v| v.as_array())
-                        .and_then(|a| a.last())
-                        .and_then(|e| e.get("seq"))
-                        .and_then(|s| s.as_u64())
+                        .and_then(|a| json_events_max_end_seq(a))
                 })
                 .unwrap_or(0);
             if let Some(obj) = snap.as_object_mut() {
@@ -2460,7 +2471,7 @@ async fn dispatch_sessions_and_workspace(state: &Arc<DesktopHostState>, channel:
             let mut events: Vec<Value> = by_seq.into_values().collect();
             events.extend(no_seq);
             let first_seq = events.first().and_then(|e| e.get("seq")).cloned().unwrap_or(Value::Null);
-            let last_seq = events.last().and_then(|e| e.get("seq")).cloned();
+            let last_seq = json_events_max_end_seq(&events).map(|s| json!(s));
             let older_has_more = older.as_object().map(derive_has_more).unwrap_or(false);
             let session = newer.get("session").or_else(|| older.get("session")).cloned().unwrap_or(Value::Null);
             let queued_turns = newer
@@ -2526,9 +2537,8 @@ async fn dispatch_sessions_and_workspace(state: &Arc<DesktopHostState>, channel:
                     let synthesized = obj
                         .get("events")
                         .and_then(|v| v.as_array())
-                        .and_then(|a| a.last())
-                        .and_then(|e| e.get("seq"))
-                        .cloned()
+                        .and_then(|a| json_events_max_end_seq(a))
+                        .map(|s| json!(s))
                         .unwrap_or(Value::Null);
                     obj.insert("next_after".to_string(), synthesized);
                 }
