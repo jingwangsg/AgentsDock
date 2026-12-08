@@ -66,6 +66,27 @@ mod platform {
     }
 }
 
+/// Attempts an atomic OS Copy-on-Write clone of a single file (`clonefile` on macOS,
+/// `FICLONE` on Linux) without falling back to a non-atomic byte copy.
+pub fn cow_clone_file_only(src: &Path, dst: &Path) -> io::Result<()> {
+    if dst.exists() {
+        let _ = fs::remove_file(dst);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        platform::cow_clone_path(src, dst)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        platform::cow_clone_file(src, dst)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (src, dst);
+        Err(io::Error::new(io::ErrorKind::Unsupported, "CoW clone unsupported"))
+    }
+}
+
 /// Clones a single file using OS Copy-on-Write (`clonefile` / `FICLONE`), falling back
 /// transparently to `std::fs::copy`. Returns `Ok(true)` if CoW succeeded, `Ok(false)` if copied.
 pub fn clone_file_or_copy(src: &Path, dst: &Path) -> io::Result<bool> {

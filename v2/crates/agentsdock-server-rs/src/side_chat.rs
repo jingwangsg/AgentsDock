@@ -7,8 +7,8 @@ use crate::auth_middleware::require_native_admin_control;
 use crate::claude_runner::ClaudeStreamNormalizer;
 use crate::codex_app_server::CodexAppServerSupervisor;
 use crate::cursor_runner::{
-    build_cursor_subprocess_env, copy_cursor_session, cursor_config_root, cursor_session_dir,
-    CursorStreamNormalizer,
+    build_cursor_subprocess_env, copy_cursor_session, cursor_config_root, cursor_data_root,
+    cursor_session_dir, cursor_transcript_dir, CursorStreamNormalizer,
 };
 use crate::process_guard::{build_scrubbed_env, terminate_process_tree};
 use crate::providers::resolve_provider_binary;
@@ -38,7 +38,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{broadcast, Mutex as AsyncMutex};
 use tokio::task::AbortHandle;
@@ -293,7 +293,13 @@ impl SideChatService {
                         if copy_dir.exists() {
                             let _ = std::fs::remove_dir_all(&copy_dir);
                         }
-                        let transcript = root.join("agent-transcripts").join(&copy_id);
+                        let legacy_transcript = root.join("agent-transcripts").join(&copy_id);
+                        if legacy_transcript.exists() {
+                            let _ = std::fs::remove_dir_all(&legacy_transcript);
+                        }
+                    }
+                    if let Some(data_root) = cursor_data_root() {
+                        let transcript = cursor_transcript_dir(&data_root, &cwd, &copy_id);
                         if transcript.exists() {
                             let _ = std::fs::remove_dir_all(&transcript);
                         }
@@ -932,7 +938,7 @@ impl SideChatService {
         struct CursorSideGuard {
             pid: Arc<AtomicU32>,
             copy_dir: PathBuf,
-            transcript_dir: PathBuf,
+            transcript_dirs: Vec<PathBuf>,
             svc: Arc<SideChatService>,
             copy_id: String,
             cleaned: Arc<AtomicBool>,
@@ -949,19 +955,27 @@ impl SideChatService {
                     let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), nix::sys::signal::Signal::SIGKILL);
                 }
                 let _ = std::fs::remove_dir_all(&self.copy_dir);
-                let _ = std::fs::remove_dir_all(&self.transcript_dir);
+                for dir in &self.transcript_dirs {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
                 self.svc.forget_copy("cursor", &self.copy_id);
             }
         }
 
         let copy_dir = cursor_session_dir(&config_root, &cwd_str, &copy_id);
-        let transcript_dir = config_root.join("agent-transcripts").join(&copy_id);
+        let mut transcript_dirs = vec![config_root.join("agent-transcripts").join(&copy_id)];
+        if let Some(data_root) = cursor_data_root() {
+            let project_transcript = cursor_transcript_dir(&data_root, &cwd_str, &copy_id);
+            if !transcript_dirs.contains(&project_transcript) {
+                transcript_dirs.push(project_transcript);
+            }
+        }
         let pid_arc = Arc::new(AtomicU32::new(0));
         let cleaned = Arc::new(AtomicBool::new(false));
         let _guard = CursorSideGuard {
             pid: pid_arc.clone(),
             copy_dir: copy_dir.clone(),
-            transcript_dir: transcript_dir.clone(),
+            transcript_dirs: transcript_dirs.clone(),
             svc: Arc::clone(self),
             copy_id: copy_id.clone(),
             cleaned: cleaned.clone(),
@@ -980,7 +994,24 @@ impl SideChatService {
 
         let wrapped = format_stateless_side_prompt(question_with_files, &req.history);
         let state_dir = default_state_dir(&self.store);
-        let env = build_cursor_subprocess_env(std::env::vars(), &state_dir);
+        let mut env = build_cursor_subprocess_env(std::env::vars(), &state_dir);
+        let mut secret_token: Option<String> = None;
+        if let Some(install) = crate::hub_provider_auth::hub_provider_install() {
+            env = tokio::task::spawn_blocking(move || {
+                crate::hub_provider_auth::apply_cursor_hub_env(&install, &mut env).map(|()| env)
+            })
+            .await
+            .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, crate::hub_provider_auth::FAILURE.into()))?
+            .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e.to_string()))?;
+            secret_token = env.get("CURSOR_AUTH_TOKEN").cloned().filter(|s| !s.is_empty());
+        }
+        let redact = |text: &str| -> String {
+            match secret_token.as_deref() {
+                Some(tok) if !tok.is_empty() => text.replace(tok, "[REDACTED]"),
+                _ => text.to_string(),
+            }
+        };
+
         let mut args = vec![
             "-p".to_string(),
             "--output-format".into(),
@@ -1002,7 +1033,7 @@ impl SideChatService {
             .envs(&env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
         #[cfg(unix)]
         cmd.process_group(0);
@@ -1020,88 +1051,229 @@ impl SideChatService {
         let stdout = child.stdout.take().ok_or_else(|| {
             (StatusCode::SERVICE_UNAVAILABLE, "Cursor side chat stdout unavailable.".into())
         })?;
+        let stderr_task = child.stderr.take().map(|stderr| {
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let _ = stderr.take(4096).read_to_end(&mut buf).await;
+                String::from_utf8_lossy(&buf).trim().to_string()
+            })
+        });
 
         let mut reader = BufReader::with_capacity(64 * 1024, stdout).lines();
         let mut norm = CursorStreamNormalizer::default();
-        let mut answer_parts: Vec<String> = Vec::new();
+        let mut pending_assistant_parts: Vec<String> = Vec::new();
+        let mut open_tools: HashMap<String, (String, String)> = HashMap::new();
+        let mut text_step_idx = 0usize;
+        let mut thinking_step_idx = 0usize;
         let mut final_result: Option<String> = None;
         let mut result_error: Option<String> = None;
+        let mut timed_out = false;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(SIDE_CHAT_TIMEOUT_SECS);
-        while let Ok(Ok(Some(line))) = tokio::time::timeout(
-            deadline.saturating_duration_since(tokio::time::Instant::now()),
-            reader.next_line(),
-        )
-        .await
-        {
-            if let Ok(evs) = norm.normalize_line(&req.session_id, &req.request_id, &line) {
-                let mut done = false;
-                for ev in evs {
-                    match ev.event_type.as_str() {
-                        "assistant_text" => {
-                            if let Some(t) = ev.text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                                answer_parts.push(t.to_string());
-                            }
-                        }
-                        "tool_started" => {
-                            let tid = ev.tool_id.clone().unwrap_or_default();
-                            let title = ev.tool_name.clone().unwrap_or_else(|| "tool".into());
-                            (req.on_step)(json!({ "id": tid, "kind": "tool", "status": "running", "title": title }));
-                        }
-                        "tool_finished" => {
-                            let tid = ev.tool_id.clone().unwrap_or_default();
-                            let title = ev.tool_name.clone().unwrap_or_else(|| "tool".into());
-                            let failed = ev.is_error == Some(true) || ev.exit_code.unwrap_or(0) != 0;
-                            let mut step = json!({
-                                "id": tid,
-                                "kind": "tool",
-                                "status": if failed { "failed" } else { "completed" },
-                                "title": title,
-                            });
-                            if let Some(out) = ev.output.as_deref().filter(|s| !s.is_empty()) {
-                                let tail: String = out.chars().rev().take(2000).collect::<Vec<_>>().into_iter().rev().collect();
-                                step["output"] = json!(tail);
-                            }
-                            (req.on_step)(step);
-                        }
-                        "result" => {
-                            done = true;
-                            if ev.is_error == Some(true) {
-                                result_error = ev.message.or(ev.result_text).or_else(|| Some("Cursor side chat failed.".into()));
-                            } else if let Some(rt) = ev.result_text.filter(|s| !s.trim().is_empty()) {
-                                final_result = Some(rt);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                if done {
+        loop {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                timed_out = true;
+                break;
+            }
+            let next_line = match tokio::time::timeout(rem, reader.next_line()).await {
+                Ok(Ok(Some(line))) => line,
+                Ok(Ok(None)) | Ok(Err(_)) => break,
+                Err(_) => {
+                    timed_out = true;
                     break;
                 }
+            };
+            let trimmed = next_line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut done = false;
+            match norm.normalize_line(&req.session_id, &req.request_id, trimmed) {
+                Ok(evs) => {
+                    for ev in evs {
+                        match ev.event_type.as_str() {
+                            "reasoning_summary" => {
+                                if let Some(t) = ev.text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                                    thinking_step_idx += 1;
+                                    (req.on_step)(json!({
+                                        "id": format!("thinking-{thinking_step_idx}"),
+                                        "kind": "message",
+                                        "status": "completed",
+                                        "title": redact(t).chars().take(1000).collect::<String>(),
+                                    }));
+                                }
+                            }
+                            "assistant_text" => {
+                                if let Some(t) = ev.text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                                    pending_assistant_parts.push(redact(t));
+                                }
+                            }
+                            "tool_started" => {
+                                for part in pending_assistant_parts.drain(..) {
+                                    text_step_idx += 1;
+                                    (req.on_step)(json!({
+                                        "id": format!("text-{text_step_idx}"),
+                                        "kind": "message",
+                                        "status": "completed",
+                                        "title": part.chars().take(1000).collect::<String>(),
+                                    }));
+                                }
+                                let tid = ev.tool_id.clone().unwrap_or_default();
+                                let raw_name = ev.tool_name.as_deref().unwrap_or("tool");
+                                let (kind, title) = cursor_side_step_descriptor(raw_name, ev.tool_input.as_ref());
+                                let title = redact(&title);
+                                if !tid.is_empty() {
+                                    open_tools.insert(tid.clone(), (kind.clone(), title.clone()));
+                                }
+                                (req.on_step)(json!({
+                                    "id": tid,
+                                    "kind": kind,
+                                    "status": "running",
+                                    "title": title,
+                                }));
+                            }
+                            "tool_finished" => {
+                                for part in pending_assistant_parts.drain(..) {
+                                    text_step_idx += 1;
+                                    (req.on_step)(json!({
+                                        "id": format!("text-{text_step_idx}"),
+                                        "kind": "message",
+                                        "status": "completed",
+                                        "title": part.chars().take(1000).collect::<String>(),
+                                    }));
+                                }
+                                let tid = ev.tool_id.clone().unwrap_or_default();
+                                let (kind, title) = open_tools.remove(&tid).unwrap_or_else(|| {
+                                    let raw_name = ev.tool_name.as_deref().unwrap_or("tool");
+                                    let input = ev.tool.as_ref().and_then(|t| t.get("input"));
+                                    let (k, t) = cursor_side_step_descriptor(raw_name, input);
+                                    (k, redact(&t))
+                                });
+                                let failed = ev.is_error == Some(true) || ev.exit_code.unwrap_or(0) != 0;
+                                let mut step = json!({
+                                    "id": tid,
+                                    "kind": kind,
+                                    "status": if failed { "failed" } else { "completed" },
+                                    "title": title,
+                                });
+                                if let Some(out) = ev.output.as_deref().filter(|s| !s.is_empty()) {
+                                    let clean = redact(out);
+                                    let tail: String = clean.chars().rev().take(2000).collect::<Vec<_>>().into_iter().rev().collect();
+                                    step["output"] = json!(tail);
+                                }
+                                (req.on_step)(step);
+                            }
+                            "error" => {
+                                if let Some(msg) = ev.message.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                                    result_error = Some(redact(msg));
+                                }
+                            }
+                            // load-bearing: CursorStreamNormalizer emits "turn_finished" (not "result")
+                            // when Cursor CLI writes {"type":"result",...}. Breaking here avoids waiting
+                            // on a Cursor CLI process that stays open after its terminal result line.
+                            "turn_finished" => {
+                                done = true;
+                                if ev.is_error == Some(true) {
+                                    let msg = ev
+                                        .result_text
+                                        .or(ev.message)
+                                        .or_else(|| norm.result_error.clone())
+                                        .unwrap_or_else(|| "Cursor side chat failed.".into());
+                                    result_error = Some(redact(&msg));
+                                } else if !pending_assistant_parts.is_empty() {
+                                    final_result = Some(pending_assistant_parts.join("\n\n"));
+                                } else if let Some(rt) = ev.result_text.filter(|s| !s.trim().is_empty()) {
+                                    final_result = Some(redact(&rt));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if norm.terminal_result_received {
+                        done = true;
+                    }
+                }
+                Err(_) => {
+                    // Forward-compatibility: tolerate a Cursor CLI terminal result whose auxiliary
+                    // fields differ from CursorStreamNormalizer's strict schema.
+                    if let Ok(payload) = serde_json::from_str::<Value>(trimmed) {
+                        if payload.get("type").and_then(Value::as_str) == Some("result") {
+                            done = true;
+                            if payload.get("is_error").and_then(Value::as_bool) == Some(false) {
+                                if !pending_assistant_parts.is_empty() {
+                                    final_result = Some(pending_assistant_parts.join("\n\n"));
+                                } else if let Some(rt) = payload.get("result").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+                                    final_result = Some(redact(rt));
+                                }
+                            } else {
+                                let msg = payload
+                                    .get("result")
+                                    .or_else(|| payload.get("message"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("Cursor side chat failed.");
+                                result_error = Some(redact(msg));
+                            }
+                        }
+                    }
+                }
+            }
+            if done {
+                break;
             }
         }
 
         let pid_now = pid_arc.swap(0, Ordering::AcqRel);
-        if tokio::time::timeout(Duration::from_secs(2), child.wait()).await.is_err() {
-            if pid_now > 0 {
-                let _ = terminate_process_tree(pid_now, 500).await;
-            } else {
-                let _ = child.kill().await;
+        let exit_status = match tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
+            Ok(Ok(st)) => Some(st),
+            _ => {
+                if pid_now > 0 {
+                    let _ = terminate_process_tree(pid_now, 500).await;
+                } else {
+                    let _ = child.kill().await;
+                }
+                tokio::time::timeout(Duration::from_secs(2), child.wait())
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
             }
-            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-        }
+        };
+        let stderr_tail = match stderr_task {
+            Some(task) => tokio::time::timeout(Duration::from_millis(250), task)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default(),
+            None => String::new(),
+        };
         let _ = std::fs::remove_dir_all(&copy_dir);
-        let _ = std::fs::remove_dir_all(&transcript_dir);
+        for dir in &transcript_dirs {
+            let _ = std::fs::remove_dir_all(dir);
+        }
         self.forget_copy("cursor", &copy_id);
         cleaned.store(true, Ordering::Release);
 
-        if let Some(err) = result_error {
-            return Err((StatusCode::SERVICE_UNAVAILABLE, err));
+        if timed_out {
+            return Err((StatusCode::GATEWAY_TIMEOUT, "Cursor side chat timed out.".into()));
+        }
+        if let Some(err) = result_error.or(norm.result_error) {
+            return Err((StatusCode::SERVICE_UNAVAILABLE, redact(&err)));
         }
         let answer = final_result
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| answer_parts.join("\n\n"));
+            .unwrap_or_else(|| pending_assistant_parts.join("\n\n"));
         if answer.trim().is_empty() {
-            return Err((StatusCode::SERVICE_UNAVAILABLE, "The provider did not answer in a copy of this chat".into()));
+            let stderr_excerpt: String = redact(&stderr_tail).chars().take(400).collect();
+            tracing::warn!(
+                session_id = %req.session_id,
+                request_id = %req.request_id,
+                exit_code = ?exit_status.and_then(|s| s.code()),
+                stderr_excerpt = %stderr_excerpt,
+                "Cursor side chat produced no answer"
+            );
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "The provider did not answer in a copy of this chat".into(),
+            ));
         }
         Ok(SideChatAnswer {
             answer: answer.trim().to_string(),
@@ -1109,6 +1281,78 @@ impl SideChatService {
             provider_turn_id: None,
         })
     }
+}
+
+fn cursor_side_step_descriptor(tool_name: &str, args: Option<&Value>) -> (String, String) {
+    let args_map = args.and_then(Value::as_object);
+    let leaf = tool_name.trim();
+    let leaf = if leaf.is_empty() { "tool" } else { leaf };
+    let lower = leaf.to_ascii_lowercase();
+    let pick = |keys: &[&str]| -> String {
+        args_map
+            .and_then(|m| {
+                keys.iter().find_map(|k| {
+                    m.get(*k)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                })
+            })
+            .unwrap_or_default()
+    };
+    let path = pick(&["path", "file_path", "target_file"]);
+    let (kind, title) = match lower.as_str() {
+        "shell" | "bash" | "exec" | "terminal" => {
+            let cmd = pick(&["command"]);
+            let desc = pick(&["description"]);
+            let t = if !desc.is_empty() && !cmd.is_empty() && desc != cmd {
+                format!("{desc}\n$ {cmd}")
+            } else if !cmd.is_empty() {
+                cmd
+            } else if !desc.is_empty() {
+                desc
+            } else {
+                leaf.to_string()
+            };
+            ("command", t)
+        }
+        "edit" | "write" | "delete" | "strreplace" | "applypatch" | "notebookedit" => {
+            ("file_change", if path.is_empty() { leaf.to_string() } else { path })
+        }
+        "websearch" | "webfetch" => {
+            let target = pick(&["query", "searchTerm", "search_term", "url"]);
+            ("web_search", if target.is_empty() { leaf.to_string() } else { target })
+        }
+        "read" => ("tool", if path.is_empty() { "Read".into() } else { format!("Read {path}") }),
+        "grep" | "ripgrep" | "semsearch" => {
+            let pattern = pick(&["pattern", "query"]);
+            let detail = match (!pattern.is_empty(), !path.is_empty()) {
+                (true, true) => format!("{pattern} in {path}"),
+                (true, false) => pattern,
+                (false, true) => path,
+                (false, false) => String::new(),
+            };
+            ("tool", if detail.is_empty() { "Search".into() } else { format!("Search {detail}") })
+        }
+        "glob" | "ls" | "listdir" => {
+            let label = if lower == "glob" { "Glob" } else { "List" };
+            let target = pick(&["globPattern", "glob_pattern", "path", "file_path", "target_file", "targetDirectory", "target_directory"]);
+            ("tool", if target.is_empty() { label.into() } else { format!("{label} {target}") })
+        }
+        _ => {
+            let detail = pick(&["description", "path", "file_path", "command", "query", "url", "pattern", "name"]);
+            let t = if !detail.is_empty() && detail != leaf {
+                format!("{leaf}: {detail}")
+            } else if !detail.is_empty() {
+                detail
+            } else {
+                leaf.to_string()
+            };
+            ("tool", t)
+        }
+    };
+    (kind.to_string(), title.chars().take(1000).collect())
 }
 
 fn codex_side_step(item: &Value, done: bool) -> Option<Value> {
@@ -1296,7 +1540,14 @@ impl SideChatService {
                     ex.context_note = Some(ans.context_note);
                     ex._provider_turn_id = ans.provider_turn_id;
                 }
-                Err((st, _)) => {
+                Err((st, msg)) => {
+                    tracing::warn!(
+                        session_id = %session_id,
+                        request_id = %request_id,
+                        status = st.as_u16(),
+                        reason = %msg,
+                        "side chat exchange failed"
+                    );
                     ex.status = "failed".into();
                     ex.error = Some(format!("side_question_http_{}", st.as_u16()));
                 }

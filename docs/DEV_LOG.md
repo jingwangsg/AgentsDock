@@ -1,5 +1,20 @@
 # Public development log
 
+## 2026-12-08 — Fix Cursor Side Chat Hub provider auth, terminal result handling, and read-only SQLite copy in Rust v2 server
+
+- **Cursor Side Chat execution and Hub provider auth (`v2/crates/agentsdock-server-rs/src/side_chat.rs`):**
+  - Applied `hub_provider_auth::apply_cursor_hub_env` inside `execute_cursor_side_chat` when `AGENTSDOCK_HUB_PROVIDER_AUTH=1` is active (matching main Cursor turns), injecting the short-lived `CURSOR_AUTH_TOKEN` with `AGENT_CLI_CREDENTIAL_STORE=memory`, scrubbing conflicting Cursor API key variables, and redacting the token from step titles, outputs, answers, and diagnostic logs. Previously, Hub-authenticated remote servers spawned Cursor Side Chat without credentials and failed immediately with `side_question_http_503`.
+  - Fixed the Cursor Side Chat stream loop to handle `CursorStreamNormalizer`'s actual `turn_finished`, `error`, and `reasoning_summary` events (previously it matched `"result"`, which `CursorStreamNormalizer` never emits, preventing early termination when `cursor-agent` stays open after printing its result and dropping structured errors), added fallback parsing for unrecognized `{"type":"result",...}` payloads, flushed pre-tool interim assistant narration into message steps, formatted Cursor tool step descriptors, mapped timeouts to HTTP `504`, captured bounded redacted stderr for warning logs, and added `tracing::warn!` diagnostics on side-chat failures.
+  - Updated Cursor Side Chat and startup leftover cleanup (`cleanup_leftover_copies`) to remove both the copied session store and the project transcript directory under `<data_root>/projects/<slug>/agent-transcripts/<copy_id>`.
+- **Read-only Cursor store copy under active writers (`v2/Cargo.toml`, `cow_clone.rs`, `cursor_runner.rs`):**
+  - Enabled `rusqlite`'s `backup` feature and added `cow_clone::cow_clone_file_only` (atomic APFS `clonefile` / Linux `FICLONE` only, no non-atomic byte copy).
+  - Updated `copy_cursor_session` to keep the live parent `store.db` strictly read-only (`SQLITE_OPEN_READ_ONLY`, never running `PRAGMA wal_checkpoint` or `VACUUM INTO`), using an atomic CoW clone only while holding a read snapshot with empty WAL/journal and falling back to stall-bounded single-step SQLite online backup (`rusqlite::backup::Backup::step(-1)`) when a concurrent writer holds WAL or on non-CoW filesystems. Added `XDG_CONFIG_HOME` support in `cursor_config_root()`, `cursor_data_root()`, `cursor_project_slug()`, `cursor_transcript_dir()`, and cross-bucket source lookup.
+- **Verification:**
+  - Source / branch: `fix/cursor-side-chat-hub-auth` (fast-forward merged into local `main`; Rust `agentsdock-server-rs` `2.0.0-beta.1`).
+  - Automated suites: `cargo test -p agentsdock-server-rs -- --test-threads=8` passed (`199/199` unit tests + `8/8` `queue_completion` + `1/1` new `cursor_side_chat` end-to-end integration test, zero warnings in `agentsdock-server-rs`), covering active-WAL concurrent copy, Hub provider-auth Unix socket relay grant and denial (`503`), token scrubbing/redaction, `turn_finished` early exit against a lingering CLI process, interim narration/thinking/command steps, follow-up history injection, cancellation, and copy + transcript directory cleanup.
+  - Live isolated server verification: built `agentsdock-server-rs` and exercised a real disposable Cursor chat over loopback HTTP (`POST /api/sessions`, native `Sec-Fetch-Mode: cors` `403` guard check, real `cursor-agent` Turn 1 reading a workspace file, followed by two `POST /api/sessions/:id/side-chat` exchanges verifying real tool-result context, contextual follow-up, unchanged parent `latest_seq`, and zero leftover copy/transcript directories).
+  - Remaining boundaries and availability: source only on local `main`; live Hub and remote servers were not restarted or redeployed (not requested) and require rebuilding/redeploying `agentsdock-server-rs` to take effect on running hosts.
+
 ## 2026-12-08 — Reduce Android APK and macOS PKG background battery drain and idle wakeups
 
 - **Shared QUIC transport & pool lifecycle (`agentsdock-proto`, `agentsdock-core`):**

@@ -608,7 +608,50 @@ pub fn cursor_config_root() -> Option<PathBuf> {
             return Some(PathBuf::from(t));
         }
     }
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        let t = xdg.trim();
+        if !t.is_empty() {
+            return Some(PathBuf::from(t).join("cursor"));
+        }
+    }
     std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cursor"))
+}
+
+pub fn cursor_data_root() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("CURSOR_DATA_DIR") {
+        let t = explicit.trim();
+        if !t.is_empty() {
+            return Some(PathBuf::from(t));
+        }
+    }
+    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cursor"))
+}
+
+/// Cursor workspace project slug matching `server/cursor_history.py::project_slug`.
+pub fn cursor_project_slug(cwd: &str) -> String {
+    let mut slug = String::with_capacity(cwd.len());
+    let mut prev_dash = true;
+    for ch in cwd.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch);
+            prev_dash = false;
+        } else if !prev_dash {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    slug
+}
+
+pub fn cursor_transcript_dir(data_root: &StdPath, cwd: &str, provider_id: &str) -> PathBuf {
+    data_root
+        .join("projects")
+        .join(cursor_project_slug(cwd))
+        .join("agent-transcripts")
+        .join(provider_id)
 }
 
 pub fn cursor_latest_root_blob_id(config_root: &StdPath, cwd: &str, provider_id: &str) -> Option<String> {
@@ -647,32 +690,149 @@ pub fn migrate_cursor_workspace_bucket(config_root: &StdPath, old_cwd: &str, new
     Ok(dst)
 }
 
-/// Native Cursor rewind/fork via SQLite online backup of `store.db` + `meta['0']` (`agentId` & `latestRootBlobId`).
+fn find_cursor_source_dir(
+    config_root: &StdPath,
+    provider_id: &str,
+    target_cwd: &str,
+    source_cwd: Option<&str>,
+) -> Option<PathBuf> {
+    let mut tried_buckets = HashSet::new();
+    let mut cwds = Vec::new();
+    for raw in source_cwd.into_iter().chain(std::iter::once(target_cwd)) {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        cwds.push(raw.to_string());
+        if let Ok(canon) = std::fs::canonicalize(raw) {
+            let s = canon.to_string_lossy().to_string();
+            if s != raw {
+                cwds.push(s);
+            }
+        }
+    }
+    for cwd in cwds {
+        let bucket = cursor_workspace_bucket(&cwd);
+        if !tried_buckets.insert(bucket) {
+            continue;
+        }
+        let dir = cursor_session_dir(config_root, &cwd, provider_id);
+        if dir.join("store.db").is_file() {
+            return Some(dir);
+        }
+    }
+    // Cross-bucket fallback matching `server/cursor_history.py::session_directory`.
+    let chats_dir = config_root.join("chats");
+    if let Ok(entries) = std::fs::read_dir(&chats_dir) {
+        let mut buckets: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().map(|ft| ft.is_dir()).unwrap_or(false))
+            .map(|e| e.path())
+            .collect();
+        buckets.sort();
+        for bucket_path in buckets {
+            let candidate = bucket_path.join(provider_id);
+            if candidate.join("store.db").is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn sqlite_sidecar_non_empty(db: &StdPath, suffix: &str) -> bool {
+    let path = PathBuf::from(format!("{}{}", db.display(), suffix));
+    std::fs::metadata(path).map(|m| m.len() > 0).unwrap_or(false)
+}
+
+/// Native Cursor rewind/fork via read-only SQLite snapshot + atomic CoW or online backup of
+/// `store.db` + `meta['0']` (`agentId` & `latestRootBlobId`).
 pub fn copy_cursor_session(
     config_root: &StdPath, provider_id: &str, copy_id: &str, target_cwd: &str, source_cwd: Option<&str>, root_blob_id: Option<&str>,
 ) -> Result<PathBuf> {
     if !valid_cursor_id(provider_id) || !valid_cursor_id(copy_id) { bail!("Invalid Cursor session identifier"); }
-    let src_cwd = source_cwd.unwrap_or(target_cwd);
-    let src_dir = cursor_session_dir(config_root, src_cwd, provider_id);
+    let src_dir = find_cursor_source_dir(config_root, provider_id, target_cwd, source_cwd)
+        .ok_or_else(|| anyhow!("Source Cursor store.db not found"))?;
     let src_db = src_dir.join("store.db");
-    if !src_db.is_file() { bail!("Source Cursor store.db not found"); }
-    let dst_dir = cursor_session_dir(config_root, target_cwd, copy_id);
+    let effective_target_cwd = std::fs::canonicalize(target_cwd)
+        .ok()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|| target_cwd.to_string());
+    let dst_dir = cursor_session_dir(config_root, &effective_target_cwd, copy_id);
     if dst_dir.exists() { bail!("Target Cursor copy directory already exists"); }
     if let Some(parent) = dst_dir.parent() { std::fs::create_dir_all(parent)?; }
     std::fs::create_dir(&dst_dir)?;
     let res: Result<()> = (|| {
         let dst_db = dst_dir.join("store.db");
-        // Fast path: flush WAL + CoW clone (`clonefile` / `FICLONE`) instead of rebuilding the entire
-        // DB via `VACUUM INTO`. Falls back to SQLite online backup when an external writer holds WAL.
-        let cloned = crate::cow_clone::clone_sqlite_db_or_defer(&src_db, &dst_db).unwrap_or(false);
-        let dst_conn = if cloned {
+        // load-bearing: never open the live main chat's store.db read-write or run VACUUM INTO
+        // (which rebuilds B-trees and spills multi-GB temp files). Hold a read-only SQLite
+        // snapshot first so an atomic kernel CoW clone (APFS clonefile / Linux FICLONE) is
+        // race-free when no WAL/journal is active; otherwise stream pages with SQLite online
+        // backup (`pages = -1`), matching `server/cursor_history.py::copy_session`.
+        let src_conn = Connection::open_with_flags(
+            &src_db,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        src_conn.busy_timeout(Duration::from_secs(5))?;
+        let mut cow_cloned = false;
+        if src_conn.execute_batch("BEGIN DEFERRED;").is_ok() {
+            let locked = src_conn
+                .query_row("SELECT 1 FROM sqlite_master LIMIT 1", [], |_| Ok(()))
+                .is_ok();
+            if locked
+                && !sqlite_sidecar_non_empty(&src_db, "-wal")
+                && !sqlite_sidecar_non_empty(&src_db, "-journal")
+                && crate::cow_clone::cow_clone_file_only(&src_db, &dst_db).is_ok()
+            {
+                cow_cloned = true;
+            }
+            let _ = src_conn.execute_batch("ROLLBACK;");
+        }
+        let dst_conn = if cow_cloned {
+            drop(src_conn);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&dst_db, std::fs::Permissions::from_mode(0o600));
+            }
             Connection::open(&dst_db)?
         } else {
-            let src_conn = Connection::open_with_flags(&src_db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-            src_conn.busy_timeout(Duration::from_secs(5))?;
-            let dst_db_str = dst_db.to_str().ok_or_else(|| anyhow!("non-UTF8 target store.db path"))?;
-            src_conn.execute("VACUUM INTO ?1", [dst_db_str])?;
-            Connection::open(&dst_db)?
+            let mut dst_conn = Connection::open(&dst_db)?;
+            dst_conn.busy_timeout(Duration::from_secs(5))?;
+            {
+                let backup = rusqlite::backup::Backup::new(&src_conn, &mut dst_conn)?;
+                let stall_limit = Duration::from_secs(5);
+                let mut stalled_since: Option<std::time::Instant> = None;
+                loop {
+                    match backup.step(-1) {
+                        Ok(rusqlite::backup::StepResult::Done) => break,
+                        Ok(_) => {
+                            stalled_since = None;
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                        Err(rusqlite::Error::SqliteFailure(err, _))
+                            if matches!(
+                                err.code,
+                                rusqlite::ErrorCode::DatabaseBusy
+                                    | rusqlite::ErrorCode::DatabaseLocked
+                            ) =>
+                        {
+                            let started = stalled_since.get_or_insert_with(std::time::Instant::now);
+                            if started.elapsed() >= stall_limit {
+                                bail!("Timed out copying Cursor SQLite store");
+                            }
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                        Err(err) => return Err(err.into()),
+                    }
+                }
+            }
+            drop(src_conn);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&dst_db, std::fs::Permissions::from_mode(0o600));
+            }
+            dst_conn
         };
         let hex_meta: String = dst_conn.query_row("SELECT value FROM meta WHERE key = '0'", [], |r| r.get(0))?;
         let mut metadata: Value = serde_json::from_slice(&hex::decode(hex_meta.trim())?)?;
@@ -685,7 +845,7 @@ pub fn copy_cursor_session(
         let encoded = hex::encode(serde_json::to_vec(&metadata)?);
         dst_conn.execute("UPDATE meta SET value = ?1 WHERE key = '0'", [encoded])?;
         let mut sidecar: Value = std::fs::read_to_string(src_dir.join("meta.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| json!({}));
-        sidecar["cwd"] = json!(target_cwd);
+        sidecar["cwd"] = json!(effective_target_cwd);
         std::fs::write(dst_dir.join("meta.json"), serde_json::to_vec(&sidecar)?)?;
         Ok(())
     })();
@@ -882,5 +1042,76 @@ mod tests {
         assert_eq!((rt["available"].as_bool(), rt["features"]["goals"].as_bool()), (Some(true), Some(true)));
         let del = cli.delete(format!("http://{addr}/api/sessions/{}/cursor/goal", sess.id)).header("X-AgentsDock-Token", "tok").send().await.unwrap().json::<Value>().await.unwrap();
         assert_eq!(del["goal"]["status"], "complete");
+    }
+
+    #[test]
+    fn copy_cursor_session_preserves_wal_under_active_writer_and_slug_matches_python() {
+        assert_eq!(
+            cursor_project_slug("/mnt/oci-lustre/jingwang/PROJECTS/N2/herorun_launch_dev"),
+            "mnt-oci-lustre-jingwang-PROJECTS-N2-herorun-launch-dev"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("cursor");
+        let work = dir.path().join("repo");
+        std::fs::create_dir_all(&work).unwrap();
+        let work_canon = std::fs::canonicalize(&work).unwrap().to_string_lossy().to_string();
+        let src_dir = cursor_session_dir(&cfg, &work_canon, "cur_wal");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let src_db = src_dir.join("store.db");
+        let writer = Connection::open(&src_db).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+                 CREATE TABLE blobs (id TEXT PRIMARY KEY, data BLOB);",
+            )
+            .unwrap();
+        let meta_hex = hex::encode(
+            serde_json::to_vec(&json!({"agentId":"cur_wal","latestRootBlobId":"blob_wal"})).unwrap(),
+        );
+        writer
+            .execute("INSERT INTO meta (key, value) VALUES ('0', ?1)", [&meta_hex])
+            .unwrap();
+        writer
+            .execute("INSERT INTO blobs (id, data) VALUES ('blob_wal', X'DEADBEEF')", [])
+            .unwrap();
+        std::fs::write(src_dir.join("meta.json"), json!({"cwd": &work_canon}).to_string()).unwrap();
+
+        // Hold an active write transaction with a non-empty WAL to simulate a live main turn.
+        writer.execute_batch("BEGIN IMMEDIATE; INSERT INTO blobs (id, data) VALUES ('uncommitted', X'AA');").unwrap();
+        assert!(sqlite_sidecar_non_empty(&src_db, "-wal"));
+
+        // Cross-bucket fallback should still find cur_wal even when source_cwd points elsewhere.
+        let copied = copy_cursor_session(
+            &cfg,
+            "cur_wal",
+            "cur_wal_copy",
+            &work_canon,
+            Some("/nonexistent/stale/cwd"),
+            None,
+        )
+        .unwrap();
+        let copy_conn = Connection::open(copied.join("store.db")).unwrap();
+        let raw: String = copy_conn
+            .query_row("SELECT value FROM meta WHERE key = '0'", [], |r| r.get(0))
+            .unwrap();
+        let parsed: Value = serde_json::from_slice(&hex::decode(raw).unwrap()).unwrap();
+        assert_eq!(parsed["agentId"].as_str(), Some("cur_wal_copy"));
+        assert_eq!(parsed["latestRootBlobId"].as_str(), Some("blob_wal"));
+        let committed_blob: Vec<u8> = copy_conn
+            .query_row("SELECT data FROM blobs WHERE id = 'blob_wal'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(committed_blob, vec![0xDE, 0xAD, 0xBE, 0xEF]);
+        let has_uncommitted: bool = copy_conn
+            .query_row("SELECT EXISTS(SELECT 1 FROM blobs WHERE id = 'uncommitted')", [], |r| r.get(0))
+            .unwrap();
+        assert!(!has_uncommitted);
+
+        // Live main writer must remain completely undisturbed and able to commit.
+        writer.execute_batch("COMMIT;").unwrap();
+        let orig_meta: String = writer
+            .query_row("SELECT value FROM meta WHERE key = '0'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(orig_meta, meta_hex);
     }
 }
