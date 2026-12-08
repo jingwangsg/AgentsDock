@@ -252,6 +252,8 @@ interface ClientConfiguration {
   /** Learned from /api/health; a reconfigured client starts over at false. */
   websocketSubprotocolAuth: boolean
   sessionSummaryEvents: boolean
+  /** Learned from page_mode=semantic responses; null until first semantic probe. */
+  semanticPagingSupported: boolean | null
   adk2QuicAddr: string | null
   adk2CertFingerprint: string | null
   adk2ServerInstanceId: string | null
@@ -341,6 +343,8 @@ export class AgentServerClient {
   get isDisposed(): boolean { return this.disposed }
   get isValidated(): boolean { return !this.disposed && this.validated && this.isAddressOpen }
   get isAddressOpen(): boolean { return this.addressOpen?.() ?? true }
+  /** Learned from semantic sessionPage responses for this connection; null until probed. */
+  get semanticPagingSupported(): boolean | null { return this.configuration.semanticPagingSupported }
   /** Monotonic epoch used to reject health results older than an invalidation. */
   get validationRevision(): number { return this.validationRevisionValue }
 
@@ -456,6 +460,7 @@ export class AgentServerClient {
         configuration.adk2ClientLsn = 0
         configuration.adk2ConsecutiveFailures = 0
         configuration.adk2BackoffUntilMs = 0
+        configuration.semanticPagingSupported = null
       }
       if (nextInstanceId) configuration.adk2ServerInstanceId = nextInstanceId
       configuration.adk2QuicAddr = nextQuicAddr
@@ -968,9 +973,13 @@ export class AgentServerClient {
     if (options.compact === true) query.set('compact', 'true')
     if (options.pageMode === 'semantic') query.set('page_mode', 'semantic')
     if (options.prefetch === true) query.set('prefetch', 'true')
+    const configuration = this.configuration
     const response = await this.get<SessionResponse>(`/api/sessions/${encodeURIComponent(sessionId)}?${query}`, TIMELINE_REQUEST_TIMEOUT_MS)
     const semanticRequested = options.pageMode === 'semantic'
     const semanticHonored = semanticRequested && response.semantic_item_count != null
+    if (semanticRequested && this.configuration === configuration) {
+      configuration.semanticPagingSupported = semanticHonored
+    }
     const nextSemanticBefore = response.next_semantic_before ?? null
     return {
       session: response.session,
@@ -2402,6 +2411,7 @@ function createConfiguration(baseURL: string, token: string): ClientConfiguratio
     token,
     websocketSubprotocolAuth: false,
     sessionSummaryEvents: false,
+    semanticPagingSupported: null,
     adk2QuicAddr: null,
     adk2CertFingerprint: null,
     adk2ServerInstanceId: null,

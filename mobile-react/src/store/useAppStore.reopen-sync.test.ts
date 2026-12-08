@@ -1,0 +1,447 @@
+import assert from 'node:assert/strict'
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import AsyncStorage from '@react-native-async-storage/async-storage'
+import * as SecureStore from 'expo-secure-store'
+import * as Notifications from 'expo-notifications'
+import { AppState as NativeAppState } from 'react-native'
+import { SNAPSHOT_CACHE_VERSION } from '../lib/history'
+import type { Event, Session, Snapshot, StoredProfileSettings, Surface } from '../types'
+
+// Covers every reopen-sync path:
+// 1. Re-selecting an already-open live chat (including returning from a surface) never drops its WS or flashes Syncing.
+// 2. Switching across up to 4 recent foreground chats (A->B->C->D->A) keeps healthy streams warm, delivers live events
+//    while parked without marking off-screen chats read, and promotes them synchronously at 0 ms with zero Syncing frames.
+// 3. Evicting beyond 4 chats closes the LRU warm stream; reopening a cached evicted chat launches WS and HTTP delta in
+//    parallel, skips duplicate WS catchup already applied by HTTP, and preserves newer WS queue state.
+// 4. Dropped parked streams evict cleanly without background retry or disturbing the selected chat; backgrounding stops all streams.
+// 5. Servers advertising api_contract_version >= 9 without semantic paging (Rust server) are cached as non-semantic after
+//    the first probe (1 request instead of 2 on subsequent cold opens) and preserve historyRevision on cold opens.
+
+const timestamp = '2026-12-09T00:00:00.000Z'
+
+interface RecordedRequest {
+  method: string
+  pathname: string
+  query: URLSearchParams
+}
+
+class ControlledWebSocket {
+  static readonly CONNECTING = 0
+  static readonly OPEN = 1
+  static readonly CLOSING = 2
+  static readonly CLOSED = 3
+  static instances: ControlledWebSocket[] = []
+  static autoOpenDelayMs = 0
+
+  readyState = ControlledWebSocket.CONNECTING
+  onopen: (() => void) | null = null
+  onmessage: ((event: { data: string }) => void) | null = null
+  onclose: ((event: { code: number; reason: string }) => void) | null = null
+  onerror: (() => void) | null = null
+  closed = false
+  private openTimer: ReturnType<typeof setTimeout> | null = null
+
+  constructor(public readonly url: string, public readonly protocols?: string[]) {
+    ControlledWebSocket.instances.push(this)
+    const delay = ControlledWebSocket.autoOpenDelayMs
+    if (delay >= 0) {
+      this.openTimer = setTimeout(() => {
+        this.openTimer = null
+        if (this.closed || this.readyState !== ControlledWebSocket.CONNECTING) return
+        this.readyState = ControlledWebSocket.OPEN
+        this.onopen?.()
+      }, delay)
+      ;(this.openTimer as { unref?: () => void }).unref?.()
+    }
+  }
+
+  emitOpen(): void {
+    if (this.closed || this.readyState === ControlledWebSocket.OPEN) return
+    if (this.openTimer) { clearTimeout(this.openTimer); this.openTimer = null }
+    this.readyState = ControlledWebSocket.OPEN
+    this.onopen?.()
+  }
+
+  emitMessage(payload: unknown): void {
+    if (this.closed || this.readyState !== ControlledWebSocket.OPEN) return
+    this.onmessage?.({ data: JSON.stringify(payload) })
+  }
+
+  emitDrop(code = 1006, reason = 'dropped'): void {
+    if (this.closed) return
+    if (this.openTimer) { clearTimeout(this.openTimer); this.openTimer = null }
+    this.closed = true
+    this.readyState = ControlledWebSocket.CLOSED
+    this.onclose?.({ code, reason })
+  }
+
+  close(): void {
+    if (this.openTimer) { clearTimeout(this.openTimer); this.openTimer = null }
+    this.closed = true
+    this.readyState = ControlledWebSocket.CLOSED
+  }
+}
+
+const sessionOf = (id: string, latest = 5, extra: Partial<Session> = {}): Session => ({
+  id,
+  title: id,
+  backend: 'cursor',
+  archived: false,
+  created_at: timestamp,
+  updated_at: timestamp,
+  latest_event_seq: latest,
+  latest_event_at: timestamp,
+  latest_agent_event_seq: latest,
+  last_read_agent_event_seq: latest,
+  manual_unread: false,
+  ...extra,
+})
+
+const eventOf = (sessionId: string, seq: number, text = `msg ${seq}`): Event => ({
+  id: `${sessionId}-ev-${seq}`,
+  seq,
+  session_id: sessionId,
+  type: 'assistant_text',
+  text,
+  ts: timestamp,
+})
+
+const requests: RecordedRequest[] = []
+const sessionsById = new Map<string, Session>([
+  ['chat-1', sessionOf('chat-1', 5)],
+  ['chat-2', sessionOf('chat-2', 5)],
+  ['chat-3', sessionOf('chat-3', 5)],
+  ['chat-4', sessionOf('chat-4', 5)],
+  ['chat-5', sessionOf('chat-5', 5)],
+  ['chat-rewound', sessionOf('chat-rewound', 40, { history_revision: 2 })],
+  ['chat-cold-2', sessionOf('chat-cold-2', 30)],
+])
+let pageDelayMs = 0
+let holdSessionPage: { sessionId: string; release: () => void; promise: Promise<void> } | null = null
+let pageQueuedTurnsOverride: Record<string, Array<{ queued_id: string; prompt: string; file_ids: string[]; created_at: string; position: number }>> = {}
+
+const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+  const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+  requests.push({ method: req.method ?? 'GET', pathname: url.pathname, query: url.searchParams })
+  const send = (status: number, body: unknown) => {
+    const json = JSON.stringify(body)
+    res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': String(Buffer.byteLength(json)) })
+    res.end(json)
+  }
+  if (req.headers['x-zenithdock-token'] !== 'tok-reopen' && req.headers['x-agentsdock-token'] !== 'tok-reopen') {
+    return send(401, { detail: 'unauthorized' })
+  }
+  if (url.pathname === '/api/health') {
+    // Rust server wire contract: api_contract_version 28 (>= 9) without page_mode=semantic support.
+    return send(200, {
+      ok: true,
+      server_identity: 'srv-reopen',
+      server_instance_id: 'inst-reopen-1',
+      api_contract_version: 28,
+      active: [],
+      capabilities: { websocket_auth_v1: { available: true } },
+    })
+  }
+  if (url.pathname === '/api/sessions') return send(200, { sessions: [...sessionsById.values()] })
+  if (url.pathname === '/api/runtime/catalog') return send(200, { backends: { cursor: { available: true } } })
+  if (url.pathname === '/api/jobs') return send(200, { jobs: [] })
+  const filesMatch = /^\/api\/sessions\/([^/]+)\/files$/.exec(url.pathname)
+  if (filesMatch) return send(200, { files: [], total: 0, offset: 0, limit: 60, has_more: false })
+  const subagentsMatch = /^\/api\/sessions\/([^/]+)\/subagents$/.exec(url.pathname)
+  if (subagentsMatch) {
+    return send(200, { session_id: decodeURIComponent(subagentsMatch[1]), subagents: [], count: 0, active_count: 0, latest_seq: null })
+  }
+  const readMatch = /^\/api\/sessions\/([^/]+)\/read$/.exec(url.pathname)
+  if (readMatch && req.method === 'POST') {
+    const id = decodeURIComponent(readMatch[1])
+    const sess = sessionsById.get(id)!
+    const updated = { ...sess, last_read_agent_event_seq: sess.latest_agent_event_seq, manual_unread: false }
+    sessionsById.set(id, updated)
+    return send(200, { session: updated })
+  }
+  const pageMatch = /^\/api\/sessions\/([^/]+)$/.exec(url.pathname)
+  if (pageMatch && req.method === 'GET') {
+    const id = decodeURIComponent(pageMatch[1])
+    const sess = sessionsById.get(id)
+    if (!sess) return send(404, { detail: 'not found' })
+    const latest = sess.latest_event_seq ?? 5
+    const after = Number(url.searchParams.get('after') ?? 0)
+    const limit = Number(url.searchParams.get('limit') ?? 240)
+    const isTail = url.searchParams.get('tail') !== 'false' && after <= 0
+    // Emulate Rust server: ignores page_mode=semantic and omits semantic_item_count.
+    const allSeqs = Array.from({ length: latest }, (_, idx) => idx + 1)
+    const selected = isTail
+      ? allSeqs.slice(-limit)
+      : allSeqs.filter(seq => seq > after).slice(0, limit)
+    const answer = () => send(200, {
+      session: sess,
+      events: selected.map(seq => eventOf(id, seq)),
+      queued_turns: pageQueuedTurnsOverride[id] ?? [],
+      events_omitted_before: isTail ? Math.max(0, latest - selected.length) : 0,
+      events_omitted_after: isTail ? 0 : Math.max(0, allSeqs.filter(seq => seq > after).length - selected.length),
+      latest_seq: latest,
+      event_count: latest,
+    })
+    if (holdSessionPage && holdSessionPage.sessionId === id) {
+      void holdSessionPage.promise.then(answer)
+      return
+    }
+    if (pageDelayMs > 0) {
+      const t = setTimeout(answer, pageDelayMs)
+      ;(t as { unref?: () => void }).unref?.()
+      return
+    }
+    return answer()
+  }
+  return send(404, { detail: `unhandled ${url.pathname}` })
+})
+
+async function waitFor(condition: () => boolean, message: string, timeoutMs = 5_000): Promise<void> {
+  for (const started = Date.now(); Date.now() - started < timeoutMs;) {
+    if (condition()) return
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  throw new Error(message)
+}
+
+const timelineSocketsFor = (sessionId: string) => ControlledWebSocket.instances.filter(
+  ws => ws.url.includes(`/api/sessions/${encodeURIComponent(sessionId)}/events`),
+)
+
+const originalSetInterval = globalThis.setInterval
+const originalWebSocket = globalThis.WebSocket
+
+try {
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const address = server.address()
+  assert(address && typeof address === 'object')
+  const serverURL = `http://127.0.0.1:${address.port}`
+  ;(globalThis as { expo?: { uuidv4: () => string } }).expo = { uuidv4: () => crypto.randomUUID() }
+  await AsyncStorage.clear()
+  ;(SecureStore as typeof SecureStore & { __resetSecureStore(): void }).__resetSecureStore()
+  ;(Notifications as typeof Notifications & { __resetNotifications(): void }).__resetNotifications()
+  const appState = NativeAppState as typeof NativeAppState & { __emitAppState(state: string): void }
+  appState.__emitAppState('active')
+
+  const settings: StoredProfileSettings = {
+    schemaVersion: 2,
+    activeProfileId: 'remote-oci',
+    profiles: [{
+      id: 'remote-oci',
+      name: 'oci_posttrain_512g',
+      serverURL,
+      serverIdentity: 'srv-reopen',
+      serverConfigured: true,
+      credentialVersion: 1,
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    }],
+    fontScale: 1,
+    appearance: 'dark',
+  }
+  const cache = await import('../storage/cache')
+  await cache.prepareSnapshotCacheGeneration()
+  await cache.saveProfileSettings(settings)
+  await cache.saveProfileToken('remote-oci', 1, 'tok-reopen')
+  await cache.saveCachedSessions('srv-reopen', [...sessionsById.values()])
+  await cache.saveWorkspacePreferences('srv-reopen', {
+    selectedSessionId: 'chat-1',
+    folderOrder: ['General'],
+    collapsedFolders: [],
+    drafts: {},
+  })
+  // Pre-seed chats 1..5 in local cache so they simulate previously opened chats.
+  for (const id of ['chat-1', 'chat-2', 'chat-3', 'chat-4', 'chat-5']) {
+    const snap: Snapshot = {
+      cacheVersion: SNAPSHOT_CACHE_VERSION,
+      session: sessionsById.get(id)!,
+      events: [1, 2, 3, 4, 5].map(seq => eventOf(id, seq)),
+      queuedTurns: [],
+      files: [],
+      filesTotal: 0,
+      hasMore: false,
+      total: 5,
+      latestSeq: 5,
+      nextBefore: null,
+      semanticPaging: false,
+      historyRevision: 0,
+      cachedAt: Date.now(),
+    }
+    await cache.saveSnapshot('srv-reopen', snap)
+  }
+
+  globalThis.setInterval = (() => 1) as unknown as typeof setInterval
+  globalThis.WebSocket = ControlledWebSocket as unknown as typeof WebSocket
+
+  const { useAppStore } = await import('./useAppStore')
+  await useAppStore.getState().initialize()
+  await waitFor(
+    () => useAppStore.getState().connected
+      && useAppStore.getState().selectedSessionId === 'chat-1'
+      && useAppStore.getState().syncStatus === 'live',
+    'initial chat-1 did not become live',
+  )
+
+  // ── Scenario 1: Re-selecting already-open live chat (including returning from a surface) ──
+  const observedStatuses: string[] = []
+  const unsubscribeStatus = useAppStore.subscribe(state => {
+    observedStatuses.push(`${state.syncSessionId}:${state.syncStatus}`)
+  })
+  const surface: Surface = {
+    id: 'term-1', kind: 'terminal', name: 'Shell', folder: 'General', sort_order: 0, created_at: timestamp, updated_at: timestamp,
+  }
+  useAppStore.setState({ surfaces: [surface], selectedSurfaceId: 'term-1' })
+  const reqCountBeforeReselect = requests.length
+  const wsCountBeforeReselect = ControlledWebSocket.instances.length
+  observedStatuses.length = 0
+  await useAppStore.getState().selectSession('chat-1')
+  assert.equal(useAppStore.getState().selectedSurfaceId, null, 're-selecting chat leaves surface')
+  assert.equal(useAppStore.getState().syncStatus, 'live')
+  assert.ok(!observedStatuses.some(entry => entry.endsWith(':syncing')), 're-selecting already-live chat must never flash Syncing')
+  assert.equal(requests.length, reqCountBeforeReselect, 're-selecting already-live chat makes zero HTTP requests')
+  assert.equal(ControlledWebSocket.instances.length, wsCountBeforeReselect, 're-selecting already-live chat opens zero WebSockets')
+
+  // ── Scenario 2: Open chats 2, 3, 4 then cycle back A->B->C->D with ZERO Syncing and ZERO WS reconnects ──
+  for (const id of ['chat-2', 'chat-3', 'chat-4']) {
+    await useAppStore.getState().selectSession(id)
+    await waitFor(() => useAppStore.getState().selectedSessionId === id && useAppStore.getState().syncStatus === 'live', `${id} did not become live`)
+  }
+  assert.equal(timelineSocketsFor('chat-1').filter(ws => !ws.closed).length, 1, 'chat-1 stream stays warm across 4 recent chats')
+  assert.equal(timelineSocketsFor('chat-2').filter(ws => !ws.closed).length, 1, 'chat-2 stream stays warm')
+  assert.equal(timelineSocketsFor('chat-3').filter(ws => !ws.closed).length, 1, 'chat-3 stream stays warm')
+  assert.equal(timelineSocketsFor('chat-4').filter(ws => !ws.closed).length, 1, 'chat-4 stream is active')
+
+  // Deliver a live event on parked chat-1 while viewing chat-4: must update chat-1 without marking it read or evicting chat-4.
+  const chat1Socket = timelineSocketsFor('chat-1').at(-1)!
+  const readsBeforeParkedEvent = requests.filter(r => r.pathname === '/api/sessions/chat-1/read').length
+  sessionsById.set('chat-1', sessionOf('chat-1', 6, { latest_agent_event_seq: 6, last_read_agent_event_seq: 5 }))
+  chat1Socket.emitMessage(eventOf('chat-1', 6, 'arrived while parked'))
+  assert.equal(useAppStore.getState().snapshots['chat-1']?.events.at(-1)?.text, 'arrived while parked')
+  assert.ok(useAppStore.getState().snapshots['chat-4'], 'parked chat event must not evict selected chat-4')
+  assert.equal(
+    requests.filter(r => r.pathname === '/api/sessions/chat-1/read').length,
+    readsBeforeParkedEvent,
+    'parked chat must not send read receipts while off screen',
+  )
+
+  // Now cycle back through chat-1 -> chat-2 -> chat-3 -> chat-4 with artificial 150ms server page latency:
+  // every single switch must become `live` synchronously with ZERO `syncing` frames and ZERO new WebSockets!
+  pageDelayMs = 150
+  const wsBeforeWarmCycle = ControlledWebSocket.instances.length
+  observedStatuses.length = 0
+  for (const id of ['chat-1', 'chat-2', 'chat-3', 'chat-4']) {
+    const selectionPromise = useAppStore.getState().selectSession(id)
+    assert.equal(useAppStore.getState().selectedSessionId, id)
+    assert.equal(useAppStore.getState().syncStatus, 'live', `reopening warm ${id} must be live synchronously on frame 1`)
+    assert.equal(useAppStore.getState().liveConnected, true, `reopening warm ${id} must keep liveConnected true`)
+    await selectionPromise
+    assert.equal(useAppStore.getState().syncStatus, 'live', `reopening warm ${id} stays live after silent reconcile`)
+  }
+  assert.ok(
+    !observedStatuses.some(entry => entry.endsWith(':syncing')),
+    `reopening recently-opened chats must never flash Syncing (observed: ${observedStatuses.join(', ')})`,
+  )
+  assert.equal(ControlledWebSocket.instances.length, wsBeforeWarmCycle, 'cycling among 4 warm chats opens zero new WebSockets')
+  pageDelayMs = 0
+
+  // ── Scenario 3: 5th chat evicts LRU warm stream (chat-1), and reopening chat-1 runs WS + HTTP in parallel ──
+  await useAppStore.getState().selectSession('chat-5')
+  await waitFor(() => useAppStore.getState().selectedSessionId === 'chat-5' && useAppStore.getState().syncStatus === 'live', 'chat-5 did not become live')
+  assert.equal(chat1Socket.closed, true, 'opening a 5th chat evicts the LRU parked stream (chat-1)')
+  const openTimelineSockets = ControlledWebSocket.instances.filter(ws => ws.url.includes('/api/sessions/') && !ws.closed)
+  assert.equal(openTimelineSockets.length, 4, 'total open foreground timeline streams stays capped at 4')
+
+  // Hold chat-1's HTTP delta page and verify its WebSocket opens IN PARALLEL BEFORE HTTP resolves,
+  // transitions UI to `live` immediately on WS open, and preserves newer WS queue state when slower HTTP arrives!
+  let releaseChat1Page!: () => void
+  holdSessionPage = {
+    sessionId: 'chat-1',
+    promise: new Promise<void>(resolve => { releaseChat1Page = resolve }),
+    release: () => releaseChat1Page(),
+  }
+  pageQueuedTurnsOverride['chat-1'] = [{ queued_id: 'q-stale', prompt: 'stale from http', file_ids: [], created_at: timestamp, position: 0 }]
+  sessionsById.set('chat-1', sessionOf('chat-1', 6))
+  const chat1WsBefore = timelineSocketsFor('chat-1').length
+  const reopenPromise = useAppStore.getState().selectSession('chat-1')
+  await waitFor(
+    () => timelineSocketsFor('chat-1').length === chat1WsBefore + 1 && useAppStore.getState().syncStatus === 'live',
+    'cached chat reopen must connect WebSocket in parallel before HTTP sessionPage finishes',
+  )
+  // Deliver a newer seq=7 queue_removed event over WS BEFORE the slower seq=6 HTTP page resolves.
+  const parallelChat1Socket = timelineSocketsFor('chat-1').at(-1)!
+  parallelChat1Socket.emitMessage({
+    id: 'chat-1-ev-7', seq: 7, session_id: 'chat-1', type: 'turn_queued', queued_id: 'q-live', prompt: 'live queue', ts: timestamp,
+  })
+  assert.deepEqual(
+    useAppStore.getState().snapshots['chat-1']?.queuedTurns.map(turn => turn.queued_id),
+    ['q-live'],
+  )
+  // Release the slower HTTP page (latest_seq=6 with stale q-stale) — must NOT overwrite seq=7 queue state!
+  holdSessionPage.release()
+  holdSessionPage = null
+  await reopenPromise
+  delete pageQueuedTurnsOverride['chat-1']
+  // Advance server-side latest_event_seq to match the live seq=7 event already delivered over WS.
+  sessionsById.set('chat-1', sessionOf('chat-1', 7))
+  assert.equal(useAppStore.getState().syncStatus, 'live')
+  assert.deepEqual(
+    useAppStore.getState().snapshots['chat-1']?.queuedTurns.map(turn => turn.queued_id),
+    ['q-live'],
+    'slower parallel HTTP delta must not roll back newer WS queuedTurns',
+  )
+  // Replay of seq=6 after HTTP reconciled through seq=6 must not duplicate or trigger extra refreshes.
+  const eventsBeforeDup = useAppStore.getState().snapshots['chat-1']!.events
+  parallelChat1Socket.emitMessage(eventOf('chat-1', 6, 'duplicate catchup'))
+  assert.strictEqual(useAppStore.getState().snapshots['chat-1']!.events, eventsBeforeDup, 'lagging WS catchup <= reconciledThrough is ignored')
+
+  // ── Scenario 4: Dropped parked stream evicts without disturbing active chat; backgrounding stops all streams ──
+  const parkedChat5Socket = timelineSocketsFor('chat-5').at(-1)!
+  assert.equal(parkedChat5Socket.closed, false)
+  parkedChat5Socket.emitDrop(1006, 'idle drop')
+  assert.equal(useAppStore.getState().selectedSessionId, 'chat-1')
+  assert.equal(useAppStore.getState().syncStatus, 'live', 'a dropped parked stream must not disturb selected chat live status')
+  assert.equal(useAppStore.getState().liveConnected, true)
+
+  appState.__emitAppState('background')
+  const stillOpenInBackground = ControlledWebSocket.instances.filter(ws => ws.url.includes('/api/sessions/') && !ws.closed)
+  assert.equal(stillOpenInBackground.length, 0, 'backgrounding must close every selected and warm timeline stream')
+  appState.__emitAppState('active')
+  await waitFor(() => useAppStore.getState().syncStatus === 'live', 'returning to foreground restores live stream')
+
+  // ── Scenario 5: Rust server (api_contract_version 28, no semantic paging) caches non-semantic + preserves historyRevision ──
+  const markCold1 = requests.length
+  await useAppStore.getState().selectSession('chat-rewound')
+  await waitFor(() => useAppStore.getState().selectedSessionId === 'chat-rewound' && useAppStore.getState().syncStatus === 'live', 'chat-rewound did not load')
+  const cold1Reqs = requests.slice(markCold1).filter(r => r.pathname === '/api/sessions/chat-rewound')
+  assert.equal(cold1Reqs.length, 2, 'first cold open probes semantic once then falls back to legacy tail')
+  assert.equal(cold1Reqs[0]?.query.get('page_mode'), 'semantic')
+  assert.equal(cold1Reqs[1]?.query.get('page_mode'), null)
+  assert.equal(useAppStore.getState().snapshots['chat-rewound']?.historyRevision, 2, 'cold non-semantic open must record session.history_revision')
+
+  const markCold2 = requests.length
+  await useAppStore.getState().selectSession('chat-cold-2')
+  await waitFor(() => useAppStore.getState().selectedSessionId === 'chat-cold-2' && useAppStore.getState().syncStatus === 'live', 'chat-cold-2 did not load')
+  const cold2Reqs = requests.slice(markCold2).filter(r => r.pathname === '/api/sessions/chat-cold-2')
+  assert.equal(cold2Reqs.length, 1, 'subsequent cold opens skip semantic probe once server is known non-semantic')
+  assert.equal(cold2Reqs[0]?.query.get('page_mode'), null)
+
+  // Background (clears warm streams) then return and reopen chat-rewound: must use delta (after=40), NOT full tail!
+  appState.__emitAppState('background')
+  appState.__emitAppState('active')
+  await waitFor(() => useAppStore.getState().syncStatus === 'live', 'foreground recovery after background')
+  const markReopenRewound = requests.length
+  await useAppStore.getState().selectSession('chat-rewound')
+  await waitFor(() => useAppStore.getState().selectedSessionId === 'chat-rewound' && useAppStore.getState().syncStatus === 'live', 'chat-rewound reopen')
+  const reopenRewoundReqs = requests.slice(markReopenRewound).filter(r => r.pathname === '/api/sessions/chat-rewound')
+  assert.equal(reopenRewoundReqs.length, 1, 'reopening previously opened rewound chat uses a single delta request')
+  assert.equal(reopenRewoundReqs[0]?.query.get('after'), '40', 'recorded historyRevision prevents false knownRewind full-tail refetch')
+
+  unsubscribeStatus()
+  appState.__emitAppState('background')
+  console.log('reopen sync, warm stream pool, parallel reconcile, and non-semantic caching regressions passed')
+} finally {
+  globalThis.setInterval = originalSetInterval
+  globalThis.WebSocket = originalWebSocket
+  server.closeAllConnections?.()
+  await new Promise<void>(resolve => server.close(() => resolve()))
+}

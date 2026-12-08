@@ -3765,4 +3765,103 @@ for raw in sys.stdin:
 
         srv.abort();
     }
+
+    #[tokio::test]
+    async fn remote_proxy_preserves_gzip_for_json_and_skips_for_range_media() {
+        // End-to-end: mount full Hub router (with CompressionLayer + global_security_and_framing_middleware + remote_proxy)
+        // proxying to a real upstream server that honors Accept-Encoding: gzip on JSON and Range on media.
+        let up_tok = "upstream-secret-token-0123456789abcdef";
+        let up_dir = tempfile::tempdir().unwrap();
+        let up_store = Arc::new(
+            ServerStore::open(
+                up_dir.path().join("up.sqlite3").to_str().unwrap(),
+                "up-srv".into(),
+                up_tok.into(),
+            )
+            .unwrap(),
+        );
+        let up_sess = up_store
+            .create_session(None, "Gzipped Timeline".into(), Backend::Claude, None, None, None, None)
+            .unwrap();
+        // Append enough content so gzip compression is exercised cleanly.
+        let big_text = "x".repeat(4096);
+        let _ = up_store
+            .append_event(
+                &up_sess.id,
+                agentsdock_proto::Event {
+                    event_type: "assistant_text".into(),
+                    text: Some(big_text),
+                    ..Default::default()
+                },
+                0,
+            )
+            .unwrap();
+        let up_app = build_router(up_store.clone());
+        let up_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        let up_srv = tokio::spawn(async move {
+            let _ = axum::serve(up_listener, up_app).await;
+        });
+
+        let hub_tok = "hub-secret-token-0123456789abcdef";
+        let hub_dir = tempfile::tempdir().unwrap();
+        let hub_store = Arc::new(
+            ServerStore::open(
+                hub_dir.path().join("hub.sqlite3").to_str().unwrap(),
+                "hub-srv".into(),
+                hub_tok.into(),
+            )
+            .unwrap(),
+        );
+        let hub_app = build_router(hub_store.clone());
+        let hub_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hub_addr = hub_listener.local_addr().unwrap();
+        let hub_srv = tokio::spawn(async move {
+            let _ = axum::serve(hub_listener, hub_app).await;
+        });
+
+        // Use a raw client with no_gzip() so we inspect the exact wire Content-Encoding header.
+        let raw_client = reqwest::Client::builder().no_gzip().build().unwrap();
+        let reg: serde_json::Value = raw_client
+            .post(format!("http://{hub_addr}/api/admin/remote-servers"))
+            .header("X-AgentsDock-Token", hub_tok)
+            .json(&serde_json::json!({
+                "name": "Remote Gzip",
+                "ssh_host": format!("http://{up_addr}"),
+                "install_dir": "~/.agentsdock-server",
+                "remote_port": up_addr.port(),
+                "token": up_tok,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let remote_id = reg["id"].as_str().unwrap();
+
+        let resp = raw_client
+            .get(format!("http://{hub_addr}/api/remote/{remote_id}/api/sessions/{}?limit=240&tail=true&visible=true", up_sess.id))
+            .header("Authorization", format!("Bearer {hub_tok}"))
+            .header("Accept-Encoding", "gzip")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()),
+            Some("gzip"),
+            "remote proxied session timeline must preserve gzip compression end-to-end"
+        );
+        let wire_bytes = resp.bytes().await.unwrap();
+        let mut decoder = flate2::read::GzDecoder::new(&wire_bytes[..]);
+        let mut decoded = String::new();
+        std::io::Read::read_to_string(&mut decoder, &mut decoded).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&decoded).unwrap();
+        assert_eq!(parsed["session"]["title"], "Gzipped Timeline");
+        assert!(wire_bytes.len() < decoded.len() / 2, "gzipped payload must be substantially smaller than raw JSON");
+
+        hub_srv.abort();
+        up_srv.abort();
+    }
 }

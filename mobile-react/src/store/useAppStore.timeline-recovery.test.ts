@@ -181,12 +181,14 @@ try {
 
   failingSessions.add(sessionB.id)
   await useAppStore.getState().selectSession(sessionB.id)
-  assert.equal(streamStops, 1, 'changing sessions must stop the recovered stream')
+  assert.equal(streamStops, 0, 'changing sessions keeps the previous healthy stream warm in the foreground')
   assert.equal(useAppStore.getState().syncStatus, 'reconnecting')
   const canceledBySelection = activeRecoveryTimers()[0]!
 
   failingSessions.delete(sessionB.id)
   await useAppStore.getState().selectSession(sessionA.id)
+  assert.deepEqual(streamStarts, [sessionA.id], 'returning to the warm chat reuses its live stream without reconnecting')
+  assert.equal(useAppStore.getState().syncStatus, 'live')
   assert.equal(canceledBySelection.canceled, true, 'changing sessions must cancel old-chat recovery')
   const sessionBCallsAfterSwitch = pageCalls.filter(sessionId => sessionId === sessionB.id).length
   canceledBySelection.callback()

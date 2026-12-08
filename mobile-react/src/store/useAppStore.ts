@@ -71,7 +71,7 @@ import type {
 import { AgentServerClient, AgentServerClientDisposedError, AgentServerClientUnvalidatedError, ServerError, WebSocketConnectionError } from '../api/AgentServerClient'
 import { addressProvesServer } from '../lib/connect-proof'
 import { DIRECT_WARMING_PACE, REMOTE_WARMING_PACE, drainedWarmingBytes, nextWarmingPause, warmChatOrder, warmingBudgetWaitMs, type WarmingPace } from '../lib/chat-warming'
-import { errorMessage, normalizeServerURL } from '../lib/format'
+import { errorMessage, isUnread, normalizeServerURL } from '../lib/format'
 import { classifyPushedSessionSummary, reconcileHealthActiveSessions } from '../lib/active-sessions'
 import { isSubagentActive, subagentsFromEvents } from '../lib/subagents'
 import { isServerSetupRequired, shouldAutoConnectServer } from '../lib/first-launch'
@@ -108,6 +108,7 @@ import { isWelcomeSession, withoutWelcomeRecord } from '../lib/welcome-session'
 import { isNativeSteerSupersession, projectPresentableHistory } from '../lib/timeline'
 import { timelineTargetIsRepresented } from '../lib/timeline-history-navigation'
 import {
+  IN_MEMORY_SNAPSHOT_LIMIT,
   boundHistoricalTimelineEvents,
   boundLiveTimelineEvents,
   historicalTimelineEvents,
@@ -171,10 +172,25 @@ const READ_RECEIPT_DEBOUNCE_MS = 3_000
 const SUBAGENT_POLL_MS = 5_000
 const WORKSPACE_SAVE_DEBOUNCE_MS = 350
 const SYNC_RECOVERY_DELAYS_MS = [1_000, 2_000, 4_000, 8_000, 15_000, 30_000] as const
-let streamStop: (() => void) | null = null
-let streamSessionId: string | null = null
-let streamLatestSeq = 0
-let streamGeneration = 0
+// Keep recently-viewed foreground chats' live streams warm (matching IN_MEMORY_SNAPSHOT_LIMIT)
+// so flipping back to a chat just opened is instant instead of repeating HTTP + WS handshakes.
+// Non-selected streams close after WARM_TIMELINE_STREAM_IDLE_MS, on any drop, or on backgrounding.
+const WARM_TIMELINE_STREAM_LIMIT = IN_MEMORY_SNAPSHOT_LIMIT
+const WARM_TIMELINE_STREAM_IDLE_MS = 90_000
+
+interface TimelineStreamEntry {
+  sessionId: string
+  scope: ConnectionScope
+  stop: () => void
+  connected: boolean
+  latestSeq: number
+  /** Highest seq already applied from HTTP reconcile so lagging WS catchup skips duplicates. */
+  reconciledThrough: number | null
+  idleTimer: ReturnType<typeof setTimeout> | null
+}
+
+let selectedStream: TimelineStreamEntry | null = null
+const warmTimelineStreams = new Map<string, TimelineStreamEntry>()
 let selectionEpoch = 0
 let historyPagingEpoch = 0
 let timelineSeekIntentEpoch = 0
@@ -465,6 +481,7 @@ function installConnection(
         forgetSecondAddresses()
       },
       onValidationChange: () => {
+        if (!next.client.isValidated && connectionIsCurrent(next)) stopAllWarmTimelineStreams()
         if (connectionIsCurrent(next)) set(state => ({ validationRevision: state.validationRevision + 1 }))
       },
       // Open at a second address only while the current proof allows exactly this address.
@@ -478,6 +495,7 @@ function installConnection(
   }
   activeConnection = next
   client = next.client
+  stopSelectedStream()
   previous.client.dispose()
   // load-bearing: `previous.client.dispose()` aborts every in-flight request of the old scope,
   // and those requests' `finally` blocks intentionally skip state mutation once
@@ -722,6 +740,11 @@ async function timelineSeekPage(
   return page
 }
 
+function supportsSemanticTimelinePaging(health: Health | null, targetClient: AgentServerClient): boolean {
+  return (health?.api_contract_version ?? 0) >= SEMANTIC_PAGING_API_CONTRACT
+    && targetClient.semanticPagingSupported !== false
+}
+
 /** A chat's newest window, the one it shows on open: semantic when the server honors it, else the legacy tail. */
 async function fetchTimelineTail(
   scope: ConnectionScope,
@@ -732,8 +755,10 @@ async function fetchTimelineTail(
   if (semantic) {
     const page = await scope.client.sessionPage(sessionId, { limit: SEMANTIC_TAIL_LIMIT, tail: true, visible: true, pageMode: 'semantic', prefetch })
     // A health contract alone is not proof that semantic paging was honored. Retry through the legacy endpoint shape
-    // so a proxy or partially upgraded server cannot leave the tail mid-turn.
-    if (page.semantic_paging === true || NativeAppState.currentState !== 'active') return { page, semanticPaging: page.semantic_paging === true }
+    // when older events exist so a proxy or non-semantic server cannot leave the tail truncated at 20 events.
+    if (page.semantic_paging === true || !page.has_more || NativeAppState.currentState !== 'active') {
+      return { page, semanticPaging: page.semantic_paging === true }
+    }
   }
   return { page: await scope.client.sessionPage(sessionId, { limit: TAIL_LIMIT, tail: true, visible: true, prefetch }), semanticPaging: false }
 }
@@ -785,9 +810,10 @@ function snapshotFromPage(current: Snapshot | undefined, page: TimelinePage, opt
       }
     : { ...current, hasMore: false }
   const asOfSeq = page.latest_seq ?? Math.max(snapshotLatestSeq(current), eventsEndSeq(incomingEvents))
+  const preserveNewerQueue = !replaceEvents && current != null && (current.queuedAsOfSeq ?? 0) > asOfSeq
   const ingested = ingestSnapshot(seed, {
     events: replaceEvents ? [...incomingEvents, ...concurrentEvents] : incomingEvents,
-    queue: { turns: page.queued_turns, asOfSeq },
+    ...(preserveNewerQueue ? {} : { queue: { turns: page.queued_turns, asOfSeq } }),
   })
   // A delta page that stops short of the server's newest row (a warming page) leaves the cursor at its last row, stored
   // or not, where the next page continues.
@@ -809,7 +835,9 @@ function snapshotFromPage(current: Snapshot | undefined, page: TimelinePage, opt
       : current?.semanticPaging ?? null,
     // The server's revision is adopted only with an authoritative window; a merged page
     // keeps the revision its tombstones reached, so a missed rewind stays detectable.
-    historyRevision: replaceEvents ? page.session.history_revision ?? ingested.historyRevision ?? null : ingested.historyRevision ?? null,
+    historyRevision: (replaceEvents || fetchedFullTail)
+      ? page.session.history_revision ?? ingested.historyRevision ?? null
+      : ingested.historyRevision ?? null,
     cachedAt: now,
   }
 }
@@ -1735,7 +1763,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       const scope = requestedScope
       scope.client.revokeValidation()
       set(emptyAgentRouteState())
-      if (!get().connected) stopSelectedStream()
+      stopSelectedStream()
       set(state => ({
       connecting: true,
       error: null,
@@ -1937,7 +1965,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       await get().refreshSessions()
       return
     }
-    if (hasSelectedStream(selectedSessionId) && !liveConnected) stopSelectedStream()
+    if (hasSelectedStream(selectedSessionId) && !liveConnected) stopTimelineStream(selectedSessionId)
     await get().syncSelectedSession('manual')
   },
 
@@ -2178,7 +2206,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         const remote = sessions.find(value => value.id === selectedId)
         const localSeq = Math.max(
           get().snapshots[selectedId]?.latestSeq ?? 0,
-          streamSessionId === selectedId ? streamLatestSeq : 0,
+          streamLatestSeqFor(selectedId),
         )
         const remoteSeq = remote?.latest_event_seq ?? 0
         const streamExists = hasSelectedStream(selectedId)
@@ -2607,11 +2635,90 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (expectedGeneration !== undefined && expectedGeneration !== get().profileGeneration) return
     const scope = captureConnection()
     if (scope.namespaceAdopting) return
+    const stateBefore = get()
+    const existingInMemory = stateBefore.snapshots[sessionId]
+
+    // Fast path 1: already selected, live, and cached — returning from the chat list,
+    // a surface, or re-tapping the open chat must not tear down the live WebSocket or flash Syncing.
+    if (
+      stateBefore.selectedSessionId === sessionId
+      && stateBefore.connected
+      && stateBefore.liveConnected
+      && hasSelectedStream(sessionId)
+      && existingInMemory
+      && !snapshotNeedsFullTail(stateBefore, sessionId, existingInMemory)
+    ) {
+      const leavingOtherSurface = !options?.preserveSurface && Boolean(stateBefore.selectedSurfaceId || stateBefore.selectedGroupChatId)
+      if (leavingOtherSurface) stopGroupChatStream()
+      if (leavingOtherSurface || stateBefore.historyWindow || stateBefore.error || stateBefore.syncStatus !== 'live' || stateBefore.loadingSessionId) {
+        set(state => ({
+          selectedSurfaceId: options?.preserveSurface ? state.selectedSurfaceId : null,
+          selectedGroupChatId: options?.preserveSurface ? state.selectedGroupChatId : null,
+          historyWindow: null,
+          error: null,
+          syncSessionId: sessionId,
+          syncStatus: 'live',
+          syncError: null,
+          loadingSessionId: null,
+        }))
+        if (leavingOtherSurface) void saveCurrentWorkspace(get)
+      }
+      const knownSession = get().sessions.find(value => value.id === sessionId)
+      if (knownSession && isUnread(knownSession)) void get().markRead(sessionId)
+      if ((knownSession?.latest_event_seq ?? 0) > Math.max(snapshotLatestSeq(existingInMemory), streamLatestSeqFor(sessionId))) {
+        void get().syncSelectedSession('server-ahead')
+      }
+      return
+    }
+
     const epoch = ++selectionEpoch
     cancelSyncRecovery(set)
     historyPagingEpoch += 1
-    stopSelectedStream()
     if (!options?.preserveSurface) stopGroupChatStream()
+
+    // Fast path 2: recently-opened chat still has a healthy warm live stream and in-memory snapshot.
+    // Park the previous chat's live stream and promote this one synchronously with zero Syncing delay.
+    const warmCandidate = warmTimelineStreams.get(sessionId)
+    if (
+      warmCandidate
+      && warmCandidate.connected
+      && warmCandidate.scope === scope
+      && stateBefore.connected
+      && NativeAppState.currentState === 'active'
+      && existingInMemory
+      && !snapshotNeedsFullTail(stateBefore, sessionId, existingInMemory)
+    ) {
+      // Detach target before parking the outgoing stream so LRU eviction can never evict the target itself.
+      const promoted = detachWarmStream(sessionId, scope)
+      if (promoted) {
+        parkSelectedStream()
+        selectedStream = promoted
+        set(state => ({
+          selectedSessionId: sessionId,
+          selectedSurfaceId: options?.preserveSurface ? state.selectedSurfaceId : null,
+          selectedGroupChatId: options?.preserveSurface ? state.selectedGroupChatId : null,
+          historyWindow: null,
+          error: null,
+          liveConnected: true,
+          syncSessionId: sessionId,
+          syncStatus: 'live',
+          syncError: null,
+          loadingSessionId: null,
+          lastTimelineSyncAt: Date.now(),
+        }))
+        void saveCurrentWorkspace(get)
+        // Reconcile queues, history revisions, and read receipts quietly while the promoted
+        // stream stays live (`streamIsLive === true`, so `syncStatus` never flashes Syncing).
+        await get().syncSelectedSession('selection')
+        return
+      }
+    }
+
+    // Standard path: park the previous chat's live stream (when healthy) so switching back to it is instant.
+    if (selectedStream?.sessionId === sessionId) stopTimelineStream(sessionId)
+    else parkSelectedStream()
+    if (warmTimelineStreams.has(sessionId)) stopTimelineStream(sessionId)
+
     const existing = get().snapshots[sessionId]
     set(state => ({
       selectedSessionId: sessionId,
@@ -2660,28 +2767,21 @@ export const useAppStore = create<AppState>((set, get) => ({
       const existingAtStart = get().snapshots[sessionId]
       const eventIdsAtStart = new Set(existingAtStart?.events.map(event => event.id) ?? [])
       const after = snapshotLatestSeq(existingAtStart)
-      const knownSession = get().sessions.find(value => value.id === sessionId)
-      const knownRewind = Boolean(
-        existingAtStart?.events.length
-        && knownSession?.history_revision != null
-        && knownSession.history_revision > 0
-        && (existingAtStart.historyRevision ?? 0) < knownSession.history_revision,
-      )
-      const knownOverflow = Boolean(
-        existingAtStart
-        && knownSession?.latest_event_seq != null
-        && knownSession.latest_event_seq - after > TAIL_LIMIT,
-      )
       // Trusted cached snapshots can reconcile through the server's fast
       // append-only delta path. Full tails are reserved for cold/manual loads
       // or gaps already known from session summaries to exceed a delta page.
-      const fullTail = reason === 'manual' || !existingAtStart || knownRewind || knownOverflow
+      const fullTail = reason === 'manual' || snapshotNeedsFullTail(get(), sessionId, existingAtStart)
       const shouldRefreshSubagents = reason === 'selection' || reason === 'manual' || reason === 'foreground'
-      const supportsSemanticPaging = (get().health?.api_contract_version ?? 0) >= SEMANTIC_PAGING_API_CONTRACT
+      const supportsSemanticPaging = supportsSemanticTimelinePaging(get().health, scope.client)
       const streamIsLive = get().liveConnected && hasSelectedStream(sessionId)
       const exposeProgress = !streamIsLive && (fullTail || get().syncStatus !== 'live')
       if (exposeProgress) set({ syncSessionId: sessionId, syncStatus: 'syncing', syncError: null })
       const releaseSyncPriority = scope.client.enterSyncPriority()
+      // Cached chats with events can start their WebSocket handshake in parallel with the HTTP delta
+      // read (like desktop service.ts), cutting open latency from RTT(HTTP) + RTT(WS) to max/min.
+      if (!fullTail && existingAtStart?.events.length && after > 0 && !hasSelectedStream(sessionId)) {
+        startSelectedStream(sessionId, after, set, get)
+      }
       try {
         let fullTailSemanticPaging: boolean | null = existingAtStart?.semanticPaging ?? null
         const subagentsPromise = fullTail && shouldRefreshSubagents && !get().workspaceAdopting
@@ -2712,6 +2812,16 @@ export const useAppStore = create<AppState>((set, get) => ({
         const next = snapshotFromPage(current, page, {
           session: reconciledSession, fetchedFullTail, fullTailSemanticPaging, historyDiverged, eventIdsAtStart,
         })
+        const needsStreamRestart = hasSelectedStream(sessionId) && (
+          historyDiverged
+          || (page.latest_seq ?? after) < after
+        )
+        if (needsStreamRestart) {
+          stopTimelineStream(sessionId)
+        } else if (selectedStream?.sessionId === sessionId) {
+          const pageThrough = page.latest_seq ?? next.latestSeq ?? after
+          selectedStream.reconciledThrough = Math.max(selectedStream.reconciledThrough ?? 0, pageThrough)
+        }
         set(state => {
           const subagentsBySession = prefetchedSubagents
             ? withSubagentStates(state.subagentsBySession, sessionId, prefetchedSubagents.subagents)
@@ -2740,7 +2850,9 @@ export const useAppStore = create<AppState>((set, get) => ({
             sessions: state.sessions.map(value => value.id === sessionId ? reconciledSession : value),
             loadingSessionId: null,
             syncSessionId: sessionId,
-            syncStatus: hasSelectedStream(sessionId) ? (state.liveConnected ? 'live' : 'reconnecting') : 'syncing',
+            syncStatus: hasSelectedStream(sessionId)
+              ? (state.liveConnected ? 'live' : state.syncStatus === 'reconnecting' ? 'reconnecting' : 'syncing')
+              : 'syncing',
             syncError: null,
             lastTimelineSyncAt: now,
           }
@@ -2748,9 +2860,10 @@ export const useAppStore = create<AppState>((set, get) => ({
         cancelSyncRecovery(set)
         // Open or wake the live stream BEFORE snapshot JSON serialization and secondary fetches
         // so the WebSocket handshake never queues behind files/subagents or AsyncStorage work.
-        if (!hasSelectedStream(sessionId)) startSelectedStream(sessionId, next.latestSeq ?? snapshotLatestSeq(next), epoch, set, get)
-        else if (get().liveConnected) set({ syncStatus: 'live' })
-        else scope.client.nudgeStreams()
+        if (!hasSelectedStream(sessionId)) {
+          startSelectedStream(sessionId, next.latestSeq ?? snapshotLatestSeq(next), set, get)
+        } else if (get().liveConnected) set({ syncStatus: 'live' })
+        else if (get().syncStatus === 'reconnecting') scope.client.nudgeStreams()
         releaseSyncPriority()
         scheduleLiveSnapshotSave(scope, next, true)
         if (shouldRefreshSubagents) {
@@ -2773,8 +2886,10 @@ export const useAppStore = create<AppState>((set, get) => ({
         const transient = syncFailureIsTransient(error)
         if (!transient) cancelSyncRecovery(set)
         if (hasSelectedStream(sessionId)) {
+          if (!transient) stopTimelineStream(sessionId)
           set({
             loadingSessionId: null,
+            ...(transient ? {} : { liveConnected: false }),
             syncSessionId: sessionId,
             syncStatus: transient ? (get().liveConnected ? 'live' : 'reconnecting') : 'error',
             syncError: transient && get().liveConnected ? null : message,
@@ -3042,7 +3157,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (!scope) return false
     const epoch = selectionEpoch
     const seekRevision = ++historyPagingEpoch
-    const semantic = (get().health?.api_contract_version ?? 0) >= SEMANTIC_PAGING_API_CONTRACT
+    const semantic = supportsSemanticTimelinePaging(get().health, scope.client)
     const sessionRead = sessionMutations.captureRead()
 
     try {
@@ -4248,7 +4363,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       const expectedLatestSeq = Math.max(
         snapshot?.latestSeq ?? 0,
         snapshot ? eventsEndSeq(snapshot.events) : 0,
-        streamSessionId === sessionId ? streamLatestSeq : 0,
+        streamLatestSeqFor(sessionId),
       )
       const result = await scope.client.rewindSession(sessionId, runId, expectedLatestSeq, toSeq)
       if (!connectionIsCurrent(scope)) return false
@@ -4357,9 +4472,9 @@ export const useAppStore = create<AppState>((set, get) => ({
       if (!connectionIsCurrent(scope)) return
       pendingSummaryBatch.delete(sessionId)
       const deletedSelectedSession = get().selectedSessionId === sessionId
+      stopTimelineStream(sessionId)
       if (deletedSelectedSession) {
         selectionEpoch += 1
-        stopSelectedStream()
       }
       await removeSnapshot(scope.namespace, sessionId)
       if (!connectionIsCurrent(scope)) return
@@ -6290,6 +6405,7 @@ async function warmingStep(): Promise<number | null> {
       warmCursors.set(key, cached ? snapshotLatestSeq(cached) : null)
       return WARMING_DISK_STEP_MS
     }
+    if (warmTimelineStreams.has(session.id)) continue
     if (cursor === null || listed <= cursor || warmStalled.get(key) === listed) continue
     const caughtUpAt = warmCaughtUpAt.get(key) ?? 0
     if (now - caughtUpAt < WARMING_CHAT_COOLDOWN_MS) {
@@ -6333,7 +6449,7 @@ async function warmChat(scope: ConnectionScope, sessionId: string, pace: Warming
   let fullTailSemanticPaging: boolean | null = null
   if (historyDiverged || (page.latest_seq ?? after) < after || rawEventSpan(page.events) + (page.events_omitted_after ?? 0) > TAIL_LIMIT) {
     if (NativeAppState.currentState !== 'active') return { bytes, latestSeq: after }
-    const semantic = (get().health?.api_contract_version ?? 0) >= SEMANTIC_PAGING_API_CONTRACT
+    const semantic = supportsSemanticTimelinePaging(get().health, scope.client)
     ;({ page, semanticPaging: fullTailSemanticPaging } = await fetchTimelineTail(scope, sessionId, semantic, true))
     bytes += JSON.stringify(page).length
     fetchedFullTail = true
@@ -6680,7 +6796,7 @@ function applyLiveEvent(scope: ConnectionScope, event: Event, set: (value: Parti
     if (next === snapshot) return { queuedRunStatus, activeSessionIds: active, sessions, profiles, ...selectedSync }
     scheduleLiveSnapshotSave(scope, next, terminalEvent || event.type === 'history_rewound')
     return {
-      snapshots: snapshotMapWith(state.snapshots, sessionId, next),
+      snapshots: snapshotMapWith(state.snapshots, sessionId, next, state.selectedSessionId),
       queuedRunStatus,
       activeSessionIds: active,
       sessions,
@@ -6764,7 +6880,7 @@ async function refreshSessionRow(
   // GET /api/sessions/{id} is the only route that returns a single session.
   // Paging after the newest known event keeps the response to the session
   // object plus at most one event the stream has already delivered.
-  const after = Math.max(get().snapshots[sessionId]?.latestSeq ?? 0, streamSessionId === sessionId ? streamLatestSeq : 0)
+  const after = Math.max(get().snapshots[sessionId]?.latestSeq ?? 0, streamLatestSeqFor(sessionId))
   let incoming: Session
   try {
     incoming = (await scope.client.sessionPage(sessionId, { after, limit: 1, tail: false })).session
@@ -7172,50 +7288,156 @@ async function syncFolderOrder(scope: ConnectionScope, health: Health): Promise<
   } catch { /* the next chat-list refresh reads it again */ }
 }
 
+function snapshotNeedsFullTail(state: AppState, sessionId: string, existing: Snapshot | undefined): boolean {
+  if (!existing) return true
+  const knownSession = state.sessions.find(value => value.id === sessionId)
+  const after = snapshotLatestSeq(existing)
+  const knownRewind = Boolean(
+    existing.events.length
+    && knownSession?.history_revision != null
+    && knownSession.history_revision > 0
+    && (existing.historyRevision ?? 0) < knownSession.history_revision,
+  )
+  const knownOverflow = Boolean(
+    knownSession?.latest_event_seq != null
+    && knownSession.latest_event_seq - after > TAIL_LIMIT,
+  )
+  return knownRewind || knownOverflow
+}
+
+function clearStreamIdleTimer(entry: TimelineStreamEntry): void {
+  if (entry.idleTimer) clearTimeout(entry.idleTimer)
+  entry.idleTimer = null
+}
+
+function closeStreamEntry(entry: TimelineStreamEntry): void {
+  clearStreamIdleTimer(entry)
+  entry.stop()
+}
+
+function stopTimelineStream(sessionId: string): void {
+  if (selectedStream?.sessionId === sessionId) {
+    const entry = selectedStream
+    selectedStream = null
+    void flushPendingLiveSnapshotSave()
+    closeStreamEntry(entry)
+  }
+  const warm = warmTimelineStreams.get(sessionId)
+  if (warm) {
+    warmTimelineStreams.delete(sessionId)
+    closeStreamEntry(warm)
+  }
+}
+
+function stopAllWarmTimelineStreams(): void {
+  if (!warmTimelineStreams.size) return
+  const entries = [...warmTimelineStreams.values()]
+  warmTimelineStreams.clear()
+  for (const entry of entries) closeStreamEntry(entry)
+}
+
 function stopSelectedStream(): void {
-  streamGeneration += 1
   void flushPendingLiveSnapshotSave()
-  const stop = streamStop
-  streamStop = null
-  streamSessionId = null
-  streamLatestSeq = 0
-  stop?.()
+  const active = selectedStream
+  selectedStream = null
+  const warm = [...warmTimelineStreams.values()]
+  warmTimelineStreams.clear()
+  if (active) closeStreamEntry(active)
+  for (const entry of warm) closeStreamEntry(entry)
+}
+
+function parkSelectedStream(): void {
+  const entry = selectedStream
+  selectedStream = null
+  void flushPendingLiveSnapshotSave()
+  if (!entry) return
+  const keepWarm = entry.connected
+    && NativeAppState.currentState === 'active'
+    && useAppStore.getState().connected
+    && connectionIsCurrent(entry.scope)
+    && !isWelcomeSession(entry.sessionId)
+  if (!keepWarm) {
+    closeStreamEntry(entry)
+    return
+  }
+  const previous = warmTimelineStreams.get(entry.sessionId)
+  if (previous && previous !== entry) closeStreamEntry(previous)
+  warmTimelineStreams.delete(entry.sessionId)
+  warmTimelineStreams.set(entry.sessionId, entry)
+  clearStreamIdleTimer(entry)
+  entry.idleTimer = setTimeout(() => {
+    entry.idleTimer = null
+    if (warmTimelineStreams.get(entry.sessionId) !== entry) return
+    warmTimelineStreams.delete(entry.sessionId)
+    closeStreamEntry(entry)
+  }, WARM_TIMELINE_STREAM_IDLE_MS)
+  ;(entry.idleTimer as { unref?: () => void }).unref?.()
+  // Cap total open foreground timeline streams (1 selected + parked warm entries) to WARM_TIMELINE_STREAM_LIMIT.
+  while (warmTimelineStreams.size >= WARM_TIMELINE_STREAM_LIMIT) {
+    const oldestId = warmTimelineStreams.keys().next().value as string | undefined
+    if (!oldestId) break
+    const oldest = warmTimelineStreams.get(oldestId)
+    warmTimelineStreams.delete(oldestId)
+    if (oldest) closeStreamEntry(oldest)
+  }
+}
+
+function detachWarmStream(sessionId: string, scope: ConnectionScope): TimelineStreamEntry | null {
+  const entry = warmTimelineStreams.get(sessionId)
+  if (!entry) return null
+  warmTimelineStreams.delete(sessionId)
+  clearStreamIdleTimer(entry)
+  if (!entry.connected || !connectionIsCurrent(entry.scope) || entry.scope !== scope) {
+    closeStreamEntry(entry)
+    return null
+  }
+  return entry
 }
 
 function startSelectedStream(
   sessionId: string,
   after: number,
-  epoch: number,
   set: (value: Partial<AppState> | ((state: AppState) => Partial<AppState>)) => void,
   get: () => AppState,
 ): void {
-  stopSelectedStream()
+  if (selectedStream && selectedStream.sessionId !== sessionId) {
+    const stale = selectedStream
+    selectedStream = null
+    closeStreamEntry(stale)
+  }
+  stopTimelineStream(sessionId)
   if (NativeAppState.currentState !== 'active') {
     set({ liveConnected: false, syncSessionId: sessionId, syncStatus: get().connected ? 'cached' : 'offline', syncError: null })
     return
   }
   const scope = captureConnection()
-  const generation = ++streamGeneration
-  streamSessionId = sessionId
-  streamLatestSeq = after
-  set({ liveConnected: false, syncSessionId: sessionId, syncStatus: 'syncing', syncError: null })
-  // Each handler applies only while this stream is still the selected chat's current one.
-  const guarded = <T extends unknown[]>(handler: (...args: T) => void) => (...args: T): void => {
-    if (!connectionIsCurrent(scope) || generation !== streamGeneration || epoch !== selectionEpoch || get().selectedSessionId !== sessionId) return
-    handler(...args)
+  const entry: TimelineStreamEntry = {
+    sessionId,
+    scope,
+    stop: () => undefined,
+    connected: false,
+    latestSeq: after,
+    reconciledThrough: null,
+    idleTimer: null,
   }
+  selectedStream = entry
+  set({ liveConnected: false, syncSessionId: sessionId, syncStatus: 'syncing', syncError: null })
+  const isSelectedEntry = (): boolean => connectionIsCurrent(scope) && selectedStream === entry && get().selectedSessionId === sessionId
+  const isParkedEntry = (): boolean => connectionIsCurrent(scope) && warmTimelineStreams.get(sessionId) === entry && NativeAppState.currentState === 'active'
+  const isLiveEntry = (): boolean => isSelectedEntry() || isParkedEntry()
   const noticeCanvasComments = () => set(state => ({
     canvasCommentNotices: { ...state.canvasCommentNotices, [sessionId]: (state.canvasCommentNotices[sessionId] ?? 0) + 1 },
   }))
-  streamStop = scope.client.stream(sessionId, after, {
-    onEvent: guarded(event => {
-      if (event.session_id !== sessionId) return
-      streamLatestSeq = Math.max(streamLatestSeq, eventEndSeq(event))
+  const stop = scope.client.stream(sessionId, after, {
+    onEvent: event => {
+      if (!isLiveEntry() || event.session_id !== sessionId) return
+      entry.latestSeq = Math.max(entry.latestSeq, eventEndSeq(event))
       if (event.type === 'raw_event') return
+      if (entry.reconciledThrough !== null && eventEndSeq(event) <= entry.reconciledThrough) return
       applyLiveEvent(scope, event, set, get)
-    }),
-    onReasoningStream: guarded(stream => {
-      if (stream.session_id !== sessionId) return
+    },
+    onReasoningStream: stream => {
+      if (!isLiveEntry() || stream.session_id !== sessionId) return
       const previous = get().reasoningStreams[sessionId]
       if (!shouldAcceptReasoningStream(previous, stream)) return
       set(state => {
@@ -7224,8 +7446,40 @@ function startSelectedStream(
         else next[sessionId] = stream
         return { reasoningStreams: next }
       })
-    }),
-    onState: guarded((connected, detail) => {
+    },
+    onState: (connected, detail) => {
+      if (!isLiveEntry()) return
+      entry.connected = connected
+      if (isParkedEntry()) {
+        if (connected) return
+        if (detail?.fatal && detail.code === 4401) {
+          const message = detail.error.message || `Live updates closed (${detail.code}).`
+          scope.client.revokeValidation()
+          set(emptyAgentRouteState())
+          cancelSyncRecovery(set)
+          stopSelectedStream()
+          set(state => ({
+            liveConnected: false,
+            connected: false,
+            syncError: message,
+            error: message,
+            reasoningStreams: {},
+            profiles: updateProfileRuntime(state.profiles, scope.profileId, { connectionState: 'offline', lastConnectionError: message, lastConnectionCheckedAt: Date.now() }),
+          }))
+          return
+        }
+        // Never keep a dropped non-selected stream retrying in the background.
+        warmTimelineStreams.delete(sessionId)
+        closeStreamEntry(entry)
+        set(state => {
+          if (!(sessionId in state.reasoningStreams)) return {}
+          const nextReasoning = { ...state.reasoningStreams }
+          delete nextReasoning[sessionId]
+          return { reasoningStreams: nextReasoning }
+        })
+        if (detail?.fatal && detail.code === 4404) void get().refreshSessions()
+        return
+      }
       if (connected) {
         cancelSyncRecovery(set)
         set({
@@ -7242,9 +7496,12 @@ function startSelectedStream(
         if (detail.code === 4401) {
           scope.client.revokeValidation()
           set(emptyAgentRouteState())
+          cancelSyncRecovery(set)
+          stopSelectedStream()
+        } else {
+          cancelSyncRecovery(set)
+          stopTimelineStream(sessionId)
         }
-        cancelSyncRecovery(set)
-        stopSelectedStream()
         set(state => {
           const nextReasoning = { ...state.reasoningStreams }
           delete nextReasoning[sessionId]
@@ -7274,17 +7531,18 @@ function startSelectedStream(
           }
         })
       }
-    }),
-    onProviderRuntime: guarded(event => {
-      if (event.session_id !== sessionId || event.backend !== 'claude' || event.runtime !== 'context_usage') return
+    },
+    onProviderRuntime: event => {
+      if (!isSelectedEntry() || event.session_id !== sessionId || event.backend !== 'claude' || event.runtime !== 'context_usage') return
       publishProviderRuntimeChanged({
         connection: scope.client,
         profileId: scope.profileId,
         profileGeneration: scope.generation,
         event,
       })
-    }),
-    onProviderUsage: guarded(backend => {
+    },
+    onProviderUsage: backend => {
+      if (!isSelectedEntry()) return
       publishProviderUsageChanged({
         connection: scope.client,
         profileId: scope.profileId,
@@ -7292,21 +7550,36 @@ function startSelectedStream(
         sessionId,
         backend,
       })
-    }),
-    onSideChatChanged: guarded(revision => {
+    },
+    onSideChatChanged: revision => {
+      if (!isLiveEntry()) return
       publishSideChatChanged({
         profileId: scope.profileId,
         profileGeneration: scope.generation,
         sessionId,
         revision,
       })
-    }),
-    onCanvasCommentsChanged: guarded(noticeCanvasComments),
+    },
+    onCanvasCommentsChanged: () => {
+      if (!isLiveEntry()) return
+      noticeCanvasComments()
+    },
   })
+  // If synchronous callbacks closed or superseded this entry before `stream()` returned, stop it immediately.
+  if (selectedStream === entry || warmTimelineStreams.get(sessionId) === entry) {
+    entry.stop = stop
+  } else {
+    stop()
+  }
 }
 
 function hasSelectedStream(sessionId: string | null): boolean {
-  return Boolean(sessionId && streamSessionId === sessionId && streamStop)
+  return Boolean(sessionId && selectedStream?.sessionId === sessionId)
+}
+
+function streamLatestSeqFor(sessionId: string): number {
+  if (selectedStream?.sessionId === sessionId) return selectedStream.latestSeq
+  return warmTimelineStreams.get(sessionId)?.latestSeq ?? 0
 }
 
 function queuedRunStatusMap(

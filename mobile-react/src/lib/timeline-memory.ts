@@ -284,9 +284,14 @@ export function snapshotMapWith(
   snapshots: Record<string, Snapshot>,
   sessionId: string,
   snapshot: Snapshot,
+  pinnedSessionId?: string | null,
 ): Record<string, Snapshot> {
   const candidates = Object.entries({ ...snapshots, [sessionId]: snapshot })
     .sort(([leftId, left], [rightId, right]) => {
+      if (pinnedSessionId && leftId !== rightId) {
+        if (leftId === pinnedSessionId) return -1
+        if (rightId === pinnedSessionId) return 1
+      }
       if (leftId === sessionId) return -1
       if (rightId === sessionId) return 1
       return (right.cachedAt ?? 0) - (left.cachedAt ?? 0) || leftId.localeCompare(rightId)
