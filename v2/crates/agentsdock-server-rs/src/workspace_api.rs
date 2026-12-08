@@ -473,8 +473,22 @@ async fn stream_inner(store: Arc<ServerStore>, method: Method, headers: HeaderMa
     }
 }
 
-async fn get_workspace_file(_auth: PlainHttpAuth, State(s): State<Arc<ServerStore>>, AxumPath(id): AxumPath<String>, Query(q): Query<PathQ>) -> Result<Json<serde_json::Value>, ApiError> { read_file_inner(s, id, q.path, false).await }
-async fn get_abs_file(_auth: PlainHttpAuth, State(s): State<Arc<ServerStore>>, AxumPath(id): AxumPath<String>, Query(q): Query<PathQ>) -> Result<Json<serde_json::Value>, ApiError> { read_file_inner(s, id, q.path, true).await }
+async fn get_workspace_file(_auth: PlainHttpAuth, State(s): State<Arc<ServerStore>>, headers: HeaderMap, AxumPath(id): AxumPath<String>, Query(q): Query<PathQ>) -> Result<Response, ApiError> {
+    let Json(val) = read_file_inner(s, id, q.path, false).await?;
+    let ae = headers.get(header::ACCEPT_ENCODING).and_then(|v| v.to_str().ok()).map(ToString::to_string);
+    let raw = serde_json::to_vec(&val).unwrap_or_else(|_| b"{}".to_vec());
+    Ok(tokio::task::spawn_blocking(move || crate::auth_middleware::gzip_buffered_response(ae.as_deref(), "application/json", raw, Vec::new()))
+        .await
+        .unwrap_or_else(|_| Json(val).into_response()))
+}
+async fn get_abs_file(_auth: PlainHttpAuth, State(s): State<Arc<ServerStore>>, headers: HeaderMap, AxumPath(id): AxumPath<String>, Query(q): Query<PathQ>) -> Result<Response, ApiError> {
+    let Json(val) = read_file_inner(s, id, q.path, true).await?;
+    let ae = headers.get(header::ACCEPT_ENCODING).and_then(|v| v.to_str().ok()).map(ToString::to_string);
+    let raw = serde_json::to_vec(&val).unwrap_or_else(|_| b"{}".to_vec());
+    Ok(tokio::task::spawn_blocking(move || crate::auth_middleware::gzip_buffered_response(ae.as_deref(), "application/json", raw, Vec::new()))
+        .await
+        .unwrap_or_else(|_| Json(val).into_response()))
+}
 async fn put_workspace_file(_auth: PlainHttpAuth, State(s): State<Arc<ServerStore>>, AxumPath(id): AxumPath<String>, Json(b): Json<WriteBody>) -> Result<Json<serde_json::Value>, ApiError> { write_file_inner(s, id, b, false).await }
 async fn put_abs_file(_auth: PlainHttpAuth, State(s): State<Arc<ServerStore>>, AxumPath(id): AxumPath<String>, Json(b): Json<WriteBody>) -> Result<Json<serde_json::Value>, ApiError> { write_file_inner(s, id, b, true).await }
 async fn preview_ws(_auth: PlainHttpAuth, State(s): State<Arc<ServerStore>>, m: Method, h: HeaderMap, AxumPath(id): AxumPath<String>, Query(q): Query<PathQ>) -> Result<Response, ApiError> { stream_inner(s, m, h, id, q, false, false).await }

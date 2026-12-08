@@ -1,4 +1,5 @@
 import { createReadStream, openAsBlob } from 'node:fs'
+import { createDownloadSpeedTracker, responseExpectedTotalBytes, type DownloadProgress } from '../shared/download-progress'
 import { parseProviderUsage, type ProviderUsageSnapshot, type UsageBackend } from '../shared/provider-usage'
 import { parseCodexAuthStatus } from '../shared/codex-auth'
 import type { BackgroundActivityItem, CanvasCommentAnchor, CanvasCommentInput, CanvasCommentThread, CanvasRecord, CanvasSummary, CodexKillWritersResult, CreateGroupChatInput, CreateSurfaceInput, CursorGoalInput, CursorRuntimeSnapshot, FolderOrder, GroupChat, GroupChatDetailSnapshot, GroupChatEvent, GroupChatListSnapshot, GroupChatMember, GroupChatMemberRef, GroupChatStreamPacket, HandoverTemplatePreference, RuntimeCliUpdate, SendGroupMessageInput, SessionExportFormat, Surface, UpdateGroupChatInput, UpdateSurfaceInput } from '../shared/types'
@@ -2260,13 +2261,19 @@ export class AgentServerClient {
   }
 
   /** The record without its source, about half of the download. A server without the `source` option sends the source too. */
-  getCanvas(sessionId: string, name: string): Promise<CanvasRecord> {
-    return this.get(`/api/sessions/${encodeURIComponent(sessionId)}/canvases/${encodeURIComponent(name)}?source=false`, this.configuration, CANVAS_REQUEST_TIMEOUT_MS)
+  getCanvas(sessionId: string, name: string, onProgress?: (progress: DownloadProgress) => void): Promise<CanvasRecord> {
+    const path = `/api/sessions/${encodeURIComponent(sessionId)}/canvases/${encodeURIComponent(name)}?source=false`
+    return onProgress
+      ? this.getJsonWithProgress(path, CANVAS_REQUEST_TIMEOUT_MS, onProgress)
+      : this.get(path, this.configuration, CANVAS_REQUEST_TIMEOUT_MS)
   }
 
   /** The source, with the revision it belongs to, for a record that came without it. */
-  getCanvasSource(sessionId: string, name: string): Promise<{ source: string; revision: number }> {
-    return this.get(`/api/sessions/${encodeURIComponent(sessionId)}/canvases/${encodeURIComponent(name)}/source`, this.configuration, CANVAS_REQUEST_TIMEOUT_MS)
+  getCanvasSource(sessionId: string, name: string, onProgress?: (progress: DownloadProgress) => void): Promise<{ source: string; revision: number }> {
+    const path = `/api/sessions/${encodeURIComponent(sessionId)}/canvases/${encodeURIComponent(name)}/source`
+    return onProgress
+      ? this.getJsonWithProgress(path, CANVAS_REQUEST_TIMEOUT_MS, onProgress)
+      : this.get(path, this.configuration, CANVAS_REQUEST_TIMEOUT_MS)
   }
 
   getCanvasState(sessionId: string, name: string): Promise<{ state: Record<string, unknown> }> {
@@ -2306,7 +2313,10 @@ export class AgentServerClient {
   }
 
   /** Static runtime files (shell.html, vendor.js) that frame the compiled Canvas bundle. */
-  async canvasRuntimeAsset(asset: 'shell.html' | 'vendor.js' | 'vendor.js.LEGAL.txt'): Promise<string> {
+  async canvasRuntimeAsset(
+    asset: 'shell.html' | 'vendor.js' | 'vendor.js.LEGAL.txt',
+    onProgress?: (progress: DownloadProgress) => void
+  ): Promise<string> {
     const configuration = this.configuration
     const headers = new Headers()
     this.applyAuth(headers, configuration)
@@ -2317,7 +2327,7 @@ export class AgentServerClient {
       signal: combineAbortSignals(configuration.abortController.signal, AbortSignal.timeout(CANVAS_REQUEST_TIMEOUT_MS))
     })
     if (!response.ok) throw new Error(`Canvas runtime asset ${asset} is unavailable (${response.status}).`)
-    return response.text()
+    return readResponseTextWithProgress(response, onProgress)
   }
 
   workspaceSearch(sessionId: string, query = '', limit = 100): Promise<WorkspaceSearchPage> {
@@ -2330,14 +2340,16 @@ export class AgentServerClient {
     return this.get(`/api/working-directories/complete?${query}`)
   }
 
-  workspaceFile(sessionId: string, path: string): Promise<WorkspaceFile> {
+  workspaceFile(sessionId: string, path: string, onProgress?: (progress: DownloadProgress) => void): Promise<WorkspaceFile> {
     const query = new URLSearchParams({ path })
-    return this.get(`/api/sessions/${encodeURIComponent(sessionId)}/workspace/file?${query}`)
+    const urlPath = `/api/sessions/${encodeURIComponent(sessionId)}/workspace/file?${query}`
+    return onProgress ? this.getJsonWithProgress(urlPath, DEFAULT_REQUEST_TIMEOUT_MS, onProgress) : this.get(urlPath)
   }
 
-  absoluteFile(sessionId: string, path: string): Promise<WorkspaceFile> {
+  absoluteFile(sessionId: string, path: string, onProgress?: (progress: DownloadProgress) => void): Promise<WorkspaceFile> {
     const query = new URLSearchParams({ path })
-    return this.get(`/api/sessions/${encodeURIComponent(sessionId)}/workspace/absolute-file?${query}`)
+    const urlPath = `/api/sessions/${encodeURIComponent(sessionId)}/workspace/absolute-file?${query}`
+    return onProgress ? this.getJsonWithProgress(urlPath, DEFAULT_REQUEST_TIMEOUT_MS, onProgress) : this.get(urlPath)
   }
 
   writeAbsoluteFile(sessionId: string, path: string, content: string, expectedRevision: string): Promise<WorkspaceFile> {
@@ -3282,6 +3294,17 @@ export class AgentServerClient {
     if (value?.revoked !== true) throw new Error('Share revocation was not confirmed.')
   }
 
+  private async getJsonWithProgress<T>(
+    path: string,
+    timeoutMs: number,
+    onProgress?: (progress: DownloadProgress) => void
+  ): Promise<T> {
+    const response = await this.fetchAuthorized(path, { signal: AbortSignal.timeout(timeoutMs) }, this.configuration)
+    if (!response.ok) await throwServerError(response)
+    const text = await readResponseTextWithProgress(response, onProgress)
+    return JSON.parse(text) as T
+  }
+
   private async request<T>(path: string, init: RequestInit = {}, configuration = this.configuration, maxResponseBytes?: number): Promise<T> {
     const response = await this.fetchAuthorized(path, init, configuration)
     if (!response.ok) await throwServerError(response, { maxResponseBytes })
@@ -3351,6 +3374,43 @@ export class AgentServerClient {
 
   private applyAuth(headers: Headers, configuration: ClientConfiguration): void {
     if (configuration.token) headers.set('X-AgentsDock-Token', configuration.token)
+  }
+}
+
+const STREAM_PROGRESS_INTERVAL_MS = 100
+
+async function readResponseTextWithProgress(
+  response: Response,
+  onProgress?: (progress: DownloadProgress) => void
+): Promise<string> {
+  if (!onProgress || !response.body) return response.text()
+  const totalBytes = responseExpectedTotalBytes(response.headers)
+  const speed = createDownloadSpeedTracker()
+  speed.reset(0)
+  let loadedBytes = 0
+  let lastEmitAt = 0
+  onProgress({ loadedBytes: 0, totalBytes, bytesPerSecond: null })
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder('utf-8')
+  let text = ''
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      loadedBytes += value.byteLength
+      text += decoder.decode(value, { stream: true })
+      const now = Date.now()
+      const bytesPerSecond = speed.sample(loadedBytes, now)
+      if (now - lastEmitAt >= STREAM_PROGRESS_INTERVAL_MS) {
+        lastEmitAt = now
+        onProgress({ loadedBytes, totalBytes, bytesPerSecond })
+      }
+    }
+    text += decoder.decode()
+    onProgress({ loadedBytes, totalBytes: totalBytes ?? loadedBytes, bytesPerSecond: speed.sample(loadedBytes) })
+    return text
+  } finally {
+    reader.releaseLock()
   }
 }
 

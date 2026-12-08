@@ -1314,6 +1314,8 @@ impl DesktopHostState {
         }
         let resp = req.send().await?;
         let status = resp.status().as_u16();
+        let has_content_encoding = resp.headers().get("content-encoding").is_some();
+        let uncompressed_length = resp.headers().get("x-uncompressed-length").cloned();
         let mut out_headers = HeaderMap::new();
         for key in [
             "content-type",
@@ -1324,13 +1326,29 @@ impl DesktopHostState {
             "cache-control",
             "content-disposition",
         ] {
+            if key == "content-length" && has_content_encoding {
+                continue;
+            }
             if let Some(v) = resp.headers().get(key) {
                 if let (Ok(hn), Ok(hv)) = (HeaderName::from_bytes(key.as_bytes()), HeaderValue::from_bytes(v.as_bytes())) {
                     out_headers.insert(hn, hv);
                 }
             }
         }
-        let bytes = if is_head { Bytes::new() } else { resp.bytes().await? };
+        let bytes = if is_head {
+            if has_content_encoding {
+                if let Some(len) = uncompressed_length {
+                    out_headers.insert(HeaderName::from_static("content-length"), len);
+                }
+            }
+            Bytes::new()
+        } else {
+            let body = resp.bytes().await?;
+            if let Ok(len) = HeaderValue::from_str(&body.len().to_string()) {
+                out_headers.insert(HeaderName::from_static("content-length"), len);
+            }
+            body
+        };
         Ok((status, out_headers, bytes))
     }
 

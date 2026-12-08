@@ -1,4 +1,8 @@
 use crate::auth_extractors::{HasServerStore, PlainHttpAuth};
+use crate::auth_middleware::{
+    accepts_gzip_encoding, gzip_buffered_response, is_compressible_file_mime,
+    OriginalAcceptEncoding, MAX_GZIP_FILE_BYTES,
+};
 use crate::range_stream::{
     parse_single_byte_range as parse_range_result, serve_range_file, RangeParseResult,
     RangeStreamOptions, DEFAULT_RANGE_CHUNK_BYTES,
@@ -10,9 +14,10 @@ use crate::surfaces_folders::{
 use agentsdock_core::timeline::client_safe_event;
 use agentsdock_proto::{AgentFile, Event};
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Extension, Multipart, Path, Query, State};
 use axum::http::header::{
-    CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, ETAG, IF_NONE_MATCH, VARY, X_CONTENT_TYPE_OPTIONS,
+    ACCEPT_ENCODING, ACCEPT_RANGES, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH,
+    CONTENT_TYPE, ETAG, IF_NONE_MATCH, RANGE, VARY, X_CONTENT_TYPE_OPTIONS,
 };
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -430,14 +435,15 @@ async fn list_files_route(_auth: PlainHttpAuth, State(st): State<Arc<FilesStore>
     json_with_etag(&headers, &payload)
 }
 
-async fn serve_session_file(_auth: PlainHttpAuth, State(st): State<Arc<FilesStore>>, Path((session_id, file_id)): Path<(String, String)>, method: Method, headers: HeaderMap) -> Response {
+async fn serve_session_file(_auth: PlainHttpAuth, State(st): State<Arc<FilesStore>>, Path((session_id, file_id)): Path<(String, String)>, method: Method, headers: HeaderMap, orig_ae: Option<Extension<OriginalAcceptEncoding>>) -> Response {
     if st.store.get_session(&session_id).ok().flatten().is_none() { return json_error(StatusCode::NOT_FOUND, "session not found"); }
     let Some(meta) = st.resolve_session_file(&session_id, &file_id) else { return json_error(StatusCode::NOT_FOUND, "file not found"); };
     let Some(path) = meta.path.as_deref() else { return json_error(StatusCode::NOT_FOUND, "file path missing"); };
-    serve_file_path(FsPath::new(path), &meta.name, &meta.mime_type, &headers, method == Method::HEAD, true).await
+    let ae = orig_ae.and_then(|Extension(v)| v.0).or_else(|| headers.get(ACCEPT_ENCODING).and_then(|v| v.to_str().ok()).map(ToString::to_string));
+    serve_file_path_with_encoding(FsPath::new(path), &meta.name, &meta.mime_type, &headers, ae.as_deref(), method == Method::HEAD, true).await
 }
 
-async fn serve_global_file(_auth: PlainHttpAuth, State(st): State<Arc<FilesStore>>, Path(file_id): Path<String>, Query(q): Query<GlobalFileQuery>, method: Method, headers: HeaderMap) -> Response {
+async fn serve_global_file(_auth: PlainHttpAuth, State(st): State<Arc<FilesStore>>, Path(file_id): Path<String>, Query(q): Query<GlobalFileQuery>, method: Method, headers: HeaderMap, orig_ae: Option<Extension<OriginalAcceptEncoding>>) -> Response {
     let meta = match q.session_id.as_deref() {
         Some(sid) => {
             if st.store.get_session(sid).ok().flatten().is_none() { return json_error(StatusCode::NOT_FOUND, "session not found"); }
@@ -447,7 +453,8 @@ async fn serve_global_file(_auth: PlainHttpAuth, State(st): State<Arc<FilesStore
     };
     let Some(meta) = meta else { return json_error(StatusCode::NOT_FOUND, "file not found"); };
     let Some(path) = meta.path.as_deref() else { return json_error(StatusCode::NOT_FOUND, "file path missing"); };
-    serve_file_path(FsPath::new(path), &meta.name, &meta.mime_type, &headers, method == Method::HEAD, false).await
+    let ae = orig_ae.and_then(|Extension(v)| v.0).or_else(|| headers.get(ACCEPT_ENCODING).and_then(|v| v.to_str().ok()).map(ToString::to_string));
+    serve_file_path_with_encoding(FsPath::new(path), &meta.name, &meta.mime_type, &headers, ae.as_deref(), method == Method::HEAD, false).await
 }
 
 async fn get_file_event_route(_auth: PlainHttpAuth, State(st): State<Arc<FilesStore>>, Path((session_id, file_id)): Path<(String, String)>) -> Response {
@@ -461,14 +468,15 @@ async fn get_file_event_route(_auth: PlainHttpAuth, State(st): State<Arc<FilesSt
     json_error(StatusCode::NOT_FOUND, "file event not found")
 }
 
-async fn serve_linked_file(_auth: PlainHttpAuth, State(st): State<Arc<FilesStore>>, Path(session_id): Path<String>, Query(q): Query<LinkFileQuery>, method: Method, headers: HeaderMap) -> Response {
+async fn serve_linked_file(_auth: PlainHttpAuth, State(st): State<Arc<FilesStore>>, Path(session_id): Path<String>, Query(q): Query<LinkFileQuery>, method: Method, headers: HeaderMap, orig_ae: Option<Extension<OriginalAcceptEncoding>>) -> Response {
     let Some(sess) = st.store.get_session(&session_id).ok().flatten() else { return json_error(StatusCode::NOT_FOUND, "session not found"); };
     let target = q.target.trim();
     if target.is_empty() || target.contains('\0') { return json_error(StatusCode::BAD_REQUEST, "invalid file target"); }
     let Some(resolved) = resolve_safe_linked_path(&sess.cwd, &st.session_files_dir(&session_id), target) else { return json_error(StatusCode::NOT_FOUND, "linked file not found"); };
     let filename = resolved.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
     let mime = effective_content_type(&filename, None);
-    serve_file_path(&resolved, &filename, &mime, &headers, method == Method::HEAD, false).await
+    let ae = orig_ae.and_then(|Extension(v)| v.0).or_else(|| headers.get(ACCEPT_ENCODING).and_then(|v| v.to_str().ok()).map(ToString::to_string));
+    serve_file_path_with_encoding(&resolved, &filename, &mime, &headers, ae.as_deref(), method == Method::HEAD, false).await
 }
 
 async fn serve_blob_route(_auth: PlainHttpAuth, State(st): State<Arc<FilesStore>>, Path(sha256): Path<String>, method: Method, headers: HeaderMap) -> Response {
@@ -496,6 +504,50 @@ async fn serve_blob_route(_auth: PlainHttpAuth, State(st): State<Arc<FilesStore>
 }
 
 pub async fn serve_file_path(path: &FsPath, filename: &str, content_type: &str, req_headers: &HeaderMap, head_only: bool, immutable_cache: bool) -> Response {
+    let ae = req_headers.get(ACCEPT_ENCODING).and_then(|v| v.to_str().ok()).map(ToString::to_string);
+    serve_file_path_with_encoding(path, filename, content_type, req_headers, ae.as_deref(), head_only, immutable_cache).await
+}
+
+async fn serve_file_path_with_encoding(
+    path: &FsPath,
+    filename: &str,
+    content_type: &str,
+    req_headers: &HeaderMap,
+    accept_encoding: Option<&str>,
+    head_only: bool,
+    immutable_cache: bool,
+) -> Response {
+    if !head_only
+        && !req_headers.contains_key(RANGE)
+        && accepts_gzip_encoding(accept_encoding)
+        && is_compressible_file_mime(content_type)
+    {
+        if let Ok(meta) = tokio::fs::metadata(path).await {
+            if meta.is_file() && meta.len() >= 128 && meta.len() <= MAX_GZIP_FILE_BYTES {
+                let path_owned = path.to_path_buf();
+                let ae_owned = accept_encoding.map(ToString::to_string);
+                let ct_owned = content_type.to_string();
+                let disp = rfc5987_content_disposition("inline", filename);
+                if let Ok(Ok(raw)) = tokio::task::spawn_blocking(move || std::fs::read(&path_owned)).await {
+                    let mut extra = vec![
+                        (ACCEPT_RANGES, HeaderValue::from_static("bytes")),
+                        (X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
+                    ];
+                    if let Ok(v) = HeaderValue::from_str(&disp) {
+                        extra.push((CONTENT_DISPOSITION, v));
+                    }
+                    if immutable_cache {
+                        extra.push((CACHE_CONTROL, HeaderValue::from_static("private, max-age=31536000, immutable")));
+                    }
+                    return tokio::task::spawn_blocking(move || {
+                        gzip_buffered_response(ae_owned.as_deref(), &ct_owned, raw, extra)
+                    })
+                    .await
+                    .unwrap_or_else(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "compression failed"));
+                }
+            }
+        }
+    }
     serve_range_file(
         path,
         req_headers,
@@ -663,5 +715,86 @@ mod tests {
         assert_eq!(resp.headers().get("x-content-type-options").unwrap(), "nosniff");
         assert_eq!(resp.text().await.unwrap(), "hello blob");
         assert_eq!(client.head(format!("{}/api/blobs/{}", base, sha)).send().await.unwrap().status(), reqwest::StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn files_gzip_compressible_text_and_skip_range_head_and_binary() {
+        use axum::middleware;
+        use flate2::read::GzDecoder;
+        use std::io::Read;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ServerStore::open(dir.path().join("gz.sqlite3").to_str().unwrap(), "test".into(), String::new()).unwrap());
+        let sess = store.create_session(None, "Gzip".into(), Backend::Claude, None, None, None, None).unwrap();
+        let files_store = Arc::new(FilesStore::new(store.clone(), dir.path().to_path_buf()));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = router_with_state(files_store)
+            .layer(middleware::from_fn_with_state(store, crate::http_compat::global_security_and_framing_middleware));
+        tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
+        let base = format!("http://{}", addr);
+        let raw_client = reqwest::Client::builder().no_gzip().build().unwrap();
+
+        let html = format!("<!doctype html><html><body>{}</body></html>", "<div class=\"step\">trajectory frame 0.123456</div>\n".repeat(1500));
+        let boundary = "----gzbound123";
+        let html_mp = format!(
+            "--{b}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"trajectory.html\"\r\nContent-Type: text/html\r\n\r\n{html}\r\n--{b}--\r\n",
+            b = boundary
+        );
+        let up_html: Value = raw_client.post(format!("{}/api/sessions/{}/files", base, sess.id))
+            .header("content-type", format!("multipart/form-data; boundary={}", boundary))
+            .body(html_mp).send().await.unwrap().json().await.unwrap();
+        let html_id = up_html["file"]["id"].as_str().unwrap().to_string();
+
+        let png_bytes: Vec<u8> = b"\x89PNG\r\n\x1a\n".iter().copied().chain((0..4096).map(|i| (i % 251) as u8)).collect();
+        let mut png_mp = Vec::new();
+        png_mp.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"frame.png\"\r\nContent-Type: image/png\r\n\r\n").as_bytes());
+        png_mp.extend_from_slice(&png_bytes);
+        png_mp.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let up_png: Value = raw_client.post(format!("{}/api/sessions/{}/files", base, sess.id))
+            .header("content-type", format!("multipart/form-data; boundary={}", boundary))
+            .body(png_mp).send().await.unwrap().json().await.unwrap();
+        let png_id = up_png["file"]["id"].as_str().unwrap().to_string();
+
+        // 1. Non-Range GET HTML with Accept-Encoding: gzip -> compressed + exact Content-Length + X-Uncompressed-Length
+        let resp = raw_client.get(format!("{}/api/sessions/{}/files/{}", base, sess.id, html_id))
+            .header("accept-encoding", "gzip, deflate")
+            .send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(resp.headers().get("content-encoding").and_then(|v| v.to_str().ok()), Some("gzip"));
+        assert_eq!(resp.headers().get("x-uncompressed-length").and_then(|v| v.to_str().ok()), Some(html.len().to_string().as_str()));
+        let wire_cl: usize = resp.headers().get("content-length").unwrap().to_str().unwrap().parse().unwrap();
+        let wire_body = resp.bytes().await.unwrap();
+        assert_eq!(wire_cl, wire_body.len());
+        assert!(wire_body.len() < html.len() / 5, "expected strong gzip compression, got {} vs {}", wire_body.len(), html.len());
+        let mut decoded = String::new();
+        GzDecoder::new(&wire_body[..]).read_to_string(&mut decoded).unwrap();
+        assert_eq!(decoded, html);
+
+        // 2. Range GET HTML -> 206 Partial Content without gzip
+        let range_resp = raw_client.get(format!("{}/api/sessions/{}/files/{}", base, sess.id, html_id))
+            .header("accept-encoding", "gzip")
+            .header("range", "bytes=0-99")
+            .send().await.unwrap();
+        assert_eq!(range_resp.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+        assert!(range_resp.headers().get("content-encoding").is_none());
+        assert_eq!(range_resp.bytes().await.unwrap().as_ref(), &html.as_bytes()[..100]);
+
+        // 3. HEAD HTML -> 200 with exact uncompressed Content-Length and no Content-Encoding
+        let head_resp = raw_client.head(format!("{}/api/sessions/{}/files/{}", base, sess.id, html_id))
+            .header("accept-encoding", "gzip")
+            .send().await.unwrap();
+        assert_eq!(head_resp.status(), reqwest::StatusCode::OK);
+        assert!(head_resp.headers().get("content-encoding").is_none());
+        assert_eq!(head_resp.headers().get("content-length").and_then(|v| v.to_str().ok()), Some(html.len().to_string().as_str()));
+
+        // 4. Binary PNG -> never gzipped
+        let png_resp = raw_client.get(format!("{}/api/sessions/{}/files/{}", base, sess.id, png_id))
+            .header("accept-encoding", "gzip")
+            .send().await.unwrap();
+        assert_eq!(png_resp.status(), reqwest::StatusCode::OK);
+        assert!(png_resp.headers().get("content-encoding").is_none());
+        assert_eq!(png_resp.bytes().await.unwrap().as_ref(), png_bytes.as_slice());
     }
 }

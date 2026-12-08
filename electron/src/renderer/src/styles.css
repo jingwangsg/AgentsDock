@@ -2430,6 +2430,21 @@ button.tool-event-toggle:hover { background: #242424; }
 .update-toast .primary-button, .update-toast .icon-button { flex: none; -webkit-app-region: no-drag; }
 /* A download's line has no controls and stays for the whole download, so clicks reach what is under it. */
 .update-toast.file-save-notice { pointer-events: none; }
+.file-save-notice-body { min-width: 0; flex: 1; display: grid; gap: 6px; }
+.file-save-notice-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+.download-progress-view { width: min(280px, 100%); display: grid; gap: 6px; justify-items: stretch; }
+.download-progress-view.compact { width: min(240px, 100%); gap: 4px; }
+.download-progress-label { font-size: var(--text-size-label); color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.download-progress-track { position: relative; width: 100%; height: 4px; border-radius: 999px; overflow: hidden; background: rgba(128, 138, 152, 0.28); }
+.download-progress-fill { height: 100%; border-radius: 999px; background: var(--accent, #58a6ff); transition: width 120ms linear; }
+.download-progress-fill.indeterminate { position: absolute; top: 0; bottom: 0; width: 35%; animation: download-progress-indeterminate 1.2s cubic-bezier(0.4, 0, 0.2, 1) infinite; }
+@keyframes download-progress-indeterminate { 0% { left: -35%; } 100% { left: 100%; } }
+.download-progress-metrics, .download-progress-speed { font-size: var(--text-size-caption); color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.download-progress-overlay { position: absolute; left: 50%; bottom: 18px; transform: translateX(-50%); z-index: 6; padding: 8px 12px; border-radius: 10px; background: rgba(18, 22, 28, 0.84); border: 1px solid rgba(255, 255, 255, 0.14); backdrop-filter: blur(8px); box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35); pointer-events: none; }
+.download-progress-overlay .download-progress-label { color: #eef4fb; }
+.download-progress-overlay .download-progress-metrics { color: #b7c6d8; }
+.download-progress-banner { position: absolute; top: 8px; left: 50%; transform: translateX(-50%); z-index: 5; padding: 6px 10px; border-radius: 8px; background: var(--surface); border: 1px solid var(--border); box-shadow: 0 6px 18px rgba(0, 0, 0, 0.22); pointer-events: none; }
+.workspace-editor-image-viewer, .workspace-editor-pdf-viewer { position: relative; }
 .emergency-toast { width: 100%; display: flex; align-items: flex-start; gap: 10px; padding: 11px 12px; color: #ffe1df; background: #44201f; border: 1px solid #9a4541; border-radius: 8px; box-shadow: 0 12px 30px #0009; pointer-events: auto; -webkit-app-region: no-drag; }
 .emergency-toast > svg { flex: none; margin-top: 2px; color: #ff7772; }
 .emergency-toast > div { min-width: 0; flex: 1; display: grid; gap: 3px; }

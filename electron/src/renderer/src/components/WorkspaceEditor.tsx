@@ -1,4 +1,5 @@
 import { t, useLocale } from '../lib/i18n'
+import { DownloadProgressBar, usePreviewDownloadProgress } from './DownloadProgressBar'
 import {
   lazy,
   memo,
@@ -3808,11 +3809,11 @@ export function WorkspaceEditor({
             </div>
           </header>
           {!file.loaded
-            ? <div className="workspace-editor-loading">
-              {file.loading && <LoaderCircle className="spin" size={17} />}
-              <span>{file.error || t('editor.loadingFile')}</span>
-              {!file.loading && <button type="button" onClick={() => void ensureFileLoaded(file.path)}>{t('editor.retry')}</button>}
-            </div>
+            ? <WorkspaceFileLoadingView
+              sessionId={session.id}
+              file={file}
+              onRetry={() => void ensureFileLoaded(file.path)}
+            />
             : file.viewerKind === 'image'
               ? mediaSource
                 ? <WorkspaceImageViewer source={mediaSource} label={editorContentLabel(file)} />
@@ -5448,21 +5449,60 @@ function workspaceMediaSource(
   }
 }
 
+function WorkspaceFileLoadingView({
+  sessionId,
+  file,
+  onRetry
+}: {
+  sessionId: string
+  file: OpenWorkspaceFile
+  onRetry: () => void
+}) {
+  useLocale()
+  const progressKey = !file.loading
+    ? null
+    : file.origin === 'artifact' && file.artifact
+      ? `artifact:${sessionId}:${file.artifact.id}`
+      : file.origin === 'external'
+        ? `absolute:${sessionId}:${file.path}`
+        : `workspace:${sessionId}:${file.path}`
+  const progress = usePreviewDownloadProgress(progressKey)
+  if (!file.loading) {
+    return <div className="workspace-editor-loading">
+      <span>{file.error || t('editor.loadingFile')}</span>
+      <button type="button" onClick={onRetry}>{t('editor.retry')}</button>
+    </div>
+  }
+  return <div className="workspace-editor-loading">
+    <LoaderCircle className="spin" size={17} />
+    <DownloadProgressBar label={file.error || t('editor.loadingFile')} progress={progress} />
+  </div>
+}
+
 function WorkspaceImageViewer({ source, label }: { source: string; label: string }) {
   useLocale()
   const [failed, setFailed] = useState(false)
-  useEffect(() => setFailed(false), [source])
+  const [loaded, setLoaded] = useState(false)
+  useEffect(() => { setFailed(false); setLoaded(false) }, [source])
+  const progress = usePreviewDownloadProgress(loaded || failed ? null : `media:${source}`)
   return <div className="workspace-editor-image-viewer">
     {failed
       ? <div className="workspace-editor-loading">{t('editor.agentsdockCouldNotDecodeThisImage')}</div>
-      : <img src={source} alt={label} onError={() => setFailed(true)} />}
+      : <>
+        <img src={source} alt={label} onLoad={() => setLoaded(true)} onError={() => { setFailed(true); setLoaded(true) }} />
+        {!loaded && progress && <div className="download-progress-overlay"><DownloadProgressBar label={label} progress={progress} compact /></div>}
+      </>}
   </div>
 }
 
 function WorkspacePdfViewer({ source, label }: { source: string; label: string }) {
   useLocale()
+  const [loaded, setLoaded] = useState(false)
+  useEffect(() => { setLoaded(false) }, [source])
+  const progress = usePreviewDownloadProgress(loaded ? null : `media:${source}`)
   return <div className="workspace-editor-pdf-viewer">
-    <iframe src={source} title={t('editor.pdfPreviewOf', { name: label })} />
+    <iframe src={source} title={t('editor.pdfPreviewOf', { name: label })} onLoad={() => setLoaded(true)} />
+    {!loaded && progress && <div className="download-progress-overlay"><DownloadProgressBar label={label} progress={progress} compact /></div>}
   </div>
 }
 

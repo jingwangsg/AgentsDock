@@ -1,23 +1,23 @@
 import { Pressable, StyleSheet, View } from 'react-native'
-import { ActivityIndicator } from '../material/ActivityIndicator'
 import { Download, RefreshCw, X } from 'lucide-react-native'
+import type { DownloadProgress } from '../../lib/download-progress'
 import { Text } from '../AppText'
+import { DownloadProgressView } from './DownloadProgressView'
 
 // What the app draws while a video opens and when it fails, shared by the
 // Android stream player and the iOS staged download and player.
 
-export function VideoLoadingStatus({ percent }: { percent?: number | null }) {
-  return <View
-    accessible
-    accessibilityRole="progressbar"
-    accessibilityLabel="Loading video"
-    accessibilityValue={percent == null ? undefined : { min: 0, max: 100, now: percent }}
-    pointerEvents="none"
-    style={styles.videoStatus}
-  >
-    <ActivityIndicator color="white" />
-    {/* Only the iOS staged download knows a percent; it can take long enough to need one. */}
-    <Text style={styles.videoLoadingText}>{percent == null ? 'Loading video…' : `Loading video… ${percent}%`}</Text>
+export function VideoLoadingStatus({ percent, progress }: { percent?: number | null; progress?: DownloadProgress | null }) {
+  const effectiveProgress: DownloadProgress | null = progress ?? (percent != null
+    ? { loadedBytes: percent, totalBytes: 100, bytesPerSecond: null }
+    : null)
+  return <View pointerEvents="none" style={styles.videoStatus}>
+    <DownloadProgressView
+      label={percent == null ? 'Loading video…' : `Loading video… ${percent}%`}
+      progress={effectiveProgress}
+      tone="dark"
+      pointerEvents="none"
+    />
   </View>
 }
 

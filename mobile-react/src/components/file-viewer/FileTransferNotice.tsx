@@ -1,5 +1,6 @@
 import { Pressable, StyleSheet, View } from 'react-native'
 import { ActivityIndicator } from '../material/ActivityIndicator'
+import { formatTransferSpeed } from '../../lib/download-progress'
 import { formatBytes } from '../../lib/format'
 import { isFileTransferBusy, type FileTransferState } from '../../lib/file-transfer'
 import { usePalette } from '../../theme'
@@ -15,9 +16,11 @@ export function FileTransferNotice({ state, onCancel, onDismiss }: { state: File
     : state.phase === 'saving' ? `Saving ${state.filename} to the selected folder…`
       : state.phase === 'sharing' ? 'Choose an app in the share sheet.'
         : `Downloading ${state.filename}…`)
-  const progress = state.phase === 'downloading'
+  const speed = state.phase === 'downloading' ? formatTransferSpeed(state.bytesPerSecond) : ''
+  const baseProgress = state.phase === 'downloading'
     ? fraction == null ? `${formatBytes(state.bytesWritten ?? 0) || '0 B'} downloaded` : `${Math.floor(fraction * 100)}% · ${formatBytes(state.bytesWritten ?? 0) || '0 B'} of ${formatBytes(state.totalBytes)}`
     : ''
+  const progress = baseProgress && speed ? `${baseProgress} · ${speed}` : baseProgress
   return <View testID="file-transfer-notice" accessibilityRole={state.phase === 'error' ? 'alert' : undefined} accessibilityLiveRegion="polite" style={[styles.notice, { backgroundColor: colors.surface, borderColor: state.phase === 'error' ? colors.red : colors.border }]}>
     {busy ? <ActivityIndicator size="small" color={colors.blue} /> : null}
     <View style={styles.body}>

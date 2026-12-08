@@ -14,6 +14,7 @@ import {
 } from 'react'
 import { CheckCircle2, LoaderCircle, RotateCcw, Siren, X } from 'lucide-react'
 import type { AppUpdateStatus, FileSaveProgress } from '@shared/types'
+import { downloadProgressFraction, formatTransferSpeed } from '@shared/download-progress'
 import { normalizeSecurePeerJoinTarget } from '@shared/secure-peer'
 import { openInZedInput } from '@shared/ssh-host-alias'
 import { isLoopbackHostname } from '@shared/team-hub-url'
@@ -1200,9 +1201,26 @@ function FileSaveNotices() {
   })), [])
 
   // No live-region role: a screen reader would read every update aloud.
-  return Object.values(saves).map(save => <div key={save.saveId} className="update-toast file-save-notice"><span>{save.total
-    ? t('fileDownload.progress', { name: save.name, written: formatBytes(save.written), total: formatBytes(save.total), percent: Math.floor(save.written / save.total * 100) })
-    : t('fileDownload.progressWithoutTotal', { name: save.name, written: formatBytes(save.written) })}</span></div>)
+  return Object.values(saves).map(save => {
+    const fraction = downloadProgressFraction(save.written, save.total)
+    const speed = formatTransferSpeed(save.bytesPerSecond)
+    return <div key={save.saveId} className="update-toast file-save-notice">
+      <div className="file-save-notice-body">
+        <div className="file-save-notice-head">
+          <span>{save.total
+            ? t('fileDownload.progress', { name: save.name, written: formatBytes(save.written), total: formatBytes(save.total), percent: Math.floor(save.written / save.total * 100) })
+            : t('fileDownload.progressWithoutTotal', { name: save.name, written: formatBytes(save.written) })}</span>
+          {speed && <span className="download-progress-speed">{speed}</span>}
+        </div>
+        <div className="download-progress-track">
+          <div
+            className={`download-progress-fill${fraction == null ? ' indeterminate' : ''}`}
+            style={fraction != null ? { width: `${Math.round(fraction * 100)}%` } : undefined}
+          />
+        </div>
+      </div>
+    </div>
+  })
 }
 
 const STATUS_NOTICE_TIMEOUT_MS = 4_500

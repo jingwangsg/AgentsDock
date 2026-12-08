@@ -92097,15 +92097,90 @@ class GzipWhenAcceptedRoute(APIRoute):
                 if etag in (tag.strip() for tag in request.headers.get("if-none-match", "").split(",")):
                     return Response(status_code=304, headers=validators)
                 response.headers.update(validators)
-            if "gzip" in request.headers.get("accept-encoding", ""):
+            raw_len = len(response.body)
+            response.headers["X-Uncompressed-Length"] = str(raw_len)
+            if "gzip" in request.headers.get("accept-encoding", "").lower():
                 packed = await asyncio.get_running_loop().run_in_executor(
                     GZIP_EXECUTOR, functools.partial(gzip.compress, response.body, compresslevel=6))
                 # gzip's header and trailer add 20 bytes: a short body (an 11-byte empty list) would grow, so it stays plain.
-                if len(packed) < len(response.body):
+                if len(packed) < raw_len:
                     response.body = packed
                     response.headers["Content-Encoding"] = "gzip"
                     response.headers["Content-Length"] = str(len(response.body))
             return response
+
+        return respond
+
+
+MAX_GZIP_FILE_BYTES = 16 * 1024 * 1024
+
+
+def _is_compressible_file_media_type(media_type: str | None) -> bool:
+    base = (media_type or "").split(";", 1)[0].strip().lower()
+    if not base:
+        return False
+    if base.startswith("text/"):
+        return True
+    if base in {
+        "application/json",
+        "application/javascript",
+        "application/x-javascript",
+        "application/xml",
+        "application/xhtml+xml",
+        "application/x-ndjson",
+        "application/toml",
+        "application/yaml",
+        "image/svg+xml",
+    }:
+        return True
+    return base.endswith("+json") or base.endswith("+xml")
+
+
+class GzipCompressibleFileRoute(APIRoute):
+    """Gzip non-Range GET FileResponses for text/HTML/JSON/SVG files up to 16 MiB."""
+
+    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        build_response = super().get_route_handler()
+
+        async def respond(request: Request) -> Response:
+            response = await build_response(request)
+            if (
+                request.method.upper() != "GET"
+                or "range" in request.headers
+                or not isinstance(response, FileResponse)
+                or response.status_code != 200
+                or not _is_compressible_file_media_type(response.media_type)
+                or "gzip" not in request.headers.get("accept-encoding", "").lower()
+            ):
+                return response
+            file_path = Path(str(response.path))
+            try:
+                stat_result = await asyncio.to_thread(os.stat, file_path)
+            except OSError:
+                return response
+            raw_len = stat_result.st_size
+            if raw_len < 128 or raw_len > MAX_GZIP_FILE_BYTES:
+                return response
+
+            def _read_and_compress() -> bytes:
+                return gzip.compress(file_path.read_bytes(), compresslevel=6)
+
+            try:
+                packed = await asyncio.get_running_loop().run_in_executor(GZIP_EXECUTOR, _read_and_compress)
+            except OSError:
+                return response
+            if len(packed) >= raw_len:
+                return response
+            headers = {
+                k: v for k, v in response.headers.items()
+                if k.lower() not in {"content-length", "content-encoding"}
+            }
+            headers["Vary"] = "Accept-Encoding"
+            headers["Accept-Ranges"] = "bytes"
+            headers["Content-Encoding"] = "gzip"
+            headers["Content-Length"] = str(len(packed))
+            headers["X-Uncompressed-Length"] = str(raw_len)
+            return Response(content=packed, status_code=200, media_type=response.media_type, headers=headers)
 
         return respond
 
@@ -112600,7 +112675,6 @@ async def search_session_workspace(
     return await asyncio.to_thread(search_workspace_files_sync, session_id, q, limit)
 
 
-@app.get("/api/sessions/{session_id}/workspace/file")
 async def get_session_workspace_file(
     session_id: str,
     path: str = Query(min_length=1, max_length=MAX_WORKSPACE_PATH_CHARS),
@@ -112608,12 +112682,27 @@ async def get_session_workspace_file(
     return await asyncio.to_thread(read_workspace_file_sync, session_id, path)
 
 
-@app.get("/api/sessions/{session_id}/workspace/absolute-file")
+app.router.add_api_route(
+    "/api/sessions/{session_id}/workspace/file",
+    get_session_workspace_file,
+    methods=["GET"],
+    route_class_override=GzipWhenAcceptedRoute,
+)
+
+
 async def get_session_absolute_file(
     session_id: str,
     path: str = Query(min_length=1, max_length=MAX_WORKSPACE_PATH_CHARS),
 ) -> dict[str, Any]:
     return await asyncio.to_thread(read_absolute_file_sync, session_id, path)
+
+
+app.router.add_api_route(
+    "/api/sessions/{session_id}/workspace/absolute-file",
+    get_session_absolute_file,
+    methods=["GET"],
+    route_class_override=GzipWhenAcceptedRoute,
+)
 
 
 @app.get("/api/sessions/{session_id}/workspace/preview")
@@ -115272,8 +115361,6 @@ async def get_session_file_event(session_id: str, file_id: str) -> dict[str, Any
     return {"event": event}
 
 
-@app.get("/api/sessions/{session_id}/links/file")
-@app.head("/api/sessions/{session_id}/links/file")
 async def get_session_linked_file(session_id: str, target: str) -> FileResponse:
     if session_id not in STORE.sessions:
         raise HTTPException(status_code=404, detail="session not found")
@@ -115286,8 +115373,14 @@ async def get_session_linked_file(session_id: str, target: str) -> FileResponse:
     )
 
 
-@app.get("/api/sessions/{session_id}/files/{file_id}")
-@app.head("/api/sessions/{session_id}/files/{file_id}")
+app.router.add_api_route(
+    "/api/sessions/{session_id}/links/file",
+    get_session_linked_file,
+    methods=["GET", "HEAD"],
+    route_class_override=GzipCompressibleFileRoute,
+)
+
+
 async def get_session_file(session_id: str, file_id: str) -> FileResponse:
     if session_id not in STORE.sessions:
         raise HTTPException(status_code=404, detail="session not found")
@@ -115306,8 +115399,14 @@ async def get_session_file(session_id: str, file_id: str) -> FileResponse:
     )
 
 
-@app.get("/api/files/{file_id}")
-@app.head("/api/files/{file_id}")
+app.router.add_api_route(
+    "/api/sessions/{session_id}/files/{file_id}",
+    get_session_file,
+    methods=["GET", "HEAD"],
+    route_class_override=GzipCompressibleFileRoute,
+)
+
+
 async def get_file(
     file_id: str,
     session_id: str | None = Query(default=None, min_length=1),
@@ -115335,6 +115434,14 @@ async def get_file(
         filename=meta.get("filename"),
         content_disposition_type="inline",
     )
+
+
+app.router.add_api_route(
+    "/api/files/{file_id}",
+    get_file,
+    methods=["GET", "HEAD"],
+    route_class_override=GzipCompressibleFileRoute,
+)
 
 
 SERVER_LOG_FORMAT = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"

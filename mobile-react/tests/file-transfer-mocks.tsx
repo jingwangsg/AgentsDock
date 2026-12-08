@@ -8,28 +8,30 @@ export const useWindowDimensions = () => ({ width: testWidth, height: 1024, scal
 export const Paths = { cache: 'file:///synthetic-cache' }
 export const cacheDirectory = 'file:///synthetic-cache/'
 const data = new Map<string, number>()
+const contents = new Map<string, string>()
 const directories = new Set<string>()
 const pathFor = (parts: Array<string | { uri: string }>) => parts.map((part, index) => (typeof part === 'string' ? part : part.uri).replace(index ? /^\/+|\/+$/g : /\/+$/g, '')).join('/')
 export const nativeTransfer = {
   pickerCalls: 0,
-  downloads: [] as Array<{ url: string; file: File; options: { headers?: Record<string, string>; signal?: AbortSignal; onProgress?: (progress: { bytesWritten: number; totalBytes: number }) => void } }>,
+  downloads: [] as Array<{ url: string; file: File; options: { headers?: Record<string, string>; signal?: AbortSignal; idempotent?: boolean; onProgress?: (progress: { bytesWritten: number; totalBytes: number }) => void } }>,
   shares: [] as string[],
   copies: [] as Array<{ from: string; to: string; overwrite?: boolean; directoryTarget: boolean }>,
   deleted: [] as string[],
   picker: async () => new Directory('file:///user-selected-folder'),
-  download: async (file: File) => { data.set(file.uri, 100); return file },
+  download: async (file: File, _url?: string, _options?: { headers?: Record<string, string>; signal?: AbortSignal; idempotent?: boolean; onProgress?: (progress: { bytesWritten: number; totalBytes: number }) => void }) => { data.set(file.uri, 100); return file },
   copy: async (_source: File, _destination: File) => {},
   sharingAvailable: true,
   share: async () => {},
   reset() {
     this.pickerCalls = 0; this.downloads = []; this.shares = []; this.copies = []; this.deleted = []
-    data.clear(); directories.clear()
+    data.clear(); contents.clear(); directories.clear()
     this.picker = async () => new Directory('file:///user-selected-folder')
     this.download = async file => { data.set(file.uri, 100); return file }
     this.copy = async () => {}
     this.sharingAvailable = true; this.share = async () => {}
   },
   put(uri: string, bytes: number) { data.set(uri, bytes) },
+  putText(uri: string, text: string) { contents.set(uri, text); data.set(uri, new TextEncoder().encode(text).byteLength) },
   files() { return new Map(data) },
 }
 export class Directory {
@@ -42,7 +44,7 @@ export class Directory {
   delete() {
     nativeTransfer.deleted.push(this.uri)
     directories.delete(this.uri)
-    for (const uri of data.keys()) if (uri.startsWith(`${this.uri}/`)) data.delete(uri)
+    for (const uri of data.keys()) if (uri.startsWith(`${this.uri}/`)) { data.delete(uri); contents.delete(uri) }
   }
 }
 export class File {
@@ -52,16 +54,25 @@ export class File {
   get parentDirectory() { return new Directory(this.uri.slice(0, this.uri.lastIndexOf('/'))) }
   get exists() { return data.has(this.uri) }
   get size() { return data.get(this.uri) ?? null }
+  async text() { return contents.get(this.uri) ?? '' }
+  delete() {
+    nativeTransfer.deleted.push(this.uri)
+    data.delete(this.uri)
+    contents.delete(this.uri)
+  }
   rename(name: string) {
     const old = this.uri
     this.uri = pathFor([this.parentDirectory, name])
     const size = data.get(old)
+    const text = contents.get(old)
     data.delete(old)
+    contents.delete(old)
     if (size != null) data.set(this.uri, size)
+    if (text != null) contents.set(this.uri, text)
   }
-  static async downloadFileAsync(url: string, file: File, options: { headers?: Record<string, string>; signal?: AbortSignal; onProgress?: (progress: { bytesWritten: number; totalBytes: number }) => void }) {
+  static async downloadFileAsync(url: string, file: File, options: { headers?: Record<string, string>; signal?: AbortSignal; idempotent?: boolean; onProgress?: (progress: { bytesWritten: number; totalBytes: number }) => void }) {
     nativeTransfer.downloads.push({ url, file, options })
-    return nativeTransfer.download(file)
+    return nativeTransfer.download(file, url, options)
   }
   async copy(target: File | Directory, options: { overwrite?: boolean } = {}) {
     const destination = target instanceof Directory ? new File(target, this.name) : target
@@ -83,7 +94,7 @@ export async function notificationAsync() {}
 export function FlashList({ data: items = [], renderItem, ListEmptyComponent }: any) { return createElement('List', {}, items.length ? items.map((item: any, index: number) => createElement('Row', { key: index }, renderItem({ item, index }))) : ListEmptyComponent) }
 // Preview engines and native pixels are outside this transfer test. Keep their
 // public fallback Download callback so that production viewer routing runs.
-export const previewProps: { loadText?: (limit: number) => Promise<{ content: string; truncated: boolean }> } = {}
+export const previewProps: { loadText?: (limit: number, options?: { signal?: AbortSignal; onProgress?: (progress: { loadedBytes: number; totalBytes: number | null; bytesPerSecond: number | null; label?: string }) => void }) => Promise<{ content: string; truncated: boolean }> } = {}
 export function FilePreview({ onDownload, loadText }: any) { previewProps.loadText = loadText; return createElement('Pressable', { testID: 'preview-fallback-download', onPress: onDownload }) }
 export function ArtifactVideoPlayer({ onDownload }: any) { return createElement('Pressable', { testID: 'video-fallback-download', onPress: onDownload }) }
 export function VideoThumbnailLoader() { return null }

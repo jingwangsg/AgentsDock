@@ -14,6 +14,7 @@ import {
   workspaceMarkdownPaneVisibility,
   type WorkspaceMarkdownMode,
 } from '../../editor/workspaceEditorLayout'
+import { createDownloadSpeedTracker, type DownloadProgress } from '../../lib/download-progress'
 import { mobileFileViewerKind, mobileTextPreviewLimit, type MobileFileViewerLayout } from '../../lib/file-viewer'
 import { HTML_PAGE_BASE_URL, buildHtmlPage, htmlPageNamesExternalResources } from '../../lib/html-page'
 import { dismissAppKeyboard } from '../../lib/app-keyboard'
@@ -23,7 +24,13 @@ import { fonts } from '../../lib/typography'
 import { Text, TextInput } from '../AppText'
 import { SwipeDismissImage } from '../FullscreenImageViewer'
 import { MarkdownContent } from '../MarkdownContent'
+import { DownloadProgressView } from './DownloadProgressView'
 import { PdfDocumentView } from './PdfDocumentView'
+
+export interface FilePreviewLoadOptions {
+  signal?: AbortSignal
+  onProgress?: (progress: DownloadProgress) => void
+}
 
 export interface LoadedFileText {
   content: string
@@ -57,10 +64,10 @@ export interface FilePreviewProps {
   /** expo-image disk cache keys for preview URLs whose bytes never change (a chat attachment's file id). */
   imageCacheKeys?: Record<string, string>
   headers?: Record<string, string>
-  loadText?: (limit: number) => Promise<LoadedFileText>
+  loadText?: (limit: number, options?: FilePreviewLoadOptions) => Promise<LoadedFileText>
   saveText?: (content: string, expectedRevision: string) => Promise<LoadedFileText>
   maxEditableBytes?: number
-  loadLocalPreview?: () => Promise<string>
+  loadLocalPreview?: (options?: FilePreviewLoadOptions) => Promise<string>
   onDirtyChange?: (dirty: boolean) => void
   onEditControllerChange?: (controller: FilePreviewEditController | null) => void
   onTextSaved?: (saved: LoadedFileText, hasNewerDraft: boolean) => void
@@ -88,6 +95,10 @@ export function FilePreview({ name, path, contentType, size, layout, previewURL,
   const [localPreview, setLocalPreview] = useState<string | null>(null)
   const [activePreviewURL, setActivePreviewURL] = useState(previewURL)
   const [loading, setLoading] = useState(false)
+  const [downloadProgress, setDownloadProgress] = useState<DownloadProgress | null>(null)
+  const [imageLoading, setImageLoading] = useState(kind === 'image' && Boolean(previewURL))
+  const [imageProgress, setImageProgress] = useState<DownloadProgress | null>(null)
+  const imageSpeedRef = useRef(createDownloadSpeedTracker())
   const [error, setError] = useState('')
   const [editing, setEditing] = useState(false)
   const [draftState, setDraftState] = useState({ dirty: false, utf8Bytes: 0, lines: 1, hasNull: false })
@@ -165,11 +176,16 @@ export function FilePreview({ name, path, contentType, size, layout, previewURL,
 
   useEffect(() => {
     let current = true
+    const controller = new AbortController()
     textRef.current = null
     editorDocumentValueRef.current = ''
     setText(null)
     setLocalPreview(null)
     setActivePreviewURL(previewURL)
+    setDownloadProgress(null)
+    setImageLoading(kind === 'image' && Boolean(previewURL))
+    setImageProgress(kind === 'image' && previewURL ? { loadedBytes: 0, totalBytes: typeof size === 'number' && size > 0 ? size : null, bytesPerSecond: null } : null)
+    imageSpeedRef.current.reset(0)
     setError('')
     setEditing(false)
     setMarkdownMode('source')
@@ -179,9 +195,14 @@ export function FilePreview({ name, path, contentType, size, layout, previewURL,
     setEditorFallback(false)
     editorReadyRef.current = false
     updateSaveRequiresReload(false)
+    const initialTotal = typeof size === 'number' && Number.isFinite(size) && size > 0 ? size : null
+    const reportProgress = (next: DownloadProgress) => {
+      if (current) setDownloadProgress(next)
+    }
     if (textual && !tooLargeForText && loadText) {
       setLoading(true)
-      void loadText(effectiveTextLimit).then(value => {
+      setDownloadProgress({ loadedBytes: 0, totalBytes: initialTotal, bytesPerSecond: null })
+      void loadText(effectiveTextLimit, { signal: controller.signal, onProgress: reportProgress }).then(value => {
         if (current) {
           textRef.current = value
           editorDocumentValueRef.current = value.content
@@ -204,24 +225,34 @@ export function FilePreview({ name, path, contentType, size, layout, previewURL,
           }
         }
       }).catch(cause => {
-        if (current) setError(viewerErrorMessage(cause))
+        if (current && !controller.signal.aborted) setError(viewerErrorMessage(cause))
       }).finally(() => {
-        if (current) setLoading(false)
+        if (current) {
+          setLoading(false)
+          setDownloadProgress(null)
+        }
       })
     } else if (kind === 'pdf' && loadLocalPreview) {
       setLoading(true)
-      void loadLocalPreview().then(value => {
+      setDownloadProgress({ loadedBytes: 0, totalBytes: initialTotal, bytesPerSecond: null })
+      void loadLocalPreview({ signal: controller.signal, onProgress: reportProgress }).then(value => {
         if (current) setLocalPreview(value)
       }).catch(cause => {
-        if (current) setError(viewerErrorMessage(cause))
+        if (current && !controller.signal.aborted) setError(viewerErrorMessage(cause))
       }).finally(() => {
-        if (current) setLoading(false)
+        if (current) {
+          setLoading(false)
+          setDownloadProgress(null)
+        }
       })
     } else {
       setLoading(false)
     }
-    return () => { current = false }
-  }, [effectiveTextLimit, kind, loadLocalPreview, loadText, previewURL, revision, tooLargeForText, updateDraft, updateSaveRequiresReload])
+    return () => {
+      current = false
+      controller.abort()
+    }
+  }, [effectiveTextLimit, kind, loadLocalPreview, loadText, previewURL, revision, size, tooLargeForText, updateDraft, updateSaveRequiresReload])
 
   useEffect(() => {
     setMarkdownMode(current => workspaceMarkdownModeForLayout(current, layout))
@@ -430,23 +461,60 @@ export function FilePreview({ name, path, contentType, size, layout, previewURL,
   // Per text as well: the scan reads the whole file, up to megabytes, and this component renders again whenever its editing state changes.
   const htmlNamesExternalResources = useMemo(() => kind === 'html' && htmlPageNamesExternalResources(markdownPreview), [kind, markdownPreview])
 
-  if (loading) return <View style={styles.center}><ActivityIndicator color={colors.blue} /><Text style={{ color: colors.muted }}>Opening {name}…</Text></View>
+  if (loading) return <DownloadProgressView label={`Opening ${name}…`} progress={downloadProgress} />
   if (error) return <PreviewProblem title="Could not open file" message={error} onRetry={() => setRevision(value => value + 1)} onDownload={onDownload} />
   if (tooLargeForText) return <PreviewProblem title="Preview is memory bounded" message={`${name} is larger than the ${formatLimit(effectiveTextLimit)} ${layout === 'pad' ? 'iPad' : 'iPhone'} text preview limit.`} onDownload={onDownload} />
 
   if (kind === 'image' && activePreviewURL) {
-    return <SwipeDismissImage
-      onDismiss={imageViewer?.onDismiss}
-      testID={imageViewer?.testID ?? 'file-preview-image-zoom-surface'}
-      gestureTestID={imageViewer?.gestureTestID ?? 'file-preview-image-zoom-gesture'}
-      resetKey={activePreviewURL}
-      style={[styles.imageCanvas, { backgroundColor: colors.background }]}
-    >
-      <Image source={{ uri: activePreviewURL, headers, cacheKey: imageCacheKeys?.[activePreviewURL] }} contentFit="contain" cachePolicy={fallbackPreviewURL && activePreviewURL !== fallbackPreviewURL ? 'none' : 'memory-disk'} onError={event => {
-        if (fallbackPreviewURL && activePreviewURL !== fallbackPreviewURL) setActivePreviewURL(fallbackPreviewURL)
-        else setError(event.error || 'The image could not be decoded.')
-      }} style={StyleSheet.absoluteFill} />
-    </SwipeDismissImage>
+    return <View style={styles.imageCanvas}>
+      <SwipeDismissImage
+        onDismiss={imageViewer?.onDismiss}
+        testID={imageViewer?.testID ?? 'file-preview-image-zoom-surface'}
+        gestureTestID={imageViewer?.gestureTestID ?? 'file-preview-image-zoom-gesture'}
+        resetKey={activePreviewURL}
+        style={[styles.imageCanvas, { backgroundColor: colors.background }]}
+      >
+        <Image
+          source={{ uri: activePreviewURL, headers, cacheKey: imageCacheKeys?.[activePreviewURL] }}
+          contentFit="contain"
+          cachePolicy={fallbackPreviewURL && activePreviewURL !== fallbackPreviewURL ? 'none' : 'memory-disk'}
+          onLoadStart={() => {
+            imageSpeedRef.current.reset(0)
+            setImageLoading(true)
+            setImageProgress({ loadedBytes: 0, totalBytes: typeof size === 'number' && size > 0 ? size : null, bytesPerSecond: null })
+          }}
+          onProgress={event => {
+            const loadedBytes = typeof event.loaded === 'number' && Number.isFinite(event.loaded) && event.loaded >= 0 ? event.loaded : 0
+            const totalBytes = typeof event.total === 'number' && Number.isFinite(event.total) && event.total > 0
+              ? event.total
+              : typeof size === 'number' && size > 0 ? size : null
+            const bytesPerSecond = imageSpeedRef.current.sample(loadedBytes)
+            setImageProgress({ loadedBytes, totalBytes, bytesPerSecond })
+          }}
+          onLoad={() => {
+            setImageLoading(false)
+            setImageProgress(null)
+          }}
+          onLoadEnd={() => {
+            setImageLoading(false)
+          }}
+          onError={event => {
+            if (fallbackPreviewURL && activePreviewURL !== fallbackPreviewURL) {
+              imageSpeedRef.current.reset(0)
+              setImageLoading(true)
+              setActivePreviewURL(fallbackPreviewURL)
+            } else {
+              setImageLoading(false)
+              setError(event.error || 'The image could not be decoded.')
+            }
+          }}
+          style={StyleSheet.absoluteFill}
+        />
+      </SwipeDismissImage>
+      {imageLoading ? <View pointerEvents="none" style={[styles.imageLoadingOverlay, { backgroundColor: colors.background }]}>
+        <DownloadProgressView label={`Opening ${name}…`} progress={imageProgress} pointerEvents="none" />
+      </View> : null}
+    </View>
   }
   // The downloaded file goes to the bundled pdf.js page: Android's WebView has no PDF renderer, and iOS shows the same page.
   if (kind === 'pdf' && localPreview) return <PdfDocumentView key={localPreview} uri={localPreview} onError={setError} />
@@ -674,6 +742,7 @@ const styles = StyleSheet.create({
   document: { width: '100%', maxWidth: 900, alignSelf: 'center', paddingHorizontal: 16, paddingVertical: 18 },
   documentPad: { paddingHorizontal: 28, paddingVertical: 24 },
   imageCanvas: { flex: 1, minHeight: 0 },
+  imageLoadingOverlay: { ...StyleSheet.absoluteFill, alignItems: 'center', justifyContent: 'center' },
   code: { width: '100%', minHeight: 80, borderRadius: 8, padding: 14, fontSize: 13, lineHeight: 19, fontFamily: fonts.mono },
   problemTitle: { fontSize: 17, fontWeight: '800', textAlign: 'center' },
   problemBody: { maxWidth: 440, fontSize: 13, lineHeight: 18, textAlign: 'center' },

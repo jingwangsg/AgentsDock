@@ -3,6 +3,7 @@ use crate::auth_middleware::{
     is_bare_team_hub_mount, json_with_conditional_etag, select_ws_subprotocol,
     should_skip_compression, unauthenticated_surface_or_terminal_browser_forbidden,
     unsafe_mutation_gate_middleware, validate_strict_json_framing, AgentsServerCors, ApiError,
+    OriginalAcceptEncoding,
 };
 use crate::store::{is_hidden_from_session_list, public_session_summary, ServerStore};
 use crate::ws_close::{
@@ -225,14 +226,10 @@ pub fn build_router_with_services(
         .merge(crate::team_mail_hints::router_with_broker(
             services.mail_hints_broker.clone(),
         ))
-        // Wave 2 — Domain G: Remote Servers, Reverse Proxy, Team Hub, Secure Peers, Server Lifecycle
+        // Wave 2 — Domain G: Remote Servers, Team Hub, Secure Peers, Server Lifecycle
         .merge(crate::remote_servers_api::router_with_manager(
             services.remote_mgr.clone(),
         ))
-        .merge(
-            crate::remote_proxy::router_with_manager(services.remote_mgr.clone())
-                .layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
-        )
         .merge(
             crate::team_hub_api::router_with_manager(services.team_hub_mgr.clone())
                 .layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
@@ -246,6 +243,12 @@ pub fn build_router_with_services(
         ))
         .fallback(json_not_found_fallback)
         .layer(CompressionLayer::new().gzip(true).zstd(true))
+        // Reverse proxy stays outside CompressionLayer so client Accept-Encoding reaches the remote
+        // intact and already-compressed or streaming remote responses pass straight through.
+        .merge(
+            crate::remote_proxy::router_with_manager(services.remote_mgr.clone())
+                .layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
         .layer(middleware::from_fn_with_state(
             mutation_gate,
             unsafe_mutation_gate_middleware,
@@ -278,7 +281,7 @@ fn is_strict_json_framed_route(method: &Method, path: &str) -> bool {
         && !path.ends_with("/content"))
 }
 
-async fn global_security_and_framing_middleware(
+pub(crate) async fn global_security_and_framing_middleware(
     State(store): State<Arc<ServerStore>>,
     mut req: Request,
     next: Next,
@@ -299,14 +302,24 @@ async fn global_security_and_framing_middleware(
             return err.into_response();
         }
     }
-    // Strip Accept-Encoding before CompressionLayer on Range/connect-proof/media/SSE/proxy routes so
-    // uncompressed Content-Length, 206 Partial Content, and chunked event streaming stay intact.
-    if should_skip_compression(&path)
-        || path.starts_with("/api/shared-media/")
-        || path.starts_with("/api/remote/")
-        || (path.starts_with("/interactive-chat/") && path.ends_with("/events"))
-        || (path.starts_with("/api/admin/cross-server/outbox/") && path.contains("/attachments/"))
+    // Strip Accept-Encoding before CompressionLayer on local Range/connect-proof/media/SSE routes
+    // so uncompressed Content-Length, 206 Partial Content, and chunked event streaming stay intact.
+    // Preserve the original header in extensions so route handlers (like non-Range text/HTML files)
+    // can emit exact-length gzip directly. Never strip on `/api/remote/`, which sits outside
+    // CompressionLayer and forwards the client's Accept-Encoding verbatim to the remote server.
+    if !path.starts_with("/api/remote/")
+        && (should_skip_compression(&path)
+            || req.headers().contains_key(header::RANGE)
+            || path.starts_with("/api/shared-media/")
+            || (path.starts_with("/interactive-chat/") && path.ends_with("/events"))
+            || (path.starts_with("/api/admin/cross-server/outbox/") && path.contains("/attachments/")))
     {
+        let original = req
+            .headers()
+            .get(header::ACCEPT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+            .map(ToString::to_string);
+        req.extensions_mut().insert(OriginalAcceptEncoding(original));
         req.headers_mut().remove(header::ACCEPT_ENCODING);
     }
     let mut resp = next.run(req).await;

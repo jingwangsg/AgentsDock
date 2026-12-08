@@ -124,3 +124,43 @@ test('other text files keep their views', async () => {
   assert.equal(byTestID('file-viewer-html'), undefined)
   assert.ok(byTestID('file-viewer-markdown'))
 })
+
+test('HTML preview displays a download progress bar and transfer speed while loading', async () => {
+  resetComponentStore()
+  let finish!: (value: LoadedFileText) => void
+  let reportProgress: ((progress: { loadedBytes: number; totalBytes: number | null; bytesPerSecond: number | null; label?: string }) => void) | undefined
+  await act(async () => {
+    tree = create(
+      <FilePreview
+        name="robota_trajectory.html"
+        size={2_400_000}
+        layout="pad"
+        loadText={async (_limit, options) => {
+          reportProgress = options?.onProgress
+          return await new Promise<LoadedFileText>(resolve => { finish = resolve })
+        }}
+        onDownload={() => {}}
+      />,
+    )
+  })
+  assert.ok(byTestID('download-progress-view'), 'progress view renders while downloading')
+  assert.ok(byTestID('download-progress-bar'), 'progress bar renders while downloading')
+
+  await act(async () => {
+    reportProgress?.({
+      loadedBytes: 1_200_000,
+      totalBytes: 2_400_000,
+      bytesPerSecond: 600 * 1024,
+      label: 'Opening robota_trajectory.html…',
+    })
+  })
+  const metrics = byTestID('download-progress-metrics')
+  assert.ok(metrics, 'download metrics render during transfer')
+  assert.match(String(metrics.props.children), /50%/)
+  assert.match(String(metrics.props.children), /600 KB\/s/)
+
+  await act(async () => { finish({ content: PAGE }) })
+  await act(async () => { for (let turn = 0; turn < 10; turn += 1) await Promise.resolve() })
+  assert.equal(byTestID('download-progress-view'), undefined, 'progress view clears once loaded')
+  assert.ok(byTestID('file-viewer-html'), 'HTML renders after download completes')
+})

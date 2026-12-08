@@ -230,12 +230,14 @@ pub struct RemoteProxyState {
 fn build_proxy_http_client() -> reqwest::Client {
     // Match Python `remote_servers.py`: 5s connect timeout, no total read timeout (the downstream
     // client controls request timeout and Axum drops the upstream future on disconnect), bypass
-    // ambient HTTP_PROXY env vars for loopback tunnels, and 2s idle keepalive so writes do not
-    // hit stale SSH-tunneled / 5s-keepalive upstream sockets.
+    // ambient HTTP_PROXY env vars for loopback tunnels, disable automatic gzip so upstream
+    // `Content-Encoding` and compressed bytes pass straight through to the client unchanged, and
+    // keep 2s idle keepalive so writes do not hit stale SSH-tunneled / 5s-keepalive sockets.
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(5))
         .pool_idle_timeout(Duration::from_secs(2))
+        .no_gzip()
         .no_proxy()
         .build()
         .unwrap()
@@ -1285,6 +1287,71 @@ mod tests {
 
         srv_def.abort();
         srv_to.abort();
+        up_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn remote_proxy_preserves_accept_encoding_and_gzip_passthrough() {
+        use axum::middleware;
+        use flate2::read::GzDecoder;
+        use std::io::Read;
+
+        let up_tok = "remote-gzip-token-0123456789abcdef";
+        let payload = format!("<!doctype html><html><body>{}</body></html>", "<p>remote trajectory frame</p>\n".repeat(2000));
+        let payload_up = payload.clone();
+        let up_app = Router::new()
+            .route("/api/health", get(|| async { StatusCode::OK }))
+            .route("/api/sessions/s1/files/f1", get(move |h: HeaderMap| {
+                let body = payload_up.clone();
+                async move {
+                    let ae = h.get("accept-encoding").and_then(|v| v.to_str().ok()).map(str::to_string);
+                    crate::auth_middleware::gzip_buffered_response(
+                        ae.as_deref(),
+                        "text/html; charset=utf-8",
+                        body.into_bytes(),
+                        Vec::new(),
+                    )
+                }
+            }));
+        let up_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_l.local_addr().unwrap();
+        let up_srv = tokio::spawn(async move { let _ = axum::serve(up_l, up_app).await; });
+
+        let dir = tempfile::tempdir().unwrap();
+        let hub_tok = "hub-gzip-token-0123456789abcdef012345";
+        let store = Arc::new(ServerStore::open(dir.path().join("gzp.sqlite3").to_str().unwrap(), "hub".into(), hub_tok.into()).unwrap());
+        let mgr = RemoteServerManager::new(store.clone(), dir.path().to_path_buf());
+        let pstate = RemoteProxyState::with_skills_hook(mgr.clone(), SshTunnelPool::new(), Arc::new(|_| {}), Duration::from_secs(5));
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let hub_app = admin_router(mgr)
+            .merge(router_with_state(pstate))
+            .layer(middleware::from_fn_with_state(store, crate::http_compat::global_security_and_framing_middleware));
+        let srv = tokio::spawn(async move { let _ = axum::serve(l, hub_app).await; });
+
+        let raw = reqwest::Client::builder().no_gzip().build().unwrap();
+        let reg: Value = raw.post(format!("http://{addr}{ADMIN_PATH}"))
+            .header("X-AgentsDock-Token", hub_tok)
+            .json(&json!({"ssh_host": format!("http://{up_addr}"), "install_dir": "~/.agentsdock-server", "remote_port": 7850, "token": up_tok}))
+            .send().await.unwrap().json().await.unwrap();
+        let rid = reg["id"].as_str().unwrap();
+
+        let resp = raw.get(format!("http://{addr}{PROXY_PREFIX}/{rid}/api/sessions/s1/files/f1"))
+            .header("X-AgentsDock-Token", hub_tok)
+            .header("Accept-Encoding", "gzip, deflate")
+            .send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get("content-encoding").and_then(|v| v.to_str().ok()), Some("gzip"));
+        assert_eq!(resp.headers().get("x-uncompressed-length").and_then(|v| v.to_str().ok()), Some(payload.len().to_string().as_str()));
+        let wire_cl: usize = resp.headers().get("content-length").unwrap().to_str().unwrap().parse().unwrap();
+        let wire = resp.bytes().await.unwrap();
+        assert_eq!(wire_cl, wire.len());
+        assert!(wire.len() < payload.len() / 5, "proxied gzip response must stay compressed end-to-end");
+        let mut decoded = String::new();
+        GzDecoder::new(&wire[..]).read_to_string(&mut decoded).unwrap();
+        assert_eq!(decoded, payload);
+
+        srv.abort();
         up_srv.abort();
     }
 }

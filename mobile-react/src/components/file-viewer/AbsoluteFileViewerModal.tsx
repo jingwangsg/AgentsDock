@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useState, type ReactNode } from 'react'
 import * as Clipboard from 'expo-clipboard'
-import * as FileSystem from 'expo-file-system/legacy'
+import { Directory, File, Paths } from 'expo-file-system'
 import { Modal, Platform, Pressable, StyleSheet, View, useWindowDimensions } from 'react-native'
 import { ActivityIndicator } from '../material/ActivityIndicator'
 import { Download, Link, RefreshCw, Share2 } from 'lucide-react-native'
+import { createDownloadSpeedTracker } from '../../lib/download-progress'
+import { readFileWithRetry } from '../../lib/file-read-retry'
 import { fileViewerCacheKey, inferredMobileFileContentType, mobileFileViewerKind, mobileFileViewerLayout, workspacePreviewAllowed } from '../../lib/file-viewer'
 import { absoluteFileTransferRequest, type FileTransferAction } from '../../lib/file-transfer'
 import { dismissAppKeyboard } from '../../lib/app-keyboard'
@@ -14,7 +16,7 @@ import { usePalette } from '../../theme'
 import type { WorkspaceFile, WorkspaceInfo } from '../../types'
 import { Text } from '../AppText'
 import { EmptyState, IconButton, SheetCloseButton } from '../ui'
-import { FilePreview, type LoadedFileText } from './FilePreview'
+import { FilePreview, type FilePreviewLoadOptions, type LoadedFileText } from './FilePreview'
 import type { AbsoluteFileViewerRequest } from './FileViewerContext'
 import { useFileTransfer } from './useFileTransfer'
 import { FileTransferNotice } from './FileTransferNotice'
@@ -68,26 +70,51 @@ export function AbsoluteFileViewerModal({ request, modalInsets, onClose }: { req
   const previewURL = info && transfersAvailable && workspacePreviewAllowed(info, { name })
     ? connection.workspaceAbsolutePreviewURL(request.sessionId, request.path)
     : undefined
-  const loadText = useCallback(async (limit: number): Promise<LoadedFileText> => {
-    const file = await connection.workspaceAbsoluteFile(request.sessionId, request.path)
+  const loadText = useCallback(async (limit: number, options?: FilePreviewLoadOptions): Promise<LoadedFileText> => {
+    const file = await connection.workspaceAbsoluteFile(request.sessionId, request.path, {
+      signal: options?.signal,
+      onProgress: options?.onProgress,
+      label: `Opening ${name}…`,
+    })
     if (!isCurrent()) throw new Error('The active server or chat changed while opening this file.')
     return validatedAbsoluteText(file, request.path, limit)
-  }, [connection, isCurrent, request.path, request.sessionId])
-  const loadLocalPDF = useCallback(async (): Promise<string> => {
-    const destination = `${FileSystem.cacheDirectory}absolute-preview-${fileViewerCacheKey(connection.workspaceAbsoluteDownloadURL(request.sessionId, request.path))}.pdf`
-    await FileSystem.deleteAsync(destination, { idempotent: true }).catch(() => undefined)
-    const result = await FileSystem.downloadAsync(
+  }, [connection, isCurrent, name, request.path, request.sessionId])
+  const loadLocalPDF = useCallback(async (options?: FilePreviewLoadOptions): Promise<string> => {
+    const dir = new Directory(Paths.cache, 'agentsdock-preview-cache')
+    dir.create({ idempotent: true, intermediates: true })
+    const destination = new File(dir, `absolute-preview-${fileViewerCacheKey(connection.workspaceAbsoluteDownloadURL(request.sessionId, request.path))}.pdf`)
+    try { if (destination.exists) destination.delete() } catch { /* ignore */ }
+    const speed = createDownloadSpeedTracker()
+    speed.reset(0)
+    const label = `Opening ${name}…`
+    options?.onProgress?.({ loadedBytes: 0, totalBytes: null, bytesPerSecond: null, label })
+    const downloaded = await readFileWithRetry(() => File.downloadFileAsync(
       connection.workspaceAbsolutePreviewURL(request.sessionId, request.path),
       destination,
-      { headers: connection.authHeaders() },
-    )
-    if (result.status < 200 || result.status >= 300) {
-      await FileSystem.deleteAsync(result.uri, { idempotent: true }).catch(() => undefined)
-      throw new Error(`Preview request failed with HTTP ${result.status}.`)
+      {
+        headers: connection.authHeaders(),
+        signal: options?.signal,
+        idempotent: true,
+        onProgress: progress => {
+          if (options?.signal?.aborted || !isCurrent()) return
+          const loadedBytes = Math.max(0, Number.isFinite(progress.bytesWritten) ? progress.bytesWritten : 0)
+          const totalBytes = progress.totalBytes > 0 ? progress.totalBytes : null
+          options?.onProgress?.({ loadedBytes, totalBytes, bytesPerSecond: speed.sample(loadedBytes), label })
+        },
+      },
+    ), {
+      signal: options?.signal,
+      onRetry: () => {
+        speed.reset(0)
+        options?.onProgress?.({ loadedBytes: 0, totalBytes: null, bytesPerSecond: null, label: 'The connection dropped. Retrying…' })
+      },
+    })
+    if (!isCurrent()) {
+      try { if (downloaded.exists) downloaded.delete() } catch { /* ignore */ }
+      throw new Error('The active server or chat changed while opening this PDF.')
     }
-    if (!isCurrent()) throw new Error('The active server or chat changed while opening this PDF.')
-    return result.uri
-  }, [connection, isCurrent, request.path, request.sessionId])
+    return downloaded.uri
+  }, [connection, isCurrent, name, request.path, request.sessionId])
   const transfer = useCallback((action: FileTransferAction) => {
     dismissAppKeyboard()
     if (!transfersAvailable) {

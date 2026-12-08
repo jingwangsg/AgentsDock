@@ -1,5 +1,6 @@
 import type { AgentFile, WorkspaceEntry } from '../types'
 import type { AgentServerClient } from '../api/AgentServerClient'
+import { createDownloadSpeedTracker } from './download-progress'
 import { readFileWithRetry } from './file-read-retry'
 import { inferredMobileFileContentType } from './file-viewer'
 
@@ -10,6 +11,7 @@ export interface FileTransferState {
   filename: string
   bytesWritten?: number
   totalBytes?: number
+  bytesPerSecond?: number | null
   message?: string
 }
 export interface FileTransferRequest {
@@ -64,6 +66,8 @@ export function createFileTransferRunner<Folder, File extends TransferFile>(depe
       temporary = target
       checkCurrent()
       report('downloading', { bytesWritten: 0, totalBytes: validByteCount(request.expectedBytes) })
+      const speed = createDownloadSpeedTracker()
+      speed.reset(0)
       // Credentials are resolved only after the picker returns and this chat is still current, and again for each
       // retry: one after a network change goes through the client's address check. Server file paths are never
       // treated as device paths. A retry writes the whole file again over what a dropped attempt left in it.
@@ -71,11 +75,15 @@ export function createFileTransferRunner<Folder, File extends TransferFile>(depe
         if (!signal.aborted && request.isCurrent()) {
           const totalBytes = validByteCount(progress.totalBytes) ?? validByteCount(request.expectedBytes)
           const bytesWritten = Math.max(0, validByteCount(progress.bytesWritten) ?? 0)
-          update({ phase: 'downloading', filename, bytesWritten, totalBytes })
+          const bytesPerSecond = speed.sample(bytesWritten)
+          update({ phase: 'downloading', filename, bytesWritten, totalBytes, ...(bytesPerSecond != null ? { bytesPerSecond } : {}) })
         }
       }), {
         signal,
-        onRetry: () => report('downloading', { bytesWritten: 0, totalBytes: validByteCount(request.expectedBytes), message: 'The connection to the server dropped. Retrying…' }),
+        onRetry: () => {
+          speed.reset(0)
+          report('downloading', { bytesWritten: 0, totalBytes: validByteCount(request.expectedBytes), message: 'The connection to the server dropped. Retrying…' })
+        },
       })
       checkCurrent()
       if (!downloaded.exists || downloaded.size == null) throw new Error('The downloaded file is unavailable. Please try again.')

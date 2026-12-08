@@ -23,9 +23,9 @@ test('the client exposes the canvas routes with the desktop record types', () =>
   assert.match(types, /export interface CanvasSummary \{\n  name: string\n  path: string\n  revision: number\n  size: number\n  updated_at: string\n\}/)
   assert.match(types, /export interface CanvasRecord extends Omit<CanvasSummary, 'size'> \{[\s\S]*?javascript: string\n  diagnostics: string \| null\n  runtime_version: string \| null\n  state: Record<string, unknown>/)
   assert.match(client, /listCanvases\(sessionId: string\): Promise<\{ canvases: CanvasSummary\[\]; capability\?: \{ runtime_version\?: string \| null \} \}>/)
-  assert.match(client, /getCanvas\(sessionId: string, name: string\): Promise<CanvasRecord>/)
+  assert.match(client, /getCanvas\(sessionId: string, name: string, options\?: RequestDownloadOptions\): Promise<CanvasRecord>/)
   assert.match(client, /putCanvasState\(sessionId: string, name: string, state: Record<string, unknown>\)/)
-  assert.match(client, /async canvasRuntimeAsset\(asset: 'shell\.html' \| 'vendor\.js'\): Promise<string>/)
+  assert.match(client, /async canvasRuntimeAsset\(asset: 'shell\.html' \| 'vendor\.js', options\?: RequestDownloadOptions\): Promise<string>/)
   assert.match(client, /`\/api\/canvas-runtime\/\$\{asset\}`/)
 })
 
@@ -47,7 +47,7 @@ test('the WebView renders a page assembled in-app the way the desktop protocol h
   assert.match(sheet, /onShouldStartLoadWithRequest=\{navigation => navigation\.url === CANVAS_PAGE_BASE_URL\}/)
   // vendor.js and shell.html download once per runtime version.
   assert.match(sheet, /const runtimeAssets = new Map<string, Promise<\{ shell: string; vendor: string \}>>\(\)/)
-  assert.match(sheet, /client\.canvasRuntimeAsset\('shell\.html'\), client\.canvasRuntimeAsset\('vendor\.js'\)/)
+  assert.match(sheet, /client\.canvasRuntimeAsset\('shell\.html',[\s\S]*?client\.canvasRuntimeAsset\('vendor\.js'/)
   // The theme follows the app colour scheme.
   assert.match(sheet, /const scheme = useAppColorScheme\(\)/)
   assert.match(sheet, /accent: colors\.blue, kind: scheme/)
@@ -63,7 +63,8 @@ test('a canvas opened before renders from its cached copy and downloads the reco
   assert.match(sheet, /if \(cached && live\(\) && recordLive\.current\?\.name !== name\) \{/)
   // A copy that came without its source carries the size; one from a server without the `source` option is measured by its source.
   assert.match(sheet, /bundleCurrent = listed\?\.revision === cached\.revision && listed\.size === \(cached\.size \?\? new TextEncoder\(\)\.encode\(cached\.source \?\? ''\)\.length\)/)
-  assert.match(sheet, /current \?\?= await client\.getCanvas\(sessionId, name\)/)
+  assert.match(sheet, /const fetchCanvas = \(\) => client\.getCanvas\(sessionId, name,/)
+  assert.match(sheet, /current \?\?= await fetchCanvas\(\)/)
   // A runtime is cached only under the version the server's runtime route serves.
   assert.match(sheet, /version === useAppStore\.getState\(\)\.health\?\.capabilities\?\.canvas_v1\?\.runtime_version/)
   // Saved state and saved source update the cached copy, so the next open does not show an older one.

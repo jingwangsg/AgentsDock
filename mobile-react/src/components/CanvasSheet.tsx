@@ -21,6 +21,7 @@ import {
   type CanvasSelectedElement,
 } from '../lib/canvas-page'
 import { cacheCanvas, cacheCanvasRuntime, cacheCanvasState, cachedCanvas, cachedCanvasRuntime, sameCanvasState } from '../lib/canvas-cache'
+import { createDownloadSpeedTracker, formatDownloadProgressMetrics, type DownloadProgress } from '../lib/download-progress'
 import { interactiveClientCapabilities } from '../lib/chat-references'
 import { fonts } from '../lib/typography'
 import { client, useAppStore } from '../store/useAppStore'
@@ -28,9 +29,10 @@ import { useAppColorScheme, usePalette } from '../theme'
 import type { CanvasCommentMode, CanvasCommentThread, CanvasRecord, CanvasSummary, Event } from '../types'
 import { Text, TextInput } from './AppText'
 import { CanvasCommentSubmit, CanvasCommentThreads, canvasAnchorLabel } from './CanvasCommentThreads'
+import { DownloadProgressView } from './file-viewer/DownloadProgressView'
 import { ModalSafeArea } from './ModalSafeArea'
 import { ActivityIndicator } from './material/ActivityIndicator'
-import { IconButton, Loading, SheetCloseButton } from './ui'
+import { IconButton, SheetCloseButton } from './ui'
 
 const STATE_SAVE_DELAY_MS = 400
 const CANVAS_TOC_STORAGE_KEY = 'agentsdock.canvasToc'
@@ -43,13 +45,45 @@ const errorText = (caught: unknown) => caught instanceof Error ? caught.message 
 
 /** shell.html and vendor.js per runtime version: 650 KB that every canvas on a server shares; canvas-cache keeps them across app runs. */
 const runtimeAssets = new Map<string, Promise<{ shell: string; vendor: string }>>()
-function loadRuntimeAssets(serverIdentity: string | null, version: string): Promise<{ shell: string; vendor: string }> {
+const runtimeProgressListeners = new Map<string, Set<(progress: DownloadProgress) => void>>()
+function loadRuntimeAssets(
+  serverIdentity: string | null,
+  version: string,
+  onProgress?: (progress: DownloadProgress) => void,
+): Promise<{ shell: string; vendor: string }> {
+  let listeners = runtimeProgressListeners.get(version)
+  if (!listeners) {
+    listeners = new Set()
+    runtimeProgressListeners.set(version, listeners)
+  }
+  if (onProgress) listeners.add(onProgress)
   let pending = runtimeAssets.get(version)
   if (!pending) {
+    const speed = createDownloadSpeedTracker()
+    speed.reset(0)
+    const parts: Record<'shell' | 'vendor', { loaded: number; total: number | null }> = {
+      shell: { loaded: 0, total: null },
+      vendor: { loaded: 0, total: null },
+    }
+    const publish = (asset: 'shell' | 'vendor', next: DownloadProgress) => {
+      parts[asset] = { loaded: next.loadedBytes, total: next.totalBytes }
+      const loadedBytes = parts.shell.loaded + parts.vendor.loaded
+      const totalBytes = parts.vendor.total != null ? (parts.shell.total ?? 0) + parts.vendor.total : null
+      const combined: DownloadProgress = {
+        loadedBytes,
+        totalBytes,
+        bytesPerSecond: speed.sample(loadedBytes),
+        label: 'Loading canvas runtime…',
+      }
+      for (const listener of runtimeProgressListeners.get(version) ?? []) listener(combined)
+    }
     pending = (async () => {
       const cached = serverIdentity ? await cachedCanvasRuntime(serverIdentity, version) : null
       if (cached) return cached
-      const [shell, vendor] = await Promise.all([client.canvasRuntimeAsset('shell.html'), client.canvasRuntimeAsset('vendor.js')])
+      const [shell, vendor] = await Promise.all([
+        client.canvasRuntimeAsset('shell.html', { onProgress: next => publish('shell', next) }),
+        client.canvasRuntimeAsset('vendor.js', { onProgress: next => publish('vendor', next) }),
+      ])
       // The route serves the server's current runtime, which a cached record from before a server update predates.
       if (serverIdentity && version === useAppStore.getState().health?.capabilities?.canvas_v1?.runtime_version) {
         cacheCanvasRuntime(serverIdentity, version, { shell, vendor })
@@ -57,8 +91,13 @@ function loadRuntimeAssets(serverIdentity: string | null, version: string): Prom
       return { shell, vendor }
     })()
     // A failed download must not be served to the next open.
-    pending.catch(() => runtimeAssets.delete(version))
+    pending.catch(() => runtimeAssets.delete(version)).finally(() => {
+      runtimeProgressListeners.delete(version)
+    })
     runtimeAssets.set(version, pending)
+  }
+  if (onProgress) {
+    void pending.finally(() => { runtimeProgressListeners.get(version)?.delete(onProgress) }).catch(() => undefined)
   }
   return pending
 }
@@ -92,6 +131,9 @@ function CanvasSheetBody({ sessionId, initialName, onClose }: { sessionId: strin
   const [error, setError] = useState<string | null>(null)
   /** A check with the server is running. Over a slow link it takes tens of seconds, and until it ends the canvas on screen may be an earlier revision. */
   const [checking, setChecking] = useState(false)
+  const [downloadProgress, setDownloadProgress] = useState<DownloadProgress | null>(null)
+  const [runtimeProgress, setRuntimeProgress] = useState<DownloadProgress | null>(null)
+  const [sourceProgress, setSourceProgress] = useState<DownloadProgress | null>(null)
   const [pageError, setPageError] = useState<string | null>(null)
   /** Why the source view could not read the source; shown where the source would be. */
   const [sourceError, setSourceError] = useState<string | null>(null)
@@ -171,18 +213,29 @@ function CanvasSheetBody({ sessionId, initialName, onClose }: { sessionId: strin
     const live = () => generation === loadGeneration.current
     const showRuntime = async (identity: string | null, version: string | null) => {
       if (!version) return
-      const assets = await loadRuntimeAssets(identity, version)
+      const assets = await loadRuntimeAssets(identity, version, next => {
+        if (live()) setRuntimeProgress(next)
+      })
       // Same version → same object, so the page is not rebuilt (and reloaded) a second time.
-      if (live()) setRuntime(previous => previous?.version === version ? previous : { version, ...assets })
+      if (live()) {
+        setRuntimeProgress(null)
+        setRuntime(previous => previous?.version === version ? previous : { version, ...assets })
+      }
     }
+    const fetchCanvas = () => client.getCanvas(sessionId, name, {
+      label: `Loading canvas ${name}…`,
+      onProgress: next => { if (live()) setDownloadProgress(next) },
+    })
     void (async () => {
       setError(null)
       setChecking(true)
+      setDownloadProgress({ loadedBytes: 0, totalBytes: null, bytesPerSecond: null, label: `Loading canvas ${name}…` })
       let listing: ReturnType<typeof client.listCanvases> | undefined
       try {
         // A reload must read back the last edit, not the state the server held before the pending PUT.
         await flushSave()
         const identity = useAppStore.getState().health?.server_identity ?? null
+        const advertisedRuntimeVersion = useAppStore.getState().health?.capabilities?.canvas_v1?.runtime_version ?? null
         // Not yet on screen: the cached copy shows at once, while the server is asked whether it is current.
         const cached = identity ? await cachedCanvas(identity, sessionId, name) : null
         if (cached && live() && recordLive.current?.name !== name) {
@@ -204,9 +257,15 @@ function CanvasSheetBody({ sessionId, initialName, onClose }: { sessionId: strin
           bundleCurrent = listed?.revision === cached.revision && listed.size === (cached.size ?? new TextEncoder().encode(cached.source ?? '').length)
             && canvasList.capability?.runtime_version === cached.runtime_version
           if (bundleCurrent) current = sameCanvasState(state, cached.state) ? cached : { ...cached, state }
-          current ??= await client.getCanvas(sessionId, name)
+          current ??= await fetchCanvas()
         } else {
-          [list, current] = await Promise.all([listing, client.getCanvas(sessionId, name)])
+          // Prefetch the shared canvas runtime in parallel with the canvas record when health already
+          // advertised its version, avoiding a second serial round-trip on slow links.
+          const prefetchRuntime = advertisedRuntimeVersion
+            ? showRuntime(identity, advertisedRuntimeVersion).catch(() => undefined)
+            : Promise.resolve()
+          ;[list, current] = await Promise.all([listing, fetchCanvas()])
+          await prefetchRuntime
         }
         if (!live()) return
         setCanvases(list.canvases)
@@ -225,7 +284,11 @@ function CanvasSheetBody({ sessionId, initialName, onClose }: { sessionId: strin
         if (deleted || recordLive.current?.name !== name) setRecord(null)
         setError(errorText(caught))
       } finally {
-        if (live()) setChecking(false)
+        if (live()) {
+          setChecking(false)
+          setDownloadProgress(null)
+          setRuntimeProgress(null)
+        }
       }
     })()
   }, [flushSave, name, reloadToken, sessionId, show])
@@ -236,15 +299,26 @@ function CanvasSheetBody({ sessionId, initialName, onClose }: { sessionId: strin
   useEffect(() => {
     if (!showSource || checking || error || record?.name !== name || record.source !== undefined) return
     let wanted = true
+    const controller = new AbortController()
     setSourceError(null)
-    void client.getCanvasSource(sessionId, name).then(loaded => {
+    setSourceProgress({ loadedBytes: 0, totalBytes: record.size ?? null, bytesPerSecond: null, label: 'Loading canvas source…' })
+    void client.getCanvasSource(sessionId, name, {
+      signal: controller.signal,
+      expectedBytes: record.size ?? null,
+      label: 'Loading canvas source…',
+      onProgress: next => { if (wanted) setSourceProgress(next) },
+    }).then(loaded => {
       // A source save can have put its record on screen since this read started.
       if (!wanted || recordLive.current !== record) return
       // Another revision is an edit made since the record arrived: the check brings that record, and this runs again for it.
       if (loaded.revision === record.revision) setRecord({ ...record, source: loaded.source })
       else setReloadToken(token => token + 1)
-    }, caught => { if (wanted) setSourceError(errorText(caught)) })
-    return () => { wanted = false }
+    }, caught => { if (wanted && !controller.signal.aborted) setSourceError(errorText(caught)) })
+      .finally(() => { if (wanted) setSourceProgress(null) })
+    return () => {
+      wanted = false
+      controller.abort()
+    }
   }, [checking, error, name, record, sessionId, showSource])
 
   // A history rewind deletes the canvases it covers: re-list, and leave when the open one is gone.
@@ -555,11 +629,12 @@ function CanvasSheetBody({ sessionId, initialName, onClose }: { sessionId: strin
         Native's KeyboardAvoidingView does nothing on edge-to-edge Android, where the keyboard hid the composer. */}
     <KeyboardAvoidingView behavior="padding" style={styles.fill}>
     {error && onScreen ? <Notice title="Could not check the canvas for a newer version; the one shown may be out of date" detail={error} /> : null}
+    {checking && onScreen && downloadProgress && downloadProgress.loadedBytes > 0 ? <CanvasUpdateProgressBar progress={downloadProgress} /> : null}
     <View style={styles.body}>
       {error && !onScreen
         ? <Notice title="The canvas could not be loaded" detail={error} />
         : !record
-          ? <Loading label="Loading canvas" />
+          ? <DownloadProgressView label={`Loading canvas ${name}…`} progress={downloadProgress} />
           : showSource
             ? <>
               <View style={styles.sourceBar}>
@@ -570,7 +645,7 @@ function CanvasSheetBody({ sessionId, initialName, onClose }: { sessionId: strin
               </View>
               {sourceDraft && sourceDraft.baseRevision !== record.revision ? <Text style={[styles.sourceNote, { color: colors.red }]}>The canvas changed after you started editing.</Text> : null}
               {saveError ? <Notice title="The canvas was not saved" detail={saveError} /> : null}
-              {sourceText === undefined ? (sourceError ? <Notice title="The canvas source could not be loaded" detail={sourceError} /> : <Loading label="Loading canvas source" />) : sourceEditable
+              {sourceText === undefined ? (sourceError ? <Notice title="The canvas source could not be loaded" detail={sourceError} /> : <DownloadProgressView label="Loading canvas source…" progress={sourceProgress} />) : sourceEditable
                 ? <MobileCodeEditor
                   ref={editorRef}
                   testID="canvas-source-editor"
@@ -617,7 +692,7 @@ function CanvasSheetBody({ sessionId, initialName, onClose }: { sessionId: strin
                     onShouldStartLoadWithRequest={navigation => navigation.url === CANVAS_PAGE_BASE_URL}
                     onError={event => setPageError(event.nativeEvent.description || 'The canvas page failed to load.')}
                   />
-                  : <Loading label="Loading canvas runtime" />}
+                  : <DownloadProgressView label="Loading canvas runtime…" progress={runtimeProgress} />}
                 {/* An overlay: pushing the page down while picking would move what the next tap lands on. */}
                 {selecting ? <Text pointerEvents="none" style={[styles.selectingHint, { color: colors.text, backgroundColor: colors.raised, borderColor: colors.border }]}>Tap an element in the canvas to comment on it</Text> : null}
               </>}
@@ -652,6 +727,19 @@ function CanvasSheetBody({ sessionId, initialName, onClose }: { sessionId: strin
       </View> : null}
     </KeyboardAvoidingView>
   </>
+}
+
+function CanvasUpdateProgressBar({ progress }: { progress: DownloadProgress }) {
+  const colors = usePalette()
+  const metrics = formatDownloadProgressMetrics(progress)
+  return <View testID="canvas-update-progress" style={[styles.updateBar, { backgroundColor: colors.surface, borderColor: colors.border }]}>
+    <View style={styles.updateBarHeader}>
+      <Text style={[styles.updateBarText, { color: colors.muted }]} numberOfLines={1}>Updating canvas · {metrics.summary || 'Downloading…'}</Text>
+    </View>
+    {metrics.fraction != null ? <View style={[styles.updateTrack, { backgroundColor: colors.raised }]}>
+      <View style={[styles.updateFill, { backgroundColor: colors.blue, width: `${Math.round(metrics.fraction * 100)}%` }]} />
+    </View> : null}
+  </View>
 }
 
 function Notice({ title, detail, actions = [] }: { title: string; detail: string; actions?: { label: string; onPress: () => void }[] }) {
@@ -697,4 +785,9 @@ const styles = StyleSheet.create({
   composer: { borderTopWidth: StyleSheet.hairlineWidth, padding: 10, gap: 8 },
   commentInput: { minHeight: 44, maxHeight: 140, borderWidth: StyleSheet.hairlineWidth, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 8, fontSize: 14 },
   composerActions: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  updateBar: { marginHorizontal: 14, marginBottom: 8, borderRadius: 6, borderWidth: StyleSheet.hairlineWidth, paddingHorizontal: 10, paddingVertical: 6, gap: 5 },
+  updateBarHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  updateBarText: { fontSize: 11, fontVariant: ['tabular-nums'] },
+  updateTrack: { height: 3, borderRadius: 2, overflow: 'hidden' },
+  updateFill: { height: 3, borderRadius: 2 },
 })

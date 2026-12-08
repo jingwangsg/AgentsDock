@@ -737,8 +737,9 @@ def register_canvas_routes(
         # gzipped; through a remote link of 0.1-0.4 MiB/s the plain body outlasts the desktop's 30 s
         # request limit. The hub proxy passes the encoded body through, as for the runtime assets.
         body = JSONResponse(built).body
-        headers = {"Vary": "Accept-Encoding"}
-        if "gzip" in accept_encoding:
+        raw_len = len(body)
+        headers = {"Vary": "Accept-Encoding", "X-Uncompressed-Length": str(raw_len)}
+        if "gzip" in accept_encoding.lower():
             body = gzip.compress(body, compresslevel=6)
             headers["Content-Encoding"] = "gzip"
         return Response(content=body, media_type="application/json", headers=headers)
@@ -892,11 +893,16 @@ def register_canvas_routes(
             raise HTTPException(status_code=404, detail="runtime asset missing") from None
         # The URL carries no version and vendor.js now changes with markdown.js: an HTTP cache
         # (the iOS fetch shares NSURLCache) must not hand a new runtime version the old body.
-        headers = {"Cache-Control": "no-cache", "Vary": "Accept-Encoding"}
+        raw_len = len(data)
+        headers = {
+            "Cache-Control": "no-cache",
+            "Vary": "Accept-Encoding",
+            "X-Uncompressed-Length": str(raw_len),
+        }
         # vendor.js is 952 KB with KaTeX, 277 KB gzipped; at 30 KiB/s through a congested remote
         # link the uncompressed body outlasts the desktop's 30 s request limit. The hub proxy
         # passes the encoded body and its header through unchanged.
-        if "gzip" in accept_encoding:
+        if "gzip" in accept_encoding.lower():
             data = await asyncio.to_thread(gzip.compress, data)
             headers["Content-Encoding"] = "gzip"
         return Response(content=data, media_type=media_type, headers=headers)

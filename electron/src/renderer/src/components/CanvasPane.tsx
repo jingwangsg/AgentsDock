@@ -19,6 +19,7 @@ import { notifyTimelineViewportLayout } from '../lib/workspace-layout'
 import { interactiveClientCapabilities, useAppStore } from '../store/app-store'
 import { CanvasCommentSubmit, CanvasCommentThreads, canvasAnchorLabel } from './CanvasCommentThreads'
 import { CodeMirrorEditor } from './CodeMirrorEditor'
+import { DownloadProgressBar, usePreviewDownloadProgress } from './DownloadProgressBar'
 import { decodeLinkTarget } from './MarkdownContent'
 import './CanvasPane.css'
 
@@ -570,6 +571,8 @@ export function CanvasPane({ session, target, onClose }: { session: Session; tar
       void saveSource()
     }
   }
+  const canvasProgress = usePreviewDownloadProgress(`canvas:${session.id}:${name}`)
+  const sourceProgress = usePreviewDownloadProgress(view === 'source' && sourceText === undefined ? `canvas-source:${session.id}:${name}` : null)
 
   return <aside ref={paneRef} className="canvas-pane" role="region" aria-label={t('canvas.title')} onKeyDown={paneKeyDown}>
     <div
@@ -635,9 +638,13 @@ export function CanvasPane({ session, target, onClose }: { session: Session; tar
       {error && !record
         ? <div className="canvas-pane-notice error">{error}</div>
         : !record
-          ? <div className="canvas-pane-notice">{t('canvas.loading')}</div>
+          ? <div className="canvas-pane-notice"><DownloadProgressBar label={t('canvas.loading')} progress={canvasProgress} /></div>
           : view === 'source'
-            ? sourceText === undefined ? <div className={sourceError ? 'canvas-pane-notice error' : 'canvas-pane-notice'}>{sourceError ?? t('canvas.loadingSource')}</div> : sourceEditable
+            ? sourceText === undefined
+              ? sourceError
+                ? <div className="canvas-pane-notice error">{sourceError}</div>
+                : <div className="canvas-pane-notice"><DownloadProgressBar label={t('canvas.loadingSource')} progress={sourceProgress} /></div>
+              : sourceEditable
               ? <div className="canvas-pane-editor">
                 <div className="canvas-pane-editor-bar">
                   <span title={record.path}>{sourceDraft ? t('canvas.sourceUnsaved') : t('canvas.sourceSaved')}</span>
@@ -661,6 +668,7 @@ export function CanvasPane({ session, target, onClose }: { session: Session; tar
                 {record.diagnostics && <button type="button" className="quiet-button canvas-pane-fix" onClick={fixWithAgent}>{t('canvas.fixWithAgent')}</button>}
               </div>
               : <>
+                {canvasProgress && <div className="download-progress-banner"><DownloadProgressBar label={t('canvas.loading')} progress={canvasProgress} compact /></div>}
                 {selecting && <div className="canvas-pane-selecting">{t('canvas.selecting')}</div>}
                 <iframe ref={iframeRef} key={src ?? 'none'} src={src ?? undefined} sandbox="allow-scripts" title={`${t('canvas.title')} ${name}`} />
               </>}

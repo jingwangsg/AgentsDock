@@ -460,6 +460,91 @@ pub fn json_with_conditional_etag(path: &str, req_headers: &HeaderMap, value: &V
     ).into_response()
 }
 
+/// Preserved client `Accept-Encoding` header when global middleware strips it from `CompressionLayer`
+/// so route-level handlers (e.g. non-Range text/HTML file downloads) can still emit exact-length gzip.
+#[derive(Debug, Clone)]
+pub struct OriginalAcceptEncoding(pub Option<String>);
+
+pub const MAX_GZIP_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+pub fn accepts_gzip_encoding(value: Option<&str>) -> bool {
+    value.is_some_and(|ae| ae.to_ascii_lowercase().contains("gzip"))
+}
+
+pub fn is_compressible_file_mime(content_type: &str) -> bool {
+    let base = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    base.starts_with("text/")
+        || matches!(
+            base.as_str(),
+            "application/json"
+                | "application/javascript"
+                | "application/x-javascript"
+                | "application/xml"
+                | "application/xhtml+xml"
+                | "application/x-ndjson"
+                | "application/toml"
+                | "application/yaml"
+                | "image/svg+xml"
+        )
+        || base.ends_with("+json")
+        || base.ends_with("+xml")
+}
+
+/// Build an HTTP 200 response with exact `Content-Length` and `X-Uncompressed-Length`,
+/// gzip-compressing when the client accepts gzip and compression actually shrinks the body.
+/// Because `Content-Encoding: gzip` is set directly, outer `CompressionLayer` passes it through
+/// without converting `Content-Length` to chunked transfer encoding.
+pub fn gzip_buffered_response(
+    accept_encoding: Option<&str>,
+    content_type: &str,
+    raw: Vec<u8>,
+    extra_headers: Vec<(header::HeaderName, HeaderValue)>,
+) -> Response {
+    use flate2::{write::GzEncoder, Compression};
+    use std::io::Write;
+
+    let raw_len = raw.len();
+    let mut headers = HeaderMap::new();
+    if let Ok(v) = HeaderValue::from_str(content_type) {
+        headers.insert(header::CONTENT_TYPE, v);
+    }
+    headers.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    if let Ok(v) = HeaderValue::from_str(&raw_len.to_string()) {
+        headers.insert(header::HeaderName::from_static("x-uncompressed-length"), v);
+    }
+    for (k, v) in extra_headers {
+        headers.insert(k, v);
+    }
+    let body = if raw_len >= 128 && accepts_gzip_encoding(accept_encoding) {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        if enc.write_all(&raw).is_ok() {
+            if let Ok(packed) = enc.finish() {
+                if packed.len() < raw_len {
+                    headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+                    packed
+                } else {
+                    raw
+                }
+            } else {
+                raw
+            }
+        } else {
+            raw
+        }
+    } else {
+        raw
+    };
+    if let Ok(v) = HeaderValue::from_str(&body.len().to_string()) {
+        headers.insert(header::CONTENT_LENGTH, v);
+    }
+    (StatusCode::OK, headers, body).into_response()
+}
+
 pub fn should_skip_compression(path: &str) -> bool {
     path == "/api/connect-proof"
         || path.starts_with("/api/files/")

@@ -15,6 +15,7 @@ import {
   IOS_VIDEO_STAGE_STALL_MS,
   reusableArtifactVideoCache,
 } from '../../lib/artifact-video-staging'
+import { createDownloadSpeedTracker, type DownloadProgress } from '../../lib/download-progress'
 import { FileReadStatusError, isTunnelFailure, readFileWithRetry } from '../../lib/file-read-retry'
 import type { MobileFileViewerLayout } from '../../lib/file-viewer'
 import type { AgentFile } from '../../types'
@@ -81,6 +82,7 @@ function StagedIOSArtifactVideo({ file, connection, remoteSource, registerPause,
   const [mountPlayer, setMountPlayer] = useState(false)
   const [stageProblem, setStageProblem] = useState<string | null>(null)
   const [progress, setProgress] = useState<number | null>(null)
+  const [downloadProgress, setDownloadProgress] = useState<DownloadProgress | null>(null)
   const taskRef = useRef<VideoStageTask | null>(null)
   const generationRef = useRef(0)
   const expectedBytes = Number.isSafeInteger(file.size) && (file.size ?? 0) > 0 ? Number(file.size) : null
@@ -106,6 +108,7 @@ function StagedIOSArtifactVideo({ file, connection, remoteSource, registerPause,
     setLocalURI(null)
     setStageProblem(null)
     setProgress(null)
+    setDownloadProgress(null)
     setStageAttempt(value => value + 1)
   }, [cancelStaging])
 
@@ -128,11 +131,14 @@ function StagedIOSArtifactVideo({ file, connection, remoteSource, registerPause,
     let lastProgressAt = Date.now()
     let lastPublishedAt = 0
     let lastPublishedProgress = -1
+    const speed = createDownloadSpeedTracker()
+    speed.reset(0)
 
     setLocalURI(null)
     setMountPlayer(false)
     setStageProblem(null)
     setProgress(null)
+    setDownloadProgress({ loadedBytes: 0, totalBytes: expectedBytes, bytesPerSecond: null })
 
     const stillCurrent = () => active
       && generationRef.current === generation
@@ -174,12 +180,24 @@ function StagedIOSArtifactVideo({ file, connection, remoteSource, registerPause,
               value.totalBytesExpectedToWrite,
               expectedBytes,
             )
-            if (next == null) return
             const now = Date.now()
-            if (next >= 1 || now - lastPublishedAt >= 150 || next - lastPublishedProgress >= 0.02) {
+            const totalBytes = value.totalBytesExpectedToWrite > 0 ? value.totalBytesExpectedToWrite : expectedBytes
+            if (next != null && (next >= 1 || now - lastPublishedAt >= 150 || next - lastPublishedProgress >= 0.02)) {
               lastPublishedAt = now
               lastPublishedProgress = next
               setProgress(next)
+              setDownloadProgress({
+                loadedBytes: Math.max(0, value.totalBytesWritten),
+                totalBytes,
+                bytesPerSecond: speed.sample(value.totalBytesWritten, now),
+              })
+            } else if (next == null && now - lastPublishedAt >= 150) {
+              lastPublishedAt = now
+              setDownloadProgress({
+                loadedBytes: Math.max(0, value.totalBytesWritten),
+                totalBytes: null,
+                bytesPerSecond: speed.sample(value.totalBytesWritten, now),
+              })
             }
           },
         )
@@ -206,7 +224,11 @@ function StagedIOSArtifactVideo({ file, connection, remoteSource, registerPause,
           throw new FileReadStatusError(`Video download failed with HTTP ${result.status}.`, retryable)
         }
         return result
-      }, { onRetry: () => setProgress(null) })
+      }, { onRetry: () => {
+        speed.reset(0)
+        setProgress(null)
+        setDownloadProgress({ loadedBytes: 0, totalBytes: expectedBytes, bytesPerSecond: null, label: 'Connection dropped. Retrying…' })
+      } })
       if (!stillCurrent() || stalled) return
       if (!result) throw new Error('The video download was cancelled.')
       const downloaded = await FileSystem.getInfoAsync(result.uri)
@@ -256,7 +278,7 @@ function StagedIOSArtifactVideo({ file, connection, remoteSource, registerPause,
   return <View testID="artifact-video-staging" style={styles.stage}>
     {stageProblem
       ? <VideoLoadProblem message={stageProblem} onRetry={restage} onDownload={onDownload} onClose={close} />
-      : <VideoLoadingStatus percent={downloadPercent} />}
+      : <VideoLoadingStatus percent={downloadPercent} progress={localURI ? null : downloadProgress} />}
   </View>
 }
 

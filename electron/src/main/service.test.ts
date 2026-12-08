@@ -824,7 +824,7 @@ describe('a running save', () => {
       await expect(saved).resolves.toBe(destination)
       expect(progress()).toEqual([
         { saveId: expect.any(String), name: 'Episode 12', written: 0, total: 99 },
-        { saveId: expect.any(String), name: 'Episode 12', written: 10, total: 10 },
+        { saveId: expect.any(String), name: 'Episode 12', written: 10, total: 10, bytesPerSecond: 40 },
         { saveId: expect.any(String), done: true }
       ])
       expect(new Set(progress().map(event => event.saveId)).size).toBe(1)
@@ -1044,7 +1044,13 @@ describe('chat file reads after a dropped hub tunnel', () => {
     }
 
     const afterResume = send.mock.calls.map(([, payload]) => payload).filter(payload => payload.written > 50_000)
-    expect(afterResume.at(-1)).toEqual({ saveId: expect.any(String), name: 'episode.mp4', written: content.length, total: content.length })
+    expect(afterResume.at(-1)).toEqual({
+      saveId: expect.any(String),
+      name: 'episode.mp4',
+      written: content.length,
+      total: content.length,
+      bytesPerSecond: expect.any(Number)
+    })
     expect(new Set(afterResume.map(payload => payload.total))).toEqual(new Set([content.length]))
   })
 

@@ -15,6 +15,7 @@ import { requirePinnedItemsScope } from '../lib/pinned-items'
 import { useTransientClose } from '../lib/transient-close'
 import { requestOpenAgentFile, requestOpenCanvasFile, workspacePathForAgentFile } from '../lib/workspace-file-links'
 import { useAppStore } from '../store/app-store'
+import { DownloadProgressBar, usePreviewDownloadProgress } from './DownloadProgressBar'
 import { NativeFileDragSurface } from './NativeFileDragSurface'
 
 export const MediaGrid = memo(function MediaGrid({ files, sessionId, profileScope, onFind, compact = false, pinnedItemIds = EMPTY_PIN_IDS }: {
@@ -195,10 +196,14 @@ export function MediaPreviewDialog({ sessionId, file, files = EMPTY_MEDIA_FILES,
     return () => window.removeEventListener('keydown', handleKeyDown, true)
   }, [file, gallery.length, navigate, onSelect])
 
-  if (!file) return null
-  const source = activeProfileId
+  const source = file && activeProfileId
     ? window.agentsDock.files.mediaURL(activeProfileId, profileGeneration, sessionId, file.id)
     : undefined
+  const [mediaLoaded, setMediaLoaded] = useState(false)
+  useEffect(() => { setMediaLoaded(false) }, [source])
+  const mediaProgress = usePreviewDownloadProgress(file && source && !mediaLoaded ? `media:${source}` : null)
+
+  if (!file) return null
   const video = effectiveFileContentType(file).startsWith('video/')
   const canGoPrevious = Boolean(onSelect && index > 0)
   const canGoNext = Boolean(onSelect && index >= 0 && index < gallery.length - 1)
@@ -211,7 +216,10 @@ export function MediaPreviewDialog({ sessionId, file, files = EMPTY_MEDIA_FILES,
           <div className="media-dialog-head"><Dialog.Title>{file.title || file.filename}</Dialog.Title><Dialog.Close asChild><button type="button" className="icon-button" aria-label={t("ui.MediaGrid.MediaPreviewDialog.close_media_preview_cf8d4bc")}><X size={16} /></button></Dialog.Close></div>
           <div className="media-dialog-body">
             {showNavigation && <button className="media-dialog-nav previous" type="button" aria-label={t("ui.MediaGrid.MediaPreviewDialog.previous_media_26b519b")} title={t("ui.MediaGrid.MediaPreviewDialog.previous_media_left_arrow_c5a64a9")} disabled={!canGoPrevious} onClick={() => void navigate(-1)}><ChevronLeft size={22} /></button>}
-            {video ? <video key={`${activeProfileId ?? 'none'}:${profileGeneration}:${file.id}`} src={source} controls autoPlay playsInline /> : <img key={`${activeProfileId ?? 'none'}:${profileGeneration}:${file.id}`} src={source} alt={file.title || file.filename} />}
+            {video
+              ? <video key={`${activeProfileId ?? 'none'}:${profileGeneration}:${file.id}`} src={source} controls autoPlay playsInline onLoadedData={() => setMediaLoaded(true)} onCanPlay={() => setMediaLoaded(true)} onError={() => setMediaLoaded(true)} />
+              : <img key={`${activeProfileId ?? 'none'}:${profileGeneration}:${file.id}`} src={source} alt={file.title || file.filename} onLoad={() => setMediaLoaded(true)} onError={() => setMediaLoaded(true)} />}
+            {!mediaLoaded && mediaProgress && <div className="download-progress-overlay"><DownloadProgressBar label={file.title || file.filename} progress={mediaProgress} compact /></div>}
             {showNavigation && <button className="media-dialog-nav next" type="button" aria-label={t("ui.MediaGrid.MediaPreviewDialog.next_media_e752122")} title={t("ui.MediaGrid.MediaPreviewDialog.next_media_right_arrow_fbf2490")} disabled={!canGoNext} onClick={() => void navigate(1)}><ChevronRight size={22} /></button>}
           </div>
           <div className="media-dialog-foot"><span>{formatBytes(file.size)}{showNavigation ? t("ui.MediaGrid.MediaPreviewDialog.of_951f776", { "current": String(index + 1), "total": String(gallery.length) }) : ''}</span><button type="button" className="quiet-button" onClick={() => void saveAgentFile(sessionId, file)}><Download size={14} />{" "}{t("ui.MediaGrid.MediaPreviewDialog.download_d6eafe8")}</button>{!shared && <button type="button" className="quiet-button" onClick={() => runMediaAction(window.agentsDock.files.open(sessionId, file))}><ExternalLink size={14} />{" "}{t("ui.MediaGrid.MediaPreviewDialog.open_ed077f3")}</button>}</div>

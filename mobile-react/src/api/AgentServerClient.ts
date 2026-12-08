@@ -122,6 +122,8 @@ import type { BackgroundActivityItem } from '../lib/background-activity'
 import { teamNetworkRequestPath } from '../lib/team-network'
 import { retriesStaleGitAction } from '../lib/workspace-changes'
 import type { ConversationExportFormat } from '../lib/file-transfer'
+import { createDownloadSpeedTracker, parseContentLengthHeader, type DownloadProgress } from '../lib/download-progress'
+import { utf8ByteLength } from '../lib/workspace-file-editing'
 import { Utf8FilenameFormData } from '../lib/upload-filename'
 import { parseBulkImportSessionResultsResponse, parseLocalSessionCandidatesResponse } from '../lib/local-session-import'
 
@@ -184,6 +186,13 @@ export interface CodeDiffResponse {
 }
 
 export const CODE_DIFF_MAX_BYTES = 512 * 1024
+
+export interface RequestDownloadOptions {
+  signal?: AbortSignal
+  expectedBytes?: number | null
+  label?: string
+  onProgress?: (progress: DownloadProgress) => void
+}
 
 export class ServerError extends Error {
   constructor(public status: number, message: string, public detail?: unknown) { super(message) }
@@ -746,11 +755,15 @@ export class AgentServerClient {
     const query = new URLSearchParams({ path, limit: String(limit) })
     return this.get(`/api/working-directories/complete?${query}`)
   }
-  workspaceFile(sessionId: string, path: string): Promise<WorkspaceFile> {
-    return this.get(`/api/sessions/${encodeURIComponent(sessionId)}/workspace/file?path=${encodeURIComponent(path)}`)
+  workspaceFile(sessionId: string, path: string, options?: RequestDownloadOptions): Promise<WorkspaceFile> {
+    const endpoint = `/api/sessions/${encodeURIComponent(sessionId)}/workspace/file?path=${encodeURIComponent(path)}`
+    if (options?.onProgress) return this.getJsonWithProgress<WorkspaceFile>(endpoint, 60_000, options)
+    return this.get(endpoint)
   }
-  workspaceAbsoluteFile(sessionId: string, path: string): Promise<WorkspaceFile> {
-    return this.get(`/api/sessions/${encodeURIComponent(sessionId)}/workspace/absolute-file?path=${encodeURIComponent(path)}`)
+  workspaceAbsoluteFile(sessionId: string, path: string, options?: RequestDownloadOptions): Promise<WorkspaceFile> {
+    const endpoint = `/api/sessions/${encodeURIComponent(sessionId)}/workspace/absolute-file?path=${encodeURIComponent(path)}`
+    if (options?.onProgress) return this.getJsonWithProgress<WorkspaceFile>(endpoint, 60_000, options)
+    return this.get(endpoint)
   }
   workspaceWriteFile(sessionId: string, path: string, content: string, expectedRevision: string): Promise<WorkspaceFile> {
     return this.put(`/api/sessions/${encodeURIComponent(sessionId)}/workspace/file`, {
@@ -1030,13 +1043,17 @@ export class AgentServerClient {
     return this.get(`/api/sessions/${encodeURIComponent(sessionId)}/canvases`)
   }
   /** The record without its source, about half of the download. A server without the `source` option sends the source too. */
-  getCanvas(sessionId: string, name: string): Promise<CanvasRecord> {
+  getCanvas(sessionId: string, name: string, options?: RequestDownloadOptions): Promise<CanvasRecord> {
     // The server compiles the report on first read (agentsdock_canvas.COMPILE_TIMEOUT_SECONDS = 180).
-    return this.get(`/api/sessions/${encodeURIComponent(sessionId)}/canvases/${encodeURIComponent(name)}?source=false`, 180_000)
+    const endpoint = `/api/sessions/${encodeURIComponent(sessionId)}/canvases/${encodeURIComponent(name)}?source=false`
+    if (options?.onProgress) return this.getJsonWithProgress<CanvasRecord>(endpoint, 180_000, options)
+    return this.get(endpoint, 180_000)
   }
   /** The source, with the revision it belongs to, for a record that came without it. */
-  getCanvasSource(sessionId: string, name: string): Promise<{ source: string; revision: number }> {
-    return this.get(`/api/sessions/${encodeURIComponent(sessionId)}/canvases/${encodeURIComponent(name)}/source`, 180_000)
+  getCanvasSource(sessionId: string, name: string, options?: RequestDownloadOptions): Promise<{ source: string; revision: number }> {
+    const endpoint = `/api/sessions/${encodeURIComponent(sessionId)}/canvases/${encodeURIComponent(name)}/source`
+    if (options?.onProgress) return this.getJsonWithProgress<{ source: string; revision: number }>(endpoint, 180_000, options)
+    return this.get(endpoint, 180_000)
   }
   getCanvasState(sessionId: string, name: string): Promise<{ state: Record<string, unknown> }> {
     return this.get(`/api/sessions/${encodeURIComponent(sessionId)}/canvases/${encodeURIComponent(name)}/state`)
@@ -1068,10 +1085,12 @@ export class AgentServerClient {
     return this.delete(`/api/sessions/${encodeURIComponent(sessionId)}/canvases/${encodeURIComponent(name)}/comments/${encodeURIComponent(threadId)}`)
   }
   /** shell.html / vendor.js for the Canvas page: text bodies, so this bypasses request()'s JSON decoding. */
-  async canvasRuntimeAsset(asset: 'shell.html' | 'vendor.js'): Promise<string> {
+  async canvasRuntimeAsset(asset: 'shell.html' | 'vendor.js', options?: RequestDownloadOptions): Promise<string> {
+    const endpoint = `/api/canvas-runtime/${asset}`
+    if (options?.onProgress) return this.getTextWithProgress(endpoint, 60_000, options)
     const scope = this.captureScope()
     const response = await this.fetchWithTimeout(
-      buildURL(scope.configuration.baseURL, `/api/canvas-runtime/${asset}`),
+      buildURL(scope.configuration.baseURL, endpoint),
       { headers: authHeaders(scope.configuration.token) },
       60_000,
       scope.signal,
@@ -2039,6 +2058,158 @@ export class AgentServerClient {
         : rangeTruncated || text.length > maxBytes,
     }
   }
+  private async getJsonWithProgress<T>(path: string, timeoutMs: number, options: RequestDownloadOptions): Promise<T> {
+    const text = await this.getTextWithProgress(path, timeoutMs, options)
+    return JSON.parse(text) as T
+  }
+  private async getTextWithProgress(path: string, timeoutMs: number, options: RequestDownloadOptions): Promise<string> {
+    const scope = this.captureScope()
+    const url = buildURL(scope.configuration.baseURL, path)
+    const headers = authHeaders(scope.configuration.token)
+    const speed = createDownloadSpeedTracker()
+    speed.reset(0)
+    const expectedBytes = typeof options.expectedBytes === 'number' && Number.isFinite(options.expectedBytes) && options.expectedBytes > 0
+      ? options.expectedBytes
+      : null
+    let lastEmitAt = 0
+    const emit = (loadedBytes: number, totalBytes: number | null, force = false) => {
+      const now = Date.now()
+      if (!force && now - lastEmitAt < 100) return
+      lastEmitAt = now
+      options.onProgress?.({
+        loadedBytes,
+        totalBytes,
+        bytesPerSecond: speed.sample(loadedBytes, now),
+        label: options.label,
+      })
+    }
+    emit(0, expectedBytes, true)
+
+    // React Native's fetch() buffers without download progress; XMLHttpRequest streams incremental chunks.
+    // Fall back to fetch() in Node test environments where XMLHttpRequest is absent.
+    if (typeof XMLHttpRequest !== 'function') {
+      const response = await this.fetchWithTimeout(url, { headers, signal: options.signal }, timeoutMs, scope.signal)
+      if (!response.ok) {
+        const error = await this.serverError(response)
+        this.assertScopeActive(scope)
+        this.reportServerError(error)
+        this.revokeForAuthorizationFailure(error)
+        throw error
+      }
+      const uncompressed = parseContentLengthHeader(response.headers.get('x-uncompressed-length'))
+      const encoded = Boolean(response.headers.get('content-encoding'))
+      const headerLength = encoded ? null : parseContentLengthHeader(response.headers.get('content-length'))
+      const totalBytes = uncompressed ?? headerLength ?? expectedBytes
+      const reader = response.body?.getReader?.()
+      if (reader) {
+        const chunks: Uint8Array[] = []
+        let received = 0
+        try {
+          for (;;) {
+            const { done, value } = await reader.read()
+            if (done) break
+            if (value) {
+              chunks.push(value)
+              received += value.byteLength
+              emit(received, totalBytes)
+            }
+          }
+        } finally {
+          reader.releaseLock()
+        }
+        emit(received, totalBytes ?? received, true)
+        const merged = new Uint8Array(received)
+        let offset = 0
+        for (const chunk of chunks) { merged.set(chunk, offset); offset += chunk.byteLength }
+        this.assertScopeActive(scope)
+        return new TextDecoder('utf-8').decode(merged)
+      }
+      const text = await response.text()
+      const total = utf8ByteLength(text)
+      emit(total, totalBytes ?? total, true)
+      this.assertScopeActive(scope)
+      return text
+    }
+
+    const request = new XMLHttpRequest()
+    request.open('GET', url)
+    for (const [key, value] of Object.entries(headers)) request.setRequestHeader(key, value)
+    request.timeout = timeoutMs
+    let uncompressedHeader: number | null = null
+    let plainContentLength: number | null = null
+    let headersParsed = false
+    let seenChars = 0
+    let decodedBytes = 0
+    const inspectHeaders = () => {
+      if (headersParsed || request.readyState < 2) return
+      headersParsed = true
+      uncompressedHeader = parseContentLengthHeader(request.getResponseHeader('x-uncompressed-length'))
+      const contentEncoding = request.getResponseHeader('content-encoding')
+      plainContentLength = contentEncoding ? null : parseContentLengthHeader(request.getResponseHeader('content-length'))
+    }
+    const resolveTotal = (eventTotal: number, lengthComputable: boolean): number | null => (
+      uncompressedHeader
+      ?? plainContentLength
+      ?? (lengthComputable && eventTotal > 0 ? eventTotal : null)
+      ?? expectedBytes
+    )
+    const onScopeAbort = () => request.abort()
+    const onCallerAbort = () => request.abort()
+    let result: { status: number; body: string }
+    try {
+      result = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+        request.onreadystatechange = () => inspectHeaders()
+        request.onprogress = event => {
+          inspectHeaders()
+          // load-bearing: Android NetworkingModule.readWithProgress reads totalBytesRead once before its
+          // read loop (0 for plain text, -1 for gzipped text). Count incremental UTF-8 bytes of responseText
+          // so progress and speed advance accurately on both Android and iOS.
+          const currentText = request.responseText || ''
+          if (currentText.length > seenChars) {
+            decodedBytes += utf8ByteLength(currentText.slice(seenChars))
+            seenChars = currentText.length
+          }
+          const reportedLoaded = typeof event.loaded === 'number' && event.loaded > 0 ? event.loaded : 0
+          const loadedBytes = Math.max(reportedLoaded, decodedBytes)
+          emit(loadedBytes, resolveTotal(event.total, event.lengthComputable))
+        }
+        request.onload = () => {
+          inspectHeaders()
+          const finalText = request.responseText || ''
+          if (finalText.length > seenChars) {
+            decodedBytes += utf8ByteLength(finalText.slice(seenChars))
+            seenChars = finalText.length
+          }
+          emit(decodedBytes, resolveTotal(decodedBytes, decodedBytes > 0) ?? decodedBytes, true)
+          resolve({ status: request.status, body: finalText })
+        }
+        request.onerror = () => reject(new Error(request.responseText || 'Network request failed'))
+        request.ontimeout = () => reject(Object.assign(new Error('Request timed out.'), { name: 'TimeoutError' }))
+        request.onabort = () => reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }))
+        if (scope.signal.aborted) onScopeAbort()
+        else scope.signal.addEventListener('abort', onScopeAbort, { once: true })
+        if (options.signal?.aborted) onCallerAbort()
+        else options.signal?.addEventListener('abort', onCallerAbort, { once: true })
+        request.send()
+      })
+    } catch (error) {
+      if (scope.signal.aborted) this.throwScopeAbort(scope.signal)
+      if (!options.signal?.aborted) this.reportConnectionLost()
+      throw error
+    } finally {
+      scope.signal.removeEventListener('abort', onScopeAbort)
+      options.signal?.removeEventListener('abort', onCallerAbort)
+    }
+    this.assertScopeActive(scope)
+    if (result.status < 200 || result.status >= 300) {
+      const error = await this.serverError(new Response(result.body, { status: result.status }))
+      this.reportServerError(error)
+      this.revokeForAuthorizationFailure(error)
+      throw error
+    }
+    return result.body
+  }
+
   private async request<T>(
     path: string,
     init: RequestInit = {},

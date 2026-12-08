@@ -3182,6 +3182,17 @@ export interface FileSaveProgress {
   name: string
   written: number
   total: number | null
+  bytesPerSecond?: number | null
+}
+
+/** A running online preview download (HTML, Canvas, workspace/absolute file, PDF, image, video). */
+export interface PreviewDownloadProgress {
+  key: string
+  loadedBytes: number
+  totalBytes: number | null
+  bytesPerSecond: number | null
+  label?: string
+  done?: true
 }
 
 export interface AppEventMap {
@@ -3190,6 +3201,7 @@ export interface AppEventMap {
   'canvas-comments:changed': { profileId: string; profileGeneration: number; sessionId: string }
   /** Names no profile: a save continues after a server switch. `done` ends it, whether it completed or failed. */
   'files:save-progress': FileSaveProgress | { saveId: string; done: true }
+  'preview:download-progress': PreviewDownloadProgress
   'app:storage': { full: boolean }
   'team:mail-hints': MailHintProjection
   'app:language': LanguageSettingsSnapshot

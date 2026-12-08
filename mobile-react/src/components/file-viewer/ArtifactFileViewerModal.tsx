@@ -1,5 +1,5 @@
 import { FlashList } from '@shopify/flash-list'
-import * as FileSystem from 'expo-file-system/legacy'
+import { Directory, File, Paths } from 'expo-file-system'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Modal,
@@ -14,7 +14,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Download,
-  File,
+  File as FileIcon,
   FileImage,
   FileText,
   Film,
@@ -29,7 +29,8 @@ import {
   reconcileAdaptiveViewerNavigation,
 } from '../../lib/adaptive-file-viewer-state'
 import { dismissAppKeyboard } from '../../lib/app-keyboard'
-import { FileReadStatusError, isTunnelFailure, readFileWithRetry } from '../../lib/file-read-retry'
+import { createDownloadSpeedTracker, type DownloadProgress } from '../../lib/download-progress'
+import { readFileWithRetry } from '../../lib/file-read-retry'
 import { inferredMobileFileContentType, mobileFileViewerKind, mobileFileViewerLayout, workspaceRelativeSourcePath, type MobileFileViewerKind, type MobileFileViewerLayout } from '../../lib/file-viewer'
 import { fullscreenModalPadding, type FullscreenSafeAreaInsets } from '../../lib/fullscreen-modal-layout'
 import { filesNewestFirst, formatBytes } from '../../lib/format'
@@ -38,7 +39,7 @@ import { usePalette } from '../../theme'
 import type { AgentFile, WorkspaceInfo } from '../../types'
 import { Text } from '../AppText'
 import { EmptyState, IconButton, SheetCloseButton } from '../ui'
-import { FilePreview, type LoadedFileText } from './FilePreview'
+import { FilePreview, type FilePreviewLoadOptions, type LoadedFileText } from './FilePreview'
 import type { ArtifactFileViewerRequest } from './FileViewerContext'
 import { ArtifactVideoPlayer } from './ArtifactVideoPlayer'
 import { artifactTransferRequest, type FileTransferAction } from '../../lib/file-transfer'
@@ -234,20 +235,20 @@ function ScopedArtifactFileViewer({ request, connection, modalPadding, onClose }
     }
   }, [connection, file, pinBusy, pinFile, pinned, removePin, request.sessionId])
 
-  const loadText = useCallback(async (limit: number): Promise<LoadedFileText> => {
+  const loadText = useCallback(async (limit: number, options?: FilePreviewLoadOptions): Promise<LoadedFileText> => {
     if (!file || (kind !== 'text' && kind !== 'markdown' && kind !== 'html')) throw new Error('No text file is selected.')
-    return loadBoundedArtifactText(file, limit, connection)
+    return loadBoundedArtifactText(file, limit, connection, options)
   }, [connection, file, kind])
-  const loadPDF = useCallback(async (): Promise<string> => {
+  const loadPDF = useCallback(async (options?: FilePreviewLoadOptions): Promise<string> => {
     if (!file || kind !== 'pdf') throw new Error('No PDF is selected.')
     if (workspacePath && workspaceMediaPreviewAllowed(workspaceInfo, file, kind)) {
       try {
-        return await downloadWorkspaceArtifactPreview(file, workspacePath, connection)
+        return await downloadWorkspaceArtifactPreview(file, workspacePath, connection, options)
       } catch (cause) {
-        if (!artifactConnectionIsCurrent(connection)) throw cause
+        if (options?.signal?.aborted || !artifactConnectionIsCurrent(connection)) throw cause
       }
     }
-    return downloadArtifactToCache(file, connection, 'pdf')
+    return downloadArtifactToCache(file, connection, 'pdf', options)
   }, [connection, file, kind, workspaceInfo, workspacePath])
 
   if (!file || !kind) {
@@ -460,8 +461,8 @@ function ArtifactPreview({ file, kind, layout, connection, workspacePath, worksp
   connection: ArtifactConnectionScope
   workspacePath: string | null
   workspaceInfo: WorkspaceInfo | null
-  loadText: (limit: number) => Promise<LoadedFileText>
-  loadPDF: () => Promise<string>
+  loadText: (limit: number, options?: FilePreviewLoadOptions) => Promise<LoadedFileText>
+  loadPDF: (options?: FilePreviewLoadOptions) => Promise<string>
   registerVideoPause: (pause: () => void) => () => void
   onDownload: () => void
   onClose: () => void
@@ -527,53 +528,100 @@ function scopedArtifactFiles(files: readonly AgentFile[], sessionId: string): Ag
   })
 }
 
-async function loadBoundedArtifactText(file: AgentFile, requestedLimit: number, connection: ArtifactConnectionScope): Promise<LoadedFileText> {
+const FULL_GZIP_TEXT_DOWNLOAD_MAX_BYTES = 8 * 1024 * 1024
+let previewDownloadSequence = 0
+
+async function loadBoundedArtifactText(
+  file: AgentFile,
+  requestedLimit: number,
+  connection: ArtifactConnectionScope,
+  options?: FilePreviewLoadOptions,
+): Promise<LoadedFileText> {
   assertArtifactFileScope(file, connection)
   if (file.size === 0) return { content: '', truncated: false }
   const limit = Math.max(1, Math.min(Math.floor(requestedLimit), 8 * 1024 * 1024))
-  // Each attempt has its own controller: a failed attempt aborts it before the retry.
-  const { response, controller } = await readFileWithRetry(async () => {
-    assertArtifactFileScope(file, connection)
-    const controller = new AbortController()
-    const response = await fetch(connection.client.fileURL(connection.sessionId, file.id), {
-      headers: { ...connection.client.authHeaders(), Range: `bytes=0-${limit - 1}` },
-      signal: controller.signal,
+  const knownSize = typeof file.size === 'number' && Number.isSafeInteger(file.size) && file.size > 0 ? file.size : null
+  // Files up to 8 MiB skip Range so the server can gzip-compress HTML/text (5-10x faster over
+  // slow links) and the full immutable file is cached on disk for instant reopens. Larger or
+  // unknown-size files stay range-bounded via the same native File.downloadFileAsync transport.
+  const downloadFull = knownSize != null && knownSize <= Math.max(limit, FULL_GZIP_TEXT_DOWNLOAD_MAX_BYTES)
+
+  if (downloadFull) {
+    const cached = artifactCacheFile(file, connection)
+    if (cached.exists && cached.size === knownSize) {
+      if (!artifactConnectionIsCurrent(connection)) throw new Error('The active server or chat changed while opening this file.')
+      return readBoundedCachedText(cached, limit, knownSize)
+    }
+    const downloaded = await downloadWithNativeProgress({
+      url: () => connection.client.fileURL(connection.sessionId, file.id),
+      headers: () => connection.client.authHeaders(),
+      destination: cached,
+      expectedBytes: knownSize,
+      signal: options?.signal,
+      onProgress: options?.onProgress,
+      isCurrent: () => artifactConnectionIsCurrent(connection),
+      assertScope: () => assertArtifactFileScope(file, connection),
+      label: `Opening ${file.filename}…`,
     })
-    if (!artifactConnectionIsCurrent(connection)) {
-      controller.abort()
-      throw new Error('The active server or chat changed while opening this file.')
+    if (!downloaded.exists || downloaded.size == null) throw new Error('The downloaded file is unavailable.')
+    if (downloaded.size !== knownSize) {
+      safeDeleteFile(downloaded)
+      throw new Error('The downloaded file did not match the server metadata.')
     }
-    if (response.status !== 200 && response.status !== 206) {
-      const retryable = await isTunnelFailure(response.status, () => response.text())
-      controller.abort()
-      throw new FileReadStatusError(`File preview request failed with HTTP ${response.status}.`, retryable)
+    return readBoundedCachedText(downloaded, limit, knownSize)
+  }
+
+  const tempDir = previewTempDirectory()
+  const tempFile = new File(tempDir, `text-${Date.now()}-${++previewDownloadSequence}.part`)
+  const boundedTotal = knownSize != null ? Math.min(knownSize, limit) : limit
+  try {
+    const downloaded = await downloadWithNativeProgress({
+      url: () => connection.client.fileURL(connection.sessionId, file.id),
+      headers: () => ({ ...connection.client.authHeaders(), Range: `bytes=0-${limit - 1}` }),
+      destination: tempFile,
+      expectedBytes: boundedTotal,
+      maxBytes: limit,
+      signal: options?.signal,
+      onProgress: options?.onProgress,
+      isCurrent: () => artifactConnectionIsCurrent(connection),
+      assertScope: () => assertArtifactFileScope(file, connection),
+      label: `Opening ${file.filename}…`,
+    })
+    const actualSize = downloaded.size ?? 0
+    if (actualSize > limit) throw new Error('The text preview response exceeded its memory limit.')
+    const content = (await downloaded.text()).replace(/^\uFEFF/, '')
+    return {
+      content,
+      truncated: knownSize != null ? knownSize > actualSize : actualSize >= limit,
     }
-    return { response, controller }
-  })
-  const declaredLength = strictHeaderInteger(response.headers.get('content-length'))
-  const contentRange = parseContentRange(response.headers.get('content-range'))
-  if (response.status === 206) {
-    if (!contentRange || contentRange.start !== 0 || contentRange.end >= limit) {
-      controller.abort()
-      throw new Error('The server returned an invalid bounded file range.')
+  } finally {
+    safeDeleteFile(tempFile)
+  }
+}
+
+async function readBoundedCachedText(file: File, limit: number, totalSize: number): Promise<LoadedFileText> {
+  const truncated = totalSize > limit
+  if (!truncated) {
+    return { content: (await file.text()).replace(/^\uFEFF/, ''), truncated: false }
+  }
+  const openable = file as unknown as { open?: () => { readBytes: (length: number) => Uint8Array; close: () => void } }
+  if (typeof openable.open === 'function') {
+    const handle = openable.open()
+    try {
+      const bytes = handle.readBytes(limit)
+      return { content: new TextDecoder('utf-8').decode(bytes).replace(/^\uFEFF/, ''), truncated: true }
+    } finally {
+      try { handle.close() } catch { /* ignore */ }
     }
-  } else if ((declaredLength == null || declaredLength > limit) && (file.size == null || file.size > limit)) {
-    controller.abort()
-    throw new Error('The server did not honor the bounded text preview request.')
   }
-  if (declaredLength != null && declaredLength > limit) {
-    controller.abort()
-    throw new Error('The text preview response exceeded its memory limit.')
-  }
-  const bytes = await response.arrayBuffer()
-  if (bytes.byteLength > limit) throw new Error('The text preview response exceeded its memory limit.')
-  if (!artifactConnectionIsCurrent(connection)) throw new Error('The active server or chat changed while opening this file.')
-  return {
-    content: new TextDecoder('utf-8').decode(bytes).replace(/^\uFEFF/, ''),
-    truncated: response.status === 206
-      ? contentRange?.total == null || contentRange.end + 1 < contentRange.total
-      : typeof file.size === 'number' && file.size > bytes.byteLength,
-  }
+  const full = (await file.text()).replace(/^\uFEFF/, '')
+  return { content: sliceUtf8Prefix(full, limit), truncated: true }
+}
+
+function sliceUtf8Prefix(value: string, maxBytes: number): string {
+  const encoded = new TextEncoder().encode(value)
+  if (encoded.byteLength <= maxBytes) return value
+  return new TextDecoder('utf-8').decode(encoded.subarray(0, maxBytes))
 }
 
 function workspaceMediaPreviewAllowed(info: WorkspaceInfo | null, file: AgentFile, kind: MobileFileViewerKind): boolean {
@@ -598,66 +646,159 @@ function artifactAutomaticPreviewAllowed(file: AgentFile, kind: MobileFileViewer
   return file.size <= limit
 }
 
-async function downloadWorkspaceArtifactPreview(file: AgentFile, path: string, connection: ArtifactConnectionScope): Promise<string> {
+async function downloadWorkspaceArtifactPreview(
+  file: AgentFile,
+  path: string,
+  connection: ArtifactConnectionScope,
+  options?: FilePreviewLoadOptions,
+): Promise<string> {
   assertArtifactFileScope(file, connection)
-  if (!FileSystem.cacheDirectory) throw new Error('The device cache is unavailable.')
   const scopeHash = artifactCacheScopeHash(connection.cacheNamespace, connection.sessionId, `workspace:${path}:${file.id}`)
-  const destination = `${FileSystem.cacheDirectory}workspace-artifact-${scopeHash}.pdf`
-  await FileSystem.deleteAsync(destination, { idempotent: true }).catch(() => undefined)
-  const result = await FileSystem.downloadAsync(
-    connection.client.workspacePreviewURL(connection.sessionId, path),
+  const destination = new File(previewCacheDirectory(), `workspace-artifact-${scopeHash}.pdf`)
+  safeDeleteFile(destination)
+  const downloaded = await downloadWithNativeProgress({
+    url: () => connection.client.workspacePreviewURL(connection.sessionId, path),
+    headers: () => connection.client.authHeaders(),
     destination,
-    { headers: connection.client.authHeaders() },
-  )
-  if (result.status !== 200) {
-    await FileSystem.deleteAsync(result.uri, { idempotent: true }).catch(() => undefined)
-    throw new Error(`Workspace preview failed with HTTP ${result.status}.`)
-  }
-  if (!artifactConnectionIsCurrent(connection)) {
-    await FileSystem.deleteAsync(result.uri, { idempotent: true }).catch(() => undefined)
-    throw new Error('The active server or chat changed while opening this file.')
-  }
-  return result.uri
+    expectedBytes: typeof file.size === 'number' && file.size > 0 ? file.size : null,
+    signal: options?.signal,
+    onProgress: options?.onProgress,
+    isCurrent: () => artifactConnectionIsCurrent(connection),
+    assertScope: () => assertArtifactFileScope(file, connection),
+    label: `Opening ${file.filename}…`,
+  })
+  return downloaded.uri
 }
 
-async function downloadArtifactToCache(file: AgentFile, connection: ArtifactConnectionScope, forcedExtension = ''): Promise<string> {
+async function downloadArtifactToCache(
+  file: AgentFile,
+  connection: ArtifactConnectionScope,
+  forcedExtension = '',
+  options?: FilePreviewLoadOptions,
+): Promise<string> {
   assertArtifactFileScope(file, connection)
-  if (!FileSystem.cacheDirectory) throw new Error('The device cache is unavailable.')
+  const destination = artifactCacheFile(file, connection, forcedExtension)
+  const expected = typeof file.size === 'number' && Number.isSafeInteger(file.size) && file.size >= 0 ? file.size : null
+  if (destination.exists && (expected == null || destination.size === expected)) {
+    if (!artifactConnectionIsCurrent(connection)) throw new Error('The active server or chat changed while opening this file.')
+    return destination.uri
+  }
+  safeDeleteFile(destination)
+  const downloaded = await downloadWithNativeProgress({
+    url: () => connection.client.fileURL(connection.sessionId, file.id),
+    headers: () => connection.client.authHeaders(),
+    destination,
+    expectedBytes: expected,
+    signal: options?.signal,
+    onProgress: options?.onProgress,
+    isCurrent: () => artifactConnectionIsCurrent(connection),
+    assertScope: () => assertArtifactFileScope(file, connection),
+    label: `Opening ${file.filename}…`,
+  })
+  if (!downloaded.exists || downloaded.size == null) throw new Error('The downloaded file is unavailable.')
+  if (expected != null && downloaded.size !== expected) {
+    safeDeleteFile(downloaded)
+    throw new Error('The downloaded file did not match the server metadata.')
+  }
+  return downloaded.uri
+}
+
+async function downloadWithNativeProgress(config: {
+  url: () => string
+  headers: () => Record<string, string>
+  destination: File
+  expectedBytes: number | null
+  maxBytes?: number
+  signal?: AbortSignal
+  onProgress?: (progress: DownloadProgress) => void
+  isCurrent: () => boolean
+  assertScope: () => void
+  label: string
+}): Promise<File> {
+  const speed = createDownloadSpeedTracker()
+  speed.reset(0)
+  let exceededLimit = false
+  config.onProgress?.({ loadedBytes: 0, totalBytes: config.expectedBytes, bytesPerSecond: null, label: config.label })
+  const downloaded = await readFileWithRetry(async () => {
+    config.assertScope()
+    const attemptController = new AbortController()
+    const abortAttempt = () => attemptController.abort()
+    if (config.signal?.aborted) abortAttempt()
+    else config.signal?.addEventListener('abort', abortAttempt, { once: true })
+    try {
+      return await File.downloadFileAsync(config.url(), config.destination, {
+        headers: config.headers(),
+        signal: attemptController.signal,
+        idempotent: true,
+        onProgress: progress => {
+          if (attemptController.signal.aborted || !config.isCurrent()) return
+          const bytesWritten = Math.max(0, Number.isFinite(progress.bytesWritten) ? progress.bytesWritten : 0)
+          if (config.maxBytes != null && bytesWritten > config.maxBytes + 64 * 1024) {
+            exceededLimit = true
+            attemptController.abort()
+            return
+          }
+          const reportedTotal = typeof progress.totalBytes === 'number' && Number.isFinite(progress.totalBytes) && progress.totalBytes > 0
+            ? progress.totalBytes
+            : null
+          const totalBytes = reportedTotal ?? config.expectedBytes
+          config.onProgress?.({
+            loadedBytes: bytesWritten,
+            totalBytes,
+            bytesPerSecond: speed.sample(bytesWritten),
+            label: config.label,
+          })
+        },
+      })
+    } catch (cause) {
+      safeDeleteFile(config.destination)
+      if (exceededLimit) throw new Error('The text preview response exceeded its memory limit.')
+      throw cause
+    } finally {
+      config.signal?.removeEventListener('abort', abortAttempt)
+    }
+  }, {
+    signal: config.signal,
+    onRetry: () => {
+      speed.reset(0)
+      config.onProgress?.({
+        loadedBytes: 0,
+        totalBytes: config.expectedBytes,
+        bytesPerSecond: null,
+        label: 'The connection dropped. Retrying…',
+      })
+    },
+  })
+  if (!config.isCurrent()) {
+    safeDeleteFile(downloaded)
+    throw new Error('The active server or chat changed while opening this file.')
+  }
+  return downloaded
+}
+
+function previewCacheDirectory(): Directory {
+  const dir = new Directory(Paths.cache, 'agentsdock-preview-cache')
+  dir.create({ idempotent: true, intermediates: true })
+  return dir
+}
+
+function previewTempDirectory(): Directory {
+  const dir = new Directory(Paths.cache, 'agentsdock-preview-temp')
+  dir.create({ idempotent: true, intermediates: true })
+  return dir
+}
+
+function artifactCacheFile(file: AgentFile, connection: ArtifactConnectionScope, forcedExtension = ''): File {
   const extension = forcedExtension.replace(/^\.+/, '').toLocaleLowerCase()
   const shortName = shortCacheFilename(file.filename, extension)
   const scopeHash = artifactCacheScopeHash(connection.cacheNamespace, connection.sessionId, file.id)
-  const destination = `${FileSystem.cacheDirectory}artifact-${scopeHash}-${shortName}`
-  const existing = await FileSystem.getInfoAsync(destination)
-  if (existing.exists && !existing.isDirectory && (file.size == null || existing.size === file.size)) {
-    if (!artifactConnectionIsCurrent(connection)) throw new Error('The active server or chat changed while opening this file.')
-    return existing.uri
-  }
-  if (existing.exists) await FileSystem.deleteAsync(destination, { idempotent: true }).catch(() => undefined)
-  const result = await readFileWithRetry(async () => {
-    assertArtifactFileScope(file, connection)
-    const result = await FileSystem.downloadAsync(
-      connection.client.fileURL(connection.sessionId, file.id),
-      destination,
-      { headers: connection.client.authHeaders() },
-    )
-    if (result.status !== 200) {
-      const retryable = await isTunnelFailure(result.status, () => FileSystem.readAsStringAsync(result.uri))
-      await FileSystem.deleteAsync(result.uri, { idempotent: true }).catch(() => undefined)
-      throw new FileReadStatusError(`File download failed with HTTP ${result.status}.`, retryable)
-    }
-    return result
-  })
-  if (!artifactConnectionIsCurrent(connection)) {
-    await FileSystem.deleteAsync(result.uri, { idempotent: true }).catch(() => undefined)
-    throw new Error('The active server or chat changed while downloading this file.')
-  }
-  const downloaded = await FileSystem.getInfoAsync(result.uri)
-  if (!downloaded.exists || downloaded.isDirectory) throw new Error('The downloaded file is unavailable.')
-  if (file.size != null && downloaded.size !== file.size) {
-    await FileSystem.deleteAsync(result.uri, { idempotent: true }).catch(() => undefined)
-    throw new Error('The downloaded file did not match the server metadata.')
-  }
-  return result.uri
+  return new File(previewCacheDirectory(), `artifact-${scopeHash}-${shortName}`)
+}
+
+function safeDeleteFile(file: File): void {
+  try {
+    if (file.exists) file.delete()
+  } catch { /* Cache eviction is harmless. */ }
 }
 
 function artifactConnectionIsCurrent(connection: ArtifactConnectionScope): boolean {
@@ -669,23 +810,6 @@ function assertArtifactFileScope(file: AgentFile, connection: ArtifactConnection
   if (!artifactConnectionIsCurrent(connection)) throw new Error('The active server or chat changed while opening this file.')
   if (!file.id.trim() || file.id !== file.id.trim()) throw new Error('The file identity is invalid.')
   if (file.session_id && file.session_id !== connection.sessionId) throw new Error('This file belongs to another chat.')
-}
-
-function parseContentRange(value: string | null): { start: number; end: number; total: number | null } | null {
-  const match = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(value?.trim() ?? '')
-  if (!match) return null
-  const start = Number(match[1])
-  const end = Number(match[2])
-  const total = match[3] === '*' ? null : Number(match[3])
-  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || end < start) return null
-  if (total != null && (!Number.isSafeInteger(total) || total <= end)) return null
-  return { start, end, total }
-}
-
-function strictHeaderInteger(value: string | null): number | null {
-  if (!value || !/^\d+$/.test(value.trim())) return null
-  const parsed = Number(value)
-  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null
 }
 
 function artifactFileTitle(file: AgentFile): string { return file.title?.trim() || file.filename }
@@ -720,7 +844,7 @@ function artifactKindIcon(kind: MobileFileViewerKind) {
   if (kind === 'image') return FileImage
   if (kind === 'video') return Film
   if (kind === 'pdf' || kind === 'markdown' || kind === 'html' || kind === 'text') return FileText
-  return File
+  return FileIcon
 }
 
 const styles = StyleSheet.create({

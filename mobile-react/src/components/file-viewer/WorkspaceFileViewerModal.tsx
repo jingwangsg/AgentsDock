@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { FlashList } from '@shopify/flash-list'
 import * as Clipboard from 'expo-clipboard'
-import * as FileSystem from 'expo-file-system/legacy'
+import { Directory, File as ExpoFile, Paths } from 'expo-file-system'
 import { KeyboardAvoidingView, Modal, Platform, Pressable, StyleSheet, View, useWindowDimensions } from 'react-native'
 import { ActivityIndicator } from '../material/ActivityIndicator'
 import { Alert, IOS_ONLY_CANCEL } from '../../lib/alert'
@@ -18,6 +18,8 @@ import {
   workspacePathSegments,
   workspacePreviewAllowed,
 } from '../../lib/file-viewer'
+import { createDownloadSpeedTracker } from '../../lib/download-progress'
+import { readFileWithRetry } from '../../lib/file-read-retry'
 import { dismissAppKeyboard } from '../../lib/app-keyboard'
 import { formatBytes } from '../../lib/format'
 import { fullscreenModalPadding, type FullscreenSafeAreaInsets } from '../../lib/fullscreen-modal-layout'
@@ -29,7 +31,7 @@ import { Text, TextInput } from '../AppText'
 import { EmptyState, IconButton, SheetCloseButton } from '../ui'
 import { WorkspaceChanges } from '../WorkspaceChanges'
 import { useTextPrompt } from '../TextPromptDialog'
-import { FilePreview, type FilePreviewEditController, type LoadedFileText } from './FilePreview'
+import { FilePreview, type FilePreviewEditController, type FilePreviewLoadOptions, type LoadedFileText } from './FilePreview'
 import type { WorkspaceFileViewerRequest } from './FileViewerContext'
 import { workspaceTransferRequest, type FileTransferAction } from '../../lib/file-transfer'
 import { useFileTransfer } from './useFileTransfer'
@@ -603,12 +605,17 @@ function ScopedWorkspaceFileViewer({ request, connection, modalPadding, connecti
     dismissAppKeyboard()
     void Clipboard.setStringAsync(selected.path)
   }, [selected])
-  const loadSelectedText = useCallback(async (limit: number): Promise<LoadedFileText> => {
+  const loadSelectedText = useCallback(async (limit: number, options?: FilePreviewLoadOptions): Promise<LoadedFileText> => {
     const currentSelected = selectedRef.current
     if (!currentSelected) throw new Error('No file is selected.')
     if (typeof currentSelected.size === 'number' && Number.isFinite(currentSelected.size) && currentSelected.size >= 0 && currentSelected.size > limit) throw new Error(`This file exceeds the ${formatBytes(limit)} mobile editing limit.`)
     const path = currentSelected.path
-    const file = await connection.client.workspaceFile(request.sessionId, path)
+    const file = await connection.client.workspaceFile(request.sessionId, path, {
+      signal: options?.signal,
+      onProgress: options?.onProgress,
+      expectedBytes: currentSelected.size,
+      label: `Opening ${currentSelected.name}…`,
+    })
     if (!workspaceConnectionIdentityIsCurrent(connection)) throw new Error('The active server changed while opening this file.')
     if (selectedRef.current?.path !== path) throw new Error('Another file was selected while this file was loading.')
     return validatedWorkspaceText(file, path, limit)
@@ -640,21 +647,43 @@ function ScopedWorkspaceFileViewer({ request, connection, modalPadding, connecti
       setSelected(updatedSelected)
     }
   }, [setViewerDirty])
-  const loadSelectedPDF = useCallback(async (): Promise<string> => {
+  const loadSelectedPDF = useCallback(async (options?: FilePreviewLoadOptions): Promise<string> => {
     if (!selected) throw new Error('No file is selected.')
-    const destination = `${FileSystem.cacheDirectory}workspace-preview-${scopedWorkspaceCacheKey(connection, request.sessionId, selected)}.pdf`
-    await FileSystem.deleteAsync(destination, { idempotent: true }).catch(() => undefined)
-    const result = await FileSystem.downloadAsync(
+    const dir = new Directory(Paths.cache, 'agentsdock-preview-cache')
+    dir.create({ idempotent: true, intermediates: true })
+    const destination = new ExpoFile(dir, `workspace-preview-${scopedWorkspaceCacheKey(connection, request.sessionId, selected)}.pdf`)
+    try { if (destination.exists) destination.delete() } catch { /* ignore */ }
+    const expected = typeof selected.size === 'number' && selected.size > 0 ? selected.size : null
+    const speed = createDownloadSpeedTracker()
+    speed.reset(0)
+    const label = `Opening ${selected.name}…`
+    options?.onProgress?.({ loadedBytes: 0, totalBytes: expected, bytesPerSecond: null, label })
+    const downloaded = await readFileWithRetry(() => ExpoFile.downloadFileAsync(
       revisionedWorkspaceURL(connection.client.workspacePreviewURL(request.sessionId, selected.path), selected.revision),
       destination,
-      { headers: connection.client.authHeaders() },
-    )
-    if (result.status < 200 || result.status >= 300) {
-      await FileSystem.deleteAsync(result.uri, { idempotent: true }).catch(() => undefined)
-      throw new Error(`Preview request failed with HTTP ${result.status}.`)
+      {
+        headers: connection.client.authHeaders(),
+        signal: options?.signal,
+        idempotent: true,
+        onProgress: progress => {
+          if (options?.signal?.aborted || !workspaceConnectionIsCurrent(connection)) return
+          const loadedBytes = Math.max(0, Number.isFinite(progress.bytesWritten) ? progress.bytesWritten : 0)
+          const totalBytes = progress.totalBytes > 0 ? progress.totalBytes : expected
+          options?.onProgress?.({ loadedBytes, totalBytes, bytesPerSecond: speed.sample(loadedBytes), label })
+        },
+      },
+    ), {
+      signal: options?.signal,
+      onRetry: () => {
+        speed.reset(0)
+        options?.onProgress?.({ loadedBytes: 0, totalBytes: expected, bytesPerSecond: null, label: 'The connection dropped. Retrying…' })
+      },
+    })
+    if (!workspaceConnectionIsCurrent(connection)) {
+      try { if (downloaded.exists) downloaded.delete() } catch { /* ignore */ }
+      throw new Error('The active server changed while opening this PDF.')
     }
-    if (!workspaceConnectionIsCurrent(connection)) throw new Error('The active server changed while opening this PDF.')
-    return result.uri
+    return downloaded.uri
   }, [connection, request.sessionId, selected])
 
   const browser = <WorkspaceBrowser
@@ -829,10 +858,10 @@ function WorkspacePreview({ entry, layout, previewRevision, previewURL, headers,
   previewRevision: number
   previewURL?: string
   headers: Record<string, string>
-  loadText: (limit: number) => Promise<LoadedFileText>
+  loadText: (limit: number, options?: FilePreviewLoadOptions) => Promise<LoadedFileText>
   saveText?: (content: string, expectedRevision: string) => Promise<LoadedFileText>
   maxEditableBytes: number
-  loadLocalPreview?: () => Promise<string>
+  loadLocalPreview?: (options?: FilePreviewLoadOptions) => Promise<string>
   onDirtyChange: (dirty: boolean) => void
   onEditControllerChange: (controller: FilePreviewEditController | null) => void
   onTextSaved: (saved: LoadedFileText, hasNewerDraft: boolean) => void

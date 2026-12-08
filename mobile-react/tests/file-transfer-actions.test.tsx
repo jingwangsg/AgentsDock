@@ -352,34 +352,45 @@ for (const os of ['ios', 'android'] as const) {
   await close()
   console.log(`PASS ${os} Outputs & sources long-press: copy artifact and canvas paths, authenticated download in place`)
 }
-// The text preview of a chat file is retried through a hub tunnel restart: a 502 remote_unreachable, then the bytes.
+// The text preview of a chat file uses native File.downloadFileAsync (same transport as direct download),
+// retries through a hub tunnel 502 restart, reports download progress, skips Range on small files so
+// gzip runs, and reuses the disk cache on subsequent opens.
 {
   reset()
   await mount({ name: 'artifact text preview', family: 'artifact' })
-  const requests: string[] = []
-  const answers = [
-    new Response(JSON.stringify({ detail: { code: 'remote_unreachable', remote_id: 'remote-a' } }), { status: 502, headers: { 'content-type': 'application/json' } }),
-    new Response('line 1\nline 2\n', { status: 206, headers: { 'content-range': 'bytes 0-13/14', 'content-length': '14' } }),
-  ]
-  const realFetch = globalThis.fetch
+  const fullPayload = 'line 1\nline 2\n'.padEnd(100, ' ')
+  const progressEvents: Array<{ loadedBytes: number; totalBytes: number | null; label?: string }> = []
+  let attempt = 0
   const realSetTimeout = globalThis.setTimeout
-  // Like React Native's fetch, an already-aborted signal fails the request at once.
-  globalThis.fetch = (async (url: string, init: RequestInit) => {
-    if (init.signal?.aborted) throw Object.assign(new Error('Aborted'), { name: 'AbortError' })
-    requests.push(`${url} ${new Headers(init.headers).get('range')}`)
-    return answers.shift()!
-  }) as typeof fetch
+  nativeTransfer.download = async (file, _url, options) => {
+    attempt += 1
+    if (options?.signal?.aborted) throw Object.assign(new Error('Aborted'), { name: 'AbortError' })
+    if (attempt === 1) throw new Error('Unable to download file: response has status: 502')
+    options?.onProgress?.({ bytesWritten: 50, totalBytes: 100 })
+    options?.onProgress?.({ bytesWritten: 100, totalBytes: 100 })
+    nativeTransfer.putText(file.uri, fullPayload)
+    return file
+  }
   globalThis.setTimeout = ((callback: () => void) => { queueMicrotask(callback); return 0 }) as unknown as typeof setTimeout
   try {
-    const loaded = await previewProps.loadText!(1000)
-    assert.deepEqual(loaded, { content: 'line 1\nline 2\n', truncated: false })
-    assert.deepEqual(requests, Array(2).fill('https://synthetic.invalid/api/sessions/session-a/files/file%2Fone bytes=0-999'))
+    const loaded = await previewProps.loadText!(1000, {
+      onProgress: progress => progressEvents.push({ loadedBytes: progress.loadedBytes, totalBytes: progress.totalBytes, label: progress.label }),
+    })
+    assert.deepEqual(loaded, { content: fullPayload, truncated: false })
+    assert.equal(nativeTransfer.downloads.length, 2)
+    assert.equal(nativeTransfer.downloads[0].url, 'https://synthetic.invalid/api/sessions/session-a/files/file%2Fone')
+    assert.equal(nativeTransfer.downloads[0].options.headers?.Range, undefined, 'files <= 8 MiB omit Range so gzip runs')
+    assert.ok(progressEvents.some(event => event.loadedBytes === 50 && event.totalBytes === 100))
+    assert.ok(progressEvents.some(event => event.label?.includes('Retrying')))
+    // Reopening the same immutable artifact reads directly from the preview disk cache without downloading again.
+    const cached = await previewProps.loadText!(1000)
+    assert.deepEqual(cached, { content: fullPayload, truncated: false })
+    assert.equal(nativeTransfer.downloads.length, 2)
   } finally {
-    globalThis.fetch = realFetch
     globalThis.setTimeout = realSetTimeout
   }
   await close()
-  console.log('PASS the artifact text preview retries a hub tunnel failure')
+  console.log('PASS the artifact text preview uses native download, retries 502, reports progress, and caches to disk')
 }
 Platform.OS = 'ios'
 

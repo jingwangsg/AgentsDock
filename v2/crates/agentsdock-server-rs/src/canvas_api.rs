@@ -925,8 +925,15 @@ async fn list_canvases_handler(State(svc): State<Arc<CanvasService>>, AxumPath(i
 async fn get_canvas_handler(State(svc): State<Arc<CanvasService>>, AxumPath((id, name)): AxumPath<(String, String)>, Query(q): Query<GetCanvasQuery>, headers: HeaderMap) -> Response {
     let path = match svc.auth_canvas(&headers, &id, &name) { Ok(p) => p, Err(r) => return r };
     let (rd, include_src, strict_tsc) = (svc.runtime_dir.clone(), q.source.unwrap_or(true), q.strict_tsc);
+    let ae = headers.get(header::ACCEPT_ENCODING).and_then(|v| v.to_str().ok()).map(ToString::to_string);
     match tokio::task::spawn_blocking(move || build_canvas_sync(&path, rd.as_deref(), strict_tsc)).await {
-        Ok(Ok(mut rec)) => { if !include_src { rec.source = None; } (StatusCode::OK, [(header::VARY, HeaderValue::from_static("Accept-Encoding"))], Json(rec)).into_response() }
+        Ok(Ok(mut rec)) => {
+            if !include_src { rec.source = None; }
+            let raw = serde_json::to_vec(&rec).unwrap_or_else(|_| b"{}".to_vec());
+            tokio::task::spawn_blocking(move || crate::auth_middleware::gzip_buffered_response(ae.as_deref(), "application/json", raw, Vec::new()))
+                .await
+                .unwrap_or_else(|e| json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        }
         Ok(Err((st, msg))) => json_error(st, msg),
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
@@ -934,6 +941,7 @@ async fn get_canvas_handler(State(svc): State<Arc<CanvasService>>, AxumPath((id,
 
 async fn get_source_handler(State(svc): State<Arc<CanvasService>>, AxumPath((id, name)): AxumPath<(String, String)>, headers: HeaderMap) -> Response {
     let path = match svc.auth_canvas(&headers, &id, &name) { Ok(p) => p, Err(r) => return r };
+    let ae = headers.get(header::ACCEPT_ENCODING).and_then(|v| v.to_str().ok()).map(ToString::to_string);
     match tokio::task::spawn_blocking(move || -> Result<Value, (StatusCode, String)> {
         let meta = fs::metadata(&path).map_err(|_| (StatusCode::NOT_FOUND, "canvas not found".into()))?;
         if meta.len() as usize > MAX_SOURCE_BYTES { return Err((StatusCode::PAYLOAD_TOO_LARGE, "Canvas source is larger than 8 MiB".into())); }
@@ -941,7 +949,12 @@ async fn get_source_handler(State(svc): State<Arc<CanvasService>>, AxumPath((id,
         let rev = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_nanos() as u64).unwrap_or(0);
         Ok(json!({ "source": src, "revision": rev }))
     }).await {
-        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Ok(v)) => {
+            let raw = serde_json::to_vec(&v).unwrap_or_else(|_| b"{}".to_vec());
+            tokio::task::spawn_blocking(move || crate::auth_middleware::gzip_buffered_response(ae.as_deref(), "application/json", raw, Vec::new()))
+                .await
+                .unwrap_or_else(|e| json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        }
         Ok(Err((st, msg))) => json_error(st, msg),
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
@@ -953,6 +966,7 @@ async fn put_source_handler(State(svc): State<Arc<CanvasService>>, AxumPath((id,
     let Some(base_rev) = body.get("base_revision").and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f as u64))) else { return json_error(StatusCode::BAD_REQUEST, "source must be text and base_revision the revision it was edited from"); };
     if source.len() > MAX_SOURCE_BYTES { return json_error(StatusCode::PAYLOAD_TOO_LARGE, "Canvas source is larger than 8 MiB"); }
     let rd = svc.runtime_dir.clone();
+    let ae = headers.get(header::ACCEPT_ENCODING).and_then(|v| v.to_str().ok()).map(ToString::to_string);
     match tokio::task::spawn_blocking(move || -> Result<CanvasRecord, (StatusCode, Value)> {
         let cur = mtime_ns(&path).map_err(|_| (StatusCode::NOT_FOUND, json!("canvas not found")))? as u64;
         if (cur as f64) != (base_rev as f64) {
@@ -961,7 +975,12 @@ async fn put_source_handler(State(svc): State<Arc<CanvasService>>, AxumPath((id,
         atomic_replace(&path, source.as_bytes()).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, json!(e.to_string())))?;
         build_canvas_sync(&path, rd.as_deref(), false).map_err(|(st, msg)| (st, json!(msg)))
     }).await {
-        Ok(Ok(rec)) => Json(rec).into_response(),
+        Ok(Ok(rec)) => {
+            let raw = serde_json::to_vec(&rec).unwrap_or_else(|_| b"{}".to_vec());
+            tokio::task::spawn_blocking(move || crate::auth_middleware::gzip_buffered_response(ae.as_deref(), "application/json", raw, Vec::new()))
+                .await
+                .unwrap_or_else(|e| json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        }
         Ok(Err((st, detail))) => json_error(st, detail),
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
@@ -1086,12 +1105,14 @@ async fn get_runtime_asset_handler(State(svc): State<Arc<CanvasService>>, AxumPa
             None => return json_error(StatusCode::NOT_FOUND, "runtime asset missing"),
         }
     };
-    (StatusCode::OK, [
-        (header::CONTENT_TYPE, HeaderValue::from_static(media_type)),
+    let ae = headers.get(header::ACCEPT_ENCODING).and_then(|v| v.to_str().ok()).map(ToString::to_string);
+    let extra = vec![
         (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
-        (header::VARY, HeaderValue::from_static("Accept-Encoding")),
         (header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
-    ], data).into_response()
+    ];
+    tokio::task::spawn_blocking(move || crate::auth_middleware::gzip_buffered_response(ae.as_deref(), media_type, data, extra))
+        .await
+        .unwrap_or_else(|e| json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
 #[cfg(test)]

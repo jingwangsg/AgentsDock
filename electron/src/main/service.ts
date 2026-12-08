@@ -1,4 +1,5 @@
 import type { ProviderUsageScope, ProviderUsageSnapshot, UsageBackend } from '../shared/provider-usage'
+import { createDownloadSpeedTracker, responseExpectedTotalBytes, type DownloadProgress } from '../shared/download-progress'
 import { app, BrowserWindow, clipboard, dialog, nativeImage, Notification, session, shell } from 'electron'
 import { bannerDedupeKey, notificationBannerContent, type NotificationPopupController } from './notification-popup'
 import { rememberedFolderOrder, sidebarFolders } from '../shared/folders'
@@ -5962,6 +5963,55 @@ export class AppService {
 
   private readonly canvasListsInFlight = new Map<string, ReturnType<AgentServerClient['listCanvases']>>()
   private readonly canvasDownloads = new Map<string, Promise<CanvasRecord>>()
+  private readonly canvasRuntimePrefetches = new Map<string, Promise<{ shell: string; vendor: string }>>()
+
+  private emitPreviewProgress(key: string, progress: DownloadProgress | { done: true }): void {
+    if (!this.windows?.size) return
+    if ('done' in progress) {
+      this.emit('preview:download-progress', { key, loadedBytes: 0, totalBytes: null, bytesPerSecond: null, done: true })
+      return
+    }
+    this.emit('preview:download-progress', { key, ...progress })
+  }
+
+  private prefetchCanvasRuntime(
+    scope: ReturnType<AppService['captureScope']>,
+    version: string | null | undefined,
+    progressKey?: string
+  ): Promise<{ shell: string; vendor: string }> | null {
+    if (!version || typeof scope.client.canvasRuntimeAsset !== 'function') return null
+    const prefetchKey = `${scope.generation}:${version}`
+    const existing = this.canvasRuntimePrefetches.get(prefetchKey)
+    if (existing) return existing
+    const speed = createDownloadSpeedTracker()
+    speed.reset(0)
+    const parts: Record<'shell' | 'vendor', { loaded: number; total: number | null }> = {
+      shell: { loaded: 0, total: null },
+      vendor: { loaded: 0, total: null }
+    }
+    let lastEmitAt = 0
+    const reportAsset = (asset: 'shell' | 'vendor', next: DownloadProgress): void => {
+      if (!progressKey) return
+      parts[asset] = { loaded: next.loadedBytes, total: next.totalBytes }
+      const loadedBytes = parts.shell.loaded + parts.vendor.loaded
+      const totalBytes = parts.vendor.total != null ? (parts.shell.total ?? 0) + parts.vendor.total : null
+      const now = Date.now()
+      const bytesPerSecond = speed.sample(loadedBytes, now)
+      if (now - lastEmitAt >= 100 || (totalBytes != null && loadedBytes >= totalBytes)) {
+        lastEmitAt = now
+        this.emitPreviewProgress(progressKey, { loadedBytes, totalBytes, bytesPerSecond })
+      }
+    }
+    const promise = Promise.all([
+      scope.client.canvasRuntimeAsset('shell.html', progress => reportAsset('shell', progress)),
+      scope.client.canvasRuntimeAsset('vendor.js', progress => reportAsset('vendor', progress))
+    ]).then(([shell, vendor]) => ({ shell, vendor }))
+    promise.catch(() => {
+      if (this.canvasRuntimePrefetches.get(prefetchKey) === promise) this.canvasRuntimePrefetches.delete(prefetchKey)
+    })
+    this.canvasRuntimePrefetches.set(prefetchKey, promise)
+    return promise
+  }
 
   /** The cached copy from an earlier open, without asking the server; null when there is none. */
   cachedCanvas(sessionId: string, name: string): Promise<CanvasRecord | null> {
@@ -5997,15 +6047,37 @@ export class AppService {
       // A turn's start and end each reload the pane, often while the first download still runs: the second joins
       // it, unless the list it was checked against names a newer revision than the download brought.
       const key = `${scope.generation}:${sessionId}:${name}`
+      const progressKey = `canvas:${sessionId}:${name}`
       let download = this.canvasDownloads.get(key)
       if (!download) {
-        download = scope.client.getCanvas(sessionId, name).finally(() => {
+        // Insert into canvasDownloads synchronously before any await so concurrent getCanvas
+        // callers always join the single in-flight download.
+        download = scope.client.getCanvas(sessionId, name, progress => {
+          this.emitPreviewProgress(progressKey, progress)
+        }).finally(() => {
+          this.emitPreviewProgress(progressKey, { done: true })
           if (this.canvasDownloads.get(key) === download) this.canvasDownloads.delete(key)
         })
         this.canvasDownloads.set(key, download)
+        const advertisedRuntime = this.health?.capabilities?.canvas_v1?.runtime_version
+        if (advertisedRuntime) {
+          // Prefetch runtime assets in parallel with the canvas bundle without writing to the
+          // persistent disk cache until canvasPageResponse validates and consumes the version.
+          void this.canvasCache.runtime(scope.namespace, advertisedRuntime).then(cachedRuntime => {
+            if (!cachedRuntime) void this.prefetchCanvasRuntime(scope, advertisedRuntime)?.catch(() => undefined)
+          }).catch(() => undefined)
+        }
       }
       record = await download
-      if (listed && record.revision !== listed.revision) record = await scope.client.getCanvas(sessionId, name)
+      if (listed && record.revision !== listed.revision) {
+        try {
+          record = await scope.client.getCanvas(sessionId, name, progress => {
+            this.emitPreviewProgress(progressKey, progress)
+          })
+        } finally {
+          this.emitPreviewProgress(progressKey, { done: true })
+        }
+      }
     }
     this.assertCurrentScope(scope)
     // The same object comes back only when the cached copy is current, state included: nothing to write.
@@ -6020,7 +6092,15 @@ export class AppService {
   async getCanvasSource(sessionId: string, name: string): Promise<{ source: string; revision: number }> {
     const scope = this.captureScope()
     await this.ensureValidatedScope(scope)
-    const loaded = await scope.client.getCanvasSource(sessionId, name)
+    const progressKey = `canvas-source:${sessionId}:${name}`
+    let loaded: { source: string; revision: number }
+    try {
+      loaded = await scope.client.getCanvasSource(sessionId, name, progress => {
+        this.emitPreviewProgress(progressKey, progress)
+      })
+    } finally {
+      this.emitPreviewProgress(progressKey, { done: true })
+    }
     this.assertCurrentScope(scope)
     const cached = await this.canvasCache.record(scope.namespace, sessionId, name)
     if (cached?.revision === loaded.revision) await this.canvasCache.putRecord(scope.namespace, sessionId, name, { ...cached, source: loaded.source })
@@ -6094,15 +6174,45 @@ export class AppService {
       throw new Error(`The Canvas did not compile: ${record.diagnostics ?? 'the compiled bundle is empty.'}`)
     }
     const version = record.runtime_version ?? ''
+    const progressKey = `canvas:${sessionId}:${name}`
     let runtime = await this.canvasCache.runtime(scope.namespace, version)
     if (!runtime) {
       await this.ensureValidatedScope(scope)
-      const [shell, vendor] = await Promise.all([
-        scope.client.canvasRuntimeAsset('shell.html'),
-        scope.client.canvasRuntimeAsset('vendor.js')
-      ])
+      const prefetchKey = `${scope.generation}:${version}`
+      const prefetched = version ? this.canvasRuntimePrefetches.get(prefetchKey) : undefined
+      if (prefetched) this.canvasRuntimePrefetches.delete(prefetchKey)
+      try {
+        if (prefetched) {
+          runtime = await prefetched
+        } else {
+          const speed = createDownloadSpeedTracker()
+          speed.reset(0)
+          const parts: Record<'shell' | 'vendor', { loaded: number; total: number | null }> = {
+            shell: { loaded: 0, total: null },
+            vendor: { loaded: 0, total: null }
+          }
+          let lastEmitAt = 0
+          const reportAsset = (asset: 'shell' | 'vendor', next: DownloadProgress): void => {
+            parts[asset] = { loaded: next.loadedBytes, total: next.totalBytes }
+            const loadedBytes = parts.shell.loaded + parts.vendor.loaded
+            const totalBytes = parts.vendor.total != null ? (parts.shell.total ?? 0) + parts.vendor.total : null
+            const now = Date.now()
+            const bytesPerSecond = speed.sample(loadedBytes, now)
+            if (now - lastEmitAt >= 100 || (totalBytes != null && loadedBytes >= totalBytes)) {
+              lastEmitAt = now
+              this.emitPreviewProgress(progressKey, { loadedBytes, totalBytes, bytesPerSecond })
+            }
+          }
+          const [shell, vendor] = await Promise.all([
+            scope.client.canvasRuntimeAsset('shell.html', progress => reportAsset('shell', progress)),
+            scope.client.canvasRuntimeAsset('vendor.js', progress => reportAsset('vendor', progress))
+          ])
+          runtime = { shell, vendor }
+        }
+      } finally {
+        this.emitPreviewProgress(progressKey, { done: true })
+      }
       this.assertCurrentScope(scope)
-      runtime = { shell, vendor }
       // The route serves the server's current runtime, which a cached record from before a server update predates.
       if (version === this.health?.capabilities?.canvas_v1?.runtime_version) await this.canvasCache.putRuntime(scope.namespace, version, runtime)
     }
@@ -6120,13 +6230,33 @@ export class AppService {
   }
 
   async workspaceFile(sessionId: string, path: string): Promise<WorkspaceFile> {
-    return this.withScope(client => client.workspaceFile(sessionId, path))
+    if (!this.windows?.size) return this.withScope(client => client.workspaceFile(sessionId, path))
+    const progressKey = `workspace:${sessionId}:${path}`
+    try {
+      return await this.withScope(client => client.workspaceFile(sessionId, path, progress => {
+        this.emitPreviewProgress(progressKey, progress)
+      }))
+    } finally {
+      this.emitPreviewProgress(progressKey, { done: true })
+    }
   }
 
   async absoluteFile(sessionId: string, path: string): Promise<WorkspaceFile> {
     const scope = this.captureScope()
     await this.ensureValidatedScope(scope)
-    const file = await scope.client.absoluteFile(sessionId, path)
+    let file: WorkspaceFile
+    if (!this.windows?.size) {
+      file = await scope.client.absoluteFile(sessionId, path)
+    } else {
+      const progressKey = `absolute:${sessionId}:${path}`
+      try {
+        file = await scope.client.absoluteFile(sessionId, path, progress => {
+          this.emitPreviewProgress(progressKey, progress)
+        })
+      } finally {
+        this.emitPreviewProgress(progressKey, { done: true })
+      }
+    }
     this.assertCurrentScope(scope)
     return {
       ...file,
@@ -6321,10 +6451,20 @@ export class AppService {
     appLog('files', 'save requested', { fileId: file.id, filename: file.filename, destination: result.filePath })
     const saveId = randomUUID()
     let reportedAt = 0
+    const speed = createDownloadSpeedTracker()
+    speed.reset(0)
     const report = (written: number, total: number | null): void => {
-      if (Date.now() - reportedAt < SAVE_PROGRESS_INTERVAL_MS) return
-      reportedAt = Date.now()
-      this.emit('files:save-progress', { saveId, name: file.title || file.filename, written, total })
+      const now = Date.now()
+      const bytesPerSecond = speed.sample(written, now)
+      if (now - reportedAt < SAVE_PROGRESS_INTERVAL_MS) return
+      reportedAt = now
+      this.emit('files:save-progress', {
+        saveId,
+        name: file.title || file.filename,
+        written,
+        total,
+        ...(bytesPerSecond != null ? { bytesPerSecond } : {})
+      })
     }
     report(0, file.size ?? null)
     try {
@@ -6366,25 +6506,31 @@ export class AppService {
         preview = await readArtifactTextPreviewFromFile(path, MAX_AGENT_TEXT_PREVIEW_BYTES, signal)
         this.assertCurrentScope(scope)
       } else {
-        await abortable(this.ensureValidatedScope(scope), signal)
-        preview = await readFileWithRetry(async () => {
-          this.assertCurrentScope(scope)
-          const response = await scope.client.fileRequest(sessionId, file.id, undefined, signal)
-          this.assertCurrentScope(scope)
-          return response
-        }, async response => {
-          if (!response.ok) {
-            await response.body?.cancel().catch(() => undefined)
-            const status = `${response.status}${response.statusText ? ` ${response.statusText}` : ''}`
-            throw new Error(`Artifact download failed (${status}).`)
-          }
-          return readArtifactTextPreviewFromResponse(
-            response,
-            MAX_AGENT_TEXT_PREVIEW_BYTES,
-            file.size ?? undefined,
-            signal
-          )
-        }, signal)
+        const progressKey = `artifact:${sessionId}:${file.id}`
+        try {
+          await abortable(this.ensureValidatedScope(scope), signal)
+          preview = await readFileWithRetry(async () => {
+            this.assertCurrentScope(scope)
+            const response = await scope.client.fileRequest(sessionId, file.id, undefined, signal)
+            this.assertCurrentScope(scope)
+            return response
+          }, async response => {
+            if (!response.ok) {
+              await response.body?.cancel().catch(() => undefined)
+              const status = `${response.status}${response.statusText ? ` ${response.statusText}` : ''}`
+              throw new Error(`Artifact download failed (${status}).`)
+            }
+            return readArtifactTextPreviewFromResponse(
+              response,
+              MAX_AGENT_TEXT_PREVIEW_BYTES,
+              file.size ?? undefined,
+              signal,
+              progress => this.emitPreviewProgress(progressKey, progress)
+            )
+          }, signal)
+        } finally {
+          this.emitPreviewProgress(progressKey, { done: true })
+        }
         this.assertCurrentScope(scope)
         downloaded = true
       }
@@ -6850,6 +6996,50 @@ export class AppService {
       this.requireWorkspaceScope(expected)
     }
   }
+  private wrapResponseWithPreviewProgress(key: string, response: Response, method: string): Response {
+    const hasContentEncoding = Boolean(response.headers.get('content-encoding')?.trim())
+    if (method !== 'GET' || !response.ok || !response.body) return response
+    const totalBytes = responseExpectedTotalBytes(response.headers)
+    const speed = createDownloadSpeedTracker()
+    speed.reset(0)
+    let loadedBytes = 0
+    let lastEmitAt = 0
+    let finished = false
+    const finish = (): void => {
+      if (finished) return
+      finished = true
+      this.emitPreviewProgress(key, { done: true })
+    }
+    this.emitPreviewProgress(key, { loadedBytes: 0, totalBytes, bytesPerSecond: null })
+    const meter = new TransformStream<Uint8Array, Uint8Array>({
+      transform: (chunk, controller) => {
+        loadedBytes += chunk.byteLength
+        const now = Date.now()
+        const bytesPerSecond = speed.sample(loadedBytes, now)
+        if (now - lastEmitAt >= 100 || (totalBytes != null && loadedBytes >= totalBytes)) {
+          lastEmitAt = now
+          this.emitPreviewProgress(key, { loadedBytes, totalBytes, bytesPerSecond })
+        }
+        controller.enqueue(chunk)
+      },
+      flush: () => finish()
+    })
+    const meteredBody = response.body.pipeThrough(meter)
+    const headers = new Headers(response.headers)
+    if (hasContentEncoding) {
+      headers.delete('content-encoding')
+      headers.delete('content-length')
+      if (totalBytes != null) headers.set('content-length', String(totalBytes))
+    }
+    // Emit done if the consumer cancels the stream early.
+    const originalCancel = meteredBody.cancel.bind(meteredBody)
+    meteredBody.cancel = reason => {
+      finish()
+      return originalCancel(reason)
+    }
+    return new Response(meteredBody, { status: response.status, statusText: response.statusText, headers })
+  }
+
   async mediaResponse(
     profileId: string,
     profileGeneration: number,
@@ -6861,12 +7051,13 @@ export class AppService {
     const scope = this.captureScope()
     if (scope.profileId !== profileId || scope.generation !== profileGeneration) throw staleProfileError()
     await this.ensureValidatedScope(scope)
-    return readFileWithRetry(async () => {
+    const response = await readFileWithRetry(async () => {
       this.assertCurrentScope(scope)
       const response = await scope.client.fileRequest(sessionId, fileId, request)
       this.assertCurrentScope(scope)
       return response
     }, response => response, request.signal)
+    return this.wrapResponseWithPreviewProgress(`media:${request.url}`, response, request.method)
   }
 
   async workspaceMediaResponse(
@@ -6879,12 +7070,13 @@ export class AppService {
     const scope = this.captureScope()
     if (scope.profileId !== profileId || scope.generation !== profileGeneration) throw staleProfileError()
     await this.ensureValidatedScope(scope)
-    return readFileWithRetry(async () => {
+    const response = await readFileWithRetry(async () => {
       this.assertCurrentScope(scope)
       const response = await scope.client.workspacePreviewRequest(sessionId, path, request)
       this.assertCurrentScope(scope)
       return response
     }, response => response, request.signal)
+    return this.wrapResponseWithPreviewProgress(`media:${request.url}`, response, request.method)
   }
 
   async absoluteMediaResponse(
@@ -6897,12 +7089,13 @@ export class AppService {
     const scope = this.captureScope()
     if (scope.profileId !== profileId || scope.generation !== profileGeneration) throw staleProfileError()
     await this.ensureValidatedScope(scope)
-    return readFileWithRetry(async () => {
+    const response = await readFileWithRetry(async () => {
       this.assertCurrentScope(scope)
       const response = await scope.client.absolutePreviewRequest(sessionId, absolutePath, request)
       this.assertCurrentScope(scope)
       return response
     }, response => response, request.signal)
+    return this.wrapResponseWithPreviewProgress(`media:${request.url}`, response, request.method)
   }
 
   async notify(payload: ProfileNotificationPayload): Promise<void> {
@@ -9582,9 +9775,12 @@ export class AppService {
         etag = response.headers.get('etag')
         const body = Readable.fromWeb(response.body as never)
         if (onProgress) {
-          // Content-Length counts the bytes of this answer, which starts at `written`; a proxy may leave it out.
-          const length = Number(response.headers.get('content-length'))
-          const total = length ? written + length : file.size ?? null
+          // Content-Length counts the compressed wire bytes when Content-Encoding is set; prefer
+          // X-Uncompressed-Length (or uncompressed Content-Length + resumed offset), else file.size.
+          const decodedLength = responseExpectedTotalBytes(response.headers)
+          const total = decodedLength != null
+            ? (response.status === 206 ? written + decodedLength : decodedLength)
+            : file.size ?? null
           let received = written
           body.on('data', (chunk: Buffer) => onProgress(received += chunk.length, total))
         }
@@ -9661,21 +9857,21 @@ async function readArtifactTextPreviewFromResponse(
   response: Response,
   maximumBytes: number,
   sizeHint?: number,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  onProgress?: (progress: DownloadProgress) => void
 ): Promise<ArtifactTextPreview> {
-  const contentLengthHeader = response.headers.get('content-length')
-  const recordedLength = contentLengthHeader === null ? Number.NaN : Number(contentLengthHeader)
   if (!response.body) throw new Error('Artifact download returned an empty response.')
   const reader = response.body.getReader()
   const chunks: Buffer[] = []
   let total = 0
   let observed = 0
   let truncated = false
-  const declaredSize = Number.isFinite(recordedLength) && recordedLength >= 0
-    ? recordedLength
-    : typeof sizeHint === 'number' && Number.isFinite(sizeHint) && sizeHint >= 0
-      ? sizeHint
-      : null
+  const declaredSize = responseExpectedTotalBytes(response.headers, sizeHint)
+  const expectedTotal = declaredSize != null ? Math.min(declaredSize, maximumBytes) : null
+  const speed = createDownloadSpeedTracker()
+  speed.reset(0)
+  let lastEmitAt = 0
+  onProgress?.({ loadedBytes: 0, totalBytes: expectedTotal, bytesPerSecond: null })
   const cancel = () => { void reader.cancel().catch(() => undefined) }
   signal?.addEventListener('abort', cancel, { once: true })
   try {
@@ -9690,6 +9886,14 @@ async function readArtifactTextPreviewFromResponse(
         const accepted = value.subarray(0, remaining)
         total += accepted.byteLength
         chunks.push(Buffer.from(accepted))
+      }
+      if (onProgress) {
+        const now = Date.now()
+        const bytesPerSecond = speed.sample(total, now)
+        if (now - lastEmitAt >= 100 || (expectedTotal != null && total >= expectedTotal)) {
+          lastEmitAt = now
+          onProgress({ loadedBytes: total, totalBytes: expectedTotal, bytesPerSecond })
+        }
       }
       if (observed > maximumBytes) {
         truncated = true
