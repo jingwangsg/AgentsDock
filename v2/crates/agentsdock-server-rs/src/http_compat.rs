@@ -1444,6 +1444,31 @@ pub(crate) async fn execute_session_rewind(
     session_id: &str,
     body: RewindBody,
 ) -> Result<serde_json::Value, ApiError> {
+    // load-bearing: serialize rewinds per session and detach execution so client timeout or
+    // disconnect during a multi-GB provider copy (e.g. Cursor store.db on NFS) never drops
+    // the request before SQLite commits or leaks duplicate orphan copies. Retries see
+    // 409 rewind_provider_busy while in flight, then hit history_rewound idempotent replay.
+    let Some(rewind_guard) = store.try_begin_session_rewind(session_id) else {
+        return Err(ApiError::rewind_provider_busy(
+            2,
+            "A rewind is already in progress for this chat.",
+        ));
+    };
+    let store = Arc::clone(store);
+    let session_id = session_id.to_string();
+    tokio::spawn(async move {
+        let _guard = rewind_guard;
+        execute_session_rewind_inner(&store, &session_id, body).await
+    })
+    .await
+    .map_err(|e| ApiError::detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+}
+
+async fn execute_session_rewind_inner(
+    store: &Arc<ServerStore>,
+    session_id: &str,
+    body: RewindBody,
+) -> Result<serde_json::Value, ApiError> {
     if body.confirmed == Some(false) {
         return Err(ApiError::detail_value(
             StatusCode::BAD_REQUEST,
@@ -1456,7 +1481,7 @@ pub(crate) async fn execute_session_rewind(
     let Ok(Some(sess)) = store.get_session(session_id) else {
         return Err(ApiError::not_found());
     };
-    if sess.running {
+    if sess.running || store.is_session_running(session_id) {
         return Err(ApiError::rewind_provider_busy(
             2,
             "Wait for the active turn to finish before rewinding or restoring this chat.",
@@ -1581,6 +1606,7 @@ pub(crate) async fn execute_session_rewind(
 
     // Perform native provider rewind BEFORE truncating local SQLite events so any provider
     // refusal leaves the chat completely unchanged (fail-closed).
+    let mut created_cursor_copy_dir: Option<std::path::PathBuf> = None;
     let (provider_rewind, provider_update) = match sess.backend {
         Backend::Gemini => {
             let gemini_sid = crate::providers::existing_resume_id(&sess);
@@ -1959,11 +1985,12 @@ pub(crate) async fn execute_session_rewind(
                             .filter(|s| !s.trim().is_empty())
                             .unwrap_or_else(|| store.default_cwd().to_string_lossy().into_owned());
                         let rb_owned = rb.to_string();
+                        let cur_sid_clone = cur_sid.clone();
                         let copy_id_clone = copy_id.clone();
                         let copy_res = tokio::task::spawn_blocking(move || {
                             crate::cursor_runner::copy_cursor_session(
                                 &config_root,
-                                &cur_sid,
+                                &cur_sid_clone,
                                 &copy_id_clone,
                                 &cwd,
                                 None,
@@ -1972,11 +1999,35 @@ pub(crate) async fn execute_session_rewind(
                         })
                         .await;
                         match copy_res {
-                            Ok(Ok(_)) => (
-                                Some("cursor_fork".to_string()),
-                                crate::store::ProviderRewindUpdate::Replace(copy_id),
-                            ),
-                            _ => {
+                            Ok(Ok(copy_dir)) => {
+                                created_cursor_copy_dir = Some(copy_dir);
+                                (
+                                    Some("cursor_fork".to_string()),
+                                    crate::store::ProviderRewindUpdate::Replace(copy_id),
+                                )
+                            }
+                            Ok(Err(err)) => {
+                                tracing::warn!(
+                                    session = %session_id,
+                                    cursor_session = %cur_sid,
+                                    error = %err,
+                                    "cursor rewind copy failed"
+                                );
+                                return Err(ApiError::detail_value(
+                                    StatusCode::CONFLICT,
+                                    serde_json::json!({
+                                        "code": "rewind_provider_unavailable",
+                                        "message": "The Cursor conversation from before that turn is no longer available. The chat was left unchanged.",
+                                    }),
+                                ));
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    session = %session_id,
+                                    cursor_session = %cur_sid,
+                                    error = %err,
+                                    "cursor rewind copy task failed"
+                                );
                                 return Err(ApiError::detail_value(
                                     StatusCode::CONFLICT,
                                     serde_json::json!({
@@ -2017,9 +2068,16 @@ pub(crate) async fn execute_session_rewind(
         }
     };
 
+    let cleanup_created_copy = |copy_dir: &mut Option<std::path::PathBuf>| {
+        if let Some(dir) = copy_dir.take() {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    };
+
     // Optional combined atomic workspace checkpoint restore (1 RTT instead of 3 serial RTTs).
     let restored_git_status = if body.restore_checkpoint == Some(true) {
         let Some(ref cp_run_id) = resolved_run_id else {
+            cleanup_created_copy(&mut created_cursor_copy_dir);
             return Err(ApiError::detail_value(
                 StatusCode::BAD_REQUEST,
                 serde_json::json!({
@@ -2043,22 +2101,37 @@ pub(crate) async fn execute_session_rewind(
         .await
         {
             Ok(Ok((git_status, _commit))) => Some(git_status),
-            Ok(Err(git_err)) => return Err(ApiError::detail_value(git_err.status, git_err.detail)),
-            Err(e) => return Err(ApiError::detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+            Ok(Err(git_err)) => {
+                cleanup_created_copy(&mut created_cursor_copy_dir);
+                return Err(ApiError::detail_value(git_err.status, git_err.detail));
+            }
+            Err(e) => {
+                cleanup_created_copy(&mut created_cursor_copy_dir);
+                return Err(ApiError::detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+            }
         }
     } else {
         None
     };
 
-    match store.rewind_session_detailed(
-        session_id,
-        from_seq,
-        resolved_run_id.as_deref(),
-        provider_rewind.as_deref(),
-        provider_update,
-        true,
-    ) {
-        Ok(outcome) => {
+    let st_rewind = store.clone();
+    let sid_rewind = session_id.to_string();
+    let rid_rewind = resolved_run_id.clone();
+    let pr_rewind = provider_rewind.clone();
+    let rewind_res = tokio::task::spawn_blocking(move || {
+        st_rewind.rewind_session_detailed(
+            &sid_rewind,
+            from_seq,
+            rid_rewind.as_deref(),
+            pr_rewind.as_deref(),
+            provider_update,
+            true,
+        )
+    })
+    .await;
+
+    match rewind_res {
+        Ok(Ok(outcome)) => {
             let mut resp_json = serde_json::json!({
                 "ok": true,
                 "from_seq": outcome.from_seq,
@@ -2074,7 +2147,14 @@ pub(crate) async fn execute_session_rewind(
             }
             Ok(resp_json)
         }
-        Err(e) => Err(ApiError::detail(StatusCode::BAD_REQUEST, e.to_string())),
+        Ok(Err(e)) => {
+            cleanup_created_copy(&mut created_cursor_copy_dir);
+            Err(ApiError::detail(StatusCode::BAD_REQUEST, e.to_string()))
+        }
+        Err(e) => {
+            cleanup_created_copy(&mut created_cursor_copy_dir);
+            Err(ApiError::detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        }
     }
 }
 
@@ -3444,5 +3524,232 @@ for raw in sys.stdin:
             );
             srv.abort();
         });
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rewind_serializes_per_session_cleans_up_failed_cursor_copy_and_commits_past_disconnect() {
+        struct EnvRestore {
+            key: &'static str,
+            prev: Option<std::ffi::OsString>,
+        }
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                if let Some(ref v) = self.prev {
+                    std::env::set_var(self.key, v);
+                } else {
+                    std::env::remove_var(self.key);
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("rewind_cursor_guard.sqlite3");
+        let cursor_cfg = dir.path().join("cursor-cfg");
+        let work_dir = dir.path().join("workspace");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let work_cwd = std::fs::canonicalize(&work_dir).unwrap().to_string_lossy().to_string();
+
+        let _env_guard = EnvRestore {
+            key: "CURSOR_CONFIG_DIR",
+            prev: std::env::var_os("CURSOR_CONFIG_DIR"),
+        };
+        std::env::set_var("CURSOR_CONFIG_DIR", &cursor_cfg);
+
+        // Seed a real WAL-mode Cursor store.db with an active WAL sidecar.
+        let orig_cursor_id = "11111111-2222-4333-8444-555555555555";
+        let src_dir = crate::cursor_runner::cursor_session_dir(&cursor_cfg, &work_cwd, orig_cursor_id);
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let src_db = src_dir.join("store.db");
+        {
+            let conn = rusqlite::Connection::open(&src_db).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+                 CREATE TABLE blobs (id TEXT PRIMARY KEY, data BLOB);",
+            )
+            .unwrap();
+            let meta_hex = hex::encode(
+                serde_json::to_vec(&serde_json::json!({
+                    "agentId": orig_cursor_id,
+                    "latestRootBlobId": "blob_after_turn2"
+                }))
+                .unwrap(),
+            );
+            conn.execute("INSERT INTO meta (key, value) VALUES ('0', ?1)", [meta_hex]).unwrap();
+            conn.execute(
+                "INSERT INTO blobs (id, data) VALUES ('blob_before_turn2', X'0102'), ('blob_after_turn2', X'0304')",
+                [],
+            )
+            .unwrap();
+        }
+        std::fs::write(src_dir.join("meta.json"), serde_json::json!({"cwd": &work_cwd}).to_string()).unwrap();
+
+        let tok = "rewind-guard-token";
+        let store = Arc::new(
+            ServerStore::open(db_path.to_str().unwrap(), "hub".into(), tok.into()).unwrap(),
+        );
+        let app = build_router(store.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+        let auth_hdr = format!("Bearer {tok}");
+
+        let sess = store
+            .create_session(None, "Cursor Rewind".into(), Backend::Cursor, None, Some(work_cwd.clone()), None, None)
+            .unwrap();
+        let sid = sess.id.clone();
+        store.record_provider_session_id(&sid, Backend::Cursor, orig_cursor_id).unwrap();
+        let _e1 = store.append_event(&sid, Event { event_type: "turn_started".into(), run_id: Some("run-1".into()), prompt: Some("first".into()), ..Default::default() }, 4096).unwrap();
+        let _e2 = store.append_event(&sid, Event { event_type: "turn_finished".into(), run_id: Some("run-1".into()), result_text: Some("ok".into()), ..Default::default() }, 4096).unwrap();
+        let e3 = store.append_event(&sid, Event { event_type: "turn_started".into(), run_id: Some("run-2".into()), prompt: Some("go on".into()), ..Default::default() }, 4096).unwrap();
+        let mut ps2 = Event { event_type: "process_started".into(), run_id: Some("run-2".into()), ..Default::default() };
+        ps2.extra.insert("cursor_root_blob_id".into(), serde_json::json!("blob_before_turn2"));
+        let _e4 = store.append_event(&sid, ps2, 4096).unwrap();
+        let e5 = store.append_event(&sid, Event { event_type: "turn_stopped".into(), run_id: Some("run-2".into()), ..Default::default() }, 4096).unwrap();
+
+        let bucket_dir = src_dir.parent().unwrap().to_path_buf();
+        let count_bucket_dirs = || -> usize {
+            std::fs::read_dir(&bucket_dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.path().is_dir())
+                .count()
+        };
+        assert_eq!(count_bucket_dirs(), 1);
+
+        // 1. Per-session rewind lock rejects concurrent rewind and concurrent turn submission.
+        {
+            let _in_flight = store.try_begin_session_rewind(&sid).expect("acquire rewind guard");
+            assert!(store.is_session_rewinding(&sid));
+
+            let busy_rewind = client
+                .post(format!("{base}/api/sessions/{sid}/rewind"))
+                .header("Authorization", &auth_hdr)
+                .json(&serde_json::json!({ "to_run_id": "run-2", "to_seq": e3.seq, "expected_latest_seq": e5.seq, "confirmed": true }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(busy_rewind.status(), StatusCode::CONFLICT);
+            let busy_body: serde_json::Value = busy_rewind.json().await.unwrap();
+            assert_eq!(busy_body["detail"]["code"], "rewind_provider_busy");
+
+            let busy_turn = client
+                .post(format!("{base}/api/sessions/{sid}/turns"))
+                .header("Authorization", &auth_hdr)
+                .json(&serde_json::json!({ "prompt": "concurrent message" }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(busy_turn.status(), StatusCode::CONFLICT);
+            let turn_body: serde_json::Value = busy_turn.json().await.unwrap();
+            assert_eq!(turn_body["detail"]["code"], "rewind_provider_busy");
+        }
+        assert!(!store.is_session_rewinding(&sid));
+
+        // 2. If post-copy work fails (restore_checkpoint=true with no git checkpoint), the newly
+        //    created Cursor copy directory MUST be cleaned up instead of leaking on disk.
+        let fail_cp = client
+            .post(format!("{base}/api/sessions/{sid}/rewind"))
+            .header("Authorization", &auth_hdr)
+            .json(&serde_json::json!({
+                "to_run_id": "run-2",
+                "to_seq": e3.seq,
+                "expected_latest_seq": e5.seq,
+                "confirmed": true,
+                "restore_checkpoint": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        let fail_status = fail_cp.status();
+        let fail_body: serde_json::Value = fail_cp.json().await.unwrap();
+        assert_ne!(fail_status, StatusCode::OK);
+        assert_ne!(
+            fail_body["detail"]["code"], "rewind_provider_busy",
+            "Part 2 must reach post-copy restore_checkpoint failure, not busy guard: {fail_body}"
+        );
+        assert_eq!(count_bucket_dirs(), 1, "failed post-copy step must clean up its Cursor copy directory");
+        assert_eq!(
+            store.get_session(&sid).unwrap().unwrap().provider_session_id.as_deref(),
+            Some(orig_cursor_id)
+        );
+
+        // 3. Client disconnect/timeout while rewind is blocked on SQLite must NOT abort commit or
+        //    orphan the Cursor copy: the detached task finishes committing, and retry hits replay.
+        let blocker = rusqlite::Connection::open(&db_path).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        let short_client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(120))
+            .build()
+            .unwrap();
+        let req_res = short_client
+            .post(format!("{base}/api/sessions/{sid}/rewind"))
+            .header("Authorization", &auth_hdr)
+            .json(&serde_json::json!({
+                "to_run_id": "run-2",
+                "to_seq": e3.seq,
+                "expected_latest_seq": e5.seq,
+                "confirmed": true
+            }))
+            .send()
+            .await;
+        if let Ok(resp) = req_res {
+            let status = resp.status();
+            let txt = resp.text().await.unwrap_or_default();
+            panic!("short client timeout should disconnect before SQLite unlocks, got {status}: {txt}");
+        }
+        assert!(store.is_session_rewinding(&sid), "detached rewind task should still own the per-session guard");
+
+        // Release SQLite lock so the detached rewind task commits cleanly.
+        blocker.execute_batch("ROLLBACK;").unwrap();
+        drop(blocker);
+
+        let mut committed = false;
+        for _ in 0..40 {
+            if !store.is_session_rewinding(&sid) {
+                committed = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(committed, "detached rewind task should finish once SQLite unlocks");
+
+        let updated = store.get_session(&sid).unwrap().unwrap();
+        let new_cursor_id = updated.provider_session_id.as_deref().expect("new cursor id");
+        assert_ne!(new_cursor_id, orig_cursor_id);
+        assert_eq!(updated.history_revision, 1);
+        assert_eq!(count_bucket_dirs(), 2, "only the committed Cursor copy should exist alongside the original");
+        let new_db = crate::cursor_runner::cursor_session_dir(&cursor_cfg, &work_cwd, new_cursor_id).join("store.db");
+        {
+            let c = rusqlite::Connection::open_with_flags(&new_db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            let hex_meta: String = c.query_row("SELECT value FROM meta WHERE key = '0'", [], |r| r.get(0)).unwrap();
+            let meta: serde_json::Value = serde_json::from_slice(&hex::decode(hex_meta).unwrap()).unwrap();
+            assert_eq!(meta["latestRootBlobId"].as_str(), Some("blob_before_turn2"));
+        }
+
+        // Client retry with the new latest_event_seq must hit idempotent replay without creating another copy.
+        let replay = client
+            .post(format!("{base}/api/sessions/{sid}/rewind"))
+            .header("Authorization", &auth_hdr)
+            .json(&serde_json::json!({
+                "to_run_id": "run-2",
+                "to_seq": e3.seq,
+                "expected_latest_seq": updated.latest_event_seq,
+                "confirmed": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), StatusCode::OK);
+        let replay_body: serde_json::Value = replay.json().await.unwrap();
+        assert_eq!(replay_body["replayed"], true);
+        assert_eq!(count_bucket_dirs(), 2, "idempotent replay must not create a second Cursor copy");
+
+        srv.abort();
     }
 }

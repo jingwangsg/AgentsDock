@@ -110,6 +110,7 @@ export const Timeline = memo(function Timeline({ sessionId, focused = true }: { 
   const localSessionImportAvailable = useAppStore(state => localSessionImportSupported(state.health))
   const healthActive = useAppStore(state => resolvedSessionId ? state.activeSessionIds.has(resolvedSessionId) : false)
   const admitting = useAppStore(state => resolvedSessionId ? Boolean(state.turnAdmissionTokens[resolvedSessionId]) : false)
+  const rewinding = useAppStore(state => resolvedSessionId ? state.rewindingSessionIds.has(resolvedSessionId) : false)
   const rewindSupported = useAppStore(state => resolvedSessionId ? sessionRewindAvailable(state.health, state.snapshots[resolvedSessionId]?.session.backend) : false)
   const checkpointRestoreSupported = useAppStore(state => resolvedSessionId ? checkpointRestoreAvailable(state.health, state.snapshots[resolvedSessionId]?.session.backend) : false)
   const steerRewindSupported = useAppStore(state => resolvedSessionId ? steerRewindAvailable(state.health, state.snapshots[resolvedSessionId]?.session.backend) : false)
@@ -147,7 +148,7 @@ export const Timeline = memo(function Timeline({ sessionId, focused = true }: { 
     healthKnown,
     healthActive
   )
-  return <TimelineSession key={workspaceKey} profileId={activeProfileId} profileGeneration={profileGeneration} serverIdentity={serverIdentity} sessionId={resolvedSessionId} snapshot={snapshot} pendingSubmission={pendingSubmission} liveTurnState={liveTurnState} activeCodexRunId={activeCodexRunId} rewindIdle={rewindSupported && !healthActive && !admitting} checkpointRestoreSupported={checkpointRestoreSupported} steerRewindSupported={steerRewindSupported} focused={focused} />
+  return <TimelineSession key={workspaceKey} profileId={activeProfileId} profileGeneration={profileGeneration} serverIdentity={serverIdentity} sessionId={resolvedSessionId} snapshot={snapshot} pendingSubmission={pendingSubmission} liveTurnState={liveTurnState} activeCodexRunId={activeCodexRunId} rewindIdle={rewindSupported && !healthActive && !admitting && !rewinding} checkpointRestoreSupported={checkpointRestoreSupported} steerRewindSupported={steerRewindSupported} focused={focused} />
 })
 
 function TimelineSession({ profileId, profileGeneration, serverIdentity, sessionId, snapshot, pendingSubmission, liveTurnState, activeCodexRunId, rewindIdle, checkpointRestoreSupported, steerRewindSupported, focused }: { profileId: string | null; profileGeneration: number; serverIdentity: string | null; sessionId: string; snapshot: SessionSnapshot; pendingSubmission?: PendingTurnSubmission; liveTurnState: boolean | null; activeCodexRunId: string | null; rewindIdle: boolean; checkpointRestoreSupported: boolean; steerRewindSupported: boolean; focused: boolean }) {

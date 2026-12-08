@@ -223,6 +223,18 @@ impl Drop for ActiveRunCompletion {
     }
 }
 
+/// RAII lock ensuring at most one rewind runs per session at a time.
+pub struct SessionRewindGuard {
+    store: Arc<ServerStore>,
+    session_id: String,
+}
+
+impl Drop for SessionRewindGuard {
+    fn drop(&mut self) {
+        self.store.rewinding_sessions.lock().remove(&self.session_id);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct StopActiveRunOutcome {
     pub stopped: bool,
@@ -258,6 +270,8 @@ pub struct ServerStore {
     append_lock: Mutex<()>,
     /// Fence preventing concurrent writers from resurrecting a session being deleted.
     deleting_sessions: Mutex<HashSet<String>>,
+    /// Sessions currently executing a rewind; prevents concurrent duplicate provider copies.
+    rewinding_sessions: Mutex<HashSet<String>>,
     /// Bounded tombstone ring of `(lsn, session_id)` for ADK2 QUIC `session_deletes` propagation.
     deleted_sessions: Mutex<Vec<(u64, String)>>,
     /// Live subprocess cancellation channels keyed by session_id.
@@ -537,6 +551,7 @@ impl ServerStore {
             idempotent_requests: Mutex::new(HashSet::new()),
             append_lock: Mutex::new(()),
             deleting_sessions: Mutex::new(HashSet::new()),
+            rewinding_sessions: Mutex::new(HashSet::new()),
             deleted_sessions: Mutex::new(Vec::new()),
             active_runs: Mutex::new(HashMap::new()),
             scheduled_run_meta: Mutex::new(HashMap::new()),
@@ -3242,6 +3257,25 @@ impl ServerStore {
     pub fn load_all_events_asc(&self, session_id: &str) -> Result<Vec<Event>> {
         self.local
             .load_events_range_asc(PROFILE_LOCAL, session_id, None)
+    }
+
+    pub fn try_begin_session_rewind(
+        self: &Arc<Self>,
+        session_id: &str,
+    ) -> Option<SessionRewindGuard> {
+        let mut set = self.rewinding_sessions.lock();
+        if set.insert(session_id.to_string()) {
+            Some(SessionRewindGuard {
+                store: Arc::clone(self),
+                session_id: session_id.to_string(),
+            })
+        } else {
+            None
+        }
+    }
+
+    pub fn is_session_rewinding(&self, session_id: &str) -> bool {
+        self.rewinding_sessions.lock().contains(session_id)
     }
 
     pub fn rewind_session(&self, session_id: &str, through_seq: i64) -> Result<usize> {

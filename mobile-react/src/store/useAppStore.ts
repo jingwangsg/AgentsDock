@@ -497,6 +497,7 @@ function installConnection(
       filePaging,
       sendingSessionIds: new Set(),
       stoppingSessionIds: new Set(),
+      rewindingSessionIds: new Set(),
       pendingQueuedRunIds: new Set(),
       pendingJobRunIds: new Set(),
       cancelingServerUpdate: false,
@@ -881,6 +882,7 @@ interface AppState {
   turnAdmissionTokens: Record<string, string>
   sendingSessionIds: Set<string>
   stoppingSessionIds: Set<string>
+  rewindingSessionIds: Set<string>
   pendingQueuedRunIds: Set<string>
   pendingJobRunIds: Set<string>
   queuedRunStatus: Record<string, QueuedRunStatus | undefined>
@@ -1130,6 +1132,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   turnAdmissionTokens: {},
   sendingSessionIds: new Set(),
   stoppingSessionIds: new Set(),
+  rewindingSessionIds: new Set(),
   pendingQueuedRunIds: new Set(),
   pendingJobRunIds: new Set(),
   queuedRunStatus: {},
@@ -4208,6 +4211,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
   cancelEditingTurn(sessionId) {
     set(state => {
+      if (state.rewindingSessionIds.has(sessionId)) return state
       const editing = state.editingTurn[sessionId]
       if (!editing) return state
       return {
@@ -4233,6 +4237,11 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
     if (rewindSessionInFlight.has(inFlightKey)) return false
     rewindSessionInFlight.add(inFlightKey)
+    set(current => {
+      const rewindingSessionIds = new Set(current.rewindingSessionIds)
+      rewindingSessionIds.add(sessionId)
+      return { rewindingSessionIds, error: null }
+    })
     try {
       // The server guards against a tail it has not shown us yet: send the
       // highest event seq this client has received for the chat.
@@ -4258,7 +4267,17 @@ export const useAppStore = create<AppState>((set, get) => ({
     } catch (error) {
       if (!isStaleConnectionError(error, scope)) set({ error: errorMessage(error) })
       return false
-    } finally { rewindSessionInFlight.delete(inFlightKey) }
+    } finally {
+      rewindSessionInFlight.delete(inFlightKey)
+      if (connectionIsCurrent(scope)) {
+        set(current => {
+          if (!current.rewindingSessionIds.has(sessionId)) return current
+          const rewindingSessionIds = new Set(current.rewindingSessionIds)
+          rewindingSessionIds.delete(sessionId)
+          return { rewindingSessionIds }
+        })
+      }
+    }
   },
   async reloadHistory(sessionId, expectedGeneration) {
     const scope = validatedConnectionOrReport(get, set, expectedGeneration)
@@ -4301,6 +4320,11 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
     if (rewindSessionInFlight.has(inFlightKey)) return false
     rewindSessionInFlight.add(inFlightKey)
+    set(current => {
+      const rewindingSessionIds = new Set(current.rewindingSessionIds)
+      rewindingSessionIds.add(sessionId)
+      return { rewindingSessionIds, error: null }
+    })
     try {
       const status = await scope.client.workspaceGitStatus(sessionId)
       if (!connectionIsCurrent(scope)) return false
@@ -4309,7 +4333,17 @@ export const useAppStore = create<AppState>((set, get) => ({
     } catch (error) {
       if (!isStaleConnectionError(error, scope)) set({ error: errorMessage(error) })
       return false
-    } finally { rewindSessionInFlight.delete(inFlightKey) }
+    } finally {
+      rewindSessionInFlight.delete(inFlightKey)
+      if (connectionIsCurrent(scope)) {
+        set(current => {
+          if (!current.rewindingSessionIds.has(sessionId)) return current
+          const rewindingSessionIds = new Set(current.rewindingSessionIds)
+          rewindingSessionIds.delete(sessionId)
+          return { rewindingSessionIds }
+        })
+      }
+    }
     const rewound = await get().rewindSession(sessionId, runId, scope.generation)
     // The removed message's uploads stay on the server; offer them for the next message.
     if (rewound && files?.length) set(state => ({ uploads: { ...state.uploads, [sessionId]: mergeFiles(state.uploads[sessionId] ?? [], files) } }))
@@ -5249,6 +5283,7 @@ async function prepareServerProfileActivation(
       turnAdmissionTokens: {},
       sendingSessionIds: new Set(),
       stoppingSessionIds: new Set(),
+      rewindingSessionIds: new Set(),
       pendingQueuedRunIds: new Set(),
       pendingJobRunIds: new Set(),
       queuedRunStatus: {},

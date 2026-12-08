@@ -227,8 +227,9 @@ export function Composer({ sessionId, keyboardVisible, onSent, onOpenMcp, onShel
   const removeFailedUpload = useAppStore(state => state.removeFailedUpload)
   const sending = useAppStore(state => state.sendingSessionIds.has(sessionId))
   const admitting = useAppStore(state => Boolean(state.turnAdmissionTokens[sessionId]))
+  const rewinding = useAppStore(state => state.rewindingSessionIds.has(sessionId))
   const editingTurn = useAppStore(state => state.editingTurn[sessionId] ?? null)
-  const admissionPreflight = admitting && !sending
+  const admissionPreflight = (admitting && !sending) || rewinding
   const stopping = useAppStore(state => state.stoppingSessionIds.has(sessionId))
   const [pickingAttachment, setPickingAttachment] = useState(false)
   const [providerReloading, setProviderReloading] = useState(false)
@@ -377,16 +378,16 @@ export function Composer({ sessionId, keyboardVisible, onSent, onOpenMcp, onShel
   ], [activeProviderCommandState.snapshot, backend])
   const commandCandidates = commandTrigger ? filterComposerCommands(allComposerCommands, commandTrigger.query, commandAvailable) : []
   const commandPaletteVisible = Boolean(commandTrigger && (commandCandidates.length > 0 || activeProviderCommandState.status === 'loading' || activeProviderCommandState.status === 'error'))
-  const sendDisabled = welcome ? false : (networkDisabled || pending.length > 0 || failed.length > 0 || sending || admitting || routeRevoking || attachmentSendGuarded || !referencesSupported || !teamReferencesSupported)
-  const effectiveSendDisabled = mcpCommand ? switching || admitting : sendDisabled
-  const effectiveSendBusy = !mcpCommand && (sending || admitting)
+  const sendDisabled = welcome ? false : (networkDisabled || pending.length > 0 || failed.length > 0 || sending || admitting || rewinding || routeRevoking || attachmentSendGuarded || !referencesSupported || !teamReferencesSupported)
+  const effectiveSendDisabled = mcpCommand ? switching || admitting || rewinding : sendDisabled
+  const effectiveSendBusy = !mcpCommand && (sending || admitting || rewinding)
   const attachmentDisabled = networkDisabled || pickingAttachment || admissionPreflight
-  const quickMessageDisabled = networkDisabled || sending || admitting
-  const providerReloadDisabled = networkDisabled || active || sending || admitting || stopping || providerReloading || !backend || backend === 'gemini' || backend === 'cursor'
+  const quickMessageDisabled = networkDisabled || sending || admitting || rewinding
+  const providerReloadDisabled = networkDisabled || active || sending || admitting || rewinding || stopping || providerReloading || !backend || backend === 'gemini' || backend === 'cursor'
   // A brand-new chat has no provider session yet, so its coding agent can still
   // change. Once the agent starts (backend_locked or a provider session id) or a
   // turn is in flight, the backend is fixed and only reload remains.
-  const backendSwitchable = Boolean(backend) && !networkDisabled && !active && !admitting && !sending && !stopping && !providerReloading && !(sourceSession && isBackendLocked(sourceSession))
+  const backendSwitchable = Boolean(backend) && !networkDisabled && !active && !admitting && !rewinding && !sending && !stopping && !providerReloading && !(sourceSession && isBackendLocked(sourceSession))
   // An active Codex draft renders every toolbar action at once. Keep the
   // entire phone-width row icon-only so the trailing Send target cannot clip.
   // Window width is not the usable composer width when the sidebar or
@@ -968,6 +969,7 @@ export function Composer({ sessionId, keyboardVisible, onSent, onOpenMcp, onShel
       || (currentState.uploadPending[sessionId]?.length ?? 0) > 0
       || (currentState.uploadFailed[sessionId]?.length ?? 0) > 0
       || currentState.sendingSessionIds.has(sessionId)
+      || currentState.rewindingSessionIds.has(sessionId)
       || Boolean(currentState.turnAdmissionTokens[sessionId])
       || attachmentSendGuardedRef.current
       || !currentReferencesSupported
@@ -1467,14 +1469,15 @@ export function Composer({ sessionId, keyboardVisible, onSent, onOpenMcp, onShel
         /> : null}
       </ScrollView> : null}
       {editingTurn ? <View testID="composer-editing-turn" accessibilityRole="summary" style={[styles.editingBanner, { backgroundColor: colors.raised, borderColor: colors.border }]}>
-        <Pencil size={14} color={colors.blue} />
-        <Text style={[styles.editingBannerText, { color: colors.text }]}>Editing an earlier turn. Sending replaces that turn and everything after it.</Text>
+        {rewinding ? <ActivityIndicator size="small" color={colors.blue} /> : <Pencil size={14} color={colors.blue} />}
+        <Text style={[styles.editingBannerText, { color: colors.text }]}>{rewinding ? 'Rewinding chat history…' : 'Editing an earlier turn. Sending replaces that turn and everything after it.'}</Text>
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="Cancel edit"
           testID="composer-cancel-editing-turn"
+          disabled={rewinding}
           onPress={() => useAppStore.getState().cancelEditingTurn(sessionId)}
-          style={styles.editingBannerCancel}
+          style={[styles.editingBannerCancel, rewinding && { opacity: 0.4 }]}
         ><Text style={{ color: colors.blue, fontSize: 12, fontWeight: '800' }}>Cancel</Text></Pressable>
       </View> : null}
       <View

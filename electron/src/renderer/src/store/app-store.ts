@@ -251,6 +251,7 @@ interface AppState {
   turnAdmissionTokens: Record<string, string>
   pendingTurnSubmissions: Record<string, PendingTurnSubmission>
   stoppingSessionIds: Set<string>
+  rewindingSessionIds: Set<string>
   storageFull: boolean
   error: string | null
   creatingChat: boolean
@@ -581,6 +582,7 @@ function beginProfileSwitch(profileId: string): void {
     turnAdmissionTokens: {},
     pendingTurnSubmissions: {},
     stoppingSessionIds: new Set(),
+    rewindingSessionIds: new Set(),
     error: null,
     modals: {
       ...state.modals,
@@ -672,6 +674,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   turnAdmissionTokens: {},
   pendingTurnSubmissions: {},
   stoppingSessionIds: new Set(),
+  rewindingSessionIds: new Set(),
   error: null,
   creatingChat: false,
   modals: defaultModals,
@@ -1037,7 +1040,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         if (current.switchingProfileId || payload.activeProfileId !== current.activeProfileId || payload.profileGeneration < current.profileGeneration) return
         if (payload.profileGeneration !== current.profileGeneration) {
           clearProfileVolatileState()
-          set({ profiles: payload.profiles, profileGeneration: payload.profileGeneration, mailHints: consumeBufferedMailHints({ ...current, profiles: payload.profiles, profileGeneration: payload.profileGeneration }, current.mailHints), forwardedPorts: [], forwardedPortsRevision: 0, loadingSessionIds: new Set(), loadingSessionId: null, syncBySession: {}, turnAdmissionTokens: {}, pendingTurnSubmissions: {}, stoppingSessionIds: new Set() })
+          set({ profiles: payload.profiles, profileGeneration: payload.profileGeneration, mailHints: consumeBufferedMailHints({ ...current, profiles: payload.profiles, profileGeneration: payload.profileGeneration }, current.mailHints), forwardedPorts: [], forwardedPortsRevision: 0, loadingSessionIds: new Set(), loadingSessionId: null, syncBySession: {}, turnAdmissionTokens: {}, pendingTurnSubmissions: {}, stoppingSessionIds: new Set(), rewindingSessionIds: new Set() })
           queueMicrotask(() => void hydrateVisibleChatPanes(get))
         } else {
           const before = current.profiles.find(profile => profile.id === current.activeProfileId)
@@ -2655,6 +2658,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
   cancelEditingTurn(sessionId) {
     set(state => {
+      if (state.rewindingSessionIds.has(sessionId)) return state
       const editing = state.editingTurn[sessionId]
       if (!editing) return state
       return {
@@ -2666,7 +2670,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
   async rewindSession(sessionId, runId, toSeq) {
     const current = get()
-    if (current.switchingProfileId) return false
+    if (current.switchingProfileId || current.rewindingSessionIds.has(sessionId)) return false
     const session = current.sessions.find(candidate => candidate.id === sessionId)
     const snapshot = current.snapshots[sessionId]
     if (!sessionRewindAvailable(current.health, session?.backend ?? snapshot?.session.backend)) {
@@ -2685,6 +2689,11 @@ export const useAppStore = create<AppState>((set, get) => ({
       snapshot ? eventsEndSeq(snapshot.events) : 0
     )
     const scope = captureProfileScope(current)
+    set(state => {
+      const rewindingSessionIds = new Set(state.rewindingSessionIds)
+      rewindingSessionIds.add(sessionId)
+      return { rewindingSessionIds, error: null }
+    })
     try {
       const result = await window.agentsDock.sessions.rewind(sessionId, runId, expectedLatestSeq, toSeq)
       if (!profileScopeMatches(scope, get())) return false
@@ -2708,11 +2717,20 @@ export const useAppStore = create<AppState>((set, get) => ({
     } catch (error) {
       if (profileScopeMatches(scope, get())) set({ error: rewindErrorMessage(error) })
       return false
+    } finally {
+      if (profileScopeMatches(scope, get())) {
+        set(state => {
+          if (!state.rewindingSessionIds.has(sessionId)) return state
+          const rewindingSessionIds = new Set(state.rewindingSessionIds)
+          rewindingSessionIds.delete(sessionId)
+          return { rewindingSessionIds }
+        })
+      }
     }
   },
   async restoreCheckpoint(sessionId, runId, files) {
     const current = get()
-    if (current.switchingProfileId) return false
+    if (current.switchingProfileId || current.rewindingSessionIds.has(sessionId)) return false
     const git = window.agentsDock.workspaceGit
     if (!git || !current.activeProfileId) {
       set({ error: t('sessionRewind.unavailable') })
@@ -2723,6 +2741,17 @@ export const useAppStore = create<AppState>((set, get) => ({
       return false
     }
     const scope = captureProfileScope(current)
+    const setRewinding = (active: boolean) => {
+      if (!profileScopeMatches(scope, get())) return
+      set(state => {
+        const has = state.rewindingSessionIds.has(sessionId)
+        if (has === active) return state
+        const rewindingSessionIds = new Set(state.rewindingSessionIds)
+        if (active) rewindingSessionIds.add(sessionId)
+        else rewindingSessionIds.delete(sessionId)
+        return active ? { rewindingSessionIds, error: null } : { rewindingSessionIds }
+      })
+    }
 
     // Fast path: 1 atomic HTTP RTT combining incremental checkpoint restore + session rewind
     // when the server advertises `atomic_checkpoint_rewind_v1`.
@@ -2738,6 +2767,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         snapshot?.session.latest_event_seq ?? 0,
         snapshot ? eventsEndSeq(snapshot.events) : 0
       )
+      setRewinding(true)
       try {
         const result = await window.agentsDock.sessions.rewind(sessionId, runId, expectedLatestSeq, undefined, { restoreCheckpoint: true })
         if (!profileScopeMatches(scope, get())) return false
@@ -2763,9 +2793,12 @@ export const useAppStore = create<AppState>((set, get) => ({
       } catch (error) {
         if (profileScopeMatches(scope, get())) set({ error: rewindErrorMessage(error) })
         return false
+      } finally {
+        setRewinding(false)
       }
     }
 
+    setRewinding(true)
     try {
       const status = await git.status({
         profileId: current.activeProfileId,
@@ -2776,6 +2809,8 @@ export const useAppStore = create<AppState>((set, get) => ({
     } catch (error) {
       if (profileScopeMatches(scope, get())) set({ error: rewindErrorMessage(error) })
       return false
+    } finally {
+      setRewinding(false)
     }
     if (!profileScopeMatches(scope, get())) return false
     window.dispatchEvent(new CustomEvent('agentsdock:workspace-git-changed', { detail: sessionId }))
@@ -3988,6 +4023,7 @@ function workspaceStateFromBootstrap(
     turnAdmissionTokens: {},
     pendingTurnSubmissions: {},
     stoppingSessionIds: new Set(),
+    rewindingSessionIds: new Set(),
     creatingChat: false,
     error: 'profileTransitionWarning' in payload ? payload.profileTransitionWarning ?? null : null
   }
@@ -4387,6 +4423,7 @@ function releaseFailedNamespaceAdoption(
     turnAdmissionTokens: {},
     pendingTurnSubmissions: {},
     stoppingSessionIds: new Set(),
+    rewindingSessionIds: new Set(),
     syncSessionId: selectedSessionId,
     syncStatus: selectedSessionId ? (current.connected ? 'cached' : 'offline') : 'idle',
     syncError: detail,

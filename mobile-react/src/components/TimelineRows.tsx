@@ -134,7 +134,8 @@ function MessageRowView({ row, sessionId, fontScale }: { row: Extract<TimelineRo
     && !state.activeSessionIds.has(sessionId)
     && !state.stoppingSessionIds.has(sessionId)
     && !state.turnAdmissionTokens[sessionId]
-    && !state.sendingSessionIds.has(sessionId))
+    && !state.sendingSessionIds.has(sessionId)
+    && !state.rewindingSessionIds.has(sessionId))
   const canRestoreCheckpoint = useAppStore(state => canEditTurn && Boolean(row.checkpointCommit)
     && checkpointRestoreAvailable(state.health, state.snapshots[sessionId]?.session.backend ?? state.sessions.find(candidate => candidate.id === sessionId)?.backend))
   const full = useMemo(() => rowText(row), [row])

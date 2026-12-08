@@ -3074,6 +3074,7 @@
   "composer.agentQueue.editNote": "编辑仅应用于此会话。",
   "composer.agentQueue.editMessage": "编辑 Agent 消息",
   "composer.rewind.editingTurn": "正在编辑较早的一轮。发送后将替换该轮及其之后的全部内容。",
+  "composer.rewind.rewinding": "正在回退会话历史…",
   "composer.rewind.cancel": "取消编辑",
   "composer.agentQueue.editedByYou": "由你编辑",
   "composer.agentQueue.messageChanged": "此排队中的 Agent 消息已更改。请刷新队列后重试。",

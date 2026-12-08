@@ -3074,6 +3074,7 @@
   "composer.agentQueue.editNote": "Edits apply only to this chat.",
   "composer.agentQueue.editMessage": "Edit agent message",
   "composer.rewind.editingTurn": "Editing an earlier turn. Sending replaces that turn and everything after it.",
+  "composer.rewind.rewinding": "Rewinding chat history…",
   "composer.rewind.cancel": "Cancel edit",
   "composer.agentQueue.editedByYou": "Edited by you",
   "composer.agentQueue.messageChanged": "This queued agent message changed. Refresh the queue and try again.",

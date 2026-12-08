@@ -197,13 +197,22 @@ try {
     return { activeSessionIds: active, error: null }
   })
   let expectedLatestSeq = -1
+  let resolveRewind!: (value: { ok: true; from_seq: number; through_seq: number; removed_events: number; provider_rewind: string; session: typeof sessionA }) => void
   client.rewindSession = async (_sessionId, _runId, latestSeq) => {
     rewindCalls += 1
     expectedLatestSeq = latestSeq
-    return { ok: true, from_seq: 2, through_seq: 11, removed_events: 5, provider_rewind: 'codex_fork', session: sessionA }
+    return await new Promise(resolve => { resolveRewind = resolve })
   }
   useAppStore.getState().beginEditingTurn(sessionA.id, 'run-1', 'First edited')
-  assert.equal(await useAppStore.getState().rewindSession(sessionA.id, 'run-1'), true)
+  const pendingRewind = useAppStore.getState().rewindSession(sessionA.id, 'run-1')
+  assert.equal(useAppStore.getState().rewindingSessionIds.has(sessionA.id), true, 'rewindingSessionIds tracks an in-flight rewind for UI busy feedback')
+  useAppStore.getState().cancelEditingTurn(sessionA.id)
+  assert.notEqual(useAppStore.getState().editingTurn[sessionA.id], null, 'cancelEditingTurn is ignored while rewind is in flight')
+  assert.equal(await useAppStore.getState().rewindSession(sessionA.id, 'run-1'), false, 'duplicate rewind while in flight is rejected')
+  assert.equal(rewindCalls, 1)
+  resolveRewind({ ok: true, from_seq: 2, through_seq: 11, removed_events: 5, provider_rewind: 'codex_fork', session: sessionA })
+  assert.equal(await pendingRewind, true)
+  assert.equal(useAppStore.getState().rewindingSessionIds.has(sessionA.id), false, 'rewindingSessionIds clears once rewind finishes')
   assert.equal(rewindCalls, 1)
   assert.equal(expectedLatestSeq, 11, 'the guard is the highest event seq received for the chat')
   assert.deepEqual(useAppStore.getState().snapshots[sessionA.id]!.events.map(value => value.seq), [1], 'the response range is pruned locally')

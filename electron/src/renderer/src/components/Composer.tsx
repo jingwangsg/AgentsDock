@@ -563,6 +563,7 @@ export const Composer = memo(function Composer({ dropActive = false, sessionId, 
   const uploadPaths = useAppStore(state => selectedId ? state.uploadPathsBySession[selectedId] ?? EMPTY_UPLOAD_PATHS : EMPTY_UPLOAD_PATHS)
   const running = useAppStore(state => selectedId ? state.activeSessionIds.has(selectedId) : false)
   const admitting = useAppStore(state => selectedId ? Boolean(state.turnAdmissionTokens[selectedId]) : false)
+  const rewinding = useAppStore(state => selectedId ? state.rewindingSessionIds.has(selectedId) : false)
   const pendingSubmission = useAppStore(state => selectedId ? state.pendingTurnSubmissions[selectedId] : undefined)
   const pendingSubmissionMode = pendingSubmission?.mode
   const stopping = useAppStore(state => selectedId ? state.stoppingSessionIds.has(selectedId) : false)
@@ -878,7 +879,7 @@ export const Composer = memo(function Composer({ dropActive = false, sessionId, 
     : sustainedRuntimeError
       ? selectedRuntimeError
       : null
-  const canSend = !writeDisabled && !selectedRuntimeError && !admitting && uploadPaths.length === 0 && referencesSupported && (Boolean(draft.trim()) || uploads.length > 0)
+  const canSend = !writeDisabled && !selectedRuntimeError && !admitting && !rewinding && uploadPaths.length === 0 && referencesSupported && (Boolean(draft.trim()) || uploads.length > 0)
   const codexControls = health?.capabilities?.codex_controls
   const claudeControls = health?.capabilities?.claude_controls
   const claudeMcpAvailable = claudeMcpCapabilitySupported(claudeControls)
@@ -2155,7 +2156,7 @@ export const Composer = memo(function Composer({ dropActive = false, sessionId, 
         </fieldset>
       {(uploads.length > 0 || uploadPaths.length > 0) && <AttachmentShelf sessionId={session.id} profileId={activeProfileId} profileGeneration={profileGeneration} files={uploads} pending={uploadPaths} />}
       <RuntimeHealthNotice backend={session.backend} codexProvider={session.codex_provider} sessionId={session.id} />
-      {editingTurn && <span className="composer-sync-status composer-editing-turn" role="status">{t('composer.rewind.editingTurn')} <button type="button" className="quiet-button" onClick={cancelEditingTurn}>{t('composer.rewind.cancel')}</button></span>}
+      {editingTurn && <span className="composer-sync-status composer-editing-turn" role="status">{rewinding ? t('composer.rewind.rewinding') : t('composer.rewind.editingTurn')} <button type="button" className="quiet-button" disabled={rewinding} onClick={cancelEditingTurn}>{t('composer.rewind.cancel')}</button></span>}
       {visibleRuntimeError && <span className="chat-reference-warning">{visibleRuntimeError}</span>}
       {activeInboundDeliveryKind && <span className={activeInboundDeliveryKind === 'unknown' ? 'composer-sync-status' : 'chat-reference-warning'} role="status">{activeInboundDeliveryKind === 'unknown'
         ? t("ui.Composer.Composer.an_active_turn_is_running_while_chat_sync__2265ac1")
@@ -2512,11 +2513,11 @@ export const Composer = memo(function Composer({ dropActive = false, sessionId, 
               {[t("ui.Composer.Composer.status_report_b784026"), t("ui.Composer.Composer.keep_going_8fc6411"), t("ui.Composer.Composer.verify_the_result_carefully_b07a805")].map(phrase => <DropdownMenu.Item key={phrase} className="menu-item" onSelect={() => void send(false, phrase, false)}>{phrase}</DropdownMenu.Item>)}
             </DropdownMenu.Content></DropdownMenu.Portal>
           </DropdownMenu.Root>
-          {!window.agentsDock.sharedChat && <BackendMenu session={session} running={running} admitting={admitting} />}
+          {!window.agentsDock.sharedChat && <BackendMenu session={session} running={running} admitting={admitting || rewinding} />}
           <RuntimeMenu
             session={session}
             running={running}
-            admitting={admitting}
+            admitting={admitting || rewinding}
             open={runtimeMenuOpen}
             onOpenChange={open => {
               setRuntimeMenuOpen(open)
@@ -2529,14 +2530,16 @@ export const Composer = memo(function Composer({ dropActive = false, sessionId, 
           {goalControlsAvailable && <button type="button" className="composer-icon" aria-label={goalTitle} title={goalTitle} onClick={openGoalControls}><Goal size={15} /></button>}
         </div>
         <div className="composer-actions">
-          {(steeringPending || admitting) && <span className="steering-pending" role="status"><span className="activity-ring" /><span className="steering-pending-label">{
-            steeringPending || pendingSubmissionMode === 'steer'
-              ? running ? t("ui.Composer.Composer.sending_now_2e3b74f") : t("ui.Composer.Composer.starting_bbe5fc3")
-              : pendingSubmissionMode === 'queue'
-                ? t('timeline.ui.waitingToStart')
-                : running
-                  ? t('timeline.status.running')
-                : t("ui.Composer.Composer.starting_bbe5fc3")
+          {(steeringPending || admitting || rewinding) && <span className="steering-pending" role="status"><span className="activity-ring" /><span className="steering-pending-label">{
+            rewinding
+              ? t('composer.rewind.rewinding')
+              : steeringPending || pendingSubmissionMode === 'steer'
+                ? running ? t("ui.Composer.Composer.sending_now_2e3b74f") : t("ui.Composer.Composer.starting_bbe5fc3")
+                : pendingSubmissionMode === 'queue'
+                  ? t('timeline.ui.waitingToStart')
+                  : running
+                    ? t('timeline.status.running')
+                  : t("ui.Composer.Composer.starting_bbe5fc3")
           }</span></span>}
           {running && <button
             type="button"

@@ -194,6 +194,16 @@ impl QueueCoordinator {
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Value::String(e.to_string())))?
             .ok_or_else(|| (StatusCode::NOT_FOUND, Value::String("session not found".into())))?;
         self.validate_session_admissible(&sess)?;
+        if self.store.is_session_rewinding(session_id) {
+            return Err((
+                StatusCode::CONFLICT,
+                serde_json::json!({
+                    "code": "rewind_provider_busy",
+                    "retry_after_seconds": 2,
+                    "message": "A rewind is already in progress for this chat.",
+                }),
+            ));
+        }
 
         let is_fenced = self.stop_fences.lock().contains(session_id);
         let is_running = sess.running || self.store.is_session_running(session_id);

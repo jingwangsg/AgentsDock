@@ -815,7 +815,7 @@ impl LocalStore {
         F: FnOnce(&mut Session, &Event),
     {
         let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
         let raw_sess: String = tx
             .query_row(
@@ -1259,7 +1259,7 @@ impl LocalStore {
     /// so rewound sequence numbers are never reused, and updating both SQL columns and JSON payload.
     pub fn apply_rewind(&self, profile_id: &str, session_id: &str, through_seq: i64) -> Result<usize> {
         let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
         let max_db_seq: i64 = tx.query_row(
             "SELECT COALESCE(MAX(seq), 0) FROM events WHERE profile_id = ?1 AND session_id = ?2",

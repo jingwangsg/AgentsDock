@@ -273,6 +273,44 @@ describe('Composer', () => {
     }
   })
 
+  it('shows rewinding busy feedback and disables send/cancel while rewind is in flight', async () => {
+    const original = useAppStore.getState()
+    let resolveRewind!: (value: boolean) => void
+    const rewindSession = vi.fn(async (sessionId: string) => {
+      useAppStore.setState(state => ({ rewindingSessionIds: new Set([...state.rewindingSessionIds, sessionId]) }))
+      try {
+        return await new Promise<boolean>(resolve => { resolveRewind = resolve })
+      } finally {
+        useAppStore.setState(state => {
+          const rewindingSessionIds = new Set(state.rewindingSessionIds)
+          rewindingSessionIds.delete(sessionId)
+          return { rewindingSessionIds }
+        })
+      }
+    })
+    useAppStore.setState({ rewindSession, rewindingSessionIds: new Set() })
+    try {
+      render(<Composer />)
+      act(() => useAppStore.getState().beginEditingTurn('chat-1', 'run-2', 'Edited prompt'))
+      const editor = screen.getByPlaceholderText('Message')
+      await waitFor(() => expect(editor).toHaveValue('Edited prompt'))
+
+      const sendButton = screen.getByRole('button', { name: 'Send message' })
+      fireEvent.click(sendButton)
+
+      await waitFor(() => expect(screen.getAllByText('Rewinding chat history…').length).toBeGreaterThanOrEqual(1))
+      expect(sendButton).toBeDisabled()
+      expect(screen.getByRole('button', { name: 'Cancel edit' })).toBeDisabled()
+
+      resolveRewind(false)
+      await waitFor(() => expect(screen.getByText(/Editing an earlier turn/)).toBeInTheDocument())
+      expect(sendButton).not.toBeDisabled()
+      expect(screen.getByRole('button', { name: 'Cancel edit' })).not.toBeDisabled()
+    } finally {
+      useAppStore.setState({ rewindSession: original.rewindSession, rewindingSessionIds: new Set(), editingTurn: {} })
+    }
+  })
+
   it('shows an active-turn submission immediately in the queue shelf', () => {
     useAppStore.setState({
       activeSessionIds: new Set(['chat-1']),
