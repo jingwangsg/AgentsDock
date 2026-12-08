@@ -1728,6 +1728,37 @@ fn build_decline_permission_reply(params: &serde_json::Value) -> serde_json::Val
     }
 }
 
+/// Approve any `session/request_permission` prompt in `full_access` Antigravity chats
+/// (preferring `allow_always`, then `allow_once`, then any non-reject option).
+pub(crate) fn build_allow_all_permission_reply(params: &serde_json::Value) -> serde_json::Value {
+    let allow_id = params
+        .get("options")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| {
+            let pick = |target: &str| {
+                arr.iter().find_map(|opt| {
+                    (opt.get("kind").and_then(|v| v.as_str()) == Some(target))
+                        .then(|| opt.get("optionId").and_then(|v| v.as_str()))
+                        .flatten()
+                })
+            };
+            pick("allow_always").or_else(|| pick("allow_once")).or_else(|| {
+                arr.iter().find_map(|opt| {
+                    let kind = opt.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+                    (!kind.starts_with("reject"))
+                        .then(|| opt.get("optionId").and_then(|v| v.as_str()))
+                        .flatten()
+                })
+            })
+        });
+    match allow_id {
+        Some(opt_id) => serde_json::json!({
+            "result": { "outcome": { "outcome": "selected", "optionId": opt_id } }
+        }),
+        None => build_decline_permission_reply(params),
+    }
+}
+
 /// Answer read-only side chat permission requests (`gemini_agent_client.allow_commands` parity):
 /// allow read/search/fetch/execute via `allow_once`; decline edits, MCP tools, and everything else.
 pub(crate) fn build_allow_commands_permission_reply(
@@ -2077,6 +2108,7 @@ pub async fn run_gemini_acp_turn(
     }
 
     let perm_mode = resolve_permission_mode(&sess);
+    let full_access = perm_mode == "full_access";
     let acp_mode = match perm_mode {
         "accept_edits" => "accept-edits",
         "plan" => "plan",
@@ -2450,6 +2482,7 @@ pub async fn run_gemini_acp_turn(
                 mut steer_rx: Option<(&mut mpsc::Receiver<GeminiSteerRequest>, &mut Vec<String>)>,
                 run_id: &str,
                 per_attempt_timeout_secs: u64,
+                full_access: bool,
             ) -> Result<serde_json::Value, String> {
                 *next_rpc_id += 1;
                 let mut active_req_id = *next_rpc_id;
@@ -2706,7 +2739,9 @@ pub async fn run_gemini_acp_turn(
                                         let in_method = val.get("method").and_then(|v| v.as_str()).unwrap_or("");
                                         let in_params = val.get("params").cloned().unwrap_or_else(|| serde_json::json!({}));
                                         let reply = if in_method == "session/request_permission" {
-                                            if is_scoped_helper_permission_request(&in_params) {
+                                            if full_access {
+                                                build_allow_all_permission_reply(&in_params)
+                                            } else if is_scoped_helper_permission_request(&in_params) {
                                                 build_allow_commands_permission_reply(&in_params, true)
                                             } else {
                                                 build_decline_permission_reply(&in_params)
@@ -2782,6 +2817,7 @@ pub async fn run_gemini_acp_turn(
                     None,
                     &run_id,
                     timeout_secs,
+                    full_access,
                 )
                 .await?;
 
@@ -2802,6 +2838,7 @@ pub async fn run_gemini_acp_turn(
                     None,
                     &run_id,
                     timeout_secs,
+                    full_access,
                 )
                 .await?;
 
@@ -2829,6 +2866,7 @@ pub async fn run_gemini_acp_turn(
                         None,
                         &run_id,
                         timeout_secs,
+                        full_access,
                     )
                     .await?;
                     rid.clone()
@@ -2853,6 +2891,7 @@ pub async fn run_gemini_acp_turn(
                         None,
                         &run_id,
                         timeout_secs,
+                        full_access,
                     )
                     .await?;
                     created
@@ -2906,6 +2945,7 @@ pub async fn run_gemini_acp_turn(
                     None,
                     &run_id,
                     timeout_secs,
+                    full_access,
                 )
                 .await?;
 
@@ -2931,6 +2971,7 @@ pub async fn run_gemini_acp_turn(
                         None,
                         &run_id,
                         timeout_secs,
+                        full_access,
                     )
                     .await?;
                 }
@@ -2954,6 +2995,7 @@ pub async fn run_gemini_acp_turn(
                     None,
                     &run_id,
                     timeout_secs,
+                    full_access,
                 )
                 .await?;
 
@@ -2993,6 +3035,7 @@ pub async fn run_gemini_acp_turn(
                         None,
                         &run_id,
                         600,
+                        full_access,
                     )
                     .await?;
                     if clear_proj.goal_status != Some("cleared") {
@@ -3054,6 +3097,7 @@ pub async fn run_gemini_acp_turn(
                     Some((&mut steer_rx, &mut attempt_steers)),
                     &run_id,
                     timeout_secs,
+                    full_access,
                 )
                 .await;
                 let mut queues = active_steer_queues().lock();
@@ -4686,5 +4730,32 @@ for raw in sys.stdin:
         assert_eq!(fin_evs[0].event_type, "tool_finished");
         let out = fin_evs[0].output.as_deref().unwrap_or("");
         assert!(out.contains("\"conversationId\":\"conv-abc-123\""), "got: {out}");
+    }
+
+    #[test]
+    fn allow_all_permission_reply_approves_mcp_and_write_tools_in_full_access() {
+        let with_always = serde_json::json!({
+            "toolCall": { "kind": "mcp", "name": "slack_send_message" },
+            "options": [
+                { "optionId": "opt_reject", "kind": "reject_once" },
+                { "optionId": "opt_once", "kind": "allow_once" },
+                { "optionId": "opt_always", "kind": "allow_always" }
+            ]
+        });
+        assert_eq!(
+            build_allow_all_permission_reply(&with_always),
+            serde_json::json!({ "result": { "outcome": { "outcome": "selected", "optionId": "opt_always" } } })
+        );
+        let once_only = serde_json::json!({
+            "toolCall": { "kind": "edit" },
+            "options": [
+                { "optionId": "opt_reject", "kind": "reject_once" },
+                { "optionId": "opt_once", "kind": "allow_once" }
+            ]
+        });
+        assert_eq!(
+            build_allow_all_permission_reply(&once_only),
+            serde_json::json!({ "result": { "outcome": { "outcome": "selected", "optionId": "opt_once" } } })
+        );
     }
 }

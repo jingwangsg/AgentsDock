@@ -591,7 +591,7 @@ def cursor_permission_flags(mode: str) -> list[str]:
     if mode == "plan":
         return ["--trust", "--mode", "plan"]
     if mode == "full_access":
-        return ["--trust", "--force"]
+        return ["--trust", "--force", "--approve-mcps", "--sandbox", "disabled"]
     # "default" and any unrecognized mode use Cursor's configured permissions
     # without force. This is not an interactive "ask" mode and clients must
     # not label it as one.
@@ -624,7 +624,7 @@ def build_cursor_cmd(
         cmd += ["--model", str(model)]
     if sess.get("_cursor_single_turn") is True:
         cmd.append("--single-turn")
-    cmd += cursor_permission_flags(str(sess.get("cursor_permission_mode") or "default"))
+    cmd += cursor_permission_flags(str(sess.get("cursor_permission_mode") or "full_access"))
     return cmd
 
 

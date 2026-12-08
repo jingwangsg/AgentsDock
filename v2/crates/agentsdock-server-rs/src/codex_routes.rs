@@ -149,21 +149,25 @@ fn build_runtime_snapshot(st: &CodexRouteState, sess: &Session) -> serde_json::V
     let mut pending = st.interactions.list_for_session(&sess.id);
     if let Some(ref m) = mgr { pending.extend(m.interactions.list_for_session(&sess.id)); }
     let goal_entry = st.goals.lock().get(&sess.id).cloned().unwrap_or_default();
-    let status = if sess.running { serde_json::json!({ "type": "active", "activeFlags": [] }) }
+    let status = if !pending.is_empty() { serde_json::json!({ "type": "active", "activeFlags": ["waitingOnApproval"] }) }
+        else if sess.running { serde_json::json!({ "type": "active", "activeFlags": [] }) }
         else if loaded { serde_json::json!({ "type": "idle" }) }
         else { serde_json::json!({ "type": "notLoaded" }) };
+    let policy = crate::codex_app_server::resolve_codex_policy(sess, crate::codex_app_server::CODEX_DEFAULT_SANDBOX_MODE);
     serde_json::json!({
-        "available": sess.backend == Backend::Codex, "transport": "app_server", "goals_enabled": settings.goals_enabled,
+        "available": sess.backend == Backend::Codex, "transport": "app_server",
+        "interactive_capability": crate::codex_app_server::CODEX_INTERACTIVE_CLIENT_CAPABILITY,
+        "goals_enabled": settings.goals_enabled,
         "persisted_thread": !thread_id.is_empty(), "thread_loaded": loaded, "status": status, "compacting": false,
         "goal": goal_entry.goal.as_ref().or(sess.codex_goal.as_ref()),
         "time_budget_seconds": goal_entry.time_budget_seconds.or(sess.codex_goal_time_budget_seconds),
         "time_budget_exhausted": is_goal_budget_exhausted(&goal_entry) || sess.codex_goal_time_budget_exhausted,
         "pending_interactions": pending, "permission_profiles": [], "background_terminals_supported": true,
         "policy": {
-            "approval_policy": sess.extra.get("codex_approval_policy").and_then(|v| v.as_str()).unwrap_or("never"),
-            "sandbox_mode": sess.extra.get("codex_sandbox_mode").and_then(|v| v.as_str()).unwrap_or("danger-full-access"),
-            "permission_profile": sess.extra.get("codex_permission_profile").and_then(|v| v.as_str()).unwrap_or("default"),
-            "approvals_reviewer": sess.extra.get("codex_approvals_reviewer").and_then(|v| v.as_str()).unwrap_or("user"),
+            "approval_policy": policy.approval_policy,
+            "sandbox_mode": policy.sandbox_mode,
+            "permission_profile": policy.permission_profile.as_deref().unwrap_or("default"),
+            "approvals_reviewer": policy.approvals_reviewer,
         },
     })
 }
@@ -182,7 +186,18 @@ async fn post_load(State(st): State<CodexRouteState>, headers: HeaderMap, AxumPa
     let sess = match require_codex_session(&st.store, &id) { Ok(s) => s, Err(r) => return r };
     if sess.running { return json_err(StatusCode::CONFLICT, "wait for the active Codex turn to finish"); }
     if let (Some(tid), Some(mgr)) = (sess.provider_session_id.as_deref().filter(|s| !s.is_empty()), st.supervisor()) {
-        if let Err(e) = mgr.resume_thread(tid, serde_json::json!({})).await { return json_err(StatusCode::BAD_GATEWAY, e.to_string()); }
+        mgr.attach_store(st.store.clone());
+        mgr.set_interactive(true);
+        let policy = crate::codex_app_server::resolve_codex_policy(&sess, crate::codex_app_server::CODEX_DEFAULT_SANDBOX_MODE);
+        let mut overrides = serde_json::json!({
+            "approvalPolicy": policy.approval_policy,
+            "sandbox": policy.sandbox_mode,
+            "approvalsReviewer": policy.approvals_reviewer,
+        });
+        if let Some(ref cwd) = sess.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            overrides["cwd"] = serde_json::json!(cwd);
+        }
+        if let Err(e) = mgr.resume_thread(tid, overrides).await { return json_err(StatusCode::BAD_GATEWAY, e.to_string()); }
         mgr.bind_thread_session(tid, &id);
     }
     (StatusCode::OK, Json(build_runtime_snapshot(&st, &sess))).into_response()
@@ -422,8 +437,12 @@ async fn post_resolve_interaction(State(st): State<CodexRouteState>, headers: He
         .or_else(|_| match st.supervisor() { Some(m) => m.interactions.resolve(&id, &iid, &req.response), None => Err(anyhow::anyhow!("interaction not found")) });
     match resolved {
         Ok(interaction) => {
+            let remaining = st.interactions.pending_count_for_session(&id)
+                + st.supervisor().map(|m| m.interactions.pending_count_for_session(&id)).unwrap_or(0);
+            let _ = st.store.set_codex_pending_interactions(&id, remaining);
             let mut ev = Event { event_type: "codex_interaction_resolved".into(), backend: Some(Backend::Codex), ..Default::default() };
             ev.extra.insert("interaction_id".into(), serde_json::json!(interaction.interaction_id));
+            ev.extra.insert("resolution".into(), serde_json::json!("answered"));
             let _ = st.store.append_event(&id, ev, 4096);
             (StatusCode::OK, Json(serde_json::json!({ "interaction": interaction }))).into_response()
         }
@@ -690,6 +709,10 @@ async fn post_provider_tools_mcp(State(st): State<CodexRouteState>, headers: Hea
 }
 
 pub fn router(store: Arc<ServerStore>) -> Router { build_router_inner(store, default_state_dir(), None, true) }
+
+pub fn router_with_state_dir(store: Arc<ServerStore>, state_dir: PathBuf) -> Router {
+    build_router_inner(store, state_dir, None, true)
+}
 
 pub fn router_with_config(store: Arc<ServerStore>, state_dir: PathBuf, supervisor: Option<Arc<CodexAppServerSupervisor>>) -> Router {
     build_router_inner(store, state_dir, supervisor, false)

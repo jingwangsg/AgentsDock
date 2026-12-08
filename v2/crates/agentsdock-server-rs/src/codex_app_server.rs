@@ -21,6 +21,58 @@ use tokio::process::{Child, Command};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use uuid::Uuid;
 
+pub const CODEX_DEFAULT_APPROVAL_POLICY: &str = "never";
+pub const CODEX_DEFAULT_SANDBOX_MODE: &str = "danger-full-access";
+pub const CODEX_DEFAULT_APPROVALS_REVIEWER: &str = "user";
+pub const CODEX_INTERACTIVE_CLIENT_CAPABILITY: &str = "codex_interactive_v1";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectiveCodexPolicy {
+    pub approval_policy: &'static str,
+    pub sandbox_mode: &'static str,
+    pub sandbox_policy_type: &'static str,
+    pub approvals_reviewer: &'static str,
+    pub permission_profile: Option<String>,
+}
+
+pub fn resolve_codex_policy(sess: &agentsdock_proto::Session, fallback_sandbox: &'static str) -> EffectiveCodexPolicy {
+    let approval_policy = match sess.extra.get("codex_approval_policy").and_then(|v| v.as_str()).map(str::trim) {
+        Some("never") => "never",
+        Some("on-request") => "on-request",
+        Some("untrusted") => "untrusted",
+        _ => CODEX_DEFAULT_APPROVAL_POLICY,
+    };
+    let sandbox_mode = match sess.extra.get("codex_sandbox_mode").and_then(|v| v.as_str()).map(str::trim) {
+        Some("read-only") => "read-only",
+        Some("workspace-write") => "workspace-write",
+        Some("danger-full-access") => "danger-full-access",
+        _ => match fallback_sandbox {
+            "read-only" => "read-only",
+            "workspace-write" => "workspace-write",
+            _ => CODEX_DEFAULT_SANDBOX_MODE,
+        },
+    };
+    let sandbox_policy_type = match sandbox_mode {
+        "read-only" => "readOnly",
+        "workspace-write" => "workspaceWrite",
+        _ => "dangerFullAccess",
+    };
+    let approvals_reviewer = match sess.extra.get("codex_approvals_reviewer").and_then(|v| v.as_str()).map(str::trim) {
+        Some("user") => "user",
+        Some("auto_review") => "auto_review",
+        Some("guardian_subagent") => "guardian_subagent",
+        _ => CODEX_DEFAULT_APPROVALS_REVIEWER,
+    };
+    let permission_profile = sess
+        .extra
+        .get("codex_permission_profile")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "default")
+        .map(ToString::to_string);
+    EffectiveCodexPolicy { approval_policy, sandbox_mode, sandbox_policy_type, approvals_reviewer, permission_profile }
+}
+
 pub const CODEX_INTERACTION_METHODS: &[&str] = &[
     "item/commandExecution/requestApproval", "item/fileChange/requestApproval",
     "item/tool/requestUserInput", "item/permissions/requestApproval",
@@ -226,23 +278,51 @@ pub fn validate_interaction_response(method: &str, response: &serde_json::Value)
         "mcpServer/elicitation/request" => {
             let a = obj.get("action").and_then(|v| v.as_str()).unwrap_or("");
             if !matches!(a, "accept" | "decline" | "cancel") { bail!("invalid MCP elicitation action"); }
-            if a == "accept" && !obj.contains_key("content") { bail!("accepted MCP elicitation requires content"); }
-            Ok(response.clone())
+            let content = obj.get("content");
+            if a == "accept" && content.map(|v| v.is_null()).unwrap_or(true) { bail!("accepted MCP elicitation requires content"); }
+            Ok(serde_json::json!({ "action": a, "content": if a == "accept" { content.cloned().unwrap_or(serde_json::Value::Null) } else { serde_json::Value::Null } }))
         }
         _ => bail!("Unsupported interaction method {method}"),
     }
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct PublicCodexInteraction { pub interaction_id: String, pub session_id: String, pub thread_id: Option<String>, pub turn_id: Option<String>, pub method: String, pub params: serde_json::Value, pub created_at: String, pub resolved: bool }
+pub struct PublicCodexInteraction {
+    #[serde(rename = "id")]
+    pub interaction_id: String,
+    pub session_id: String,
+    pub thread_id: Option<String>,
+    pub turn_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<String>,
+    pub method: String,
+    pub params: serde_json::Value,
+    pub created_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_resolution_ms: Option<u64>,
+    pub resolved: bool,
+}
 struct PendingInteractionEntry { public: PublicCodexInteraction, responder: Option<oneshot::Sender<serde_json::Value>> }
 #[derive(Default)]
 pub struct PendingInteractionRegistry { entries: Mutex<HashMap<String, PendingInteractionEntry>> }
 
 impl PendingInteractionRegistry {
     pub fn register(&self, session_id: String, thread_id: Option<String>, turn_id: Option<String>, method: String, params: serde_json::Value) -> (PublicCodexInteraction, oneshot::Receiver<serde_json::Value>) {
+        self.register_full(session_id, thread_id, turn_id, None, None, method, params)
+    }
+
+    pub fn register_full(
+        &self,
+        session_id: String,
+        thread_id: Option<String>,
+        turn_id: Option<String>,
+        item_id: Option<String>,
+        auto_resolution_ms: Option<u64>,
+        method: String,
+        params: serde_json::Value,
+    ) -> (PublicCodexInteraction, oneshot::Receiver<serde_json::Value>) {
         let id = format!("cxi_{}", &Uuid::new_v4().simple().to_string()[..16]);
-        let public = PublicCodexInteraction { interaction_id: id.clone(), session_id, thread_id, turn_id, method, params, created_at: Utc::now().to_rfc3339(), resolved: false };
+        let public = PublicCodexInteraction { interaction_id: id.clone(), session_id, thread_id, turn_id, item_id, method, params, created_at: Utc::now().to_rfc3339(), auto_resolution_ms, resolved: false };
         let (tx, rx) = oneshot::channel();
         self.entries.lock().insert(id, PendingInteractionEntry { public: public.clone(), responder: Some(tx) });
         (public, rx)
@@ -254,6 +334,10 @@ impl PendingInteractionRegistry {
 
     pub fn pending_count(&self) -> usize { self.entries.lock().values().filter(|e| !e.public.resolved).count() }
 
+    pub fn pending_count_for_session(&self, session_id: &str) -> usize {
+        self.entries.lock().values().filter(|e| e.public.session_id == session_id && !e.public.resolved).count()
+    }
+
     pub fn resolve(&self, session_id: &str, interaction_id: &str, response: &serde_json::Value) -> Result<PublicCodexInteraction> {
         let mut g = self.entries.lock();
         let entry = g.get_mut(interaction_id).filter(|e| e.public.session_id == session_id).ok_or_else(|| anyhow!("interaction not found"))?;
@@ -262,6 +346,49 @@ impl PendingInteractionRegistry {
         entry.public.resolved = true;
         if let Some(tx) = entry.responder.take() { let _ = tx.send(validated); }
         Ok(entry.public.clone())
+    }
+
+    pub fn mark_expired(&self, session_id: &str, interaction_id: &str) -> bool {
+        let mut g = self.entries.lock();
+        let Some(entry) = g.get_mut(interaction_id).filter(|e| e.public.session_id == session_id) else { return false };
+        if entry.public.resolved { return false; }
+        entry.public.resolved = true;
+        entry.responder.take();
+        true
+    }
+
+    pub fn decline_for_session(&self, session_id: &str) -> Vec<String> {
+        let mut g = self.entries.lock();
+        let mut ids = Vec::new();
+        for entry in g.values_mut() {
+            if entry.public.session_id == session_id && !entry.public.resolved {
+                entry.public.resolved = true;
+                if let Some(tx) = entry.responder.take() {
+                    if let Ok(decline) = default_decline_response(&entry.public.method) {
+                        let _ = tx.send(decline);
+                    }
+                }
+                ids.push(entry.public.interaction_id.clone());
+            }
+        }
+        ids
+    }
+
+    pub fn decline_all(&self) -> Vec<(String, String)> {
+        let mut g = self.entries.lock();
+        let mut out = Vec::new();
+        for entry in g.values_mut() {
+            if !entry.public.resolved {
+                entry.public.resolved = true;
+                if let Some(tx) = entry.responder.take() {
+                    if let Ok(decline) = default_decline_response(&entry.public.method) {
+                        let _ = tx.send(decline);
+                    }
+                }
+                out.push((entry.public.session_id.clone(), entry.public.interaction_id.clone()));
+            }
+        }
+        out
     }
 }
 
@@ -280,7 +407,7 @@ impl std::error::Error for CodexRpcError {}
 struct SupervisorInner { stdin_tx: Option<mpsc::UnboundedSender<String>>, child: Option<Child>, generation: u64, next_id: u64, pending: HashMap<u64, oneshot::Sender<std::result::Result<serde_json::Value, CodexRpcError>>>, loaded_threads: VecDeque<String>, thread_sessions: HashMap<String, String>, active_turns: HashMap<String, ActiveTurnHandle>, stderr_tail: VecDeque<String>, binary_identity: Option<CodexBinaryIdentity>, login_revision: Option<LoginRevision>, external_identity: Option<String>, external_account: Option<String> }
 
 /// Persistent multiplexed `codex app-server` JSON-RPC 2.0 supervisor.
-pub struct CodexAppServerSupervisor { codex_bin: String, extra_args: Vec<String>, cwd: PathBuf, max_loaded_threads: usize, hub_auth_install: Option<PathBuf>, interactive_mode: AtomicBool, request_timeout: Duration, notification_seq: AtomicU64, notif_tx: broadcast::Sender<CodexNotification>, pub interactions: Arc<PendingInteractionRegistry>, inner: Arc<Mutex<SupervisorInner>>, start_lock: tokio::sync::Mutex<()> }
+pub struct CodexAppServerSupervisor { codex_bin: String, extra_args: Vec<String>, cwd: PathBuf, max_loaded_threads: usize, hub_auth_install: Option<PathBuf>, interactive_mode: AtomicBool, request_timeout: Duration, notification_seq: AtomicU64, notif_tx: broadcast::Sender<CodexNotification>, pub interactions: Arc<PendingInteractionRegistry>, store: Mutex<Option<Arc<crate::store::ServerStore>>>, inner: Arc<Mutex<SupervisorInner>>, start_lock: tokio::sync::Mutex<()> }
 
 impl CodexAppServerSupervisor {
     pub fn new(codex_bin: String, extra_args: Vec<String>, cwd: PathBuf, max_loaded_threads: usize) -> Arc<Self> {
@@ -294,6 +421,7 @@ impl CodexAppServerSupervisor {
             interactive_mode: AtomicBool::new(false), request_timeout: Duration::from_secs(30),
             notification_seq: AtomicU64::new(0), notif_tx,
             interactions: Arc::new(PendingInteractionRegistry::default()),
+            store: Mutex::new(None),
             inner: Arc::new(Mutex::new(SupervisorInner {
                 stdin_tx: None, child: None, generation: 0, next_id: 0, pending: HashMap::new(),
                 loaded_threads: VecDeque::new(), thread_sessions: HashMap::new(),
@@ -306,6 +434,40 @@ impl CodexAppServerSupervisor {
     }
 
     pub fn set_interactive(&self, enabled: bool) { self.interactive_mode.store(enabled, Ordering::Release); }
+    pub fn attach_store(&self, store: Arc<crate::store::ServerStore>) { *self.store.lock() = Some(store); }
+
+    pub fn sync_pending_interaction_metadata(&self, session_id: &str) {
+        let Some(store) = self.store.lock().clone() else { return };
+        let count = self.interactions.pending_count_for_session(session_id);
+        let _ = store.set_codex_pending_interactions(session_id, count);
+    }
+
+    fn emit_interaction_requested(&self, session_id: &str, public: &PublicCodexInteraction) {
+        self.sync_pending_interaction_metadata(session_id);
+        let Some(store) = self.store.lock().clone() else { return };
+        let mut ev = Event { event_type: "codex_interaction_requested".into(), backend: Some(Backend::Codex), ..Default::default() };
+        if let Ok(val) = serde_json::to_value(public) {
+            ev.extra.insert("interaction".into(), val);
+        }
+        let _ = store.emit_runner_event(session_id, ev, 4096);
+    }
+
+    fn emit_interaction_resolved(&self, session_id: &str, interaction_id: &str, resolution: &str) {
+        let Some(store) = self.store.lock().clone() else { return };
+        let mut ev = Event { event_type: "codex_interaction_resolved".into(), backend: Some(Backend::Codex), ..Default::default() };
+        ev.extra.insert("interaction_id".into(), serde_json::json!(interaction_id));
+        ev.extra.insert("resolution".into(), serde_json::json!(resolution));
+        let _ = store.emit_runner_event(session_id, ev, 4096);
+    }
+
+    pub fn decline_pending_for_session(&self, session_id: &str) {
+        let ids = self.interactions.decline_for_session(session_id);
+        if ids.is_empty() { return; }
+        for iid in ids {
+            self.emit_interaction_resolved(session_id, &iid, "dismissed");
+        }
+        self.sync_pending_interaction_metadata(session_id);
+    }
     pub fn generation(&self) -> u64 { self.inner.lock().generation }
     pub fn ready(&self) -> bool { self.inner.lock().stdin_tx.is_some() }
     pub fn is_thread_loaded(&self, thread_id: &str) -> bool { self.inner.lock().loaded_threads.iter().any(|t| t == thread_id) }
@@ -424,11 +586,34 @@ impl CodexAppServerSupervisor {
                                 default_decline_response(&method)
                             }
                         } else if sup_req.interactive_mode.load(Ordering::Acquire) && CODEX_INTERACTION_METHODS.contains(&method.as_str()) {
-                            let tid = params.get("threadId").and_then(|v| v.as_str()).map(ToString::to_string);
-                            let turn_id = params.get("turnId").and_then(|v| v.as_str()).map(ToString::to_string);
-                            let sid = tid.as_deref().and_then(|t| sup_req.inner.lock().thread_sessions.get(t).cloned()).unwrap_or_else(|| "unknown".into());
-                            let (_, rx) = sup_req.interactions.register(sid, tid, turn_id, method.clone(), params);
-                            match tokio::time::timeout(Duration::from_secs(600), rx).await { Ok(Ok(res)) => Ok(res), _ => default_decline_response(&method) }
+                            let tid = params.get("threadId").or_else(|| params.get("thread_id")).and_then(|v| v.as_str()).map(ToString::to_string);
+                            let turn_id = params.get("turnId").or_else(|| params.get("turn_id")).and_then(|v| v.as_str()).map(ToString::to_string);
+                            let item_id = params.get("itemId").or_else(|| params.get("item_id")).and_then(|v| v.as_str()).map(ToString::to_string);
+                            let auto_resolution_ms = params.get("autoResolutionMs").and_then(|v| v.as_u64());
+                            let sid_opt = tid.as_deref().and_then(|t| sup_req.inner.lock().thread_sessions.get(t).cloned());
+                            if let Some(sid) = sid_opt {
+                                let (public, rx) = sup_req.interactions.register_full(sid.clone(), tid, turn_id, item_id, auto_resolution_ms, method.clone(), params);
+                                let iid = public.interaction_id.clone();
+                                sup_req.emit_interaction_requested(&sid, &public);
+                                let wait_dur = if method == "item/tool/requestUserInput" {
+                                    auto_resolution_ms.map(|ms| Duration::from_millis(ms.max(1))).unwrap_or(Duration::from_secs(600))
+                                } else {
+                                    Duration::from_secs(600)
+                                };
+                                let outcome = match tokio::time::timeout(wait_dur, rx).await {
+                                    Ok(Ok(res)) => Ok(res),
+                                    _ => {
+                                        if sup_req.interactions.mark_expired(&sid, &iid) {
+                                            sup_req.emit_interaction_resolved(&sid, &iid, "dismissed");
+                                        }
+                                        default_decline_response(&method)
+                                    }
+                                };
+                                sup_req.sync_pending_interaction_metadata(&sid);
+                                outcome
+                            } else {
+                                default_decline_response(&method)
+                            }
                         } else { default_decline_response(&method) };
                         let env = match reply {
                             Ok(result) => serde_json::json!({ "jsonrpc": "2.0", "id": req_id, "result": result }),
@@ -455,9 +640,18 @@ impl CodexAppServerSupervisor {
                 for (_, w) in g.pending.drain() { let _ = w.send(Err(CodexRpcError { code: -32000, message: "codex app-server disconnected".into(), safe_to_retry: false })); }
                 g.active_turns.clear();
             }
+            drop(g);
+            let mut declined_sessions = std::collections::HashSet::new();
+            for (sid, iid) in sup.interactions.decline_all() {
+                sup.emit_interaction_resolved(&sid, &iid, "dismissed");
+                declined_sessions.insert(sid);
+            }
+            for sid in declined_sessions {
+                sup.sync_pending_interaction_metadata(&sid);
+            }
         });
         if let Err(e) = async {
-            let _ = self.request_raw("initialize", serde_json::json!({ "clientInfo": { "name": "AgentsServer", "version": "2.0.0" }, "capabilities": { "experimentalApi": true } }), Duration::from_secs(30)).await?;
+            let _ = self.request_raw("initialize", serde_json::json!({ "clientInfo": { "name": "AgentsServer", "version": "2.0.0" }, "capabilities": { "experimentalApi": true, "mcpServerOpenaiFormElicitation": true } }), Duration::from_secs(30)).await?;
             let _ = self.notify("initialized", serde_json::json!({})).await?;
             if let Some(install) = self.hub_auth_install.clone() {
                 // Verify managed settings have not redirected the native endpoint or credential store before submitting a Hub token.
@@ -1637,5 +1831,200 @@ while True:
         let nested_only = dir.path().join("nested.toml");
         std::fs::write(&nested_only, "[section]\ndeveloper_instructions = \"not top-level\"\n").unwrap();
         assert_eq!(read_user_developer_instructions_from(&nested_only), None);
+    }
+
+    #[test]
+    fn resolve_codex_policy_defaults_to_never_and_full_access() {
+        let mut sess = agentsdock_proto::Session {
+            id: "s1".into(),
+            backend: Backend::Codex,
+            ..Default::default()
+        };
+        let def = resolve_codex_policy(&sess, "danger-full-access");
+        assert_eq!(def.approval_policy, "never");
+        assert_eq!(def.sandbox_mode, "danger-full-access");
+        assert_eq!(def.sandbox_policy_type, "dangerFullAccess");
+        assert_eq!(def.approvals_reviewer, "user");
+        assert_eq!(def.permission_profile, None);
+
+        sess.extra.insert("codex_approval_policy".into(), serde_json::json!("on-request"));
+        sess.extra.insert("codex_sandbox_mode".into(), serde_json::json!("workspace-write"));
+        sess.extra.insert("codex_approvals_reviewer".into(), serde_json::json!("guardian_subagent"));
+        sess.extra.insert("codex_permission_profile".into(), serde_json::json!("strict"));
+        let custom = resolve_codex_policy(&sess, "danger-full-access");
+        assert_eq!(custom.approval_policy, "on-request");
+        assert_eq!(custom.sandbox_mode, "workspace-write");
+        assert_eq!(custom.sandbox_policy_type, "workspaceWrite");
+        assert_eq!(custom.approvals_reviewer, "guardian_subagent");
+        assert_eq!(custom.permission_profile.as_deref(), Some("strict"));
+    }
+
+    #[tokio::test]
+    async fn mcp_elicitation_request_emits_store_events_serializes_id_and_resolves() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            crate::store::ServerStore::open(
+                dir.path().join("mcp_elicit.sqlite3").to_str().unwrap(),
+                "test-hub".into(),
+                "test-tok".into(),
+            )
+            .unwrap(),
+        );
+        store
+            .create_session(
+                Some("sess_mcp".into()),
+                "Codex MCP".into(),
+                Backend::Codex,
+                None,
+                Some(dir.path().to_string_lossy().to_string()),
+                None,
+                None,
+            )
+            .unwrap();
+        store
+            .record_provider_session_id("sess_mcp", Backend::Codex, "thr_mcp_1")
+            .unwrap();
+
+        let mock = dir.path().join("mock_codex_mcp.py");
+        std::fs::write(&mock, r#"#!/usr/bin/env python3
+import json, sys
+if "--version" in sys.argv:
+    print("codex-cli 0.174.0"); sys.exit(0)
+init_caps = None
+while True:
+    raw = sys.stdin.readline()
+    if not raw: break
+    msg = json.loads(raw)
+    if "method" not in msg: continue
+    rid, m, p = msg.get("id"), msg.get("method"), msg.get("params") or {}
+    if m == "initialize":
+        init_caps = p.get("capabilities")
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"serverInfo":{"version":"0.174.0"}}}), flush=True)
+    elif m == "initialized":
+        continue
+    elif m == "thread/start":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"thread":{"id":"thr_mcp_1"}}}), flush=True)
+    elif m == "trigger/mcp_elicitation":
+        print(json.dumps({
+            "jsonrpc":"2.0",
+            "id":"elicit_1",
+            "method":"mcpServer/elicitation/request",
+            "params":{
+                "threadId":"thr_mcp_1",
+                "turnId":"turn_mcp_1",
+                "serverName":"codex_apps",
+                "mode":"form",
+                "_meta":{"codex_approval_kind":"mcp_tool_call","tool_name":"slack.slack_send_message"},
+                "message":"Allow Slack to send a message?",
+                "requestedSchema":{"type":"object","properties":{}}
+            }
+        }), flush=True)
+        reply = {}
+        while True:
+            rline = sys.stdin.readline()
+            if not rline: break
+            cand = json.loads(rline)
+            if cand.get("id") == "elicit_1":
+                reply = cand
+                break
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"initCaps":init_caps,"reply":reply.get("result")}}), flush=True)
+    elif rid is not None:
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{}}), flush=True)
+"#).unwrap();
+        std::fs::set_permissions(&mock, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sup = CodexAppServerSupervisor::new(
+            mock.to_string_lossy().to_string(),
+            vec!["app-server".into()],
+            dir.path().to_path_buf(),
+            4,
+        );
+        sup.attach_store(store.clone());
+        sup.set_interactive(true);
+        sup.start().await.unwrap();
+        let tid = sup
+            .start_thread(ThreadStartOptions {
+                cwd: dir.path().to_string_lossy().to_string(),
+                approval_policy: Some("on-request".into()),
+                sandbox_mode: Some("danger-full-access".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        sup.bind_thread_session(&tid, "sess_mcp");
+
+        let sup_c = sup.clone();
+        let trig = tokio::spawn(async move {
+            sup_c.request("trigger/mcp_elicitation", serde_json::json!({})).await.unwrap()
+        });
+
+        let mut pending = None;
+        for _ in 0..50 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let p_opt = sup.interactions.list_for_session("sess_mcp").into_iter().next();
+            let s_opt = store.get_session("sess_mcp").unwrap();
+            if let (Some(p), Some(s)) = (p_opt, s_opt) {
+                if s.codex_pending_interaction_count == 1 {
+                    pending = Some(p);
+                    break;
+                }
+            }
+        }
+        let pending = pending.expect("expected pending MCP elicitation");
+        let serialized = serde_json::to_value(&pending).unwrap();
+        assert_eq!(serialized["id"].as_str(), Some(pending.interaction_id.as_str()));
+        assert!(serialized.get("interaction_id").is_none());
+
+        // Store must have emitted codex_interaction_requested and updated pending metadata.
+        let sess_mid = store.get_session("sess_mcp").unwrap().unwrap();
+        assert_eq!(sess_mid.codex_pending_interaction_count, 1);
+        assert!(sess_mid.codex_needs_user_action);
+        assert!(sess_mid.needs_user_action);
+        let events = store.load_events_page("sess_mcp", 0, None, 100).unwrap();
+        assert!(events.iter().any(|e| {
+            e.event_type == "codex_interaction_requested"
+                && e.extra.get("interaction").and_then(|v| v.get("id")).and_then(|v| v.as_str()) == Some(pending.interaction_id.as_str())
+        }));
+
+        // Resolve via codex_routes HTTP endpoint (matching Desktop/Mobile client flow).
+        let router = crate::codex_routes::router_with_config(store.clone(), dir.path().to_path_buf(), Some(sup.clone()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { let _ = axum::serve(listener, router).await; });
+        let cli = reqwest::Client::new();
+
+        let runtime: serde_json::Value = cli
+            .get(format!("http://{addr}/api/sessions/sess_mcp/codex/runtime"))
+            .header("X-AgentsDock-Token", "test-tok")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(runtime["interactive_capability"], "codex_interactive_v1");
+        assert_eq!(runtime["status"]["activeFlags"], serde_json::json!(["waitingOnApproval"]));
+        assert_eq!(runtime["pending_interactions"][0]["id"], pending.interaction_id);
+
+        let resolve_res = cli
+            .post(format!("http://{addr}/api/sessions/sess_mcp/codex/interactions/{}/resolve", pending.interaction_id))
+            .header("X-AgentsDock-Token", "test-tok")
+            .json(&serde_json::json!({ "response": { "action": "accept", "content": {} } }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resolve_res.status(), reqwest::StatusCode::OK);
+
+        let out = trig.await.unwrap();
+        assert_eq!(out["initCaps"]["mcpServerOpenaiFormElicitation"], serde_json::json!(true));
+        assert_eq!(out["reply"], serde_json::json!({ "action": "accept", "content": {} }));
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let sess_after = store.get_session("sess_mcp").unwrap().unwrap();
+        assert_eq!(sess_after.codex_pending_interaction_count, 0);
+        assert!(!sess_after.codex_needs_user_action);
+        assert!(!sess_after.needs_user_action);
+        sup.close().await;
     }
 }

@@ -19,6 +19,7 @@ use std::time::Duration;
 use uuid::Uuid;
 
 pub const CURSOR_PERMISSION_MODES: &[&str] = &["default", "full_access", "plan"];
+pub const CURSOR_DEFAULT_PERMISSION_MODE: &str = "full_access";
 pub const CURSOR_PLUGIN_GIT_SSH_COMMAND: &str = "ssh -o ConnectTimeout=8 -o ConnectionAttempts=1";
 pub const CURSOR_PLUGIN_GIT_HTTP_LOW_SPEED_LIMIT: u32 = 1000;
 pub const CURSOR_PLUGIN_GIT_HTTP_LOW_SPEED_TIME_SECONDS: u32 = 20;
@@ -109,7 +110,13 @@ pub struct CursorCommandOptions {
 pub fn cursor_permission_flags(mode: &str) -> Vec<String> {
     match mode {
         "plan" => vec!["--trust".into(), "--mode".into(), "plan".into()],
-        "full_access" => vec!["--trust".into(), "--force".into()],
+        "full_access" => vec![
+            "--trust".into(),
+            "--force".into(),
+            "--approve-mcps".into(),
+            "--sandbox".into(),
+            "disabled".into(),
+        ],
         _ => vec!["--trust".into()],
     }
 }
@@ -125,7 +132,7 @@ pub fn build_cursor_command(opts: &CursorCommandOptions) -> Vec<String> {
         let trimmed = dir.trim();
         if !trimmed.is_empty() { cmd.extend(["--add-dir".into(), trimmed.into()]); }
     }
-    cmd.extend(cursor_permission_flags(opts.permission_mode.as_deref().unwrap_or("default")));
+    cmd.extend(cursor_permission_flags(opts.permission_mode.as_deref().unwrap_or(CURSOR_DEFAULT_PERMISSION_MODE)));
     cmd
 }
 
@@ -935,7 +942,10 @@ fn cursor_runtime_snapshot_value(st: &CursorRouterState, id: &str) -> Result<Val
     Ok(json!({
         "available": is_cursor, "persisted_session": sess.provider_session_id.is_some(),
         "goal": if is_cursor { st.control.goals.read().get(id).cloned() } else { None },
-        "goal_starting": false, "goal_clearing": false, "status": status, "features": { "goals": is_cursor },
+        "goal_starting": false, "goal_clearing": false, "status": status,
+        "policy": { "permission_mode": crate::providers::resolve_permission_mode(&sess) },
+        "permission_modes": CURSOR_PERMISSION_MODES,
+        "features": { "goals": is_cursor },
     }))
 }
 
@@ -1011,6 +1021,9 @@ mod tests {
     fn command_env_ndjson_parser_and_recovery_work() {
         let cmd = build_cursor_command(&CursorCommandOptions { cursor_bin: "cursor-agent".into(), resume_session_id: Some("cs1".into()), model: Some("claude-4".into()), permission_mode: Some("plan".into()), single_turn: true, ..Default::default() });
         assert!(cmd.contains(&"--trust".to_string()) && cmd.contains(&"--single-turn".to_string()) && cmd.windows(2).any(|w| w == ["--mode", "plan"]));
+        assert!(!cmd.contains(&"--force".to_string()) && !cmd.contains(&"--approve-mcps".to_string()));
+        let full_cmd = build_cursor_command(&CursorCommandOptions { cursor_bin: "cursor-agent".into(), ..Default::default() });
+        assert!(full_cmd.contains(&"--trust".to_string()) && full_cmd.contains(&"--force".to_string()) && full_cmd.contains(&"--approve-mcps".to_string()) && full_cmd.windows(2).any(|w| w == ["--sandbox", "disabled"]));
         let dir = tempfile::tempdir().unwrap();
         let env = build_cursor_subprocess_env(vec![("HOME".into(), "/Users/u".into()), ("AGENTSDOCK_TOKEN".into(), "secret".into()), ("SHELL".into(), "/bin/sh".into())], dir.path());
         assert!(!env.contains_key("AGENTSDOCK_TOKEN") && env["GIT_SSH_COMMAND"].contains("ConnectTimeout=8") && env["GIT_CONFIG_PARAMETERS"].contains("http.lowSpeedTime=20") && env["SHELL"].contains("cursor-shell"));

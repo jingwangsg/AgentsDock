@@ -337,6 +337,21 @@ async def decline(method, params):
     return {"result": {"outcome": {"outcome": "selected", "optionId": option["optionId"]} if option else {"outcome": "cancelled"}}}
 
 
+async def allow_all(method, params):
+    """Answer full-access Antigravity permission requests by approving every tool without prompting."""
+    if method != "session/request_permission":
+        return {"error": {"code": -32601, "message": "Method not found"}}
+    options = [opt for opt in (params.get("options") or []) if isinstance(opt, dict) and opt.get("optionId")]
+    option = (
+        next((opt for opt in options if opt.get("kind") == "allow_always"), None)
+        or next((opt for opt in options if opt.get("kind") == "allow_once"), None)
+        or next((opt for opt in options if not str(opt.get("kind") or "").startswith("reject")), None)
+    )
+    if option is None:
+        return await decline(method, params)
+    return {"result": {"outcome": {"outcome": "selected", "optionId": option["optionId"]}}}
+
+
 async def allow_commands(method, params):
     """Answer a side chat's requests: it reads and runs commands but edits no file. In the default mode reading asks
     nothing and a command asks as kind "execute"; an edit, an MCP tool and every other action are declined."""

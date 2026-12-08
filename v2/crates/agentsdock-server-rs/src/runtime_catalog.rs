@@ -709,6 +709,8 @@ fn discover_backend_blocking(backend: &str, checked_at: &str, hub_models: &[Stri
                 "model_source": source,
                 "effort_source": if installed { "claude --help" } else { "none" },
                 "default_model": default_model, "default_effort": std::env::var("CLAUDE_EFFORT").ok().filter(|s| !s.trim().is_empty()),
+                "permission_modes": crate::claude_runner::CLAUDE_PERMISSION_MODES,
+                "default_permission_mode": crate::claude_runner::CLAUDE_DEFAULT_PERMISSION_MODE,
                 "diagnostic": diag,
             })
         }

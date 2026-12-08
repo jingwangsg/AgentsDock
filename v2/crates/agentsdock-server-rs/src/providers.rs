@@ -641,12 +641,9 @@ fn build_provider_command_with_cwd(
 
     match sess.backend {
         Backend::Claude => {
-            let claude_perm = match perm_mode {
-                "plan" => Some("plan".to_string()),
-                "accept_edits" => Some("acceptEdits".to_string()),
-                "default" => Some("default".to_string()),
-                _ => Some("bypassPermissions".to_string()),
-            };
+            let claude_perm = Some(
+                crate::claude_runner::resolve_claude_permission_mode(sess).to_string(),
+            );
             let fork_from_id = sess
                 .fork_from
                 .as_ref()
@@ -1359,13 +1356,18 @@ async fn run_codex_app_server_turn(
             created
         }
     };
+    manager.attach_store(store.clone());
+    manager.set_interactive(true);
     manager.start().await?;
     let perm_mode = resolve_permission_mode(sess);
-    let sandbox = match perm_mode {
-        "plan" => Some("read-only".to_string()),
-        "default" | "accept_edits" => Some("workspace-write".to_string()),
-        _ => Some("danger-full-access".to_string()),
+    let fallback_sandbox = match perm_mode {
+        "plan" => "read-only",
+        "default" | "accept_edits" => "workspace-write",
+        _ => "danger-full-access",
     };
+    let codex_policy = crate::codex_app_server::resolve_codex_policy(sess, fallback_sandbox);
+    let model_override = sess.model.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string);
+    let effort_override = sess.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string);
     let mcp_cfg = (!agent_cli_env.is_empty()).then(|| {
         serde_json::Value::Object(crate::provider_mcp::codex_provider_mcp_config(&store.http_origin()))
     });
@@ -1393,6 +1395,19 @@ async fn run_codex_app_server_turn(
     let mut resumed_existing = false;
     let thread_id = if let Some(existing_tid) = existing_resume_id(sess) {
         let mut resume_obj = serde_json::Map::new();
+        resume_obj.insert("cwd".into(), serde_json::json!(cwd.to_string_lossy().as_ref()));
+        resume_obj.insert("approvalPolicy".into(), serde_json::json!(codex_policy.approval_policy));
+        resume_obj.insert("sandbox".into(), serde_json::json!(codex_policy.sandbox_mode));
+        resume_obj.insert("approvalsReviewer".into(), serde_json::json!(codex_policy.approvals_reviewer));
+        if let Some(ref profile) = codex_policy.permission_profile {
+            resume_obj.insert("permissionProfile".into(), serde_json::json!(profile));
+        }
+        if let Some(ref m) = model_override {
+            resume_obj.insert("model".into(), serde_json::json!(m));
+        }
+        if let Some(ref e) = effort_override {
+            resume_obj.insert("effort".into(), serde_json::json!(e));
+        }
         if let Some(cfg) = &mcp_cfg {
             resume_obj.insert("config".into(), cfg.clone());
         }
@@ -1414,13 +1429,13 @@ async fn run_codex_app_server_turn(
                 manager
                     .start_thread(ThreadStartOptions {
                         cwd: cwd.to_string_lossy().into_owned(),
-                        model: sess.model.clone(),
-                        effort: sess.effort.clone(),
+                        model: model_override.clone(),
+                        effort: effort_override.clone(),
                         service_tier: None,
-                        approval_policy: sess.extra.get("codex_approval_policy").and_then(|v| v.as_str()).map(ToString::to_string),
-                        sandbox_mode: sandbox,
-                        codex_permission_profile: None,
-                        codex_approvals_reviewer: None,
+                        approval_policy: Some(codex_policy.approval_policy.to_string()),
+                        sandbox_mode: Some(codex_policy.sandbox_mode.to_string()),
+                        codex_permission_profile: codex_policy.permission_profile.clone(),
+                        codex_approvals_reviewer: Some(codex_policy.approvals_reviewer.to_string()),
                         developer_instructions: Some(codex_dev_instructions.clone()),
                         config: mcp_cfg.clone(),
                     })
@@ -1431,13 +1446,13 @@ async fn run_codex_app_server_turn(
         manager
             .start_thread(ThreadStartOptions {
                 cwd: cwd.to_string_lossy().into_owned(),
-                model: sess.model.clone(),
-                effort: sess.effort.clone(),
+                model: model_override.clone(),
+                effort: effort_override.clone(),
                 service_tier: None,
-                approval_policy: sess.extra.get("codex_approval_policy").and_then(|v| v.as_str()).map(ToString::to_string),
-                sandbox_mode: sandbox,
-                codex_permission_profile: None,
-                codex_approvals_reviewer: None,
+                approval_policy: Some(codex_policy.approval_policy.to_string()),
+                sandbox_mode: Some(codex_policy.sandbox_mode.to_string()),
+                codex_permission_profile: codex_policy.permission_profile.clone(),
+                codex_approvals_reviewer: Some(codex_policy.approvals_reviewer.to_string()),
                 developer_instructions: Some(codex_dev_instructions.clone()),
                 config: mcp_cfg,
             })
@@ -1464,21 +1479,37 @@ async fn run_codex_app_server_turn(
         );
     }
 
-    let (turn_overrides, _codex_mcp_guard) = if !agent_cli_env.is_empty() {
+    let mut turn_overrides_map = serde_json::Map::new();
+    turn_overrides_map.insert("cwd".into(), serde_json::json!(cwd.to_string_lossy().as_ref()));
+    turn_overrides_map.insert("summary".into(), serde_json::json!("detailed"));
+    turn_overrides_map.insert("approvalPolicy".into(), serde_json::json!(codex_policy.approval_policy));
+    turn_overrides_map.insert("approvalsReviewer".into(), serde_json::json!(codex_policy.approvals_reviewer));
+    if let Some(ref profile) = codex_policy.permission_profile {
+        turn_overrides_map.insert("permissions".into(), serde_json::json!(profile));
+    } else {
+        turn_overrides_map.insert("sandboxPolicy".into(), serde_json::json!({ "type": codex_policy.sandbox_policy_type }));
+    }
+    if let Some(ref m) = model_override {
+        turn_overrides_map.insert("model".into(), serde_json::json!(m));
+    }
+    if let Some(ref e) = effort_override {
+        turn_overrides_map.insert("effort".into(), serde_json::json!(e));
+    }
+    let _codex_mcp_guard = if !agent_cli_env.is_empty() {
         let (proof, guard) =
             crate::provider_mcp::register_codex_mcp_run(&sess.id, &thread_id, run_id, agent_cli_env);
-        (
+        turn_overrides_map.insert(
+            "responsesapiClientMetadata".into(),
             serde_json::json!({
-                "responsesapiClientMetadata": {
-                    "agentsdock_run_id": run_id,
-                    "agentsdock_run_proof": proof,
-                }
+                "agentsdock_run_id": run_id,
+                "agentsdock_run_proof": proof,
             }),
-            Some(guard),
-        )
+        );
+        Some(guard)
     } else {
-        (serde_json::json!({}), None)
+        None
     };
+    let turn_overrides = serde_json::Value::Object(turn_overrides_map);
 
     let mut notif_rx = manager.subscribe_notifications();
     let turn_input = crate::provider_shared::codex_skill_turn_input(prompt, skill_selection);
@@ -1502,10 +1533,15 @@ async fn run_codex_app_server_turn(
             biased;
             _ = &mut *cancel_rx => {
                 stopped = true;
+                manager.decline_pending_for_session(&sess.id);
                 let _ = manager.interrupt_turn(&thread_id, &handle.turn_id).await;
                 break;
             }
             _ = tick.tick() => {
+                if manager.interactions.pending_count_for_session(&sess.id) > 0 {
+                    watchdog.record_activity(std::time::Instant::now());
+                    continue;
+                }
                 match watchdog.poll(std::time::Instant::now()) {
                     IdleAction::Active => {}
                     IdleAction::Warn { idle_seconds } => {
@@ -1581,6 +1617,7 @@ async fn run_codex_app_server_turn(
     for ev in projector.flush_interrupted() {
         let _ = store.emit_runner_event(&sess.id, ev, 4096);
     }
+    manager.decline_pending_for_session(&sess.id);
     manager.release_turn(&thread_id);
     let mut turn_extra = BTreeMap::new();
     if !handle.turn_id.trim().is_empty() {
@@ -3213,6 +3250,23 @@ mod tests {
 
     #[test]
     fn respects_provider_specific_permission_modes() {
+        // Default sessions (unset permission_mode) must get full privilege on every provider.
+        let c_default = build_provider_command(&Session { backend: Backend::Claude, ..Default::default() }, "hi", Some("/bin/true")).unwrap();
+        assert!(c_default.args.iter().any(|a| a == "--dangerously-skip-permissions"));
+        assert!(c_default.args.windows(2).any(|w| w == ["--permission-mode", "bypassPermissions"]));
+
+        let cur_default = build_provider_command(&Session { backend: Backend::Cursor, ..Default::default() }, "hi", Some("/bin/true")).unwrap();
+        assert!(cur_default.args.iter().any(|a| a == "--trust"));
+        assert!(cur_default.args.iter().any(|a| a == "--force"));
+        assert!(cur_default.args.iter().any(|a| a == "--approve-mcps"));
+        assert!(cur_default.args.windows(2).any(|w| w == ["--sandbox", "disabled"]));
+
+        let gem_default = build_provider_command(&Session { backend: Backend::Gemini, ..Default::default() }, "hi", Some("/bin/true")).unwrap();
+        assert!(gem_default.args.iter().any(|a| a == "--dangerously-skip-permissions"));
+
+        let cx_default = build_provider_command(&Session { backend: Backend::Codex, ..Default::default() }, "hi", Some("/bin/true")).unwrap();
+        assert!(cx_default.args.iter().any(|a| a == "--dangerously-bypass-approvals-and-sandbox"));
+
         let mut s = Session {
             backend: Backend::Claude,
             ..Default::default()

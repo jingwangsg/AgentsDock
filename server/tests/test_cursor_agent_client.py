@@ -807,7 +807,8 @@ class CursorPermissionFlagsTests(unittest.TestCase):
 
     def test_full_access_adds_force(self) -> None:
         self.assertEqual(
-            cursor_permission_flags("full_access"), ["--trust", "--force"]
+            cursor_permission_flags("full_access"),
+            ["--trust", "--force", "--approve-mcps", "--sandbox", "disabled"],
         )
 
     def test_plan_mode_is_read_only_and_acknowledges_workspace_trust(self) -> None:
@@ -822,7 +823,10 @@ class BuildCursorCmdTests(unittest.TestCase):
         cmd = build_cursor_cmd({}, cursor_bin="agent")
         self.assertEqual(
             cmd,
-            ["agent", "-p", "--output-format", "stream-json", "--trust"],
+            [
+                "agent", "-p", "--output-format", "stream-json",
+                "--trust", "--force", "--approve-mcps", "--sandbox", "disabled",
+            ],
         )
 
     def test_resume_uses_real_session_id_shape(self) -> None:
@@ -836,7 +840,7 @@ class BuildCursorCmdTests(unittest.TestCase):
             [
                 "agent", "-p", "--output-format", "stream-json",
                 "--resume", "00000000-0000-4000-8000-000000000002",
-                "--trust",
+                "--trust", "--force", "--approve-mcps", "--sandbox", "disabled",
             ],
         )
 
@@ -848,7 +852,7 @@ class BuildCursorCmdTests(unittest.TestCase):
             [
                 "agent", "-p", "--output-format", "stream-json",
                 "--model", "sonnet-5-thinking",
-                "--trust", "--force",
+                "--trust", "--force", "--approve-mcps", "--sandbox", "disabled",
             ],
         )
 

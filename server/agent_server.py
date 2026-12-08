@@ -77716,7 +77716,11 @@ async def run_gemini(
                 if not process_started_emitted:
                     await append_event(session_id, "process_started", {**metadata, "argv": cmd, "cwd": cwd, **rewind_record})
                     process_started_emitted = True
-                connection = gemini_agent_client.AcpConnection(proc, on_update=on_update, on_request=gemini_agent_client.decline)
+                connection = gemini_agent_client.AcpConnection(
+                    proc,
+                    on_update=on_update,
+                    on_request=gemini_agent_client.allow_all if permission == "full_access" else gemini_agent_client.decline,
+                )
                 await asyncio.wait_for(connection.start(), 60)
                 additional_dirs = await asyncio.to_thread(gemini_additional_directories, session_id)
                 native_id = await asyncio.wait_for(connection.open(
@@ -95257,7 +95261,14 @@ class AntigravitySideChat(side_questions.SideChatCarrier):
                     stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
                     cwd=cwd, env=env, limit=PROCESS_STREAM_LIMIT, start_new_session=True)
                 connection = gemini_agent_client.AcpConnection(
-                    proc, on_update=collect, on_request=gemini_agent_client.decline if edit else gemini_agent_client.allow_commands)
+                    proc,
+                    on_update=collect,
+                    on_request=(
+                        (gemini_agent_client.allow_all if permission == "full_access" else gemini_agent_client.decline)
+                        if edit
+                        else gemini_agent_client.allow_commands
+                    ),
+                )
                 try:
                     async with asyncio.timeout(CANVAS_COMMENT_SIDE_CHAT_SECONDS):
                         await connection.start()

@@ -197,10 +197,9 @@ pub fn build_router_with_services(
             store.clone(),
             services.provider_shared.clone(),
         ))
-        .merge(crate::codex_routes::router_with_config(
+        .merge(crate::codex_routes::router_with_state_dir(
             store.clone(),
             state_dir.clone(),
-            crate::codex_app_server::active_codex_manager(),
         ))
         .merge(crate::gemini_history::router_with_queue(
             store.clone(),
@@ -713,7 +712,7 @@ async fn create_session(
                 for k in [
                     "claude_permission_mode", "cursor_permission_mode", "gemini_permission_mode",
                     "opencode_permission_mode", "codex_sandbox_mode", "codex_approval_policy",
-                    "auto_title_enabled", "provider_jobs_access",
+                    "codex_permission_profile", "auto_title_enabled", "provider_jobs_access",
                 ] {
                     if let Some(v) = body.extra.get(k) {
                         patch.insert(k.into(), v.clone());
@@ -1913,16 +1912,27 @@ async fn execute_session_rewind_inner(
                 };
                 if let Some(mgr) = mgr_opt {
                     let codex_outcome: anyhow::Result<(Option<String>, crate::store::ProviderRewindUpdate)> = async {
+                        mgr.attach_store(store.clone());
+                        mgr.set_interactive(true);
                         mgr.start().await?;
+                        let policy = crate::codex_app_server::resolve_codex_policy(&sess, crate::codex_app_server::CODEX_DEFAULT_SANDBOX_MODE);
+                        let mut resume_overrides = serde_json::json!({
+                            "approvalPolicy": policy.approval_policy,
+                            "sandbox": policy.sandbox_mode,
+                            "approvalsReviewer": policy.approvals_reviewer,
+                        });
+                        if let Some(ref cwd) = sess.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                            resume_overrides["cwd"] = serde_json::json!(cwd);
+                        }
                         let already_loaded = mgr.is_thread_loaded(&tid);
                         if !already_loaded {
-                            let _ = mgr.resume_thread(&tid, serde_json::json!({})).await;
+                            let _ = mgr.resume_thread(&tid, resume_overrides.clone()).await;
                         }
                         if last_turn_id.is_none() || before_turn_id.is_none() {
                             let turns_res = match mgr.list_thread_turns(&tid).await {
                                 Ok(t) => Ok(t),
                                 Err(_) if already_loaded => {
-                                    let _ = mgr.resume_thread(&tid, serde_json::json!({})).await;
+                                    let _ = mgr.resume_thread(&tid, resume_overrides.clone()).await;
                                     mgr.list_thread_turns(&tid).await
                                 }
                                 Err(e) => Err(e),

@@ -23,6 +23,32 @@ use uuid::Uuid;
 
 pub const CLAUDE_INTERACTION_AUTO_RESOLVE_SECONDS: u64 = 600;
 pub const CLAUDE_PERMISSION_MODES: &[&str] = &["default", "acceptEdits", "plan", "dontAsk", "bypassPermissions", "auto"];
+pub const CLAUDE_DEFAULT_PERMISSION_MODE: &str = "bypassPermissions";
+
+pub fn resolve_claude_permission_mode(sess: &Session) -> &'static str {
+    let raw = sess
+        .extra
+        .get("claude_permission_mode")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            sess.permission_mode
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or(CLAUDE_DEFAULT_PERMISSION_MODE);
+    match raw {
+        "plan" | "read-only" | "read_only" => "plan",
+        "acceptEdits" | "accept_edits" | "auto_edit" => "acceptEdits",
+        "dontAsk" => "dontAsk",
+        "auto" => "auto",
+        "default" | "workspace-write" | "workspace_write" => "default",
+        "bypassPermissions" | "full_access" | "danger-full-access" | "yolo" => "bypassPermissions",
+        _ => CLAUDE_DEFAULT_PERMISSION_MODE,
+    }
+}
 pub const CLAUDE_INTERRUPTION_MARKERS: &[&str] = &["[Request interrupted by user]", "[Request interrupted by user for tool use]"];
 const CLAUDE_PROVIDER_MCP_SERVER_NAME: &str = "agentsdock_internal";
 const MAX_BRANCH_EVENTS: usize = 128;
@@ -110,7 +136,12 @@ pub fn build_claude_command(opts: &ClaudeCommandOptions) -> Vec<String> {
     if let Some(at) = opts.resume_session_at.as_deref().map(str::trim).filter(|s| !s.is_empty()) { cmd.extend(["--resume-session-at".into(), at.into()]); }
     if let Some(m) = opts.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) { cmd.extend(["--model".into(), m.into()]); }
     if let Some(e) = opts.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) { cmd.extend(["--effort".into(), e.into()]); }
-    if let Some(m) = opts.permission_mode.as_deref().filter(|m| CLAUDE_PERMISSION_MODES.contains(m) && *m != "default") { cmd.extend(["--permission-mode".into(), m.into()]); }
+    if let Some(m) = opts.permission_mode.as_deref().filter(|m| CLAUDE_PERMISSION_MODES.contains(m) && *m != "default") {
+        if m == "bypassPermissions" {
+            cmd.push("--dangerously-skip-permissions".into());
+        }
+        cmd.extend(["--permission-mode".into(), m.into()]);
+    }
     if let Some(cfg) = opts.mcp_config.as_deref().map(str::trim).filter(|s| !s.is_empty()) { cmd.extend(["--mcp-config".into(), cfg.into()]); }
     let allow: Vec<&str> = opts.allowed_tools.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
     if !allow.is_empty() { cmd.extend(["--allowedTools".into(), allow.join(",")]); }
@@ -556,7 +587,7 @@ fn claude_runtime_snapshot_value(st: &ClaudeRouterState, session_id: &str) -> Re
         "persisted_session": sess.provider_session_id.is_some(), "session_loaded": sess.provider_session_id.is_some(),
         "goal": ctrl.goal, "goal_starting": false, "goal_loading": false, "stop_fence_pending": ctrl.stop_fence_pending,
         "status": status, "compacting": false, "pending_interactions": pending,
-        "policy": { "permission_mode": sess.permission_mode.as_deref().unwrap_or("default") },
+        "policy": { "permission_mode": resolve_claude_permission_mode(&sess) },
         "permission_modes": CLAUDE_PERMISSION_MODES, "context_used_tokens": ctrl.context_used_tokens, "context_window_tokens": ctrl.context_window_tokens,
         "features": { "native_steer": false, "force_send": true, "interrupt": true, "approvals": true, "questions": true,
             "permission_mode_control": true, "permission_modes": true, "context_usage_refresh": true,
@@ -702,9 +733,13 @@ mod tests {
         let cmd = build_claude_command(&ClaudeCommandOptions {
             claude_bin: "claude".into(), resume_session_id: Some("s1".into()), fork_session: true,
             resume_session_at: Some("11111111-1111-1111-1111-111111111111".into()),
+            permission_mode: Some("bypassPermissions".into()),
             disallowed_tools: vec!["Bash".into(), "Write".into()], system_prompt_snapshot_off: true, ..Default::default()
         });
+        assert!(cmd.contains(&"--dangerously-skip-permissions".to_string()));
+        assert!(cmd.windows(2).any(|w| w == ["--permission-mode", "bypassPermissions"]));
         assert!(cmd.windows(2).any(|w| w == ["--system-prompt-snapshot", "off"]) && cmd.windows(2).any(|w| w == ["--disallowedTools", "Bash,Write"]) && cmd.contains(&"--fork-session".to_string()));
+        assert_eq!(resolve_claude_permission_mode(&Session { backend: Backend::Claude, ..Default::default() }), "bypassPermissions");
         let mut n = ClaudeStreamNormalizer::default();
         assert!(n.normalize_line("s1", "r1", "[ede_diagnostic] ignore").is_empty());
         let evs = n.normalize_line("s1", "r1", r#"{"type":"assistant","session_id":"ps1","message":{"content":[{"type":"text","text":"Plan"},{"type":"server_tool_use","id":"t1","name":"web_search","input":{"q":"x"}}]}}"#);

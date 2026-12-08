@@ -1613,6 +1613,24 @@ impl ServerStore {
         };
         let mut extra = BTreeMap::new();
         extra.insert("auto_title_enabled".into(), serde_json::Value::Bool(true));
+        extra.insert(
+            "codex_approval_policy".into(),
+            serde_json::Value::String(crate::codex_app_server::CODEX_DEFAULT_APPROVAL_POLICY.into()),
+        );
+        extra.insert(
+            "codex_sandbox_mode".into(),
+            serde_json::Value::String(crate::codex_app_server::CODEX_DEFAULT_SANDBOX_MODE.into()),
+        );
+        extra.insert(
+            "claude_permission_mode".into(),
+            serde_json::Value::String(crate::claude_runner::CLAUDE_DEFAULT_PERMISSION_MODE.into()),
+        );
+        extra.insert(
+            "cursor_permission_mode".into(),
+            serde_json::Value::String(crate::cursor_runner::CURSOR_DEFAULT_PERMISSION_MODE.into()),
+        );
+        extra.insert("gemini_permission_mode".into(), serde_json::Value::String("full_access".into()));
+        extra.insert("opencode_permission_mode".into(), serde_json::Value::String("full_access".into()));
         if is_placeholder {
             extra.insert("_title_source".into(), serde_json::Value::String("placeholder".into()));
             extra.insert(
@@ -1899,6 +1917,7 @@ impl ServerStore {
         for key in [
             "claude_permission_mode", "cursor_permission_mode", "gemini_permission_mode",
             "opencode_permission_mode", "codex_sandbox_mode", "codex_approval_policy",
+            "codex_permission_profile",
             "claude_session_id", "codex_thread_id", "cursor_session_id",
             "gemini_session_id", "opencode_session_id", "provider_jobs_access",
             "codex_instruction_hash", "cursor_instruction_hash", "gemini_instruction_hash",
@@ -2001,6 +2020,33 @@ impl ServerStore {
             crate::session_titles::cancel_generated_title(session_id);
         }
         Ok(sess)
+    }
+
+    pub fn set_codex_pending_interactions(&self, session_id: &str, count: usize) -> Result<()> {
+        let _guard = self.append_lock.lock();
+        if self.deleting_sessions.lock().contains(session_id) {
+            return Ok(());
+        }
+        let Some(mut sess) = self.local.get_session(PROFILE_LOCAL, session_id)? else {
+            return Ok(());
+        };
+        let needs_action = count > 0;
+        let combined_needs = needs_action || sess.claude_needs_user_action;
+        if sess.codex_pending_interaction_count == count
+            && sess.codex_needs_user_action == needs_action
+            && sess.needs_user_action == combined_needs
+        {
+            return Ok(());
+        }
+        sess.codex_pending_interaction_count = count;
+        sess.codex_needs_user_action = needs_action;
+        sess.needs_user_action = combined_needs;
+        let lsn = self.allocate_lsn();
+        sess.global_lsn = lsn;
+        self.local.upsert_session(PROFILE_LOCAL, &sess)?;
+        self.invalidate_cache_and_persist_lsn(lsn);
+        let _ = self.summary_tx.send(sess);
+        Ok(())
     }
 
     /// Compare and persist an automatic title (`prompt`, `provider`, or `generated`) under the
@@ -4012,6 +4058,7 @@ pub fn public_session_summary(s: &Session) -> Session {
                     | "opencode_permission_mode"
                     | "codex_approval_policy"
                     | "codex_sandbox_mode"
+                    | "codex_permission_profile"
                     | "provider_jobs_access"
                     | "auto_title_enabled"
             )
