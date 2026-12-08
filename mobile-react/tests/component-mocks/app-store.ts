@@ -18,6 +18,7 @@ function initialState(): AppState {
     uploads: {},
     activeSessionIds: new Set<string>(),
     fontScale: 1,
+    loadBlobText: async () => ({ text: '', truncated: false }),
     addExistingUploads: (files, expectedGeneration, expectedSessionId) => {
       const state = useAppStore.getState()
       const sid = expectedSessionId ?? state.selectedSessionId

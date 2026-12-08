@@ -43,6 +43,7 @@ import {
   boundLoadedTraceEvents,
   boundedTraceText,
   buildMobileTraceItems,
+  formatBlobByteSize,
   mergeTraceEventsPreservingCounts,
   normalizeTraceReasoningEvents,
   reasoningTraceHeadline,
@@ -53,6 +54,7 @@ import {
   traceToolHasDetails,
   traceToolInputText,
   traceToolName,
+  traceToolOutputBlob,
   traceToolOutputText,
   traceToolStatus,
   type MobileTraceToolEntry,
@@ -586,7 +588,12 @@ function TraceRowView({ row, sessionId, onReview, fontScale, anchorSeq, includeC
 
 function TraceToolRow({ entry }: { entry: MobileTraceToolEntry }) {
   const colors = usePalette()
+  const profileGeneration = useAppStore(state => state.profileGeneration)
+  const loadBlobText = useAppStore(state => state.loadBlobText)
   const [open, setOpen] = useRecyclingState(false, [entry.key])
+  const [loadedBlob, setLoadedBlob] = useRecyclingState<{ text: string; truncated: boolean } | null>(null, [profileGeneration, entry.key])
+  const [loadingBlob, setLoadingBlob] = useRecyclingState(false, [profileGeneration, entry.key])
+  const [blobError, setBlobError] = useRecyclingState<string | null>(null, [profileGeneration, entry.key])
   const name = traceToolName(entry)
   const status = traceToolStatus(entry)
   const hasDetails = traceToolHasDetails(entry)
@@ -598,7 +605,22 @@ function TraceToolRow({ entry }: { entry: MobileTraceToolEntry }) {
         ? colors.blue
         : colors.muted
   const input = open && hasDetails ? traceToolInputText(entry) : ''
-  const output = open && hasDetails ? traceToolOutputText(entry) : ''
+  const outputBlob = open && hasDetails ? traceToolOutputBlob(entry) : null
+  const previewOutput = open && hasDetails ? traceToolOutputText(entry) : ''
+  const output = loadedBlob?.text ?? previewOutput
+  const handleLoadFullBlob = async () => {
+    if (!outputBlob || loadingBlob) return
+    setLoadingBlob(true)
+    setBlobError(null)
+    try {
+      const result = await loadBlobText(outputBlob.sha256, profileGeneration)
+      setLoadedBlob(result)
+    } catch (error) {
+      setBlobError(error instanceof Error ? error.message : 'Could not load full output')
+    } finally {
+      setLoadingBlob(false)
+    }
+  }
   const headerContent = <>
     <Wrench size={13} color={colors.orange} />
     <Text style={[styles.traceToolName, { color: colors.text }]} numberOfLines={1}>{name}</Text>
@@ -634,6 +656,24 @@ function TraceToolRow({ entry }: { entry: MobileTraceToolEntry }) {
           <Text selectable style={[styles.traceText, styles.traceCodeText, { color: colors.text }]}>{output}</Text>
           <CopyTextButton text={output} label="Copy" testID="trace-text-copy" />
         </View>
+        {outputBlob && !loadedBlob ? <View style={styles.traceDetailActions}>
+          <Pressable
+            testID={`trace-tool-load-blob-${entry.key}`}
+            accessibilityRole="button"
+            accessibilityLabel={`Load full tool output (${formatBlobByteSize(outputBlob.byte_size)})`}
+            accessibilityState={{ disabled: loadingBlob, busy: loadingBlob }}
+            disabled={loadingBlob}
+            onPress={() => void handleLoadFullBlob()}
+            style={[styles.traceDetailAction, { borderColor: colors.border, backgroundColor: colors.raised }]}
+          >
+            {loadingBlob ? <ActivityIndicator size="small" color={colors.blue} /> : null}
+            <Text style={[styles.traceDetailActionText, { color: colors.blue }]}>
+              {loadingBlob ? 'Loading full output…' : `Load full output (${formatBlobByteSize(outputBlob.byte_size)})`}
+            </Text>
+          </Pressable>
+          {blobError ? <View accessibilityRole="alert" style={styles.traceDetailError}><AlertTriangle size={13} color={colors.red} /><Text style={[styles.traceDetailErrorText, { color: colors.red }]}>{blobError}</Text></View> : null}
+        </View> : null}
+        {loadedBlob?.truncated ? <Text style={[styles.traceDetailLimitText, { color: colors.muted }]}>Output truncated to keep this chat responsive.</Text> : null}
       </View> : null}
     </View> : null}
   </View>

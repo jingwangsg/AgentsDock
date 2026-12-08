@@ -1,7 +1,7 @@
 use crate::auth_middleware::constant_time_eq_str;
 use crate::config::{agentsdock_setting, load_or_create_server_identity, RELEASE_VERSION};
 use crate::pty::PtySession;
-use agentsdock_core::storage::LocalStore;
+use agentsdock_core::storage::{EventPageFilter, LocalStore};
 use agentsdock_core::timeline::{
     client_safe_event, client_safe_persisted_event_json, compact_event_for_bandwidth,
     is_internal_hidden_event,
@@ -28,6 +28,22 @@ use uuid::Uuid;
 const PROFILE_LOCAL: &str = "server";
 const MAX_EVENT_RESPONSE_LIMIT: usize = 1000;
 const MAX_SESSION_BACKUPS: usize = 10;
+
+/// Returns true only when `"output_blob"` is followed by a JSON object `{...}`, ignoring legacy
+/// `"output_blob":null` keys so the raw-JSON page reader skips unnecessary `Event` deserialization.
+fn has_non_null_output_blob(raw_json: &str) -> bool {
+    let mut rest = raw_json;
+    while let Some(idx) = rest.find("\"output_blob\"") {
+        rest = &rest[idx + "\"output_blob\"".len()..];
+        let trimmed = rest.trim_start();
+        if let Some(after_colon) = trimmed.strip_prefix(':') {
+            if after_colon.trim_start().starts_with('{') {
+                return true;
+            }
+        }
+    }
+    false
+}
 pub const RESTART_RESUME_PURPOSE: &str = "restart_resume";
 pub const RESTART_RESUME_CONTINUATION_PROMPT: &str = "AgentsServer recovered this original conversation after an unexpected restart. Continue from the existing native session state and reconcile any in-flight tool or job results without repeating completed work.";
 
@@ -1770,16 +1786,39 @@ impl ServerStore {
         limit: usize,
         skeleton_client: bool,
     ) -> Result<Vec<String>> {
+        self.load_events_page_raw_json_filtered(
+            session_id,
+            before,
+            limit,
+            skeleton_client,
+            EventPageFilter::All,
+        )
+    }
+
+    pub fn load_events_page_raw_json_filtered(
+        &self,
+        session_id: &str,
+        before: Option<i64>,
+        limit: usize,
+        skeleton_client: bool,
+        filter: EventPageFilter,
+    ) -> Result<Vec<String>> {
         let clamped = limit.clamp(1, MAX_EVENT_RESPONSE_LIMIT);
-        let raw_rows = self
-            .local
-            .load_events_page_raw_json(PROFILE_LOCAL, session_id, before, clamped)?;
+        let raw_rows = self.local.load_events_page_raw_json_filtered(
+            PROFILE_LOCAL,
+            session_id,
+            before,
+            clamped,
+            filter,
+        )?;
         let mut out = Vec::with_capacity(raw_rows.len());
         for raw in raw_rows {
             let Some(mut safe) = client_safe_persisted_event_json(&raw, session_id) else {
                 continue;
             };
-            if !skeleton_client && safe.contains("\"output_blob\"") {
+            // load-bearing: legacy persisted rows contain `"output_blob":null`; only parse+rehydrate
+            // when the field is an actual JSON object so the raw-JSON zero-parse path stays hot.
+            if !skeleton_client && has_non_null_output_blob(&safe) {
                 if let Ok(mut ev) = serde_json::from_str::<Event>(&safe) {
                     if self.rehydrate_event_output(&mut ev) {
                         if let Ok(re_ser) = serde_json::to_string(&ev) {
@@ -3193,10 +3232,38 @@ impl ServerStore {
         limit: usize,
         skeleton_client: bool,
     ) -> Result<Vec<Event>> {
+        self.load_events_page_filtered(
+            session_id,
+            after,
+            before,
+            limit,
+            after <= 0,
+            skeleton_client,
+            EventPageFilter::All,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_events_page_filtered(
+        &self,
+        session_id: &str,
+        after: i64,
+        before: Option<i64>,
+        limit: usize,
+        tail: bool,
+        skeleton_client: bool,
+        filter: EventPageFilter,
+    ) -> Result<Vec<Event>> {
         let clamped = limit.clamp(1, MAX_EVENT_RESPONSE_LIMIT);
-        let raw = self
-            .local
-            .load_events_window(PROFILE_LOCAL, session_id, after, before, clamped)?;
+        let raw = self.local.load_events_window_filtered(
+            PROFILE_LOCAL,
+            session_id,
+            after,
+            before,
+            clamped,
+            tail,
+            filter,
+        )?;
         let mut out = Vec::with_capacity(raw.len());
         for ev in raw {
             if ev.server_internal
@@ -3246,8 +3313,18 @@ impl ServerStore {
         after: i64,
         before: Option<i64>,
     ) -> Result<usize> {
+        self.count_events_window_filtered(session_id, after, before, EventPageFilter::All)
+    }
+
+    pub fn count_events_window_filtered(
+        &self,
+        session_id: &str,
+        after: i64,
+        before: Option<i64>,
+        filter: EventPageFilter,
+    ) -> Result<usize> {
         self.local
-            .count_events_window(PROFILE_LOCAL, session_id, after, before)
+            .count_events_window_filtered(PROFILE_LOCAL, session_id, after, before, filter)
     }
 
     pub fn max_event_seq(&self, session_id: &str) -> Result<i64> {

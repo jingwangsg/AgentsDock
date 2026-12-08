@@ -367,7 +367,7 @@ pub struct BlobRef {
     pub head_preview: String,
     #[serde(default)]
     pub tail_preview: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mime_type: Option<String>,
 }
 
@@ -383,19 +383,19 @@ pub struct Event {
     pub event_type: String,
     #[serde(default)]
     pub ts: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queued_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<Backend>,
-    #[serde(default, deserialize_with = "de_lossy_opt_string")]
+    #[serde(default, deserialize_with = "de_lossy_opt_string", skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
-    #[serde(default, deserialize_with = "de_lossy_opt_string")]
+    #[serde(default, deserialize_with = "de_lossy_opt_string", skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
-    #[serde(default, deserialize_with = "de_lossy_opt_string")]
+    #[serde(default, deserialize_with = "de_lossy_opt_string", skip_serializing_if = "Option::is_none")]
     pub result_text: Option<String>,
-    #[serde(default, deserialize_with = "de_lossy_opt_string")]
+    #[serde(default, deserialize_with = "de_lossy_opt_string", skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_id: Option<String>,
@@ -415,23 +415,23 @@ pub struct Event {
     pub tool_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_input: Option<serde_json::Value>,
-    #[serde(default, deserialize_with = "de_lossy_opt_string")]
+    #[serde(default, deserialize_with = "de_lossy_opt_string", skip_serializing_if = "Option::is_none")]
     pub output: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_blob: Option<BlobRef>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phase: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_after_seq: Option<i64>,
-    #[serde(default, deserialize_with = "de_lossy_bool")]
+    #[serde(default, deserialize_with = "de_lossy_bool", skip_serializing_if = "std::ops::Not::not")]
     pub partial: bool,
-    #[serde(default, deserialize_with = "de_lossy_bool")]
+    #[serde(default, deserialize_with = "de_lossy_bool", skip_serializing_if = "std::ops::Not::not")]
     pub imported: bool,
-    #[serde(default, deserialize_with = "de_lossy_bool")]
+    #[serde(default, deserialize_with = "de_lossy_bool", skip_serializing_if = "std::ops::Not::not")]
     pub metadata_only: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mailbox_wake_id: Option<String>,
-    #[serde(default, deserialize_with = "de_lossy_bool")]
+    #[serde(default, deserialize_with = "de_lossy_bool", skip_serializing_if = "std::ops::Not::not")]
     pub provider_generated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub purpose: Option<String>,
@@ -443,31 +443,31 @@ pub struct Event {
     pub recovered_after_restart: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_resume_enrolled: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_runtime_context: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_session_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_session_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_title: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_title: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff_status: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_mode: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chat_references: Vec<ChatReference>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub team_references: Vec<TeamReference>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub file_ids: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_revision: Option<i64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subagent_id: Option<String>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,

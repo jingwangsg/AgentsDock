@@ -1037,6 +1037,7 @@ interface AppState {
   refreshFiles(sessionId?: string, append?: boolean, expectedGeneration?: number): Promise<void>
   refreshTimelineIndex(sessionId?: string): Promise<void>
   loadRunTrace(sessionId: string, runId: string, anchorSeq: number, afterSeq?: number, limit?: number, expectedGeneration?: number): Promise<TimelineTracePage>
+  loadBlobText(sha256: string, expectedGeneration?: number): Promise<{ text: string; truncated: boolean }>
   loadJobRuns(sessionId: string, jobId: string, beforeSeq?: number | null, limit?: number, expectedGeneration?: number): Promise<JobRunHistoryPage>
   setDraft(text: string): void
   setSessionDraft(sessionId: string, text: string, expectedGeneration?: number): void
@@ -3430,6 +3431,15 @@ export const useAppStore = create<AppState>((set, get) => ({
       }
       throw error
     }
+  },
+
+  async loadBlobText(sha256, expectedGeneration) {
+    const scope = captureValidatedConnection(get, expectedGeneration)
+    const result = await scope.client.blobText(sha256)
+    if (!connectionIsCurrent(scope)) {
+      throw new AgentServerClientUnvalidatedError()
+    }
+    return result
   },
 
   async loadJobRuns(sessionId, jobId, beforeSeq = null, limit = 20, expectedGeneration) {

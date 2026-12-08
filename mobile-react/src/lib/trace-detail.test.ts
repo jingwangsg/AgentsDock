@@ -8,6 +8,7 @@ import {
   boundLoadedTraceEvents,
   boundedTraceText,
   buildMobileTraceItems,
+  formatOutputBlobPreview,
   mergeTraceEventsPreservingCounts,
   normalizeTraceReasoningEvents,
   reasoningTraceHeadline,
@@ -18,9 +19,11 @@ import {
   traceToolHasDetails,
   traceToolInputText,
   traceToolName,
+  traceToolOutputBlob,
   traceToolOutputText,
   traceToolStatus,
 } from './trace-detail'
+import { sanitizeTimelineEvent } from './timeline-memory'
 
 function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message)
@@ -318,5 +321,55 @@ assert(
   orphanCounts.thoughtCount === 3 && orphanCounts.toolCount === 1,
   `expected 3 thoughts and 1 tool for orphan deltas, got ${orphanCounts.thoughtCount}/${orphanCounts.toolCount}`,
 )
+
+// Skeleton output_blob previews remain expandable and survive timeline-memory sanitization cleanly.
+const blobSha = 'b'.repeat(64)
+const blobItems = buildMobileTraceItems([
+  { ...event(800, '', 'tool_started'), run_id: 'run-blob', tool_id: 'tb1', tool: { id: 'tb1', name: 'bash', input: { command: 'cat big.log' } } },
+  {
+    ...event(801, '', 'tool_finished'),
+    run_id: 'run-blob',
+    tool_id: 'tb1',
+    tool: { id: 'tb1', name: 'bash' },
+    exit_code: 0,
+    output_blob: {
+      sha256: blobSha,
+      byte_size: 16_384,
+      head_preview: 'first line',
+      tail_preview: 'last line',
+      mime_type: 'text/plain',
+    },
+  },
+])
+assert(blobItems.length === 1 && blobItems[0].kind === 'tool', 'blob tool events pair into one tool item')
+assert(traceToolHasDetails(blobItems[0]), 'skeleton output_blob marks tool as having expandable details')
+assert(traceToolOutputBlob(blobItems[0])?.sha256 === blobSha, 'traceToolOutputBlob returns valid blob ref')
+const blobPreview = traceToolOutputText(blobItems[0])
+assert(
+  blobPreview.includes('first line') && blobPreview.includes('last line') && blobPreview.includes('omitted'),
+  `expected head/omitted/tail preview, got ${JSON.stringify(blobPreview)}`,
+)
+assert(formatOutputBlobPreview({ sha256: blobSha, byte_size: 2048, head_preview: '', tail_preview: '' }).includes('2.0 KB'), 'empty preview falls back to byte size label')
+
+const sanitizedBlobEv = sanitizeTimelineEvent({
+  ...event(802, '', 'tool_finished'),
+  output_blob: {
+    sha256: blobSha.toUpperCase(),
+    byte_size: 99_999,
+    head_preview: 'H'.repeat(10_000),
+    tail_preview: 'T'.repeat(10_000),
+  },
+})
+assert(
+  sanitizedBlobEv.output_blob?.sha256 === blobSha
+  && sanitizedBlobEv.output_blob.head_preview.length <= 4_000
+  && sanitizedBlobEv.output_blob.tail_preview.length <= 4_000,
+  'sanitizeTimelineEvent normalizes sha256 and bounds preview sizes',
+)
+const badShaEv = sanitizeTimelineEvent({
+  ...event(803, '', 'tool_finished'),
+  output_blob: { sha256: 'not-hex', byte_size: 100, head_preview: 'a', tail_preview: 'b' },
+})
+assert(badShaEv.output_blob === undefined, 'sanitizeTimelineEvent drops invalid output_blob digest')
 
 console.log('trace detail bounds passed')

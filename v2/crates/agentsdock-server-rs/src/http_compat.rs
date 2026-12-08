@@ -10,6 +10,7 @@ use crate::ws_close::{
     close_ws_with_handshake, reject_ws_after_upgrade, WS_CLOSE_CONFLICT, WS_CLOSE_MISSING_PROTOCOL,
     WS_CLOSE_NORMAL, WS_CLOSE_NOT_FOUND, WS_CLOSE_UNAUTHORIZED,
 };
+use agentsdock_core::storage::EventPageFilter;
 use agentsdock_core::timeline::client_safe_event;
 use agentsdock_proto::{Backend, Event, Session};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -760,6 +761,16 @@ struct SessionPageQuery {
     before: Option<i64>,
     #[serde(default = "default_limit")]
     limit: usize,
+    #[serde(default = "default_page_tail")]
+    tail: bool,
+    #[serde(default)]
+    visible: bool,
+    #[serde(default)]
+    compact: bool,
+    #[serde(default)]
+    prefetch: bool,
+    #[serde(default)]
+    page_mode: Option<String>,
     #[serde(default)]
     skeleton: bool,
     #[serde(default)]
@@ -767,6 +778,25 @@ struct SessionPageQuery {
 }
 fn default_limit() -> usize {
     200
+}
+fn default_page_tail() -> bool {
+    true
+}
+impl Default for SessionPageQuery {
+    fn default() -> Self {
+        Self {
+            after: 0,
+            before: None,
+            limit: default_limit(),
+            tail: true,
+            visible: false,
+            compact: false,
+            prefetch: false,
+            page_mode: None,
+            skeleton: false,
+            reasoning_stream: false,
+        }
+    }
 }
 
 /// Sanitizes legacy persisted reasoning events (`reasoning_done`, covered or orphan
@@ -957,6 +987,12 @@ async fn get_session(
     if let Err(resp) = check_http_auth(&store, &headers, None) {
         return resp;
     }
+    if let Some(ref mode) = q.page_mode {
+        let normalized = mode.trim().to_ascii_lowercase();
+        if !normalized.is_empty() && normalized != "semantic" {
+            return ApiError::detail(StatusCode::BAD_REQUEST, "page_mode must be semantic").into_response();
+        }
+    }
     match tokio::task::spawn_blocking(move || -> Response {
         let Ok(Some(mut session)) = store.get_session(&session_id) else {
             return ApiError::not_found().into_response();
@@ -966,13 +1002,25 @@ async fn get_session(
             .max(store.max_event_seq(&session_id).unwrap_or(0));
         session.latest_event_seq = latest_seq;
         let limit = q.limit.clamp(1, 1000);
-        let files = store.list_files(&session_id).unwrap_or_default();
-        if q.after == 0 {
-            match store.load_events_page_raw_json_with_options(&session_id, q.before, limit, q.skeleton) {
+        let filter = if q.compact {
+            EventPageFilter::Compact
+        } else if q.visible {
+            EventPageFilter::Visible
+        } else {
+            EventPageFilter::All
+        };
+        let page_tail = q.tail && q.after <= 0;
+        // load-bearing: native DesktopHost `timeline:open` (after=0, !prefetch, !skeleton, !compact)
+        // reads `files` from GET /api/sessions/:id. Incremental deltas, prefetch, compact, and
+        // skeleton clients use dedicated ETag-revalidated `/files` and `/pins` routes, so skip the
+        // extra DB queries and payload bytes for them (pins has no consumer on this route at all).
+        let include_files = q.after == 0 && !q.prefetch && !q.skeleton && !q.compact;
+        if page_tail {
+            match store.load_events_page_raw_json_filtered(&session_id, q.before, limit, q.skeleton, filter) {
                 Ok(raw_events) => {
                     let raw_count = raw_events.len();
                     let window_count = store
-                        .count_events_window(&session_id, 0, q.before)
+                        .count_events_window_filtered(&session_id, 0, q.before, filter)
                         .unwrap_or(raw_count);
                     let events_omitted_before = window_count.saturating_sub(raw_count);
                     let has_more = events_omitted_before > 0;
@@ -1000,11 +1048,15 @@ async fn get_session(
                     let sess_json = serde_json::to_string(&session).unwrap_or_else(|_| "{}".into());
                     let queued_json = serde_json::to_string(&store.list_queued(&session_id).unwrap_or_default())
                         .unwrap_or_else(|_| "[]".into());
-                    let files_json = serde_json::to_string(&files).unwrap_or_else(|_| "[]".into());
-                    let pins_json = serde_json::to_string(&store.list_pins(&session_id).unwrap_or_default())
-                        .unwrap_or_else(|_| "[]".into());
+                    let files_json = include_files.then(|| {
+                        serde_json::to_string(&store.list_files(&session_id).unwrap_or_default())
+                            .unwrap_or_else(|_| "[]".into())
+                    });
                     let mut out = String::with_capacity(
-                        sess_json.len() + raw_events.iter().map(|s| s.len() + 1).sum::<usize>() + files_json.len() + 256,
+                        sess_json.len()
+                            + raw_events.iter().map(|s| s.len() + 1).sum::<usize>()
+                            + files_json.as_ref().map_or(0, String::len)
+                            + 256,
                     );
                     out.push_str(r#"{"session":"#);
                     out.push_str(&sess_json);
@@ -1025,10 +1077,10 @@ async fn get_session(
                     out.push_str(if has_more { "true" } else { "false" });
                     out.push_str(r#","queued_turns":"#);
                     out.push_str(&queued_json);
-                    out.push_str(r#","files":"#);
-                    out.push_str(&files_json);
-                    out.push_str(r#","pins":"#);
-                    out.push_str(&pins_json);
+                    if let Some(files_json) = files_json {
+                        out.push_str(r#","files":"#);
+                        out.push_str(&files_json);
+                    }
                     out.push_str(r#","latest_seq":"#);
                     out.push_str(&latest_seq.to_string());
                     if q.reasoning_stream {
@@ -1053,17 +1105,16 @@ async fn get_session(
                 Err(e) => return ApiError::detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
             }
         }
-        match store.load_events_page_with_options(&session_id, q.after, q.before, limit, q.skeleton) {
+        match store.load_events_page_filtered(&session_id, q.after, q.before, limit, false, q.skeleton, filter) {
             Ok(raw_events) => {
                 let raw_count = raw_events.len();
                 let window_count = store
-                    .count_events_window(&session_id, q.after, q.before)
+                    .count_events_window_filtered(&session_id, q.after, q.before, filter)
                     .unwrap_or(raw_count);
                 let events_omitted_after = window_count.saturating_sub(raw_count);
                 let has_more = events_omitted_after > 0;
                 let events = sanitize_session_events_for_paged_read(raw_events);
                 let queued_turns = store.list_queued(&session_id).unwrap_or_default();
-                let pins = store.list_pins(&session_id).unwrap_or_default();
                 let mut resp = serde_json::json!({
                     "session": session,
                     "events": events,
@@ -1073,10 +1124,15 @@ async fn get_session(
                     "events_omitted_after": events_omitted_after,
                     "has_more": has_more,
                     "queued_turns": queued_turns,
-                    "files": files,
-                    "pins": pins,
                     "latest_seq": latest_seq
                 });
+                if include_files {
+                    resp.as_object_mut().unwrap().insert(
+                        "files".into(),
+                        serde_json::to_value(&store.list_files(&session_id).unwrap_or_default())
+                            .unwrap_or_else(|_| serde_json::json!([])),
+                    );
+                }
                 if q.reasoning_stream {
                     resp.as_object_mut().unwrap().insert(
                         "reasoning_stream".into(),
@@ -2218,6 +2274,8 @@ struct EventsWsQuery {
     token: Option<String>,
     #[serde(default)]
     skeleton: bool,
+    #[serde(default)]
+    visible: bool,
 }
 
 async fn session_events_ws(
@@ -2244,7 +2302,7 @@ async fn session_events_ws(
         Some(proto) => ws.protocols([proto]),
         None => ws.protocols(["agentsdock-events-v1"]),
     };
-    upgrade.on_upgrade(move |socket| handle_events_ws(socket, store, session_id, q.after, q.skeleton))
+    upgrade.on_upgrade(move |socket| handle_events_ws(socket, store, session_id, q.after, q.skeleton, q.visible))
 }
 
 fn is_ephemeral_ws_event(event_type: &str) -> bool {
@@ -2264,19 +2322,25 @@ async fn handle_events_ws(
     session_id: String,
     after: i64,
     skeleton: bool,
+    visible: bool,
 ) {
     // Subscribe BEFORE reading catchup so zero live events are missed across the boundary.
     // Skeleton viewers subscribe to the unified zero-copy `Arc<SafeWireEvent>` EventBus so N
     // live viewers share one pre-sanitized, pre-serialized `Bytes` buffer with zero per-viewer
     // JSON serialization; full non-skeleton viewers subscribe to the session channel for blob
     // rehydration.
+    let filter = if visible {
+        EventPageFilter::Visible
+    } else {
+        EventPageFilter::All
+    };
     let mut wire_rx = skeleton.then(|| store.subscribe_wire_events());
     let mut rx = (!skeleton).then(|| store.subscribe_session(&session_id));
     let mut last_sent_seq = after.max(0);
 
     // Full catchup pagination beyond 500 events.
     loop {
-        let Ok(raw_page) = store.load_events_page_with_options(&session_id, last_sent_seq, None, 500, skeleton) else {
+        let Ok(raw_page) = store.load_events_page_filtered(&session_id, last_sent_seq, None, 500, false, skeleton, filter) else {
             break;
         };
         if raw_page.is_empty() {
@@ -2345,6 +2409,9 @@ async fn handle_events_ws(
                             }
                             last_sent_seq = ev.seq;
                         }
+                        if visible && ev.event_type == "raw_event" {
+                            continue;
+                        }
                         let mut safe = client_safe_event(&ev);
                         store.rehydrate_event_output(&mut safe);
                         if let Ok(txt) = serde_json::to_string(&safe) {
@@ -2356,7 +2423,7 @@ async fn handle_events_ws(
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         // Resync missed events from SQLite instead of disconnecting the viewer.
                         loop {
-                            let Ok(missed) = store.load_events_page_with_options(&session_id, last_sent_seq, None, 500, skeleton) else {
+                            let Ok(missed) = store.load_events_page_filtered(&session_id, last_sent_seq, None, 500, false, skeleton, filter) else {
                                 break;
                             };
                             if missed.is_empty() {
@@ -2400,6 +2467,9 @@ async fn handle_events_ws(
                             }
                             last_sent_seq = ev_seq;
                         }
+                        if visible && wire.event_type == "raw_event" {
+                            continue;
+                        }
                         if let Some(txt) = wire.safe_str() {
                             if socket.send(Message::Text(txt.to_string())).await.is_err() {
                                 break;
@@ -2408,7 +2478,7 @@ async fn handle_events_ws(
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         loop {
-                            let Ok(missed) = store.load_events_page_with_options(&session_id, last_sent_seq, None, 500, true) else {
+                            let Ok(missed) = store.load_events_page_filtered(&session_id, last_sent_seq, None, 500, false, true, filter) else {
                                 break;
                             };
                             if missed.is_empty() {
@@ -2626,7 +2696,7 @@ mod tests {
             State(store.clone()),
             headers.clone(),
             Path(sess.id.clone()),
-            Query(SessionPageQuery { after: 0, before: None, limit: 4, skeleton: false, reasoning_stream: false }),
+            Query(SessionPageQuery { limit: 4, ..Default::default() }),
         )
         .await;
         assert_eq!(resp.status(), StatusCode::OK);
@@ -2646,7 +2716,7 @@ mod tests {
             State(store.clone()),
             headers.clone(),
             Path(sess.id.clone()),
-            Query(SessionPageQuery { after: 2, before: None, limit: 3, skeleton: false, reasoning_stream: false }),
+            Query(SessionPageQuery { after: 2, limit: 3, ..Default::default() }),
         )
         .await;
         assert_eq!(resp.status(), StatusCode::OK);
@@ -2666,7 +2736,7 @@ mod tests {
             State(store.clone()),
             headers,
             Path(sess.id.clone()),
-            Query(SessionPageQuery { after: 7, before: None, limit: 10, skeleton: false, reasoning_stream: false }),
+            Query(SessionPageQuery { after: 7, limit: 10, ..Default::default() }),
         )
         .await;
         assert_eq!(resp.status(), StatusCode::OK);
@@ -3863,5 +3933,232 @@ for raw in sys.stdin:
 
         hub_srv.abort();
         up_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn get_session_honors_visible_compact_tail_skeleton_and_omits_bloat() {
+        use axum::body::to_bytes;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("low_bw_page.sqlite3");
+        let store = Arc::new(
+            ServerStore::open(db_path.to_str().unwrap(), "LowBW".into(), "tok-lowbw".into()).unwrap(),
+        );
+        let sess = store
+            .create_session(
+                None,
+                "LowBW Chat".into(),
+                agentsdock_proto::Backend::Claude,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let big_output = "L".repeat(8_000);
+        let fixtures = vec![
+            serde_json::json!({ "type": "turn_started", "prompt": "hello", "run_id": "r1" }),
+            serde_json::json!({ "type": "raw_event", "text": "noisy provider packet", "run_id": "r1" }),
+            serde_json::json!({ "type": "reasoning_summary", "text": "thinking", "run_id": "r1" }),
+            serde_json::json!({ "type": "tool_started", "tool": { "id": "t1", "name": "bash" }, "run_id": "r1" }),
+            serde_json::json!({ "type": "tool_finished", "tool_id": "t1", "output": big_output, "run_id": "r1" }),
+            serde_json::json!({ "type": "assistant_text", "text": "done", "run_id": "r1" }),
+            serde_json::json!({ "type": "turn_finished", "result_text": "done", "run_id": "r1" }),
+            serde_json::json!({ "type": "raw_event", "text": "trailing raw packet", "run_id": "r1" }),
+        ];
+        for v in fixtures {
+            let ev: Event = serde_json::from_value(v).unwrap();
+            store.append_event(&sess.id, ev, 4096).unwrap();
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer tok-lowbw"));
+
+        // 1. visible=true + skeleton=true omits raw_event, keeps output_blob (no full output rehydration),
+        //    omits files & pins, and emits sparse JSON without `"prompt":null` / `"output_blob":null` padding.
+        let resp = get_session(
+            State(store.clone()),
+            headers.clone(),
+            Path(sess.id.clone()),
+            Query(SessionPageQuery {
+                visible: true,
+                skeleton: true,
+                limit: 20,
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let raw_bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let raw_str = String::from_utf8(raw_bytes.to_vec()).unwrap();
+        assert!(!raw_str.contains("\"prompt\":null"), "sparse Event serialization must omit null fields");
+        assert!(!raw_str.contains("\"output_blob\":null"), "sparse Event serialization must omit null output_blob");
+        let body: serde_json::Value = serde_json::from_str(&raw_str).unwrap();
+        let evs = body["events"].as_array().unwrap();
+        assert_eq!(evs.len(), 6, "2 raw_events must be excluded when visible=true");
+        assert_eq!(body["event_count"], 6);
+        assert!(evs.iter().all(|e| e["type"] != "raw_event"));
+        assert!(body.get("files").is_none(), "skeleton page must omit files");
+        assert!(body.get("pins").is_none(), "get_session must omit pins");
+        let tool_ev = evs.iter().find(|e| e["type"] == "tool_finished").unwrap();
+        assert!(tool_ev.get("output").is_none(), "skeleton=true must not rehydrate oversized output");
+        assert_eq!(tool_ev["output_blob"]["byte_size"], 8_000);
+
+        // 2. compact=true excludes trace/tool/reasoning/raw_event rows and counts only compact rows.
+        let resp = get_session(
+            State(store.clone()),
+            headers.clone(),
+            Path(sess.id.clone()),
+            Query(SessionPageQuery {
+                visible: true,
+                compact: true,
+                limit: 20,
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(&to_bytes(resp.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+        let types: Vec<&str> = body["events"].as_array().unwrap().iter().filter_map(|e| e["type"].as_str()).collect();
+        assert_eq!(types, vec!["turn_started", "assistant_text", "turn_finished"]);
+        assert_eq!(body["event_count"], 3);
+        assert!(body.get("files").is_none());
+
+        // 3. after=0 & tail=false returns ascending oldest rows with events_omitted_after.
+        let resp = get_session(
+            State(store.clone()),
+            headers.clone(),
+            Path(sess.id.clone()),
+            Query(SessionPageQuery {
+                after: 0,
+                tail: false,
+                visible: true,
+                limit: 2,
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(&to_bytes(resp.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+        let seqs: Vec<i64> = body["events"].as_array().unwrap().iter().filter_map(|e| e["seq"].as_i64()).collect();
+        assert_eq!(seqs, vec![1, 3], "tail=false with visible=true must skip seq 2 raw_event and return ascending");
+        assert_eq!(body["events_omitted_before"], 0);
+        assert_eq!(body["events_omitted_after"], 4);
+        assert_eq!(body["has_more"], true);
+
+        // 4. after > 0 delta omits files & pins; default desktop-host open (after=0, !prefetch, !skeleton, !compact) retains files.
+        let delta_resp = get_session(
+            State(store.clone()),
+            headers.clone(),
+            Path(sess.id.clone()),
+            Query(SessionPageQuery {
+                after: 1,
+                visible: true,
+                limit: 20,
+                ..Default::default()
+            }),
+        )
+        .await;
+        let delta_body: serde_json::Value = serde_json::from_slice(&to_bytes(delta_resp.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+        assert!(delta_body.get("files").is_none());
+        assert!(delta_body.get("pins").is_none());
+
+        let desktop_resp = get_session(
+            State(store.clone()),
+            headers.clone(),
+            Path(sess.id.clone()),
+            Query(SessionPageQuery {
+                visible: true,
+                limit: 20,
+                ..Default::default()
+            }),
+        )
+        .await;
+        let desktop_body: serde_json::Value = serde_json::from_slice(&to_bytes(desktop_resp.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+        assert!(desktop_body.get("files").is_some(), "desktop-host default open keeps files for compatibility");
+        assert!(desktop_body.get("pins").is_none());
+        let rehyd_tool = desktop_body["events"].as_array().unwrap().iter().find(|e| e["type"] == "tool_finished").unwrap();
+        assert_eq!(rehyd_tool["output"].as_str().map(str::len), Some(8_000));
+
+        // 5. Invalid page_mode returns 400 Bad Request matching Python contract.
+        let bad = get_session(
+            State(store.clone()),
+            headers,
+            Path(sess.id.clone()),
+            Query(SessionPageQuery {
+                page_mode: Some("bogus".into()),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn session_events_ws_honors_visible_and_skeleton_on_catchup_and_live() {
+        use futures_util::StreamExt;
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("ws_lowbw.sqlite3");
+        let tok = "ws-lowbw-token";
+        let store = Arc::new(
+            ServerStore::open(db_path.to_str().unwrap(), "WSLowBW".into(), tok.into()).unwrap(),
+        );
+        let sess = store
+            .create_session(
+                None,
+                "WS Chat".into(),
+                agentsdock_proto::Backend::Claude,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        // Catchup events: raw_event + oversized tool_finished
+        let raw_ev: Event = serde_json::from_value(serde_json::json!({ "type": "raw_event", "text": "hidden1" })).unwrap();
+        store.append_event(&sess.id, raw_ev, 4096).unwrap();
+        let big_ev: Event = serde_json::from_value(serde_json::json!({
+            "type": "tool_finished",
+            "tool_id": "t_catchup",
+            "output": "C".repeat(6_000),
+        })).unwrap();
+        store.append_event(&sess.id, big_ev, 4096).unwrap();
+
+        let app = build_router(store.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
+
+        let mut req = format!("ws://{addr}/api/sessions/{}/events?after=0&visible=true&skeleton=true", sess.id)
+            .into_client_request()
+            .unwrap();
+        req.headers_mut().insert(
+            "Sec-WebSocket-Protocol",
+            HeaderValue::from_str(&format!("agentsdock-events-v1, agentsdock-token.{}", crate::remote_proxy::b64url_nopad(tok.as_bytes()))).unwrap(),
+        );
+        let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+
+        // Catchup must skip raw_event (seq 1) and deliver compacted tool_finished (seq 2) with output_blob.
+        let first = tokio::time::timeout(std::time::Duration::from_secs(3), ws.next()).await.unwrap().unwrap().unwrap();
+        let first_json: serde_json::Value = serde_json::from_str(first.to_text().unwrap()).unwrap();
+        assert_eq!(first_json["type"], "tool_finished");
+        assert_eq!(first_json["seq"], 2);
+        assert!(first_json.get("output").is_none());
+        assert_eq!(first_json["output_blob"]["byte_size"], 6_000);
+
+        // Live broadcast: emit raw_event (seq 3, must be skipped) then assistant_text (seq 4, delivered).
+        let live_raw: Event = serde_json::from_value(serde_json::json!({ "type": "raw_event", "text": "hidden2" })).unwrap();
+        store.append_event(&sess.id, live_raw, 4096).unwrap();
+        let live_msg: Event = serde_json::from_value(serde_json::json!({ "type": "assistant_text", "text": "live ok" })).unwrap();
+        store.append_event(&sess.id, live_msg, 4096).unwrap();
+
+        let second = tokio::time::timeout(std::time::Duration::from_secs(3), ws.next()).await.unwrap().unwrap().unwrap();
+        let second_json: serde_json::Value = serde_json::from_str(second.to_text().unwrap()).unwrap();
+        assert_eq!(second_json["type"], "assistant_text");
+        assert_eq!(second_json["seq"], 4);
+        assert_eq!(second_json["text"], "live ok");
+
+        srv.abort();
     }
 }

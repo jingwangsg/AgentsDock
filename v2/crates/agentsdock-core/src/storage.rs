@@ -15,6 +15,37 @@ const EVENT_SEQUENCE_CHECKPOINT_TYPE: &str = "_event_sequence_checkpoint";
 const MAX_EVENT_QUERY_LIMIT: usize = 10_000;
 const MAX_SEARCH_QUERY_LIMIT: usize = 500;
 
+/// Event type visibility filter for `/api/sessions/:id` and live event streams, matching Python
+/// `is_visible_timeline_event` / `COMPACT_TIMELINE_HIDDEN_TYPES` (`server/agent_server.py`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EventPageFilter {
+    /// All non-checkpoint events (default when neither `visible=true` nor `compact=true` is set).
+    #[default]
+    All,
+    /// Client-visible timeline events (`visible=true`): omits `raw_event`.
+    Visible,
+    /// Conversation-first compact history (`compact=true`): omits `raw_event` and trace/lifecycle rows.
+    Compact,
+}
+
+impl EventPageFilter {
+    fn sql_predicate(self) -> &'static str {
+        match self {
+            Self::All => "event_type != '_event_sequence_checkpoint'",
+            Self::Visible => "event_type NOT IN ('_event_sequence_checkpoint', 'raw_event')",
+            Self::Compact => {
+                "event_type NOT IN (\
+                    '_event_sequence_checkpoint', 'raw_event', \
+                    'reasoning_summary', 'reasoning_text', \
+                    'tool_started', 'tool_finished', 'process_started', \
+                    'provider_session', 'cwd_fallback', 'history_imported', \
+                    'backend_changed', 'session_created', 'code_diff', 'turn_checkpoint'\
+                )"
+            }
+        }
+    }
+}
+
 /// Clamps a caller-supplied row limit into `1..=max_cap` (capped at `i64::MAX`)
 /// so `usize as i64` can never wrap negative and turn SQLite `LIMIT` into unbounded `-1`.
 pub fn clamp_limit(limit: usize, max_cap: usize) -> i64 {
@@ -970,17 +1001,36 @@ impl LocalStore {
         before_seq: Option<i64>,
         limit: usize,
     ) -> Result<Vec<String>> {
+        self.load_events_page_raw_json_filtered(
+            profile_id,
+            session_id,
+            before_seq,
+            limit,
+            EventPageFilter::All,
+        )
+    }
+
+    pub fn load_events_page_raw_json_filtered(
+        &self,
+        profile_id: &str,
+        session_id: &str,
+        before_seq: Option<i64>,
+        limit: usize,
+        filter: EventPageFilter,
+    ) -> Result<Vec<String>> {
         let safe_limit = clamp_limit(limit, MAX_EVENT_QUERY_LIMIT);
+        let pred = filter.sql_predicate();
         let conn = self.reader();
         let mut out = Vec::with_capacity((safe_limit as usize).min(512));
         if let Some(before) = before_seq {
-            let mut stmt = conn.prepare(
+            let sql = format!(
                 "SELECT json FROM events
                  WHERE profile_id = ?1 AND session_id = ?2
-                   AND event_type != '_event_sequence_checkpoint'
+                   AND {pred}
                    AND seq < ?3
-                 ORDER BY seq DESC LIMIT ?4",
-            )?;
+                 ORDER BY seq DESC LIMIT ?4"
+            );
+            let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map(params![profile_id, session_id, before, safe_limit], |r| {
                 r.get::<_, String>(0)
             })?;
@@ -988,12 +1038,13 @@ impl LocalStore {
                 out.push(r?);
             }
         } else {
-            let mut stmt = conn.prepare(
+            let sql = format!(
                 "SELECT json FROM events
                  WHERE profile_id = ?1 AND session_id = ?2
-                   AND event_type != '_event_sequence_checkpoint'
-                 ORDER BY seq DESC LIMIT ?3",
-            )?;
+                   AND {pred}
+                 ORDER BY seq DESC LIMIT ?3"
+            );
+            let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map(params![profile_id, session_id, safe_limit], |r| {
                 r.get::<_, String>(0)
             })?;
@@ -1012,23 +1063,15 @@ impl LocalStore {
         after_seq: i64,
         limit: usize,
     ) -> Result<Vec<Event>> {
-        let safe_limit = clamp_limit(limit, MAX_EVENT_QUERY_LIMIT);
-        let conn = self.reader();
-        let mut stmt = conn.prepare(
-            "SELECT json FROM events
-             WHERE profile_id = ?1 AND session_id = ?2
-               AND event_type != '_event_sequence_checkpoint'
-               AND seq > ?3
-             ORDER BY seq ASC LIMIT ?4",
-        )?;
-        let rows = stmt.query_map(params![profile_id, session_id, after_seq, safe_limit], |r| {
-            r.get::<_, String>(0)
-        })?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(serde_json::from_str(&r?)?);
-        }
-        Ok(out)
+        self.load_events_window_filtered(
+            profile_id,
+            session_id,
+            after_seq,
+            None,
+            limit,
+            false,
+            EventPageFilter::All,
+        )
     }
 
     /// Loads visible events in an optional `(after_seq, before_seq)` window, supporting both bounds
@@ -1041,30 +1084,135 @@ impl LocalStore {
         before_seq: Option<i64>,
         limit: usize,
     ) -> Result<Vec<Event>> {
+        self.load_events_window_filtered(
+            profile_id,
+            session_id,
+            after_seq,
+            before_seq,
+            limit,
+            after_seq <= 0,
+            EventPageFilter::All,
+        )
+    }
+
+    pub fn load_events_window_filtered(
+        &self,
+        profile_id: &str,
+        session_id: &str,
+        after_seq: i64,
+        before_seq: Option<i64>,
+        limit: usize,
+        tail: bool,
+        filter: EventPageFilter,
+    ) -> Result<Vec<Event>> {
         let safe_limit = clamp_limit(limit, MAX_EVENT_QUERY_LIMIT);
-        match (after_seq > 0, before_seq) {
-            (true, Some(before)) => {
-                let conn = self.reader();
-                let mut stmt = conn.prepare(
+        let pred = filter.sql_predicate();
+        let conn = self.reader();
+        let mut out = Vec::new();
+        if tail && after_seq <= 0 {
+            if let Some(before) = before_seq {
+                let sql = format!(
                     "SELECT json FROM events
                      WHERE profile_id = ?1 AND session_id = ?2
-                       AND event_type != '_event_sequence_checkpoint'
+                       AND {pred}
+                       AND seq < ?3
+                     ORDER BY seq DESC LIMIT ?4"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let rows =
+                    stmt.query_map(params![profile_id, session_id, before, safe_limit], |r| {
+                        r.get::<_, String>(0)
+                    })?;
+                for r in rows {
+                    out.push(serde_json::from_str(&r?)?);
+                }
+            } else {
+                let sql = format!(
+                    "SELECT json FROM events
+                     WHERE profile_id = ?1 AND session_id = ?2
+                       AND {pred}
+                     ORDER BY seq DESC LIMIT ?3"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let rows = stmt.query_map(params![profile_id, session_id, safe_limit], |r| {
+                    r.get::<_, String>(0)
+                })?;
+                for r in rows {
+                    out.push(serde_json::from_str(&r?)?);
+                }
+            }
+            out.reverse();
+            return Ok(out);
+        }
+        match (after_seq > 0, before_seq) {
+            (true, Some(before)) => {
+                let sql = format!(
+                    "SELECT json FROM events
+                     WHERE profile_id = ?1 AND session_id = ?2
+                       AND {pred}
                        AND seq > ?3 AND seq < ?4
-                     ORDER BY seq ASC LIMIT ?5",
-                )?;
+                     ORDER BY seq ASC LIMIT ?5"
+                );
+                let mut stmt = conn.prepare(&sql)?;
                 let rows = stmt.query_map(
                     params![profile_id, session_id, after_seq, before, safe_limit],
                     |r| r.get::<_, String>(0),
                 )?;
-                let mut out = Vec::new();
                 for r in rows {
                     out.push(serde_json::from_str(&r?)?);
                 }
-                Ok(out)
             }
-            (true, None) => self.load_events_after(profile_id, session_id, after_seq, limit),
-            (false, before) => self.load_events_page(profile_id, session_id, before, limit),
+            (true, None) => {
+                let sql = format!(
+                    "SELECT json FROM events
+                     WHERE profile_id = ?1 AND session_id = ?2
+                       AND {pred}
+                       AND seq > ?3
+                     ORDER BY seq ASC LIMIT ?4"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let rows = stmt.query_map(
+                    params![profile_id, session_id, after_seq, safe_limit],
+                    |r| r.get::<_, String>(0),
+                )?;
+                for r in rows {
+                    out.push(serde_json::from_str(&r?)?);
+                }
+            }
+            (false, Some(before)) => {
+                let sql = format!(
+                    "SELECT json FROM events
+                     WHERE profile_id = ?1 AND session_id = ?2
+                       AND {pred}
+                       AND seq < ?3
+                     ORDER BY seq ASC LIMIT ?4"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let rows =
+                    stmt.query_map(params![profile_id, session_id, before, safe_limit], |r| {
+                        r.get::<_, String>(0)
+                    })?;
+                for r in rows {
+                    out.push(serde_json::from_str(&r?)?);
+                }
+            }
+            (false, None) => {
+                let sql = format!(
+                    "SELECT json FROM events
+                     WHERE profile_id = ?1 AND session_id = ?2
+                       AND {pred}
+                     ORDER BY seq ASC LIMIT ?3"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let rows = stmt.query_map(params![profile_id, session_id, safe_limit], |r| {
+                    r.get::<_, String>(0)
+                })?;
+                for r in rows {
+                    out.push(serde_json::from_str(&r?)?);
+                }
+            }
         }
+        Ok(out)
     }
 
     /// Returns all visible events for a session in ascending `seq` order (optionally capped at
@@ -1217,36 +1365,62 @@ impl LocalStore {
         after_seq: i64,
         before_seq: Option<i64>,
     ) -> Result<usize> {
+        self.count_events_window_filtered(
+            profile_id,
+            session_id,
+            after_seq,
+            before_seq,
+            EventPageFilter::All,
+        )
+    }
+
+    pub fn count_events_window_filtered(
+        &self,
+        profile_id: &str,
+        session_id: &str,
+        after_seq: i64,
+        before_seq: Option<i64>,
+        filter: EventPageFilter,
+    ) -> Result<usize> {
+        let pred = filter.sql_predicate();
         let conn = self.reader();
         let count: i64 = match (after_seq > 0, before_seq) {
             (true, Some(before)) => conn.query_row(
-                "SELECT COUNT(*) FROM events
-                 WHERE profile_id = ?1 AND session_id = ?2
-                   AND event_type != '_event_sequence_checkpoint'
-                   AND seq > ?3 AND seq < ?4",
+                &format!(
+                    "SELECT COUNT(*) FROM events
+                     WHERE profile_id = ?1 AND session_id = ?2
+                       AND {pred}
+                       AND seq > ?3 AND seq < ?4"
+                ),
                 params![profile_id, session_id, after_seq, before],
                 |r| r.get(0),
             )?,
             (true, None) => conn.query_row(
-                "SELECT COUNT(*) FROM events
-                 WHERE profile_id = ?1 AND session_id = ?2
-                   AND event_type != '_event_sequence_checkpoint'
-                   AND seq > ?3",
+                &format!(
+                    "SELECT COUNT(*) FROM events
+                     WHERE profile_id = ?1 AND session_id = ?2
+                       AND {pred}
+                       AND seq > ?3"
+                ),
                 params![profile_id, session_id, after_seq],
                 |r| r.get(0),
             )?,
             (false, Some(before)) => conn.query_row(
-                "SELECT COUNT(*) FROM events
-                 WHERE profile_id = ?1 AND session_id = ?2
-                   AND event_type != '_event_sequence_checkpoint'
-                   AND seq < ?3",
+                &format!(
+                    "SELECT COUNT(*) FROM events
+                     WHERE profile_id = ?1 AND session_id = ?2
+                       AND {pred}
+                       AND seq < ?3"
+                ),
                 params![profile_id, session_id, before],
                 |r| r.get(0),
             )?,
             (false, None) => conn.query_row(
-                "SELECT COUNT(*) FROM events
-                 WHERE profile_id = ?1 AND session_id = ?2
-                   AND event_type != '_event_sequence_checkpoint'",
+                &format!(
+                    "SELECT COUNT(*) FROM events
+                     WHERE profile_id = ?1 AND session_id = ?2
+                       AND {pred}"
+                ),
                 params![profile_id, session_id],
                 |r| r.get(0),
             )?,

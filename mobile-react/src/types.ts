@@ -1151,6 +1151,14 @@ export interface TraceCounts {
   open_tool_ids?: string[]
 }
 
+export interface EventOutputBlob {
+  sha256: string
+  byte_size: number
+  head_preview: string
+  tail_preview: string
+  mime_type?: string | null
+}
+
 export interface Event {
   seq: number
   id: string
@@ -1266,6 +1274,7 @@ export interface Event {
   emergency_alert_id?: string | null
   unacknowledged_emergency_count?: number | null
   output?: string | null
+  output_blob?: EventOutputBlob | null
   output_chars?: number | null
   output_truncated?: boolean | null
   idle_seconds?: number | null
@@ -1935,6 +1944,8 @@ export interface HealthCapabilities {
   connect_proof_v1?: { available: boolean; version: number }
   /** GET /api/sessions/{id} takes prefetch=true: a background read that starts nothing an open would. */
   session_prefetch_v1?: { available: boolean; version: number }
+  /** GET /api/sessions/{id}?skeleton=true and /events?skeleton=true return output_blob previews expandable via /api/blobs/:sha256. */
+  skeleton_events_v1?: { available: boolean; version?: number }
   /** The shared folder order (GET/PUT `path`), pushed as folder_order packets on summary stream v2. */
   folder_order_v1?: { available: boolean; version: number; path: string; stream_protocol: string }
   /** Cross-server group chats hosted on the hub or direct server. */

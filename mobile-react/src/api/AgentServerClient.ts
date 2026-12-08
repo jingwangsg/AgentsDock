@@ -252,6 +252,8 @@ interface ClientConfiguration {
   /** Learned from /api/health; a reconfigured client starts over at false. */
   websocketSubprotocolAuth: boolean
   sessionSummaryEvents: boolean
+  /** Learned from /api/health (`skeleton_events_v1`): enables skeleton=true event pages & WS streams. */
+  skeletonEventsSupported: boolean
   /** Learned from page_mode=semantic responses; null until first semantic probe. */
   semanticPagingSupported: boolean | null
   adk2QuicAddr: string | null
@@ -313,6 +315,8 @@ export class AgentServerClient {
   private disposed = false
   /** getRevalidated's copies: the last tagged body per path, a few chats' worth. */
   private readonly revalidated = new Map<string, { etag: string; value: unknown }>()
+  /** Bounded LRU cache for content-addressed `/api/blobs/:sha256` tool output text. */
+  private readonly blobCache = new Map<string, CodeDiffResponse>()
 
   constructor(baseURL: string, token = '', options: AgentServerClientOptions = {}) {
     this.configuration = createConfiguration(baseURL, token)
@@ -345,6 +349,8 @@ export class AgentServerClient {
   get isAddressOpen(): boolean { return this.addressOpen?.() ?? true }
   /** Learned from semantic sessionPage responses for this connection; null until probed. */
   get semanticPagingSupported(): boolean | null { return this.configuration.semanticPagingSupported }
+  /** Learned from /api/health (`skeleton_events_v1`) for this connection. */
+  get skeletonEventsSupported(): boolean { return this.configuration.skeletonEventsSupported }
   /** Monotonic epoch used to reject health results older than an invalidation. */
   get validationRevision(): number { return this.validationRevisionValue }
 
@@ -429,6 +435,7 @@ export class AgentServerClient {
     if (this.configuration === configuration) {
       configuration.websocketSubprotocolAuth = health.capabilities?.websocket_auth_v1?.available === true
       configuration.sessionSummaryEvents = health.capabilities?.session_summary_events_v1?.available === true
+      configuration.skeletonEventsSupported = health.capabilities?.skeleton_events_v1?.available === true
       configuration.serverIdentity = health.server_identity ?? null
       const quicCap = health.capabilities?.adk2_quic_v1
       const nextQuicAddr = quicCap?.available === true && typeof quicCap.quic_port === 'number'
@@ -963,7 +970,7 @@ export class AgentServerClient {
   }
 
   /** `prefetch`: a background read for the cache, not an open; the server starts nothing an open would. */
-  async sessionPage(sessionId: string, options: { after?: number; before?: number; limit?: number; tail?: boolean; visible?: boolean; compact?: boolean; pageMode?: 'semantic'; prefetch?: boolean } = {}): Promise<TimelinePage> {
+  async sessionPage(sessionId: string, options: { after?: number; before?: number; limit?: number; tail?: boolean; visible?: boolean; compact?: boolean; pageMode?: 'semantic'; prefetch?: boolean; skeleton?: boolean } = {}): Promise<TimelinePage> {
     const query = new URLSearchParams()
     if (options.after != null) query.set('after', String(options.after))
     if (options.before != null) query.set('before', String(options.before))
@@ -974,6 +981,9 @@ export class AgentServerClient {
     if (options.pageMode === 'semantic') query.set('page_mode', 'semantic')
     if (options.prefetch === true) query.set('prefetch', 'true')
     const configuration = this.configuration
+    if ((options.skeleton ?? configuration.skeletonEventsSupported) === true) {
+      query.set('skeleton', 'true')
+    }
     const response = await this.get<SessionResponse>(`/api/sessions/${encodeURIComponent(sessionId)}?${query}`, TIMELINE_REQUEST_TIMEOUT_MS)
     const semanticRequested = options.pageMode === 'semantic'
     const semanticHonored = semanticRequested && response.semantic_item_count != null
@@ -1047,6 +1057,53 @@ export class AgentServerClient {
       `/api/sessions/${encodeURIComponent(sessionId)}/diffs/${encodeURIComponent(runId)}`,
       CODE_DIFF_MAX_BYTES,
     )
+  }
+  async blobText(sha256: string, maxBytes = CODE_DIFF_MAX_BYTES): Promise<CodeDiffResponse> {
+    const normalized = sha256.trim().toLowerCase()
+    if (!/^[0-9a-f]{64}$/u.test(normalized)) {
+      throw new Error('Invalid blob digest')
+    }
+    const cached = this.blobCache.get(normalized)
+    if (cached) {
+      this.blobCache.delete(normalized)
+      this.blobCache.set(normalized, cached)
+      return cached
+    }
+    const scope = this.captureScope()
+    const headers = new Headers(authHeaders(scope.configuration.token))
+    headers.set('Accept', 'text/plain')
+    const response = await this.fetchWithTimeout(
+      buildURL(scope.configuration.baseURL, `/api/blobs/${normalized}`),
+      { headers },
+      30_000,
+      scope.signal,
+    )
+    if (!response.ok) {
+      const error = await this.serverError(response)
+      this.assertScopeActive(scope)
+      this.reportServerError(error)
+      this.revokeForAuthorizationFailure(error)
+      throw error
+    }
+    const contentLengthHeader = response.headers.get('content-length')
+    const contentLength = contentLengthHeader && /^\d+$/u.test(contentLengthHeader) ? Number(contentLengthHeader) : null
+    if (contentLength != null && contentLength > maxBytes * 4) {
+      try { await response.body?.cancel() } catch { /* ignore */ }
+      this.assertScopeActive(scope)
+      return { text: '', truncated: true }
+    }
+    const raw = await response.text()
+    this.assertScopeActive(scope)
+    const result: CodeDiffResponse = {
+      text: raw.length > maxBytes ? raw.slice(0, maxBytes) : raw,
+      truncated: raw.length > maxBytes,
+    }
+    this.blobCache.delete(normalized)
+    this.blobCache.set(normalized, result)
+    if (this.blobCache.size > MAX_REVALIDATED_COPIES) {
+      this.blobCache.delete(this.blobCache.keys().next().value!)
+    }
+    return result
   }
   listCanvases(sessionId: string): Promise<{ canvases: CanvasSummary[]; capability?: { runtime_version?: string | null } }> {
     return this.get(`/api/sessions/${encodeURIComponent(sessionId)}/canvases`)
@@ -1610,6 +1667,9 @@ export class AgentServerClient {
       const url = new URL(endpoint)
       url.searchParams.set('after', String(lastSeq))
       url.searchParams.set('visible', 'true')
+      if (scope.configuration.skeletonEventsSupported) {
+        url.searchParams.set('skeleton', 'true')
+      }
       url.searchParams.set('reasoning_stream', 'true')
       url.searchParams.set('reasoning_text', 'true')
       // Once /api/health advertised websocket_auth_v1 the token travels as a
@@ -2393,6 +2453,7 @@ export class AgentServerClient {
     }
     this.transportStops.clear()
     this.streamNudges.clear()
+    this.blobCache.clear()
   }
 }
 
@@ -2411,6 +2472,7 @@ function createConfiguration(baseURL: string, token: string): ClientConfiguratio
     token,
     websocketSubprotocolAuth: false,
     sessionSummaryEvents: false,
+    skeletonEventsSupported: false,
     semanticPagingSupported: null,
     adk2QuicAddr: null,
     adk2CertFingerprint: null,

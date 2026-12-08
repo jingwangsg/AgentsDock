@@ -135,6 +135,7 @@ export function sanitizeTimelineEvent(event: Event): Event {
     requester_title: truncateText(event.requester_title, TIMELINE_LABEL_LIMIT),
     responder_title: truncateText(event.responder_title, TIMELINE_LABEL_LIMIT),
     output: truncateText(event.output, TRACE_FIELD_LIMIT),
+    output_blob: sanitizeOutputBlob(event.output_blob),
     // Raw provider packets are transport data, not timeline presentation.
     raw: undefined,
     error: truncateJSON(event.error, TRACE_FIELD_LIMIT),
@@ -353,6 +354,8 @@ function eventCharacterCost(event: Event): number {
   total += jsonLength(event.tool?.input)
   total += jsonLength(event.interaction?.params)
   total += event.file?.text?.length ?? 0
+  total += event.output_blob?.head_preview?.length ?? 0
+  total += event.output_blob?.tail_preview?.length ?? 0
   total += event.artifact?.text?.length ?? 0
   total += event.job?.prompt?.length ?? 0
   eventCharacterCosts.set(event, total)
@@ -361,6 +364,20 @@ function eventCharacterCost(event: Event): number {
 
 export function sanitizeTimelineFile(file?: AgentFile | null): AgentFile | null | undefined {
   return file ? { ...file, text: truncateText(file.text, FILE_TEXT_LIMIT) } : file
+}
+
+function sanitizeOutputBlob(blob?: Event['output_blob']): Event['output_blob'] {
+  if (!blob) return blob
+  const sha = typeof blob.sha256 === 'string' ? blob.sha256.trim().toLowerCase() : ''
+  if (!/^[0-9a-f]{64}$/u.test(sha)) return undefined
+  const previewLimit = Math.floor(TRACE_FIELD_LIMIT / 2)
+  return {
+    sha256: sha,
+    byte_size: Number.isFinite(blob.byte_size) && blob.byte_size > 0 ? Math.floor(blob.byte_size) : 0,
+    head_preview: typeof blob.head_preview === 'string' ? truncateRequiredText(blob.head_preview, previewLimit) : '',
+    tail_preview: typeof blob.tail_preview === 'string' ? truncateRequiredText(blob.tail_preview, previewLimit) : '',
+    ...(typeof blob.mime_type === 'string' && blob.mime_type ? { mime_type: blob.mime_type.slice(0, 128) } : {}),
+  }
 }
 
 function sanitizeTimelineInteraction(

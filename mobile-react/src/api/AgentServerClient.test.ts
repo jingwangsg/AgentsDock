@@ -2060,4 +2060,74 @@ try {
   }
 }
 
+{
+  // Skeleton events capability learned from /api/health enables skeleton=true on sessionPage and WS stream,
+  // and blobText fetches & caches /api/blobs/:sha256 without sending Range (preserving gzip).
+  const fetchBefore = globalThis.fetch
+  const wsBefore = globalThis.WebSocket
+  const seenUrls: string[] = []
+  const seenRangeHeaders: Array<string | null> = []
+  const openedSockets: string[] = []
+  const sha = 'a'.repeat(64)
+  let blobFetches = 0
+  class SkeletonFakeSocket {
+    static OPEN = 1
+    static CONNECTING = 0
+    readyState = 0
+    constructor(public url: string) { openedSockets.push(url) }
+    close() {}
+  }
+  globalThis.WebSocket = SkeletonFakeSocket as unknown as typeof WebSocket
+  globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    seenUrls.push(url)
+    const headers = new Headers(init?.headers)
+    seenRangeHeaders.push(headers.get('range'))
+    if (url.endsWith('/api/health')) {
+      return Promise.resolve(new Response(JSON.stringify({
+        ok: true,
+        capabilities: { skeleton_events_v1: { available: true, version: 1 } },
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+    }
+    if (url.includes(`/api/blobs/${sha}`)) {
+      blobFetches += 1
+      return Promise.resolve(new Response('full tool output line 1\nfull tool output line 2', {
+        status: 200,
+        headers: { 'Content-Type': 'text/plain' },
+      }))
+    }
+    return Promise.resolve(new Response(JSON.stringify({
+      session: { id: 's1', title: 'S1', backend: 'claude', created_at: '2026-01-01T00:00:00Z', updated_at: '2026-01-01T00:00:00Z' },
+      events: [],
+      queued_turns: [],
+      latest_seq: 0,
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+  }) as typeof fetch
+  try {
+    const skel = new AgentServerClient('http://skel.example:7850', 'skel-tok', { requireValidation: false })
+    assert(skel.skeletonEventsSupported === false, 'skeleton capability starts false before /api/health')
+    await skel.health()
+    assert(skel.skeletonEventsSupported === true, 'skeleton capability learned from /api/health')
+    await skel.sessionPage('s1', { limit: 20, tail: true, visible: true })
+    assert(new URL(seenUrls.at(-1)!).searchParams.get('skeleton') === 'true', 'sessionPage must pass skeleton=true when supported')
+    const stopStream = skel.stream('s1', 5, { onEvent: () => {}, onState: () => {} })
+    assert(new URL(openedSockets[0]!).searchParams.get('skeleton') === 'true', 'timeline WS must pass skeleton=true when supported')
+    stopStream()
+
+    const b1 = await skel.blobText(sha.toUpperCase())
+    assert(b1.text === 'full tool output line 1\nfull tool output line 2' && !b1.truncated, 'blobText should return decoded text')
+    assert(seenRangeHeaders.at(-1) === null, 'blobText must omit Range so gzip compression stays active')
+    const b2 = await skel.blobText(sha)
+    assert(b2.text === b1.text && blobFetches === 1, 'second blobText read must hit LRU cache')
+
+    let rejected = false
+    try { await skel.blobText('../etc/passwd') } catch { rejected = true }
+    assert(rejected, 'blobText must reject non-64-hex digests')
+    skel.dispose()
+  } finally {
+    globalThis.fetch = fetchBefore
+    globalThis.WebSocket = wsBefore
+  }
+}
+
 console.log('agent server client scope regressions passed')

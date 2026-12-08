@@ -15,7 +15,7 @@ pub use features::{
 };
 pub use fleet::{FleetAggregator, FleetSessionDelta, FleetStats};
 pub use markdown::{IncrementalMarkdownCache, RenderBlock, RenderInline};
-pub use storage::{CacheMergeError, LocalStore, OutboxItem, SearchHit};
+pub use storage::{CacheMergeError, EventPageFilter, LocalStore, OutboxItem, SearchHit};
 pub use sync::{BandwidthController, DualTransportClient};
 pub use terminal::VirtualTerminal;
 pub use timeline::{

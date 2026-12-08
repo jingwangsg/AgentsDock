@@ -219,24 +219,29 @@ fn has_upstream_credential(headers: &[(String, String)], query: &str) -> bool {
 
 pub type SkillsSyncHook = Arc<dyn Fn(&RemoteServerRecord) + Send + Sync>;
 
+const WRITE_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(2);
+// load-bearing: at most half of server `keep-alive: timeout=75`, leaving 45s headroom for slow
+// tunnel responses while avoiding 2 extra TCP/SSH RTTs on sequential reads (matches Python 774ac525).
+const READ_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub struct RemoteProxyState {
     pub manager: Arc<RemoteServerManager>,
     pub tunnels: Arc<SshTunnelPool>,
     pub http: reqwest::Client,
+    pub read_http: reqwest::Client,
     pub skills_sync_hook: Option<SkillsSyncHook>,
     pub request_timeout: Option<Duration>,
 }
 
-fn build_proxy_http_client() -> reqwest::Client {
+fn build_proxy_http_client(idle_timeout: Duration) -> reqwest::Client {
     // Match Python `remote_servers.py`: 5s connect timeout, no total read timeout (the downstream
     // client controls request timeout and Axum drops the upstream future on disconnect), bypass
-    // ambient HTTP_PROXY env vars for loopback tunnels, disable automatic gzip so upstream
-    // `Content-Encoding` and compressed bytes pass straight through to the client unchanged, and
-    // keep 2s idle keepalive so writes do not hit stale SSH-tunneled / 5s-keepalive sockets.
+    // ambient HTTP_PROXY env vars for loopback tunnels, and disable automatic gzip so upstream
+    // `Content-Encoding` and compressed bytes pass straight through to the client unchanged.
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(5))
-        .pool_idle_timeout(Duration::from_secs(2))
+        .pool_idle_timeout(idle_timeout)
         .no_gzip()
         .no_proxy()
         .build()
@@ -279,7 +284,8 @@ impl RemoteProxyState {
         Arc::new(Self {
             manager,
             tunnels: SshTunnelPool::new(),
-            http: build_proxy_http_client(),
+            http: build_proxy_http_client(WRITE_KEEPALIVE_TIMEOUT),
+            read_http: build_proxy_http_client(READ_KEEPALIVE_TIMEOUT),
             skills_sync_hook: None,
             request_timeout: None,
         })
@@ -288,7 +294,8 @@ impl RemoteProxyState {
         Arc::new(Self {
             manager,
             tunnels,
-            http: build_proxy_http_client(),
+            http: build_proxy_http_client(WRITE_KEEPALIVE_TIMEOUT),
+            read_http: build_proxy_http_client(READ_KEEPALIVE_TIMEOUT),
             skills_sync_hook: Some(hook),
             request_timeout: (!request_timeout.is_zero()).then_some(request_timeout),
         })
@@ -499,6 +506,7 @@ async fn handle_http_proxy(state: Arc<RemoteProxyState>, remote_id: String, path
         }
     }
 
+    let is_read = matches!(parts.method, Method::GET | Method::HEAD);
     let upstream_res = if let Some(req_body) = streamed_body.take() {
         let base = state.target_base_http(&server, lane);
         let url = if up_query.is_empty() { format!("{base}/{clean_path}") } else { format!("{base}/{clean_path}?{up_query}") };
@@ -509,19 +517,36 @@ async fn handle_http_proxy(state: Arc<RemoteProxyState>, remote_id: String, path
         rb = rb.body(reqwest::Body::wrap_stream(req_body.into_data_stream()));
         rb.send().await
     } else {
+        let client = if is_read { &state.read_http } else { &state.http };
         let send_once = |target_lane: TunnelLane| {
             let base = state.target_base_http(&server, target_lane);
             let url = if up_query.is_empty() { format!("{base}/{clean_path}") } else { format!("{base}/{clean_path}?{up_query}") };
             let method = reqwest::Method::from_bytes(parts.method.as_str().as_bytes()).unwrap_or(reqwest::Method::GET);
-            let mut rb = state.http.request(method, url);
+            let mut rb = client.request(method, url);
             if let Some(timeout) = state.request_timeout { rb = rb.timeout(timeout); }
             for (k, v) in &up_headers { rb = rb.header(k.as_str(), v.as_str()); }
-            if !body_bytes.is_empty() && !matches!(parts.method, Method::GET | Method::HEAD) { rb = rb.body(body_bytes.clone()); }
+            if !body_bytes.is_empty() && !is_read { rb = rb.body(body_bytes.clone()); }
             rb.send()
         };
         match send_once(lane).await {
             Ok(r) => Ok(r),
-            Err(e) if e.is_connect() && lane == TunnelLane::Bulk => send_once(TunnelLane::Main).await,
+            Err(e) if !e.is_timeout() && lane == TunnelLane::Bulk && (e.is_connect() || is_read)
+                && state.tunnels.lane_down_error(&server.id, TunnelLane::Main).is_none() =>
+            {
+                send_once(TunnelLane::Main).await
+            }
+            // Idempotent read hit a pooled keepalive socket that the upstream closed mid-flight
+            // (e.g. an older 5s-keepalive server or slow tunnel drain); retry once on a fresh socket.
+            Err(e) if is_read && !e.is_timeout() && !e.is_connect() => {
+                tracing::debug!(
+                    remote_id = %remote_id,
+                    method = %parts.method,
+                    path = %clean_path,
+                    error = %e,
+                    "Remote closed pooled read connection before response; retrying read once"
+                );
+                send_once(lane).await
+            }
             Err(e) => Err(e),
         }
     };
@@ -546,7 +571,7 @@ async fn handle_http_proxy(state: Arc<RemoteProxyState>, remote_id: String, path
     let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     if status == StatusCode::UNAUTHORIZED && has_upstream_credential(&up_headers, &up_query) {
         let is_health = parts.method == Method::GET && clean_path == "api/health";
-        let rejected = is_health || state.http.get(format!("{}/api/health", state.target_base_http(&server, TunnelLane::Main)))
+        let rejected = is_health || state.read_http.get(format!("{}/api/health", state.target_base_http(&server, TunnelLane::Main)))
             .header("X-AgentsDock-Token", &server.token).timeout(Duration::from_secs(5)).send().await
             .is_ok_and(|r| r.status() == StatusCode::UNAUTHORIZED);
         if rejected {
@@ -1353,5 +1378,109 @@ mod tests {
 
         srv.abort();
         up_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn read_proxy_reuses_keepalive_past_write_timeout_and_retries_stale_socket() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let accepted_conns = Arc::new(AtomicUsize::new(0));
+        let get_reqs = Arc::new(AtomicUsize::new(0));
+        let post_reqs = Arc::new(AtomicUsize::new(0));
+        let drop_next_get_on_reused = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = listener.local_addr().unwrap();
+        let ac_cl = accepted_conns.clone();
+        let gr_cl = get_reqs.clone();
+        let pr_cl = post_reqs.clone();
+        let drop_cl = drop_next_get_on_reused.clone();
+
+        let up_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else { break };
+                let conn_id = ac_cl.fetch_add(1, Ordering::SeqCst) + 1;
+                let gr = gr_cl.clone();
+                let pr = pr_cl.clone();
+                let drop_flag = drop_cl.clone();
+                tokio::spawn(async move {
+                    let mut req_on_conn = 0usize;
+                    let mut buf = vec![0u8; 8192];
+                    loop {
+                        let Ok(n) = stream.read(&mut buf).await else { break };
+                        if n == 0 { break; }
+                        req_on_conn += 1;
+                        let head = String::from_utf8_lossy(&buf[..n]);
+                        if head.starts_with("POST ") {
+                            pr.fetch_add(1, Ordering::SeqCst);
+                            // Simulate upstream dropping socket after receiving write: proxy must NOT retry.
+                            let _ = stream.shutdown().await;
+                            break;
+                        }
+                        if req_on_conn > 1 && drop_flag.swap(false, Ordering::SeqCst) {
+                            // Simulate remote closing a reused keepalive socket as a read arrives.
+                            let _ = stream.shutdown().await;
+                            break;
+                        }
+                        let g = gr.fetch_add(1, Ordering::SeqCst) + 1;
+                        let body = format!(r#"{{"ok":true,"conn":{conn_id},"get":{g}}}"#);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nKeep-Alive: timeout=75\r\nConnection: keep-alive\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        if stream.write_all(resp.as_bytes()).await.is_err() { break; }
+                    }
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let hub_tok = "hub-secret-token-0123456789abcdef0123";
+        let up_tok = "up-secret-token-0123456789abcdef01234";
+        let store = Arc::new(ServerStore::open(dir.path().join("s.sqlite3").to_str().unwrap(), "hub".into(), hub_tok.into()).unwrap());
+        let mgr = RemoteServerManager::new(store, dir.path().to_path_buf());
+        let pstate = RemoteProxyState::new(mgr.clone());
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hub_addr = l.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(l, admin_router(mgr).merge(router_with_state(pstate))).await;
+        });
+
+        let c = reqwest::Client::new();
+        let reg: Value = c.post(format!("http://{hub_addr}{ADMIN_PATH}"))
+            .header("X-AgentsDock-Token", hub_tok)
+            .json(&json!({"ssh_host": format!("http://{up_addr}"), "install_dir": "~/.agentsdock-server", "remote_port": 7850, "token": up_tok}))
+            .send().await.unwrap().json().await.unwrap();
+        let rid = reg["id"].as_str().unwrap();
+
+        // 1. Two GETs spaced past WRITE_KEEPALIVE_TIMEOUT (2s) must reuse the single 30s read socket.
+        let r1: Value = c.get(format!("http://{hub_addr}{PROXY_PREFIX}/{rid}/api/sessions"))
+            .header("X-AgentsDock-Token", hub_tok).send().await.unwrap().json().await.unwrap();
+        assert_eq!(r1["conn"], 1);
+        tokio::time::sleep(Duration::from_millis(2200)).await;
+        let r2: Value = c.get(format!("http://{hub_addr}{PROXY_PREFIX}/{rid}/api/sessions"))
+            .header("X-AgentsDock-Token", hub_tok).send().await.unwrap().json().await.unwrap();
+        assert_eq!(r2["conn"], 1, "GET past 2s must reuse 30s read_http keepalive connection");
+        assert_eq!(accepted_conns.load(Ordering::SeqCst), 1);
+
+        // 2. A GET hitting a closed pooled keepalive socket transparently retries once and succeeds.
+        drop_next_get_on_reused.store(true, Ordering::SeqCst);
+        let r3: Value = c.get(format!("http://{hub_addr}{PROXY_PREFIX}/{rid}/api/sessions"))
+            .header("X-AgentsDock-Token", hub_tok).send().await.unwrap().json().await.unwrap();
+        assert_eq!(r3["ok"], true);
+        assert_eq!(r3["conn"], 2, "retried GET must open a fresh upstream connection");
+        assert_eq!(get_reqs.load(Ordering::SeqCst), 3);
+
+        // 3. A POST whose upstream socket drops must NEVER retry (exact single attempt -> 502).
+        let r_post = c.post(format!("http://{hub_addr}{PROXY_PREFIX}/{rid}/api/sessions/s1/turns"))
+            .header("X-AgentsDock-Token", hub_tok)
+            .json(&json!({"prompt": "hi"}))
+            .send().await.unwrap();
+        assert_eq!(r_post.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(post_reqs.load(Ordering::SeqCst), 1, "writes must never be retried after dispatch");
+
+        srv.abort();
+        up_task.abort();
     }
 }

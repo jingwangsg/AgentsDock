@@ -1,4 +1,4 @@
-import type { Event, TraceCounts } from '../types'
+import type { Event, EventOutputBlob, TraceCounts } from '../types'
 import { foldMarkdownSource } from './math'
 import { readableToolInput, readableValue } from './tool-input'
 
@@ -587,10 +587,47 @@ export function traceToolHasInput(entry: MobileTraceToolEntry): boolean {
   return typeof input !== 'object' || Array.isArray(input) || Object.keys(input).length > 0
 }
 
+export function traceToolOutputBlob(entry: MobileTraceToolEntry): EventOutputBlob | null {
+  const event = entry.finished
+  if (!event || !event.output_blob) return null
+  if (firstNonEmptyText(event.output, event.message, event.result_text, event.text) != null) return null
+  const sha = event.output_blob.sha256?.trim().toLowerCase() ?? ''
+  if (!/^[0-9a-f]{64}$/u.test(sha)) return null
+  return event.output_blob
+}
+
+export function formatBlobByteSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
+  if (bytes < 1024) return `${Math.round(bytes)} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes >= 10 * 1024 ? 0 : 1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
+export function formatOutputBlobPreview(blob: EventOutputBlob): string {
+  const head = blob.head_preview ?? ''
+  const tail = blob.tail_preview ?? ''
+  const totalBytes = Number.isFinite(blob.byte_size) && blob.byte_size > 0 ? Math.floor(blob.byte_size) : 0
+  if (!head && !tail) {
+    return totalBytes > 0 ? `(${formatBlobByteSize(totalBytes)} output stored on server)` : ''
+  }
+  const omittedBytes = Math.max(0, totalBytes - head.length - tail.length)
+  if (!tail || head === tail) {
+    return omittedBytes > 0 ? `${head.trimEnd()}\n… (${formatBlobByteSize(omittedBytes)} omitted)` : head
+  }
+  if (!head) {
+    return omittedBytes > 0 ? `… (${formatBlobByteSize(omittedBytes)} omitted)\n${tail.trimStart()}` : tail
+  }
+  const marker = omittedBytes > 0
+    ? `\n… (${formatBlobByteSize(omittedBytes)} omitted) …\n`
+    : '\n…\n'
+  return `${head.trimEnd()}${marker}${tail.trimStart()}`
+}
+
 export function traceToolHasOutput(entry: MobileTraceToolEntry): boolean {
   const event = entry.finished
   if (!event) return false
   if (firstNonEmptyText(event.output, event.message, event.result_text, event.text) != null) return true
+  if (event.output_blob && (event.output_blob.byte_size > 0 || Boolean(event.output_blob.head_preview) || Boolean(event.output_blob.tail_preview))) return true
   return event.error != null && String(event.error).trim().length > 0
 }
 
@@ -644,7 +681,9 @@ function traceTextSource(event: Event): unknown {
   }
   if (event.type === 'tool_finished') {
     const text = firstNonEmptyText(event.output, event.message, event.result_text, event.text)
-    return text != null ? readableJsonText(text) : event.error ?? ''
+    if (text != null) return readableJsonText(text)
+    if (event.output_blob) return formatOutputBlobPreview(event.output_blob)
+    return event.error ?? ''
   }
   return event.result_text ?? event.text ?? event.prompt ?? event.message ?? event.error ?? event.output ?? ''
 }
