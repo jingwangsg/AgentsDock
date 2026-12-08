@@ -2596,7 +2596,10 @@ fn spawn_provider_turn_inner(
                     } else {
                         let _ = child.kill().await;
                     }
-                    child.wait().await.ok()
+                    tokio::time::timeout(std::time::Duration::from_secs(2), child.wait())
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
                 }
             };
             if child_pid > 0 {

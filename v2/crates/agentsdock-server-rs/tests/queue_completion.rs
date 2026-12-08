@@ -1086,3 +1086,119 @@ async fn cancelled_stop_and_force_send_never_leak_stop_fence_or_strand_goal_clea
     let _ = coord.stop_session_fenced(&sess.id).await;
     srv.abort();
 }
+
+#[tokio::test]
+async fn run_now_while_explicit_stop_fence_is_active_defers_immediately_and_succeeds_after_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(
+        ServerStore::open(
+            dir.path().join("run_now_stop_fence.sqlite3").to_str().unwrap(),
+            "test".into(),
+            "tok".into(),
+        )
+        .unwrap(),
+    );
+    let sess = store
+        .create_session(None, "Cursor Stop".into(), Backend::Cursor, None, None, None, None)
+        .unwrap();
+
+    let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+    let release_first = Arc::new(tokio::sync::Notify::new());
+    let release_bg = Arc::clone(&release_first);
+    let first_flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let first_bg = Arc::clone(&first_flag);
+
+    let coord = Arc::new(
+        QueueCoordinator::new(store.clone(), dir.path().into())
+            .with_stop_timeout(Duration::from_secs(10))
+            .with_launcher(Arc::new(move |st, s, rid, prompt| {
+                let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+                let completion = st.register_active_run_with_completion(&s.id, &rid, cancel_tx);
+                let is_first = first_bg.swap(false, std::sync::atomic::Ordering::SeqCst);
+                let release = Arc::clone(&release_bg);
+                let _ = started_tx.send((rid.clone(), prompt));
+                tokio::spawn(async move {
+                    let _completion = completion;
+                    let _ = cancel_rx.await;
+                    if is_first {
+                        release.notified().await;
+                    }
+                    let _ = st.append_event(
+                        &s.id,
+                        Event {
+                            event_type: "turn_stopped".into(),
+                            run_id: Some(rid.clone()),
+                            message: Some("Stopped by user".into()),
+                            ..Default::default()
+                        },
+                        4096,
+                    );
+                    st.finish_active_run(&s.id, &rid);
+                });
+            })),
+    );
+    let _q_router = router_with_state(coord.clone());
+
+    coord
+        .admit_turn(&sess.id, TurnRequest { prompt: "first".into(), ..Default::default() })
+        .await
+        .unwrap();
+    let (run1, _) = tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let queued = coord
+        .admit_turn(&sess.id, TurnRequest { prompt: "follow up".into(), ..Default::default() })
+        .await
+        .unwrap();
+    let qid = queued.body["queued_id"].as_str().unwrap().to_string();
+
+    // Start explicit Stop, which pauses `qid` and waits for `run1` to exit under `stop_fences`.
+    let coord_stop = coord.clone();
+    let sid_stop = sess.id.clone();
+    let stop_handle = tokio::spawn(async move { coord_stop.stop_session_fenced(&sid_stop).await });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if coord.list_queue(&sess.id).iter().any(|t| t.id == qid && t.paused == Some(true)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Clicking Run now while Stop is still finishing must defer immediately (not block for stop_timeout).
+    let deferred = tokio::time::timeout(
+        Duration::from_secs(1),
+        coord.run_queued_turn_now(&sess.id, &qid),
+    )
+    .await
+    .expect("Run now must not block on stop_timeout while stop_fences is active")
+    .unwrap();
+    assert_eq!(deferred.body["ok"], false);
+    assert_eq!(deferred.body["deferred"], true);
+    assert!(
+        deferred.body["message"].as_str().is_some_and(|m| m.contains("Stop is still finishing")),
+        "expected clear Stop-in-progress message, got: {}",
+        deferred.body
+    );
+
+    // Once Stop finishes, retrying Run now starts the paused queued turn immediately.
+    release_first.notify_one();
+    let stop_res = stop_handle.await.unwrap().unwrap();
+    assert_eq!(stop_res["stopped"], true);
+
+    let promoted = coord.run_queued_turn_now(&sess.id, &qid).await.unwrap();
+    assert_eq!(promoted.body["ok"], true);
+    let (run2, prompt2) = tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(run2, run1);
+    assert_eq!(prompt2, "follow up");
+    assert!(coord.list_queue(&sess.id).is_empty());
+
+    let _ = coord.stop_session_fenced(&sess.id).await;
+}

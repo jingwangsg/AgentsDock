@@ -34,6 +34,11 @@ function server(name: string, answer: (request: IncomingMessage, url: URL, reply
 let remoteDown = true
 // The chat list never answers while set: a request still on its way when the app leaves the foreground.
 let sessionsHang = false
+// Queued Run now / older-history requests hang on `second` to exercise connection moves mid-request.
+let hangSecondQueueAndHistory = false
+let pausedQueueActive = true
+const queuedTurn = { queued_id: 'q-paused', session_id: 'sess-q', prompt: 'Continue after stop', file_ids: [], position: 1, paused: true, pause_reason: 'stopped' }
+const queuedSession = { id: 'sess-q', title: 'Queue Test', backend: 'cursor', running: false, created_at: '2026-11-03T06:00:00.000Z', updated_at: '2026-11-03T06:00:00.000Z' }
 // The AgentsServer this profile names, answering at both of its addresses (and, with another token, a different one).
 const agentsServer = (name: string, token = 'token-a', identity = 'server-a') => server(name, (request, url, reply) => {
   if (url.pathname === '/api/connect-proof') return reply(200, { proof: proofFor(token, identity, url.searchParams.get('nonce') ?? '') })
@@ -47,6 +52,18 @@ const agentsServer = (name: string, token = 'token-a', identity = 'server-a') =>
     return reply(200, { ok: true, server_identity: identity, server_instance_id: `${identity}-1`, api_contract_version: 8, active: [], capabilities: { connect_proof_v1: { available: true, version: 1 } } })
   }
   if (url.pathname === '/api/sessions') return sessionsHang ? undefined : reply(200, { sessions: [] })
+  if (url.pathname === '/api/sessions/sess-q/queue/q-paused/run-now') {
+    if (name === 'second' && hangSecondQueueAndHistory) return
+    pausedQueueActive = false
+    return reply(200, { ok: true, queued_id: 'q-paused', interrupted: false })
+  }
+  if (url.pathname === '/api/sessions/sess-q/queue') {
+    return reply(200, { queued_turns: pausedQueueActive ? [queuedTurn] : [] })
+  }
+  if (url.pathname === '/api/sessions/sess-q') {
+    if (name === 'second' && hangSecondQueueAndHistory) return
+    return reply(200, { session: queuedSession, events: [], total: 2, has_more: false })
+  }
   if (url.pathname === '/api/runtime/catalog') return reply(200, { backends: {} })
   if (url.pathname === '/api/jobs') return reply(200, { jobs: [] })
   reply(404, { detail: 'not found' })
@@ -196,6 +213,66 @@ try {
   assert.equal(after(mark, 'second').length, 0)
   await waitFor(() => after(mark, 'second').some(entry => entry.path === '/api/health'), 'the foreground did not reconnect at the second address')
   assert.deepEqual(after(mark, 'second')[0], { server: 'second', path: '/api/connect-proof', credential: false })
+
+  // A connection move while Run now and loadOlder are in flight must clear their pending UI indicators instead of
+  // stranding "Run now" spinning and "Loading…" stuck forever after the same profile reconnects.
+  await settle()
+  hangSecondQueueAndHistory = true
+  pausedQueueActive = true
+  const preMoveGen = useAppStore.getState().profileGeneration
+  useAppStore.setState({
+    sessions: [queuedSession as never],
+    selectedSessionId: 'sess-q',
+    snapshots: {
+      'sess-q': {
+        session: queuedSession as never,
+        events: [{ id: 'ev-20', seq: 20, type: 'assistant_text', text: 'latest', session_id: 'sess-q', timestamp: timestamp } as never],
+        queuedTurns: [queuedTurn as never],
+        files: [],
+        hasMore: true,
+        nextBefore: 20,
+        filesTotal: 0,
+        cachedAt: Date.now(),
+      },
+    },
+  })
+  mark = log.length
+  const hangingRunNow = useAppStore.getState().runQueuedNow('sess-q', 'q-paused', preMoveGen)
+  const hangingOlder = useAppStore.getState().loadOlder('sess-q')
+  await waitFor(
+    () => after(mark, 'second').some(entry => entry.path === '/api/sessions/sess-q/queue/q-paused/run-now')
+      && after(mark, 'second').some(entry => entry.path === '/api/sessions/sess-q'),
+    'Run now and loadOlder did not reach the second address',
+  )
+  assert.equal(useAppStore.getState().pendingQueuedRunIds.has('q-paused'), true)
+  assert.equal(useAppStore.getState().loadingOlder['sess-q'], true)
+  network.__emit({ type: 'cellular', isConnected: true, details: { ipAddress: '100.103.199.10' } })
+  assert.equal(await hangingRunNow, false, 'an aborted Run now across a connection move must settle cleanly')
+  assert.equal(await hangingOlder, 0, 'an aborted loadOlder across a connection move must settle cleanly')
+  assert.equal(useAppStore.getState().pendingQueuedRunIds.has('q-paused'), false, 'connection move must not strand Run now spinning forever')
+  assert.equal(useAppStore.getState().loadingOlder['sess-q'], undefined, 'connection move must not strand Loading… forever')
+  hangSecondQueueAndHistory = false
+  await waitFor(() => useAppStore.getState().connected && useAppStore.getState().profileGeneration > preMoveGen, 'the connection did not recover after the move')
+  const postMoveGen = useAppStore.getState().profileGeneration
+  useAppStore.setState({
+    sessions: [queuedSession as never],
+    selectedSessionId: 'sess-q',
+    snapshots: {
+      'sess-q': {
+        session: queuedSession as never,
+        events: [{ id: 'ev-20', seq: 20, type: 'assistant_text', text: 'latest', session_id: 'sess-q', timestamp: timestamp } as never],
+        queuedTurns: [queuedTurn as never],
+        files: [],
+        hasMoreEvents: false,
+        filesTotal: 0,
+        cachedAt: Date.now(),
+      },
+    },
+  })
+  assert.equal(await useAppStore.getState().runQueuedNow('sess-q', 'q-paused', postMoveGen), true, 'retrying Run now after connection move must succeed')
+  assert.equal(useAppStore.getState().pendingQueuedRunIds.size, 0)
+  assert.equal(useAppStore.getState().snapshots['sess-q']?.queuedTurns.length, 0)
+  useAppStore.setState({ sessions: [], selectedSessionId: null, snapshots: {} })
 
   // Pointing the profile at another server with its own token voids the second address's proof and what the profile
   // learned about the proof: the old address, still the previous server, never sees the new token. Pointing it back

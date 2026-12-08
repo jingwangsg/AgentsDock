@@ -1580,11 +1580,11 @@ pub fn record_turn_code_diff(store: &ServerStore, sid: &str, run_id: &str, backe
         ("GIT_AUTHOR_NAME", "AgentsDock".into()), ("GIT_AUTHOR_EMAIL", "checkpoint@agentsdock.invalid".into()),
         ("GIT_COMMITTER_NAME", "AgentsDock".into()), ("GIT_COMMITTER_EMAIL", "checkpoint@agentsdock.invalid".into()),
     ];
-    let (co, cc, _) = repo.git(&["commit-tree", &base.tree, "-m", &format!("AgentsDock checkpoint {run_id}")], false, None, 256, false, &env).ok()?;
+    let (co, cc) = repo.git_bounded(&["commit-tree", &base.tree, "-m", &format!("AgentsDock checkpoint {run_id}")], 256, &env, deadline, None)?;
     let commit = String::from_utf8_lossy(&co).trim().to_string();
-    let (no, _, _) = repo.git(&["diff", "--name-only", "-z", &base.tree, &cur], false, None, MAX_OUTPUT, true, &env).ok()?;
+    let (no, nc) = repo.git_bounded(&["diff", "--name-only", "-z", &base.tree, &cur], MAX_OUTPUT, &env, deadline, None)?;
+    if cc != 0 || nc != 0 || !is_hex(&commit, 40, 64) { return None; }
     let files: Vec<String> = no.split(|&b| b == 0).filter(|b| !b.is_empty()).map(|b| String::from_utf8_lossy(b).to_string()).collect();
-    if cc != 0 || !is_hex(&commit, 40, 64) { return None; }
     let _ = fs::write(cp_dir.join(safe_name(run_id)), format!("{commit}\n"));
     let cp = serde_json::json!({ "run_id": run_id, "checkpoint_commit": commit, "changed_files": files });
     if let Ok(ev) = serde_json::from_value::<Event>(serde_json::json!({ "type": "turn_checkpoint", "run_id": run_id, "backend": backend, "checkpoint_commit": commit, "changed_files": files })) {
@@ -1593,14 +1593,16 @@ pub fn record_turn_code_diff(store: &ServerStore, sid: &str, run_id: &str, backe
     let clean: Vec<String> = changed.iter().filter(|p| repo.validate_path(p).is_ok()).cloned().collect();
     let mut da: Vec<&str> = vec!["diff", "--no-ext-diff", "--no-textconv", "--find-renames", "--unified=3", &base.tree, &cur];
     if !clean.is_empty() { da.push("--"); for p in &clean { da.push(p.as_str()); } }
-    let (pb, pc, _) = repo.git(&da, false, None, 16 * 1024 * 1024, true, &env).ok()?;
-    let cd = if pc == 0 && !pb.is_empty() {
-        let _ = fs::write(root.join(format!("{}.patch", safe_name(run_id))), &pb);
-        if let Ok(ev) = serde_json::from_value::<Event>(serde_json::json!({ "type": "code_diff", "run_id": run_id, "backend": backend, "bytes": pb.len() })) {
-            let _ = store.append_event(sid, ev, 0);
+    let cd = match repo.git_bounded(&da, 16 * 1024 * 1024, &env, deadline, None) {
+        Some((pb, 0)) if !pb.is_empty() => {
+            let _ = fs::write(root.join(format!("{}.patch", safe_name(run_id))), &pb);
+            if let Ok(ev) = serde_json::from_value::<Event>(serde_json::json!({ "type": "code_diff", "run_id": run_id, "backend": backend, "bytes": pb.len() })) {
+                let _ = store.append_event(sid, ev, 0);
+            }
+            Some(serde_json::json!({ "run_id": run_id, "backend": backend, "bytes": pb.len(), "files": if clean.is_empty() { files } else { clean } }))
         }
-        Some(serde_json::json!({ "run_id": run_id, "backend": backend, "bytes": pb.len(), "files": if clean.is_empty() { files } else { clean } }))
-    } else { None };
+        _ => None,
+    };
     Some((cp, cd))
 }
 

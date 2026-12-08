@@ -2379,7 +2379,10 @@ export function QueueShelf({ sessionId, profileId, profileGeneration, networkDis
     finally {
       if (actionInFlight.current === token) {
         actionInFlight.current = null
-        if (actionScopeCurrent()) setBusyTurn(null)
+        // load-bearing: clear local busyTurn unconditionally for the owning token; gating on
+        // actionScopeCurrent() leaves Run now spinning if connected/validation flickers and
+        // settles back before React commits a changed actionScopeKey.
+        setBusyTurn(null)
       }
     }
   }

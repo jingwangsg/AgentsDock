@@ -1133,3 +1133,32 @@ test('active Antigravity (gemini) chat enables Run now on queued turns and Steer
     assert.equal(fixture.sends[0][2],'chat')
   }finally{await act(async()=>renderer.unmount())}
 })
+
+test('QueueShelf clears Run now spinner even if actionScopeCurrent flickers false while settling',async()=>{
+  const session={id:'chat',title:'Cursor',backend:'cursor'}
+  const queued={queued_id:'q-flicker',session_id:'chat',prompt:'continue',file_ids:[],position:1,paused:true,pause_reason:'stopped'}
+  let resolveRun
+  reset({
+    sessions:[session],
+    activeSessionIds:new Set(),
+    snapshots:{chat:{session,events:[],queuedTurns:[queued],files:[],hasMoreEvents:false,filesTotal:0}},
+    runQueuedNow:()=>new Promise(resolve=>{resolveRun=resolve}),
+  })
+  const renderer=await render()
+  try{
+    const findRunNow=()=>renderer.root.findAllByType('Pressable').find(node=>node.props.accessibilityLabel==='Run queued message now')
+    assert.equal(findRunNow().props.disabled,false)
+    let pressPromise
+    await act(async()=>{pressPromise=findRunNow().props.onPress()})
+    assert.equal(findRunNow().props.accessibilityState.busy,true)
+    // Connection briefly drops when runQueuedNow settles and returns in the same batch before React commits a new actionScopeKey.
+    await act(async()=>{
+      store.setState({connected:false})
+      resolveRun(false)
+      await pressPromise
+      store.setState({connected:true})
+    })
+    assert.equal(findRunNow().props.accessibilityState.busy,false,'Run now must not remain spinning after settling across a transient scope flicker')
+    assert.equal(findRunNow().props.disabled,false,'Run now must be clickable again after settling')
+  }finally{await act(async()=>renderer.unmount())}
+})

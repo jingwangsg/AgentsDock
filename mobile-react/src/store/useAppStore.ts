@@ -479,7 +479,32 @@ function installConnection(
   activeConnection = next
   client = next.client
   previous.client.dispose()
-  set(state => ({ ...emptyAgentRouteState(), validationRevision: state.validationRevision + 1 }))
+  // load-bearing: `previous.client.dispose()` aborts every in-flight request of the old scope,
+  // and those requests' `finally` blocks intentionally skip state mutation once
+  // `connectionIsCurrent(previous)` is false. Reset all connection-scoped pending flags here so
+  // `moveActiveConnection` (second-address switch/failover) never strands `Run now` or `Loading…`.
+  set(state => {
+    let filePaging = state.filePaging
+    for (const [sessionId, entry] of Object.entries(state.filePaging)) {
+      if (!entry?.loading) continue
+      if (filePaging === state.filePaging) filePaging = { ...state.filePaging }
+      filePaging[sessionId] = { ...entry, loading: false }
+    }
+    return {
+      ...emptyAgentRouteState(),
+      loadingSessionId: null,
+      loadingOlder: {},
+      filePaging,
+      sendingSessionIds: new Set(),
+      stoppingSessionIds: new Set(),
+      pendingQueuedRunIds: new Set(),
+      pendingJobRunIds: new Set(),
+      cancelingServerUpdate: false,
+      groupChatLoading: false,
+      searchBusy: false,
+      validationRevision: state.validationRevision + 1,
+    }
+  })
   return next
 }
 

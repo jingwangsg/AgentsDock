@@ -797,6 +797,19 @@ impl QueueCoordinator {
             if let Some(cached) = self.cached_run_now(session_id, queued_id) {
                 return Ok(cached);
             }
+            if self.stop_fences.lock().contains(session_id) {
+                return Ok(TurnReceipt {
+                    status_code: StatusCode::OK.as_u16(),
+                    body: serde_json::json!({
+                        "ok": false,
+                        "deferred": true,
+                        "retryable": true,
+                        "interrupted": false,
+                        "queued_id": queued_id,
+                        "message": "Stop is still finishing. This message remains queued; try Run now again shortly.",
+                    }),
+                });
+            }
             let sess = self.store.get_session(session_id).ok().flatten()
                 .ok_or_else(|| (StatusCode::NOT_FOUND, Value::String("session not found".into())))?;
             self.validate_session_admissible(&sess)?;
@@ -1041,7 +1054,14 @@ impl QueueCoordinator {
         if self.stop_fences.lock().contains(session_id) {
             return Ok(TurnReceipt {
                 status_code: StatusCode::OK.as_u16(),
-                body: serde_json::json!({ "ok": false, "deferred": true, "queued_id": queued_id }),
+                body: serde_json::json!({
+                    "ok": false,
+                    "deferred": true,
+                    "retryable": true,
+                    "interrupted": false,
+                    "queued_id": queued_id,
+                    "message": "Stop is still finishing. This message remains queued; try Run now again shortly.",
+                }),
             });
         }
         let mut promoted_item = {
