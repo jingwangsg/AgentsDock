@@ -947,3 +947,142 @@ async fn stop_timeout_keeps_active_run_fenced_and_hub_proxied_delete_gemini_goal
     hub_srv.abort();
     rem_srv.abort();
 }
+
+#[tokio::test]
+async fn cancelled_stop_and_force_send_never_leak_stop_fence_or_strand_goal_clear_behind_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(
+        ServerStore::open(
+            dir.path().join("stop_fence_cancel.sqlite3").to_str().unwrap(),
+            "test".into(),
+            "tok".into(),
+        )
+        .unwrap(),
+    );
+    let sess = store
+        .create_session(None, "AGY Fence".into(), Backend::Gemini, None, None, None, None)
+        .unwrap();
+    let _ = store.record_provider_session_id(
+        &sess.id,
+        Backend::Gemini,
+        "22222222-2222-4222-8222-222222222222",
+    );
+
+    let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+    let release_first = Arc::new(tokio::sync::Notify::new());
+    let release_bg = Arc::clone(&release_first);
+    let first_flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let first_bg = Arc::clone(&first_flag);
+
+    let coord = Arc::new(
+        QueueCoordinator::new(store.clone(), dir.path().into())
+            .with_stop_timeout(Duration::from_secs(10))
+            .with_launcher(Arc::new(move |st, s, rid, prompt| {
+                let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+                let completion = st.register_active_run_with_completion(&s.id, &rid, cancel_tx);
+                let is_first = first_bg.swap(false, std::sync::atomic::Ordering::SeqCst);
+                let release = Arc::clone(&release_bg);
+                let _ = started_tx.send((rid.clone(), prompt));
+                tokio::spawn(async move {
+                    let _completion = completion;
+                    let _ = cancel_rx.await;
+                    if is_first {
+                        release.notified().await;
+                    }
+                    let _ = st.append_event(
+                        &s.id,
+                        Event {
+                            event_type: "turn_stopped".into(),
+                            run_id: Some(rid.clone()),
+                            message: Some("Stopped by user".into()),
+                            ..Default::default()
+                        },
+                        4096,
+                    );
+                    st.finish_active_run(&s.id, &rid);
+                });
+            })),
+    );
+    let _q_router = router_with_state(coord.clone());
+
+    // 1. Start run1 (`go on`), then start `stop_session_fenced` and ABORT the request mid-await
+    //    (simulating HTTP disconnect / proxy timeout while run1 is still stopping).
+    coord
+        .admit_turn(&sess.id, TurnRequest { prompt: "go on".into(), ..Default::default() })
+        .await
+        .unwrap();
+    let (run1, prompt1) = tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(prompt1, "go on");
+
+    let coord_stop = coord.clone();
+    let sid_stop = sess.id.clone();
+    let stop_handle = tokio::spawn(async move { coord_stop.stop_session_fenced(&sid_stop).await });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    stop_handle.abort();
+    let _ = stop_handle.await;
+
+    // 2. While run1 is still exiting, enqueue a normal follow-up (`q_follow`) AND start a
+    //    `force_send_command("/goal clear")` that is ALSO aborted mid-await (client disconnect).
+    //    The cancelled `/goal clear` must be withdrawn automatically (turn_unqueued), leaving only `q_follow`.
+    let follow_receipt = coord
+        .admit_turn(&sess.id, TurnRequest { prompt: "follow up".into(), ..Default::default() })
+        .await
+        .unwrap();
+    assert_eq!(follow_receipt.status_code, 202);
+
+    let coord_clear = coord.clone();
+    let sid_clear = sess.id.clone();
+    let clear_handle = tokio::spawn(async move {
+        coord_clear.force_send_command(&sid_clear, "/goal clear".into()).await
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    clear_handle.abort();
+    let _ = clear_handle.await;
+
+    let q_after_abort = coord.list_queue(&sess.id);
+    assert_eq!(q_after_abort.len(), 1, "cancelled /goal clear must be withdrawn from queue: {q_after_abort:?}");
+    assert_eq!(q_after_abort[0].prompt, "follow up");
+    let evs = store.load_all_events_asc(&sess.id).unwrap();
+    assert!(evs.iter().any(|e| e.event_type == "turn_unqueued"), "cancelled /goal clear must emit turn_unqueued");
+
+    // 3. Let run1 finish; stop_fences must NOT be leaked, so clicking Clear while idle with
+    //    unpaused `q_follow` in the queue must launch `/goal clear` directly (NOT `follow up`!).
+    release_first.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while store.is_session_running(&sess.id) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let app = agentsdock_server_rs::gemini_history::router_with_queue(store.clone(), coord.clone());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let srv = tokio::spawn(async move { let _ = axum::serve(l, app).await; });
+
+    let del = reqwest::Client::new()
+        .delete(format!("http://{addr}/api/sessions/{}/gemini/goal", sess.id))
+        .header("x-agentsdock-token", "tok")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del.status(), 200, "idle Clear after cancelled Stop must succeed (no leaked stop_fence)");
+
+    let (run2, prompt2) = tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(run2, run1);
+    assert_eq!(prompt2, "/goal clear", "idle Clear must run /goal clear directly instead of kicking queued `follow up`");
+    // `follow up` remains intact in the queue until `/goal clear` completes.
+    let q_remaining = coord.list_queue(&sess.id);
+    assert_eq!(q_remaining.len(), 1);
+    assert_eq!(q_remaining[0].prompt, "follow up");
+
+    let _ = coord.stop_session_fenced(&sess.id).await;
+    srv.abort();
+}

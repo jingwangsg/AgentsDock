@@ -168,6 +168,15 @@ impl QueueCoordinator {
     /// Serialized per-session turn admission: coalesces duplicate `client_request_id`,
     /// enqueues with HTTP 202 when busy or stop-fenced, starts immediately with HTTP 200 when idle.
     pub async fn admit_turn(&self, session_id: &str, req: TurnRequest) -> Result<TurnReceipt, (StatusCode, Value)> {
+        self.admit_turn_inner(session_id, req, true).await
+    }
+
+    async fn admit_turn_inner(
+        &self,
+        session_id: &str,
+        req: TurnRequest,
+        kick_idle_drain: bool,
+    ) -> Result<TurnReceipt, (StatusCode, Value)> {
         if req.purpose.as_deref() == Some(crate::store::RESTART_RESUME_PURPOSE) {
             return Err((StatusCode::BAD_REQUEST, Value::String("Restart recovery is admitted by the original server.".into())));
         }
@@ -239,7 +248,8 @@ impl QueueCoordinator {
         } else {
             None
         };
-        let should_kick_idle_drain = !is_running
+        let should_kick_idle_drain = kick_idle_drain
+            && !is_running
             && !is_fenced
             && receipt.status_code == StatusCode::ACCEPTED.as_u16()
             && queued_id_for_steer.is_none();
@@ -627,21 +637,66 @@ impl QueueCoordinator {
     }
 
     /// Admit a provider goal command (such as `/goal <objective>` or `/goal clear`) and,
-    /// when a turn is already running, immediately Force Send it as the next turn.
-    /// If Force Send fails before the command runs, withdraw it from the queue so a failed
-    /// request never executes unasked after the current turn ends.
+    /// when a turn is already running or queued, immediately Force Send it as the next turn.
+    /// If Force Send fails, defers, or the caller disconnects before the command starts, withdraw
+    /// it from the queue so a failed/cancelled request never executes unasked later.
     pub async fn force_send_command(
         &self,
         session_id: &str,
         prompt: String,
     ) -> Result<TurnReceipt, (StatusCode, Value)> {
+        struct QueuedCommandCleanupGuard<'a> {
+            coord: &'a QueueCoordinator,
+            session_id: String,
+            queued_id: Option<String>,
+        }
+        impl Drop for QueuedCommandCleanupGuard<'_> {
+            fn drop(&mut self) {
+                let Some(queued_id) = self.queued_id.take() else {
+                    return;
+                };
+                // load-bearing: remove a still-queued goal command synchronously on error or
+                // future drop (HTTP disconnect/timeout) so it never lingers in the queue or runs
+                // unasked later.
+                let removed = {
+                    let mut q = self.coord.queues.lock();
+                    if let Some(list) = q.get_mut(&self.session_id) {
+                        if let Some(idx) = list.iter().position(|t| t.id == queued_id) {
+                            list.remove(idx);
+                            renumber_positions(list);
+                            self.coord.persist_queue(&self.session_id, list);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if removed {
+                    let _ = self.coord.store.append_event(
+                        &self.session_id,
+                        Event {
+                            event_type: "turn_unqueued".into(),
+                            queued_id: Some(queued_id),
+                            ..Default::default()
+                        },
+                        4096,
+                    );
+                }
+            }
+        }
+
+        // load-bearing: pass `kick_idle_drain = false` so an idle chat with existing unpaused
+        // queued items promotes this goal command directly instead of kicking the head item first.
         let receipt = self
-            .admit_turn(
+            .admit_turn_inner(
                 session_id,
                 TurnRequest {
                     prompt,
                     ..Default::default()
                 },
+                false,
             )
             .await?;
         if receipt.status_code != StatusCode::ACCEPTED.as_u16() {
@@ -655,10 +710,15 @@ impl QueueCoordinator {
         else {
             return Ok(receipt);
         };
+        let mut cleanup_guard = QueuedCommandCleanupGuard {
+            coord: self,
+            session_id: session_id.to_string(),
+            queued_id: Some(queued_id.clone()),
+        };
         match self.run_queued_turn_now(session_id, &queued_id).await {
             Ok(promoted) => {
                 if promoted.body.get("deferred").and_then(|v| v.as_bool()) == Some(true) {
-                    let _ = self.delete_queued_turn(session_id, &queued_id).await;
+                    drop(cleanup_guard);
                     let msg = promoted
                         .body
                         .get("message")
@@ -666,14 +726,16 @@ impl QueueCoordinator {
                         .unwrap_or("The current turn did not stop in time.");
                     return Err((StatusCode::CONFLICT, Value::String(msg.to_string())));
                 }
+                cleanup_guard.queued_id = None;
                 Ok(promoted)
             }
             Err((StatusCode::NOT_FOUND, _)) => {
                 // Active turn may have finished and auto-drained this queued command first.
+                cleanup_guard.queued_id = None;
                 Ok(receipt)
             }
             Err(err) => {
-                let _ = self.delete_queued_turn(session_id, &queued_id).await;
+                drop(cleanup_guard);
                 Err(err)
             }
         }
@@ -1053,11 +1115,28 @@ impl QueueCoordinator {
         let s_lock = self.stop_lock(session_id);
         let _stop_guard = s_lock.lock().await;
 
-        let paused_ids = {
+        struct StopFenceGuard<'a> {
+            coord: &'a QueueCoordinator,
+            session_id: String,
+        }
+        impl Drop for StopFenceGuard<'_> {
+            fn drop(&mut self) {
+                // load-bearing: release `stop_fences` even if the HTTP client disconnects while
+                // awaiting `stop_active_run_and_wait`, otherwise the session stays permanently
+                // fenced and defers every subsequent turn and `/goal clear` until restart.
+                self.coord.stop_fences.lock().remove(&self.session_id);
+            }
+        }
+
+        let (_stop_fence_guard, paused_ids) = {
             // A completion and Stop must agree which side of the fence owns the head row.
             let admission = self.admission_lock(session_id)?;
             let _guard = admission.lock().await;
             self.stop_fences.lock().insert(session_id.to_string());
+            let fence_guard = StopFenceGuard {
+                coord: self,
+                session_id: session_id.to_string(),
+            };
             self.recent_run_now.lock().retain(|(sid, _), _| sid != session_id);
             let mut q = self.queues.lock();
             let mut paused = Vec::new();
@@ -1071,7 +1150,7 @@ impl QueueCoordinator {
                 }
                 self.persist_queue(session_id, list);
             }
-            paused
+            (fence_guard, paused)
         };
         let paused_queued = paused_ids.len();
         if !paused_ids.is_empty() {
@@ -1102,7 +1181,7 @@ impl QueueCoordinator {
         }
 
         let outcome = self.store.stop_active_run_and_wait(session_id, self.stop_timeout, true).await;
-        self.stop_fences.lock().remove(session_id);
+        drop(_stop_fence_guard);
         if outcome.timed_out {
             let mut extra = BTreeMap::new();
             extra.insert("stop_timeout".into(), Value::Bool(true));
