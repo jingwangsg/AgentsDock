@@ -1,5 +1,17 @@
 # Public development log
 
+## 2026-12-09 — Fix Antigravity side chat 60s timeout clamp and return HTTP 504 on side chat timeouts
+
+- **Root cause:** `gemini_turn_timeout_seconds()` defaults to `0` (meaning unlimited main Antigravity turns), and `run_gemini_side_chat` computed `effective_gemini_turn_timeout_seconds(...).max(60)`, which silently clamped the default `0` to a hard 60-second prompt timeout on every Rust v2 Antigravity side chat. In addition, `run_gemini_side_chat`, `execute_codex_side_chat`, and `execute_claude_side_chat` returned HTTP `503` (`SERVICE_UNAVAILABLE`) on timeouts instead of `504` (`GATEWAY_TIMEOUT`), causing clients to render the misleading connection error instead of the timeout message.
+- **Rust v2 side chat timeout & status fixes (`v2/crates/agentsdock-server-rs/src/gemini_acp.rs`, `side_chat.rs`):**
+  - Aligned `SIDE_CHAT_TIMEOUT_SECS` to `3600` seconds (matching Python `CANVAS_COMMENT_SIDE_CHAT_SECONDS`) and updated `run_gemini_side_chat` to use `SIDE_CHAT_TIMEOUT_SECS` whenever `effective_gemini_turn_timeout_seconds` resolves to `0`, while still honoring any explicit positive timeout override without clamping it up to 60 seconds.
+  - Distinguished `SideRpcError::Timeout` in `run_gemini_side_chat` and explicit timeout branches in `execute_codex_side_chat` (including interrupting the Codex turn when `tokio::time::timeout` expires) and `execute_claude_side_chat`, returning `StatusCode::GATEWAY_TIMEOUT` (`504` / `side_question_http_504`) consistently alongside Cursor.
+- **Verification:**
+  - Source commit: `74d620dc` (merged into local `main`).
+  - Automated suites: Rust `cargo check --workspace --tests` (all 7 crates clean), `agentsdock-server-rs` `gemini_acp::tests::gemini_side_chat_uses_long_default_timeout_and_returns_504_on_prompt_timeout` (verifying `SIDE_CHAT_TIMEOUT_SECS == 3600`, normal default-timeout completion with steps, and prompt `504` response on an explicit 1-second timeout), and `side_chat::tests` (`2/2`).
+  - Real client-server verification: spawned the compiled `agentsdock-server-rs` binary in an isolated temporary state directory on loopback, ran a real Antigravity main turn followed by a real `POST /api/sessions/:id/side-chat` request executing a 65-second command (`sleep 65 && cat README.md`), and confirmed the side chat ran cleanly past the former 60-second wall (`82.7s` total) and completed with `status="completed"`, `error=None`, recorded steps, and the exact file marker answer.
+  - Remaining boundaries and availability: source only on local `main`; live running local Hub and remote server binaries were not restarted or redeployed (not requested). Rebuilding/redeploying `agentsdock-server-rs` on the Hub and remote servers is required for running hosts to pick up this fix.
+
 ## 2026-12-09 — Fix Antigravity subagents staying stuck running after completion
 
 - **Root cause:** Antigravity (`agy acp`) completes `invoke_subagent` immediately with empty output as an async launch receipt and emits no ACP notifications as background child conversations progress or finish. AgentsDock therefore left every launched `invoke_subagent` row spinning as `Running in the background` until the parent turn finished, and Rust v2 `GET /api/sessions/:id/subagents` did not return canonical `subagent_state` event records.
