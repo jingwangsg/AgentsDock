@@ -2468,14 +2468,22 @@ fn resolve_agent_chat_routes(
             return Err(json_error(StatusCode::BAD_REQUEST, "chat_routes action must be instruction or request_reply"));
         }
         let Some((target_sid, alias, handover)) = mailbox
-            .resolve_route_by_id(session_id, rid)
+            .resolve_route_meta_by_id(session_id, rid)
             .map_err(IntoResponse::into_response)?
         else {
             return Err(json_error(StatusCode::FORBIDDEN, format!("unknown or revoked chat route: {rid}")));
         };
+        let display_title = st
+            .store
+            .get_session(&target_sid)
+            .ok()
+            .flatten()
+            .map(|s| s.title)
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or(alias);
         out.push(ChatReference {
             session_id: target_sid,
-            display_title_snapshot: Some(alias),
+            display_title_snapshot: Some(display_title),
             source_text_start: None,
             source_text_end: None,
             action: Some("route".into()),
@@ -2486,7 +2494,7 @@ fn resolve_agent_chat_routes(
             target_kind: None,
             target_server_identity: None,
             target_connection_id: None,
-            target_route_id: None,
+            target_route_id: Some(rid.to_string()),
             target_route_revision: None,
             extra: BTreeMap::new(),
         });

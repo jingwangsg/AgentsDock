@@ -27,6 +27,7 @@ import {
 } from '../lib/timeline'
 import { chatReferenceCopyText } from '../lib/chat-references'
 import { formatDateTime, messageText } from '../lib/format'
+import { liveChatTitle } from '../lib/live-chat-title'
 import { canQueryScheduledJobHistory } from '../lib/job-history'
 import { isImportedProviderInterruption } from '../lib/provider-origin'
 import { checkpointRestoreAvailable, sessionRewindAvailable } from '../lib/session-rewind'
@@ -225,7 +226,16 @@ function MessageRowView({ row, sessionId, fontScale }: { row: Extract<TimelineRo
   const beginEditingTurn = () => {
     if (!row.runId) return
     // Resend the original prompt, not its display form.
-    useAppStore.getState().beginEditingTurn(sessionId, row.runId, row.events[0]?.prompt ?? full, row.events[0]?.seq, row.files)
+    const primary = row.events[0]
+    useAppStore.getState().beginEditingTurn(
+      sessionId,
+      row.runId,
+      primary?.prompt ?? full,
+      primary?.seq,
+      row.files,
+      primary?.chat_references ?? undefined,
+      primary?.team_references ?? undefined,
+    )
   }
   const confirmRestoreCheckpoint = () => {
     if (!row.runId) return
@@ -1017,7 +1027,7 @@ function SystemRowView({ row, fontScale }: { row: Extract<TimelineRow, { kind: '
   // Route aliases are protocol handles, not chat names. Keep the receipt's
   // original data intact and resolve its exact target only for presentation.
   const routeTargetTitle = useAppStore(state => (routeAudit || handoverArchived)
-    ? state.sessions.find(session => session.id === event.target_session_id)?.title
+    ? liveChatTitle(state, event.target_session_id, event.target_title)
     : undefined)
   const [showDigest, setShowDigest] = useRecyclingState(false, [row.key])
   // A batch removed by Reload history leaves no mark; only a rewind is a point in the conversation.

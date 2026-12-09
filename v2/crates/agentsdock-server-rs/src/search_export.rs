@@ -172,6 +172,21 @@ pub(crate) fn is_session_searchable(s: &Session) -> bool {
         && !s.extra.get("_group_chat_internal").and_then(|v| v.as_bool()).unwrap_or(false)
 }
 
+pub(crate) fn session_activity_ms(s: &Session) -> i64 {
+    for raw in [
+        s.latest_event_at.as_deref(),
+        s.updated_at.as_deref(),
+        s.created_at.as_deref(),
+    ] {
+        if let Some(ts) = raw.map(str::trim).filter(|v| !v.is_empty()) {
+            if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(ts) {
+                return dt.timestamp_millis();
+            }
+        }
+    }
+    0
+}
+
 fn is_search_noise_event(ev: &Event) -> bool {
     is_internal_hidden_event(ev)
         || matches!(
@@ -353,7 +368,7 @@ async fn search_chats_route(
         Ok(s) => s,
         Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
-    let mut candidates: Vec<((u8, i64, String), Value)> = Vec::new();
+    let mut candidates: Vec<((u8, i64, std::cmp::Reverse<i64>, String), Value)> = Vec::new();
     for s in sessions {
         if !is_session_searchable(&s) || q.exclude_session_id.as_deref() == Some(s.id.as_str()) {
             continue;
@@ -379,8 +394,9 @@ async fn search_chats_route(
             3
         };
         let handoff_ok = matches!(s.backend, Backend::Claude | Backend::Codex | Backend::Cursor | Backend::Gemini);
+        let activity_ms = session_activity_ms(&s);
         candidates.push((
-            (rank, -s.sort_order, t_low),
+            (rank, -s.sort_order, std::cmp::Reverse(activity_ms), t_low),
             serde_json::json!({
                 "id": s.id,
                 "title": title,
@@ -592,8 +608,32 @@ pub fn compute_timeline_index(session_id: &str, events: &[Event]) -> TimelineInd
                 run_id: ev.run_id.clone(),
                 job_id: job_id.clone(),
                 job_timeline_group_id: job_group.clone(),
-                counterpart_session_id: ev.target_session_id.clone().or_else(|| ev.source_session_id.clone()),
-                direction: if ev.target_session_id.is_some() { Some("outbound".into()) } else if ev.source_session_id.is_some() { Some("inbound".into()) } else { None },
+                counterpart_session_id: {
+                    let is_inbound = t == "chat_conversation_message_received"
+                        || (ev.target_session_id.as_deref() == Some(session_id)
+                            && ev.source_session_id.as_deref() != Some(session_id));
+                    if is_inbound {
+                        ev.source_session_id.clone()
+                    } else if ev.target_session_id.as_deref() != Some(session_id) && ev.target_session_id.is_some() {
+                        ev.target_session_id.clone()
+                    } else {
+                        ev.source_session_id.clone()
+                    }
+                },
+                direction: {
+                    let is_inbound = t == "chat_conversation_message_received"
+                        || (ev.target_session_id.as_deref() == Some(session_id)
+                            && ev.source_session_id.as_deref() != Some(session_id));
+                    if is_inbound {
+                        Some("inbound".into())
+                    } else if ev.target_session_id.is_some() {
+                        Some("outbound".into())
+                    } else if ev.source_session_id.is_some() {
+                        Some("inbound".into())
+                    } else {
+                        None
+                    }
+                },
             }
         });
         entry.end_seq = entry.end_seq.max(ev.seq);

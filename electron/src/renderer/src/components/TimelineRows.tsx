@@ -2122,6 +2122,7 @@ function CrossChatMessageView({ item, sessionId, profileScope }: { item: SystemI
   const [loading, setLoading] = useState(false)
   const [loadError, setLoadError] = useState('')
   const [cancelling, setCancelling] = useState(false)
+  const [cancelError, setCancelError] = useState('')
   const [cancelledLocally, setCancelledLocally] = useState(false)
   const requestGeneration = useRef(0)
   useEffect(() => {
@@ -2131,6 +2132,7 @@ function CrossChatMessageView({ item, sessionId, profileScope }: { item: SystemI
     setLoading(false)
     setLoadError('')
     setCancelling(false)
+    setCancelError('')
     setCancelledLocally(false)
     return () => { requestGeneration.current++ }
   }, [item.key, sessionId, bodyRevisionKey, profileScope?.profileId, profileScope?.profileGeneration, profileScope?.serverIdentity])
@@ -2182,10 +2184,12 @@ function CrossChatMessageView({ item, sessionId, profileScope }: { item: SystemI
   const status = latestExchangeString(events, event => event.handoff_status)
   const failed = status === 'failed' || item.event.type === 'chat_conversation_message_failed'
   const cancelled = cancelledLocally || status === 'cancelled' || item.event.inbox_state === 'cancelled' || item.event.type === 'chat_conversation_message_cancelled'
+  const isCrossServerTarget = targetId.includes('/') || targetId.startsWith('cross_server:')
   const cancelMailbox = async () => {
-    if (cancelling) return
+    if (cancelling || isCrossServerTarget) return
     const scope = captureTimelineWorkspaceScope(sessionId), request = requestGeneration.current
     setCancelling(true)
+    setCancelError('')
     try {
       const receipt = await window.agentsDock.handoffs.cancel(envelopeId)
       if (request !== requestGeneration.current || !timelineWorkspaceScopeCurrent(scope)) return
@@ -2193,7 +2197,7 @@ function CrossChatMessageView({ item, sessionId, profileScope }: { item: SystemI
         || receipt.conversation_id !== conversationId || receipt.status !== 'cancelled') throw Error('Receipt mismatch')
       setCancelledLocally(true)
     } catch {
-      if (request === requestGeneration.current && timelineWorkspaceScopeCurrent(scope)) setLoadError(t('timeline.inbox.cancelError'))
+      if (request === requestGeneration.current && timelineWorkspaceScopeCurrent(scope)) setCancelError(t('timeline.inbox.cancelError'))
     } finally { if (request === requestGeneration.current && timelineWorkspaceScopeCurrent(scope)) setCancelling(false) }
   }
   return <article
@@ -2222,8 +2226,9 @@ function CrossChatMessageView({ item, sessionId, profileScope }: { item: SystemI
       {failed && <small className="cross-chat-message-error">{latestExchangeString(events, event => event.message) || t('timeline.ui.couldnTComplete')}</small>}
       {incoming && cancelled && <small>{t('timeline.status.cancelled')}</small>}
       {!incoming && <small className="cross-chat-exchange-state" role="status">{t(cancelledLocally ? 'timeline.inbox.cancelled' : outgoingDeliveryStatus(item.event, events))}</small>}
-      {!incoming && item.event.delivery_mode === 'mailbox' && item.event.inbox_state === 'unread' && !cancelled && mailboxAvailable
+      {!incoming && item.event.delivery_mode === 'mailbox' && item.event.inbox_state === 'unread' && !cancelled && mailboxAvailable && !isCrossServerTarget
         && <button className="quiet-button" disabled={cancelling} onClick={() => void cancelMailbox()}>{t('timeline.inbox.cancel')}</button>}
+      {cancelError && <small className="cross-chat-message-error" role="alert">{cancelError}</small>}
       {loadError && <small className="cross-chat-message-error" role="alert">{t('timeline.ui.couldNotLoadFullMessage')} {loadError}</small>}
     </div>
   </article>

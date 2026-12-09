@@ -1389,12 +1389,15 @@ async fn run_codex_app_server_turn(
             crate::provider_mcp::CODEX_PROVIDER_MCP_SERVER_NAME
         )
     });
+    // load-bearing: the shared `codex app-server` subprocess does NOT carry per-run
+    // AGENTSDOCK_HELPER_BIN / AGENTSDOCK_PROVIDER_AUTHORITY_FILE env vars, so Codex
+    // app-server turns must use the MCP `run` tool exclusively.
     let codex_dev_instructions = crate::session_titles::build_provider_instructions(
         Backend::Codex,
         store.state_dir(),
         &sess.id,
         mcp_ref.as_deref(),
-        agent_cli_env.contains_key("AGENTSDOCK_HELPER_BIN"),
+        false,
         sess.system_prompt.as_deref(),
     );
     let codex_inst_hash =
@@ -1840,19 +1843,50 @@ fn spawn_provider_turn_inner(
                 });
             mint_req.provider_jobs_access = jobs_access.map(ToString::to_string);
             mint_req.server_origin = Some(server_origin.clone());
+            for chip in store.run_chat_references(&session_id, &run_id) {
+                if let Some(rid) = chip.target_route_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    mint_req.mentioned_targets.insert(rid.to_string());
+                }
+                let sid = chip.session_id.trim();
+                if sid.is_empty() {
+                    continue;
+                }
+                if chip.target_kind.as_deref() == Some("cross_server") {
+                    if let Some(srv) = chip
+                        .target_server_identity
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        mint_req.mentioned_targets.insert(format!("{srv}/{sid}"));
+                    }
+                } else {
+                    mint_req.mentioned_targets.insert(sid.to_string());
+                }
+            }
+            let (run_exchange_id, run_response_route_id) = store.run_exchange_context(&session_id, &run_id);
+            mint_req.exchange_id = run_exchange_id.clone();
+            mint_req.response_route_id = run_response_route_id.clone();
             let helper_root = std::env::var_os("AGENTSDOCK_SERVER_ROOT")
                 .map(PathBuf::from)
                 .filter(|p| p.is_dir())
                 .unwrap_or_else(|| store.state_dir().to_path_buf());
             match crate::agent_authority::registry_for_store(&store).mint_leased(mint_req) {
                 Ok((minted, lease)) => {
-                    let env_map = crate::agent_authority::build_agent_cli_env(
+                    let mut env_map = crate::agent_authority::build_agent_cli_env(
                         &session_id,
                         &server_origin,
                         &minted.authority_file,
                         &helper_root,
                         &scopes,
                     );
+                    if let Some(ref eid) = run_exchange_id {
+                        env_map.insert("AGENTSDOCK_EXCHANGE_ID".into(), eid.clone());
+                        env_map.insert("AGENTSDOCK_CROSS_CHAT_RESPONSE_EXCHANGE_ID".into(), eid.clone());
+                    }
+                    if let Some(ref rid) = run_response_route_id {
+                        env_map.insert("AGENTSDOCK_CROSS_CHAT_RESPONSE_ROUTE_ID".into(), rid.clone());
+                    }
                     (env_map, Some(lease))
                 }
                 Err(_) => (BTreeMap::new(), None),
@@ -2079,8 +2113,9 @@ fn spawn_provider_turn_inner(
         let mut codex_rollover_attempted = false;
         let mut opencode_resume_quarantined = false;
 
-        // Provision a per-run ProviderToolBroker + `--mcp-config` for Claude CLI turns so Claude
-        // can invoke `chats title`, `publish`, `chats`, etc. even when Bash is restricted.
+        // Provision a per-run ProviderToolBroker for Claude (`--mcp-config`) and Cursor (`--plugin-dir`)
+        // so both providers can invoke `chats`, `jobs`, `publish`, etc. via run-bound MCP even when
+        // shell execution is restricted.
         let (_claude_mcp_broker, claude_mcp_cfg_file) = if backend == Backend::Claude
             && program_override.is_none()
             && agent_cli_env.contains_key("AGENTSDOCK_PROVIDER_AUTHORITY_FILE")
@@ -2110,6 +2145,27 @@ fn spawn_provider_turn_inner(
             }
         } else {
             (None, None)
+        };
+        let cursor_mcp_broker = if backend == Backend::Cursor
+            && program_override.is_none()
+            && agent_cli_env.contains_key("AGENTSDOCK_PROVIDER_AUTHORITY_FILE")
+        {
+            match crate::provider_mcp::ProviderToolBroker::start(
+                store.clone(),
+                session_id.clone(),
+                run_id.clone(),
+                agent_cli_env.clone(),
+            )
+            .await
+            {
+                Ok(broker) => Some(broker),
+                Err(e) => {
+                    tracing::warn!(%session_id, %run_id, error = %e, "Could not start Cursor ProviderToolBroker");
+                    None
+                }
+            }
+        } else {
+            None
         };
 
         loop {
@@ -2196,15 +2252,105 @@ fn spawn_provider_turn_inner(
                         spec.args.insert(insert_at, "-c".into());
                         spec.args.insert(insert_at + 1, format!("developer_instructions={encoded}"));
                     }
-                } else if backend == Backend::Cursor {
+                }
+            }
+
+            let mut _cursor_profile_guard: Option<crate::provider_mcp::CursorRuntimeProfile> = None;
+            let mut cursor_env_prepared: Option<BTreeMap<String, String>> = None;
+            if backend == Backend::Cursor {
+                let mut cursor_env = build_cursor_subprocess_env(std::env::vars(), store.state_dir());
+                if program_override.is_none() {
+                    if let Some(install) = crate::hub_provider_auth::hub_provider_install() {
+                        let hub_res = tokio::task::spawn_blocking(move || {
+                            crate::hub_provider_auth::apply_cursor_hub_env(&install, &mut cursor_env)
+                                .map(|()| cursor_env)
+                        })
+                        .await;
+                        match hub_res {
+                            Ok(Ok(updated)) => cursor_env = updated,
+                            Ok(Err(e)) => {
+                                let msg = e.to_string();
+                                record_runtime_failure("cursor", &msg, false, None);
+                                let _ = store.append_event(
+                                    &session_id,
+                                    Event {
+                                        event_type: "error".into(),
+                                        run_id: Some(run_id.clone()),
+                                        backend: Some(Backend::Cursor),
+                                        message: Some(msg),
+                                        ..Default::default()
+                                    },
+                                    4096,
+                                );
+                                had_error = true;
+                                break;
+                            }
+                            Err(_) => {
+                                let msg = crate::hub_provider_auth::FAILURE.to_string();
+                                record_runtime_failure("cursor", &msg, false, None);
+                                let _ = store.append_event(
+                                    &session_id,
+                                    Event {
+                                        event_type: "error".into(),
+                                        run_id: Some(run_id.clone()),
+                                        backend: Some(Backend::Cursor),
+                                        message: Some(msg),
+                                        ..Default::default()
+                                    },
+                                    4096,
+                                );
+                                had_error = true;
+                                break;
+                            }
+                        }
+                    }
+                    let mut cursor_mcp_active = false;
+                    if let Some(ref broker) = cursor_mcp_broker {
+                        let env_for_profile = cursor_env.clone();
+                        let cwd_for_profile = spec.cwd.clone();
+                        let port = broker.port();
+                        let secret = broker.secret().to_string();
+                        match tokio::task::spawn_blocking(move || {
+                            crate::provider_mcp::CursorRuntimeProfile::prepare(
+                                &env_for_profile,
+                                &cwd_for_profile,
+                                port,
+                                &secret,
+                            )
+                        })
+                        .await
+                        {
+                            Ok(Ok(profile)) => {
+                                cursor_env.insert(
+                                    "CURSOR_CONFIG_DIR".into(),
+                                    profile.config_dir().to_string_lossy().into_owned(),
+                                );
+                                spec.args.extend(profile.extra_args());
+                                _cursor_profile_guard = Some(profile);
+                                cursor_mcp_active = true;
+                            }
+                            Ok(Err(e)) => {
+                                tracing::warn!(%session_id, %run_id, error = %e, "Could not prepare CursorRuntimeProfile");
+                            }
+                            Err(e) => {
+                                tracing::warn!(%session_id, %run_id, error = %e, "CursorRuntimeProfile task failed");
+                            }
+                        }
+                    }
                     if let Some(ref cdir) = canvas_dir {
                         spec.args.extend(["--add-dir".into(), cdir.to_string_lossy().into_owned()]);
                     }
+                    let mcp_ref = cursor_mcp_active.then(|| {
+                        format!(
+                            "the run-bound MCP server `{}` and its `run` tool",
+                            crate::provider_mcp::CURSOR_MCP_NAME
+                        )
+                    });
                     let cursor_instructions = crate::session_titles::build_provider_instructions(
                         Backend::Cursor,
                         store.state_dir(),
                         &session_id,
-                        None,
+                        mcp_ref.as_deref(),
                         agent_cli_env.contains_key("AGENTSDOCK_HELPER_BIN"),
                         current_sess.system_prompt.as_deref(),
                     );
@@ -2219,8 +2365,8 @@ fn spawn_provider_turn_inner(
                             .and_then(|v| v.as_str())
                             != Some(inst_hash.as_str());
                     if needs_inject {
-                        // Prepend stable policy + Canvas instructions to Cursor's stdin payload on the
-                        // first turn or after instructions change; the saved timeline bubble stays user text.
+                        // Prepend stable policy + Canvas + MCP instructions to Cursor's stdin payload on
+                        // the first turn or after instructions change; the saved timeline bubble stays user text.
                         if let Some(body) = spec.stdin_prompt.take() {
                             spec.stdin_prompt = Some(format!(
                                 "[AgentsDock provider instructions]\n{cursor_instructions}\n[End AgentsDock provider instructions]\n\n{body}"
@@ -2229,6 +2375,7 @@ fn spawn_provider_turn_inner(
                         cursor_injected_hash = Some(inst_hash);
                     }
                 }
+                cursor_env_prepared = Some(cursor_env);
             }
 
             let mut cmd = Command::new(&spec.program);
@@ -2245,55 +2392,10 @@ fn spawn_provider_turn_inner(
             configure_process_group(&mut cmd);
             match backend {
                 Backend::Cursor => {
-                    let mut cursor_env = build_cursor_subprocess_env(std::env::vars(), store.state_dir());
-                    if program_override.is_none() {
-                        if let Some(install) = crate::hub_provider_auth::hub_provider_install() {
-                            let hub_res = tokio::task::spawn_blocking(move || {
-                                crate::hub_provider_auth::apply_cursor_hub_env(&install, &mut cursor_env)
-                                    .map(|()| cursor_env)
-                            })
-                            .await;
-                            match hub_res {
-                                Ok(Ok(updated)) => cursor_env = updated,
-                                Ok(Err(e)) => {
-                                    let msg = e.to_string();
-                                    record_runtime_failure("cursor", &msg, false, None);
-                                    let _ = store.append_event(
-                                        &session_id,
-                                        Event {
-                                            event_type: "error".into(),
-                                            run_id: Some(run_id.clone()),
-                                            backend: Some(Backend::Cursor),
-                                            message: Some(msg),
-                                            ..Default::default()
-                                        },
-                                        4096,
-                                    );
-                                    had_error = true;
-                                    break;
-                                }
-                                Err(_) => {
-                                    let msg = crate::hub_provider_auth::FAILURE.to_string();
-                                    record_runtime_failure("cursor", &msg, false, None);
-                                    let _ = store.append_event(
-                                        &session_id,
-                                        Event {
-                                            event_type: "error".into(),
-                                            run_id: Some(run_id.clone()),
-                                            backend: Some(Backend::Cursor),
-                                            message: Some(msg),
-                                            ..Default::default()
-                                        },
-                                        4096,
-                                    );
-                                    had_error = true;
-                                    break;
-                                }
-                            }
-                        }
-                    }
                     cmd.env_clear();
-                    cmd.envs(cursor_env);
+                    if let Some(cursor_env) = cursor_env_prepared {
+                        cmd.envs(cursor_env);
+                    }
                 }
                 Backend::OpenCode => {
                     let perm_mode = resolve_permission_mode(&current_sess);

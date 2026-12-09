@@ -425,6 +425,7 @@ fn loopback_http_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(DEFAULT_FED_REQUEST_TIMEOUT)
             .build()
@@ -1013,6 +1014,7 @@ pub struct FederationQuicPool {
 impl FederationQuicPool {
     pub fn new() -> Arc<Self> {
         let http = reqwest::Client::builder()
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(DEFAULT_FED_REQUEST_TIMEOUT)
             .build()

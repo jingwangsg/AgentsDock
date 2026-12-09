@@ -5819,8 +5819,10 @@ function flushLiveEvents(forceAll = false): void {
       } : {})
     }
   })
+  const refreshedRouteSessions = new Set<string>()
   if (connectionRestored) {
     for (const sessionId of visibleChatSessionIds(useAppStore.getState().chatPanes)) {
+      refreshedRouteSessions.add(sessionId)
       void useAppStore.getState().refreshAgentRoutes(sessionId)
     }
     retryPendingCrossChatQueueRefreshes('connection')
@@ -5831,6 +5833,24 @@ function flushLiveEvents(forceAll = false): void {
       if (useAppStore.getState().snapshots[sessionId]?.historyDiscontinuity) {
         scheduleTimelineRepair(sessionId, batch.scope)
       }
+    }
+    const routeSessionIds = new Set(
+      batch.events
+        .filter(event => (
+          !isImportedHistoryRecord(event)
+          && !isImportedProviderControlMetadata(event)
+          && (
+            event.type === 'agent_handoff_route_created'
+            || event.type === 'agent_handoff_route_updated'
+            || event.type === 'agent_handoff_route_deleted'
+          )
+        ))
+        .map(event => event.session_id)
+    )
+    for (const sessionId of routeSessionIds) {
+      if (refreshedRouteSessions.has(sessionId)) continue
+      refreshedRouteSessions.add(sessionId)
+      void useAppStore.getState().refreshAgentRoutes(sessionId)
     }
     const sessionIds = new Set(batch.events.map(crossChatQueueRefreshSessionId).filter((value): value is string => Boolean(value)))
     for (const sessionId of sessionIds) refreshCrossChatQueue(sessionId, batch.scope)

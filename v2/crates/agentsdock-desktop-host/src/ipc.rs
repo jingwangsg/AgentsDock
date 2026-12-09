@@ -18,6 +18,140 @@ const SERVER_UPDATE_TIMEOUT: Duration = Duration::from_secs(120);
 const CLI_UPDATE_TIMEOUT: Duration = Duration::from_secs(11 * 60);
 const CODEX_PROVIDER_TEST_TIMEOUT: Duration = Duration::from_secs(55);
 const MAX_AGENT_TEXT_PREVIEW_BYTES: usize = 2 * 1024 * 1024;
+const STALE_WORKSPACE_SCOPE_ERROR: &str = "Server profile switch superseded this operation.";
+const REMOTE_AGENT_ROUTE_UNAVAILABLE: &str =
+    "Remote agent routes cannot be used from @Chat. Use @@ Team Network Inbox for cross-server messages.";
+
+struct VerifiedWorkspaceScope {
+    profile_id: String,
+    profile_generation: u64,
+    server_identity: Option<String>,
+    require_null_identity: bool,
+}
+
+fn active_server_identity(
+    state: &DesktopHostState,
+    profile: &crate::state::StoredProfile,
+) -> Option<String> {
+    profile
+        .server_identity
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            state.get_runtime_health(&profile.id).and_then(|h| {
+                h.get("server_identity")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+            })
+        })
+}
+
+fn capture_current_scope(state: &DesktopHostState) -> Result<VerifiedWorkspaceScope> {
+    let gen = state.profile_generation();
+    let active = state.active_profile()?;
+    let ident = active_server_identity(state, &active);
+    Ok(VerifiedWorkspaceScope {
+        profile_id: active.id,
+        profile_generation: gen,
+        server_identity: ident,
+        require_null_identity: false,
+    })
+}
+
+fn require_workspace_scope(
+    state: &DesktopHostState,
+    scope_arg: Option<&Value>,
+) -> Result<VerifiedWorkspaceScope> {
+    let obj = scope_arg
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| anyhow!("{}", STALE_WORKSPACE_SCOPE_ERROR))?;
+    let expected_pid = obj
+        .get("profileId")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("{}", STALE_WORKSPACE_SCOPE_ERROR))?;
+    let active_gen = state.profile_generation();
+    let active = state.active_profile()?;
+    if active.id != expected_pid {
+        return Err(anyhow!("{}", STALE_WORKSPACE_SCOPE_ERROR));
+    }
+    if let Some(gen_val) = obj.get("profileGeneration") {
+        if !gen_val.is_null() && gen_val.as_u64() != Some(active_gen) {
+            return Err(anyhow!("{}", STALE_WORKSPACE_SCOPE_ERROR));
+        }
+    }
+    let current_identity = active_server_identity(state, &active);
+    let mut require_null_identity = false;
+    if let Some(ident_val) = obj.get("serverIdentity") {
+        match ident_val {
+            Value::Null => {
+                if current_identity.is_some() {
+                    return Err(anyhow!("{}", STALE_WORKSPACE_SCOPE_ERROR));
+                }
+                require_null_identity = true;
+            }
+            Value::String(s) => {
+                let expected = s.trim();
+                if expected.is_empty() {
+                    if current_identity.is_some() {
+                        return Err(anyhow!("{}", STALE_WORKSPACE_SCOPE_ERROR));
+                    }
+                    require_null_identity = true;
+                } else if current_identity.as_deref() != Some(expected) {
+                    return Err(anyhow!("{}", STALE_WORKSPACE_SCOPE_ERROR));
+                }
+            }
+            _ => return Err(anyhow!("{}", STALE_WORKSPACE_SCOPE_ERROR)),
+        }
+    }
+    Ok(VerifiedWorkspaceScope {
+        profile_id: active.id,
+        profile_generation: active_gen,
+        server_identity: current_identity,
+        require_null_identity,
+    })
+}
+
+fn assert_current_scope(
+    state: &DesktopHostState,
+    scope: &VerifiedWorkspaceScope,
+) -> Result<()> {
+    if state.active_profile_id() != scope.profile_id
+        || state.profile_generation() != scope.profile_generation
+    {
+        return Err(anyhow!("{}", STALE_WORKSPACE_SCOPE_ERROR));
+    }
+    let current_identity = state
+        .active_profile()
+        .ok()
+        .and_then(|p| active_server_identity(state, &p));
+    if let Some(ref expected) = scope.server_identity {
+        if current_identity.as_deref() != Some(expected.as_str()) {
+            return Err(anyhow!("{}", STALE_WORKSPACE_SCOPE_ERROR));
+        }
+    } else if scope.require_null_identity && current_identity.is_some() {
+        return Err(anyhow!("{}", STALE_WORKSPACE_SCOPE_ERROR));
+    }
+    Ok(())
+}
+
+fn is_route_revision_conflict(status: u16, parsed: &Value) -> bool {
+    if status != 409 {
+        return false;
+    }
+    match parsed.get("detail") {
+        Some(Value::String(s)) => s == "route revision conflict",
+        Some(Value::Object(map)) => {
+            map.get("code").and_then(|v| v.as_str()) == Some("route_revision_conflict")
+        }
+        _ => false,
+    }
+}
 
 fn arg_str<'a>(args: &'a [Value], idx: usize) -> &'a str {
     args.get(idx).and_then(|v| v.as_str()).unwrap_or("")
@@ -2055,8 +2189,20 @@ async fn dispatch_sessions_and_workspace(state: &Arc<DesktopHostState>, channel:
         "sessions:update" => {
             let sid = arg_str(args, 0);
             let patch = arg_val(args, 1);
-            let pid = scope_profile_id(args, 2);
-            let resp = state.hub_json(pid, Method::PATCH, &format!("/api/sessions/{}", pct_encode(sid)), Some(patch), HubAuthMode::Bearer).await?;
+            let scope = match args.get(2) {
+                Some(v) if !v.is_null() => require_workspace_scope(state, Some(v))?,
+                _ => capture_current_scope(state)?,
+            };
+            let resp = state
+                .hub_json(
+                    Some(&scope.profile_id),
+                    Method::PATCH,
+                    &format!("/api/sessions/{}", pct_encode(sid)),
+                    Some(patch),
+                    HubAuthMode::Bearer,
+                )
+                .await?;
+            assert_current_scope(state, &scope)?;
             Ok(resp.get("session").cloned().unwrap_or(resp))
         }
         "sessions:interactions" => {
@@ -3503,14 +3649,44 @@ async fn dispatch_providers_and_collab(state: &Arc<DesktopHostState>, channel: &
                 .unwrap_or_else(|| json!([])))
         }
         "queue:update" => {
-            let body = json!({
-                "prompt": arg_str(args, 2),
-                "chat_references": arg_val(args, 3),
-                "client_capabilities": arg_val(args, 4),
-                "team_references": arg_val(args, 5),
-                "expected_message_revision": arg_val(args, 6),
-            });
-            state.hub_json(None, Method::PATCH, &format!("/api/sessions/{}/queue/{}", pct_encode(arg_str(args, 0)), pct_encode(arg_str(args, 1))), Some(body), HubAuthMode::Bearer).await
+            if let Some(refs) = args.get(3).and_then(|v| v.as_array()) {
+                if refs
+                    .iter()
+                    .any(|r| r.get("target_kind").and_then(|v| v.as_str()) == Some("secure_peer"))
+                {
+                    return Err(anyhow!("{}", REMOTE_AGENT_ROUTE_UNAVAILABLE));
+                }
+            }
+            let scope = capture_current_scope(state)?;
+            let mut body = serde_json::Map::new();
+            body.insert("prompt".to_string(), Value::String(arg_str(args, 2).to_string()));
+            for (idx, key) in [
+                (3, "chat_references"),
+                (4, "client_capabilities"),
+                (5, "team_references"),
+                (6, "expected_message_revision"),
+            ] {
+                if let Some(val) = args.get(idx) {
+                    if !val.is_null() {
+                        body.insert(key.to_string(), val.clone());
+                    }
+                }
+            }
+            let _ = state
+                .hub_json(
+                    Some(&scope.profile_id),
+                    Method::PATCH,
+                    &format!(
+                        "/api/sessions/{}/queue/{}",
+                        pct_encode(arg_str(args, 0)),
+                        pct_encode(arg_str(args, 1))
+                    ),
+                    Some(Value::Object(body)),
+                    HubAuthMode::Bearer,
+                )
+                .await?;
+            assert_current_scope(state, &scope)?;
+            Ok(Value::Bool(true))
         }
         "queue:remove" => {
             let resp = state
@@ -3906,51 +4082,65 @@ async fn dispatch_providers_and_collab(state: &Arc<DesktopHostState>, channel: &
 
         // ── Collab: Agent Routes, Cross-Server, Group Chats, Mailbox, Digest & Team Hub ─────
         "agent-routes:list" => {
-            let pid = scope_profile_id(args, 0);
-            state
+            let scope = require_workspace_scope(state, args.get(0))?;
+            let resp = state
                 .hub_json(
-                    pid,
+                    Some(&scope.profile_id),
                     Method::GET,
                     &format!("/api/sessions/{}/agent-handoff-routes?unlimited_routes=true", pct_encode(arg_str(args, 1))),
                     None,
                     HubAuthMode::Bearer,
                 )
-                .await
+                .await?;
+            assert_current_scope(state, &scope)?;
+            Ok(resp)
         }
         "agent-routes:search" => {
-            let pid = scope_profile_id(args, 0);
+            let scope = require_workspace_scope(state, args.get(0))?;
             let q = build_query(&[
                 ("q", arg_opt_str(args, 1).map(String::from)),
                 ("exclude_session_id", arg_opt_str(args, 2).map(String::from)),
                 ("limit", arg_u64(args, 3).map(|n| n.to_string())),
             ]);
-            state.hub_json(pid, Method::GET, &format!("/api/chats/search{q}"), None, HubAuthMode::Bearer).await
-        }
-        "agent-routes:create" => {
-            let pid = scope_profile_id(args, 0);
             let resp = state
                 .hub_json(
-                    pid,
+                    Some(&scope.profile_id),
+                    Method::GET,
+                    &format!("/api/chats/search{q}"),
+                    None,
+                    HubAuthMode::Bearer,
+                )
+                .await?;
+            assert_current_scope(state, &scope)?;
+            Ok(resp)
+        }
+        "agent-routes:create" => {
+            let scope = require_workspace_scope(state, args.get(0))?;
+            let resp = state
+                .hub_json(
+                    Some(&scope.profile_id),
                     Method::POST,
                     &format!("/api/sessions/{}/agent-handoff-routes", pct_encode(arg_str(args, 1))),
                     Some(arg_val(args, 2)),
                     HubAuthMode::Bearer,
                 )
                 .await?;
+            assert_current_scope(state, &scope)?;
             Ok(resp.get("route").cloned().unwrap_or(resp))
         }
         "agent-routes:update" => {
-            let pid = scope_profile_id(args, 0);
+            let scope = require_workspace_scope(state, args.get(0))?;
             let (status, parsed) = state
                 .hub_json_with_status(
-                    pid,
+                    Some(&scope.profile_id),
                     Method::PATCH,
                     &format!("/api/sessions/{}/agent-handoff-routes/{}", pct_encode(arg_str(args, 1)), pct_encode(arg_str(args, 2))),
                     Some(arg_val(args, 3)),
                     HubAuthMode::Bearer,
                 )
                 .await?;
-            if status == 409 {
+            assert_current_scope(state, &scope)?;
+            if is_route_revision_conflict(status, &parsed) {
                 return Ok(json!({ "status": "revision_conflict" }));
             }
             if !(200..300).contains(&status) {
@@ -3960,19 +4150,20 @@ async fn dispatch_providers_and_collab(state: &Arc<DesktopHostState>, channel: &
             Ok(json!({ "status": "updated", "route": route }))
         }
         "agent-routes:remove" => {
-            let pid = scope_profile_id(args, 0);
+            let scope = require_workspace_scope(state, args.get(0))?;
             let route_id = arg_str(args, 2);
             let q = build_query(&[("expected_revision", arg_str_or_u64(args, 3))]);
             let (status, parsed) = state
                 .hub_json_with_status(
-                    pid,
+                    Some(&scope.profile_id),
                     Method::DELETE,
                     &format!("/api/sessions/{}/agent-handoff-routes/{}{q}", pct_encode(arg_str(args, 1)), pct_encode(route_id)),
                     None,
                     HubAuthMode::Bearer,
                 )
                 .await?;
-            if status == 409 {
+            assert_current_scope(state, &scope)?;
+            if is_route_revision_conflict(status, &parsed) {
                 return Ok(json!({ "status": "revision_conflict" }));
             }
             if !(200..300).contains(&status) {
@@ -3983,31 +4174,34 @@ async fn dispatch_providers_and_collab(state: &Arc<DesktopHostState>, channel: &
             Ok(json!({ "status": "deleted", "deleted": deleted, "route_id": rid_out }))
         }
         "agent-team-mail-routes:list" => {
-            let pid = scope_profile_id(args, 0);
-            state
+            let scope = require_workspace_scope(state, args.get(0))?;
+            let resp = state
                 .hub_json(
-                    pid,
+                    Some(&scope.profile_id),
                     Method::GET,
                     &format!("/api/sessions/{}/agent-team-mail-routes", pct_encode(arg_str(args, 1))),
                     None,
                     HubAuthMode::Bearer,
                 )
-                .await
+                .await?;
+            assert_current_scope(state, &scope)?;
+            Ok(resp)
         }
         "agent-team-mail-routes:remove" => {
-            let pid = scope_profile_id(args, 0);
+            let scope = require_workspace_scope(state, args.get(0))?;
             let route_id = arg_str(args, 2);
             let q = build_query(&[("expected_revision", arg_str_or_u64(args, 3))]);
             let (status, parsed) = state
                 .hub_json_with_status(
-                    pid,
+                    Some(&scope.profile_id),
                     Method::DELETE,
                     &format!("/api/sessions/{}/agent-team-mail-routes/{}{q}", pct_encode(arg_str(args, 1)), pct_encode(route_id)),
                     None,
                     HubAuthMode::Bearer,
                 )
                 .await?;
-            if status == 409 {
+            assert_current_scope(state, &scope)?;
+            if is_route_revision_conflict(status, &parsed) {
                 return Ok(json!({ "status": "revision_conflict" }));
             }
             if !(200..300).contains(&status) {
@@ -4018,18 +4212,37 @@ async fn dispatch_providers_and_collab(state: &Arc<DesktopHostState>, channel: &
             Ok(json!({ "status": "deleted", "deleted": deleted, "route_id": rid_out }))
         }
         "cross-server:chats" => {
-            let pid = scope_profile_id(args, 0);
-            state.cross_server_json(pid, Method::GET, "/api/cross-server/chats", None).await
+            let scope = require_workspace_scope(state, args.get(0))?;
+            let resp = state
+                .cross_server_json(Some(&scope.profile_id), Method::GET, "/api/cross-server/chats", None)
+                .await?;
+            assert_current_scope(state, &scope)?;
+            Ok(resp)
         }
         "cross-server:pair" => {
-            let pid = scope_profile_id(args, 0);
-            state.cross_server_json(pid, Method::POST, "/api/cross-server/pairs", Some(arg_val(args, 1))).await
+            let scope = require_workspace_scope(state, args.get(0))?;
+            let resp = state
+                .cross_server_json(
+                    Some(&scope.profile_id),
+                    Method::POST,
+                    "/api/cross-server/pairs",
+                    Some(arg_val(args, 1)),
+                )
+                .await?;
+            assert_current_scope(state, &scope)?;
+            Ok(resp)
         }
         "cross-server:create-chat" => {
-            let pid = scope_profile_id(args, 0);
+            let scope = require_workspace_scope(state, args.get(0))?;
             let resp = state
-                .cross_server_json(pid, Method::POST, "/api/cross-server/chats", Some(arg_val(args, 1)))
+                .cross_server_json(
+                    Some(&scope.profile_id),
+                    Method::POST,
+                    "/api/cross-server/chats",
+                    Some(arg_val(args, 1)),
+                )
                 .await?;
+            assert_current_scope(state, &scope)?;
             Ok(resp.get("session").cloned().unwrap_or(resp))
         }
         "group-chats:list" => {
@@ -4181,16 +4394,141 @@ async fn dispatch_providers_and_collab(state: &Arc<DesktopHostState>, channel: &
             Ok(resp.get("handoff").cloned().unwrap_or(resp))
         }
         "chat-inbox:list" => {
-            let pid = scope_profile_id(args, 0);
+            let scope = require_workspace_scope(state, args.get(0))?;
+            let sid = arg_str(args, 1);
+            let cursor = match args.get(2) {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s))
+                    if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) =>
+                {
+                    Some(s.clone())
+                }
+                _ => return Err(anyhow!("Invalid inbox page request.")),
+            };
+            let limit = match args.get(3) {
+                None | Some(Value::Null) => 25u64,
+                Some(v) => match v.as_u64() {
+                    Some(n) if (1..=25).contains(&n) => n,
+                    _ => return Err(anyhow!("Invalid inbox page request.")),
+                },
+            };
             let q = build_query(&[
-                ("cursor", arg_opt_str(args, 2).map(String::from)),
-                ("limit", arg_u64(args, 3).map(|n| n.to_string())),
+                ("limit", Some(limit.to_string())),
+                ("cursor", cursor),
             ]);
-            state.hub_json(pid, Method::GET, &format!("/api/sessions/{}/inbox{q}", pct_encode(arg_str(args, 1))), None, HubAuthMode::Bearer).await
+            let resp = state
+                .hub_json(
+                    Some(&scope.profile_id),
+                    Method::GET,
+                    &format!("/api/sessions/{}/inbox{q}", pct_encode(sid)),
+                    None,
+                    HubAuthMode::Bearer,
+                )
+                .await?;
+            assert_current_scope(state, &scope)?;
+            let obj = resp
+                .as_object()
+                .ok_or_else(|| anyhow!("Invalid chat inbox response."))?;
+            let msgs = obj
+                .get("messages")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| anyhow!("Invalid chat inbox response."))?;
+            let senders = obj
+                .get("senders")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| anyhow!("Invalid chat inbox response."))?;
+            let has_more = obj
+                .get("has_more")
+                .and_then(|v| v.as_bool())
+                .ok_or_else(|| anyhow!("Invalid chat inbox response."))?;
+            let next_cursor_ok = match obj.get("next_cursor") {
+                Some(Value::Null) => !has_more,
+                Some(Value::String(s)) => !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()),
+                _ => false,
+            };
+            if obj.get("session_id").and_then(|v| v.as_str()) != Some(sid)
+                || msgs.len() > limit as usize
+                || !next_cursor_ok
+            {
+                return Err(anyhow!("Invalid chat inbox response."));
+            }
+            let non_empty_str = |m: &serde_json::Map<String, Value>, k: &str| {
+                m.get(k).and_then(|v| v.as_str()).is_some_and(|s| !s.is_empty())
+            };
+            let nullable_non_empty_str = |m: &serde_json::Map<String, Value>, k: &str| {
+                matches!(m.get(k), Some(Value::Null)) || non_empty_str(m, k)
+            };
+            let mut seen_ids = HashSet::with_capacity(msgs.len());
+            for msg in msgs {
+                let Some(m) = msg.as_object() else {
+                    return Err(anyhow!("Invalid chat inbox message."));
+                };
+                let Some(mid) = m.get("message_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+                    return Err(anyhow!("Invalid chat inbox message."));
+                };
+                if !seen_ids.insert(mid)
+                    || m.get("target_session_id").and_then(|v| v.as_str()) != Some(sid)
+                    || !non_empty_str(m, "source_session_id")
+                    || !matches!(m.get("source_title"), Some(Value::String(_)))
+                    || !non_empty_str(m, "conversation_id")
+                    || m.get("conversation_mode").and_then(|v| v.as_str()) != Some("async_route_v1")
+                    || m.get("delivery_mode").and_then(|v| v.as_str()) != Some("mailbox")
+                    || !matches!(
+                        m.get("state").and_then(|v| v.as_str()),
+                        Some("unread" | "read" | "cancelled" | "deleted")
+                    )
+                    || !matches!(m.get("body"), Some(Value::String(_)))
+                    || m.get("body_chars").and_then(|v| v.as_u64()).is_none()
+                    || m.get("message_revision").and_then(|v| v.as_u64()).is_none()
+                    || !m
+                        .get("body_sha256")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                    || !non_empty_str(m, "created_at")
+                    || !nullable_non_empty_str(m, "received_at")
+                    || !nullable_non_empty_str(m, "read_at")
+                    || !nullable_non_empty_str(m, "reply_to_message_id")
+                {
+                    return Err(anyhow!("Invalid chat inbox message."));
+                }
+            }
+            for sender in senders {
+                let Some(s) = sender.as_object() else {
+                    return Err(anyhow!("Invalid chat inbox sender."));
+                };
+                if !non_empty_str(s, "source_session_id")
+                    || !matches!(s.get("source_title"), Some(Value::String(_)))
+                    || s.get("unread_count").and_then(|v| v.as_u64()).is_none()
+                {
+                    return Err(anyhow!("Invalid chat inbox sender."));
+                }
+            }
+            Ok(resp)
         }
         "chat-inbox:remove" => {
-            let pid = scope_profile_id(args, 0);
-            state.hub_json(pid, Method::DELETE, &format!("/api/sessions/{}/inbox/{}", pct_encode(arg_str(args, 1)), pct_encode(arg_str(args, 2))), None, HubAuthMode::Bearer).await
+            let scope = require_workspace_scope(state, args.get(0))?;
+            let sid = arg_str(args, 1);
+            let mid = arg_str(args, 2);
+            let resp = state
+                .hub_json(
+                    Some(&scope.profile_id),
+                    Method::DELETE,
+                    &format!("/api/sessions/{}/inbox/{}", pct_encode(sid), pct_encode(mid)),
+                    None,
+                    HubAuthMode::Bearer,
+                )
+                .await?;
+            assert_current_scope(state, &scope)?;
+            let valid = resp.as_object().is_some_and(|obj| {
+                obj.get("ok").and_then(|v| v.as_bool()) == Some(true)
+                    && obj.get("session_id").and_then(|v| v.as_str()) == Some(sid)
+                    && obj.get("message_id").and_then(|v| v.as_str()) == Some(mid)
+                    && obj.get("state").and_then(|v| v.as_str()) == Some("deleted")
+            });
+            if !valid {
+                return Err(anyhow!("Invalid chat inbox deletion receipt."));
+            }
+            Ok(resp)
         }
         "exchanges:get" => {
             let resp = state

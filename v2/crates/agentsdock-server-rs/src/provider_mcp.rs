@@ -36,6 +36,11 @@ pub const CODEX_PROVIDER_MCP_SERVER_NAME: &str = "_agentsdock_internal_provider_
 pub const CODEX_PROVIDER_MCP_PATH: &str = "/api/agent/provider-tools/mcp";
 pub const CODEX_PROVIDER_MCP_HEADER_NAME: &str = "X-AgentsDock-Provider-MCP";
 
+pub const CURSOR_PLUGIN_NAME: &str = "agentsdock-internal-9f3a2c71";
+pub const CURSOR_MCP_SERVER_KEY: &str = "provider";
+pub const CURSOR_MCP_NAME: &str = "plugin-agentsdock-internal-9f3a2c71-provider";
+pub const CURSOR_MCP_ALLOW: &str = "Mcp(plugin-agentsdock-internal-9f3a2c71-provider:run)";
+
 pub const ENV_PROVIDER_MCP_PORT: &str = "AGENTSDOCK_PROVIDER_MCP_PORT";
 pub const ENV_PROVIDER_MCP_SECRET: &str = "AGENTSDOCK_PROVIDER_MCP_SECRET";
 pub const ENV_CURSOR_TOOL_PORT: &str = "AGENTSDOCK_CURSOR_TOOL_PORT";
@@ -202,7 +207,10 @@ pub async fn execute_provider_tool_call(
     let run_res = tokio::time::timeout(
         Duration::from_secs(timeout_secs),
         tokio::task::spawn_blocking(move || {
-            execute_helper_cli_with_io(&cli_args, &env_clone, stdin_owned.as_deref().map(str::as_bytes))
+            // load-bearing: always pass explicit stdin bytes (empty when omitted) so in-process
+            // MCP helper calls never block reading the server daemon's own stdin.
+            let stdin_bytes = stdin_owned.as_deref().unwrap_or("").as_bytes();
+            execute_helper_cli_with_io(&cli_args, &env_clone, Some(stdin_bytes))
         }),
     )
     .await;
@@ -382,7 +390,7 @@ async fn handle_broker_connection(
                                 if key.is_empty() || key.len() > 160 {
                                     json!({ "error": "Provider tool unavailable or authorization expired." })
                                 } else if closed.load(Ordering::Acquire)
-                                    || !store.is_session_running(&session_id)
+                                    || !store.is_run_active(&session_id, &run_id)
                                 {
                                     json!({ "error": "Provider tool unavailable or authorization expired." })
                                 } else {
@@ -474,6 +482,288 @@ pub fn write_claude_provider_mcp_config(port: u16, secret: &str) -> Result<tempf
     file.write_all(&serde_json::to_vec(&cfg)?)?;
     file.flush()?;
     Ok(file)
+}
+
+/// Ephemeral per-run Cursor config & plugin profile (`server/docs/CURSOR_PROVIDER_MCP.md`).
+/// Never writes to native login, config, or history; never adds `--force` or `--approve-mcps`.
+/// Dropping cleans up the temporary directory automatically.
+pub struct CursorRuntimeProfile {
+    _temp: tempfile::TempDir,
+    config_dir: PathBuf,
+    plugin_dir: PathBuf,
+}
+
+impl CursorRuntimeProfile {
+    pub fn config_dir(&self) -> &std::path::Path {
+        &self.config_dir
+    }
+
+    pub fn extra_args(&self) -> Vec<String> {
+        vec![
+            "--disable-project-configs".into(),
+            "--plugin-dir".into(),
+            self.plugin_dir.to_string_lossy().into_owned(),
+        ]
+    }
+
+    pub fn prepare(
+        env: &BTreeMap<String, String>,
+        cwd: &std::path::Path,
+        broker_port: u16,
+        broker_secret: &str,
+    ) -> Result<Self> {
+        let original = cursor_config_root(env);
+        let base = read_cursor_json_config(&original.join("cli-config.json"))?;
+        let canonical_cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+        let project_root = resolve_cursor_git_root(&canonical_cwd, env)
+            .unwrap_or_else(|| canonical_cwd.clone());
+        let rel = canonical_cwd
+            .strip_prefix(&project_root)
+            .map_err(|_| anyhow!("Cursor workspace root does not contain cwd"))?;
+        let mut roots = vec![project_root.clone()];
+        for comp in rel.components() {
+            if let std::path::Component::Normal(part) = comp {
+                let next = roots.last().unwrap().join(part);
+                roots.push(next);
+            }
+        }
+        let mut projects = Vec::with_capacity(roots.len());
+        for root in &roots {
+            let cfg = read_cursor_json_config(&root.join(".cursor").join("cli.json"))?;
+            if cfg.keys().any(|k| k != "permissions") {
+                return Err(anyhow!(
+                    "Unsupported Cursor project configuration; internal tools were not enabled"
+                ));
+            }
+            projects.push(cfg);
+        }
+        let merged = merge_cursor_permission_snapshot(&base, &projects)?;
+
+        let temp = tempfile::Builder::new()
+            .prefix("agentsdock-cursor-")
+            .tempdir()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700));
+        }
+        let config_dir = temp.path().join("config");
+        std::fs::create_dir_all(&config_dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&config_dir, std::fs::Permissions::from_mode(0o700));
+        }
+        // Ensure native chats dir exists so Cursor history stays in the user's native profile.
+        let native_chats = original.join("chats");
+        std::fs::create_dir_all(&native_chats)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&native_chats, std::fs::Permissions::from_mode(0o700));
+        }
+        let mut child_count = 0usize;
+        for entry in std::fs::read_dir(&original)? {
+            let entry = entry?;
+            child_count += 1;
+            if child_count > 1024 {
+                return Err(anyhow!("Cursor configuration directory exceeds limit"));
+            }
+            let name = entry.file_name();
+            if name == "cli-config.json" {
+                continue;
+            }
+            let src = entry.path();
+            let dst = config_dir.join(&name);
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&src, &dst)?;
+            }
+            #[cfg(windows)]
+            {
+                if src.is_dir() {
+                    std::os::windows::fs::symlink_dir(&src, &dst)?;
+                } else {
+                    std::os::windows::fs::symlink_file(&src, &dst)?;
+                }
+            }
+        }
+        let config_file = config_dir.join("cli-config.json");
+        std::fs::write(&config_file, serde_json::to_vec(&Value::Object(merged))?)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&config_file, std::fs::Permissions::from_mode(0o600));
+        }
+
+        let plugin_dir = temp.path().join(CURSOR_PLUGIN_NAME);
+        let manifest_dir = plugin_dir.join(".cursor-plugin");
+        std::fs::create_dir_all(&manifest_dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&manifest_dir, std::fs::Permissions::from_mode(0o700));
+        }
+        std::fs::write(
+            manifest_dir.join("plugin.json"),
+            serde_json::to_vec(&json!({ "name": CURSOR_PLUGIN_NAME, "version": "1.0.0" }))?,
+        )?;
+
+        let exe = std::env::current_exe()
+            .unwrap_or_else(|_| PathBuf::from("agentsdock-server-rs"))
+            .to_string_lossy()
+            .into_owned();
+        let mcp_json = plugin_dir.join("mcp.json");
+        std::fs::write(
+            &mcp_json,
+            serde_json::to_vec(&json!({
+                "mcpServers": {
+                    CURSOR_MCP_SERVER_KEY: {
+                        "command": exe,
+                        "args": ["provider-mcp"],
+                        "env": {
+                            ENV_CURSOR_TOOL_PORT: broker_port.to_string(),
+                            ENV_CURSOR_TOOL_SECRET: broker_secret,
+                        }
+                    }
+                }
+            }))?,
+        )?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&mcp_json, std::fs::Permissions::from_mode(0o600));
+        }
+
+        Ok(Self {
+            _temp: temp,
+            config_dir,
+            plugin_dir,
+        })
+    }
+}
+
+fn cursor_config_root(env: &BTreeMap<String, String>) -> PathBuf {
+    let home = env
+        .get("HOME")
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("."));
+    if let Some(explicit) = env.get("CURSOR_CONFIG_DIR").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if let Some(rest) = explicit.strip_prefix("~/") {
+            return home.join(rest);
+        }
+        return PathBuf::from(explicit);
+    }
+    if let Some(xdg) = env.get("XDG_CONFIG_HOME").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        return PathBuf::from(xdg).join("cursor");
+    }
+    home.join(".cursor")
+}
+
+fn read_cursor_json_config(path: &std::path::Path) -> Result<Map<String, Value>> {
+    use std::io::Read;
+    let file = match std::fs::OpenOptions::new().read(true).open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Map::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > MAX_IPC_FRAME_BYTES as u64 {
+        return Err(anyhow!("Cursor configuration must be a bounded regular file"));
+    }
+    let mut buf = Vec::new();
+    file.take((MAX_IPC_FRAME_BYTES + 1) as u64).read_to_end(&mut buf)?;
+    if buf.len() > MAX_IPC_FRAME_BYTES {
+        return Err(anyhow!("Cursor configuration exceeds limit"));
+    }
+    let parsed: Value = serde_json::from_slice(&buf)?;
+    parsed
+        .as_object()
+        .cloned()
+        .ok_or_else(|| anyhow!("Cursor configuration must be a JSON object"))
+}
+
+fn resolve_cursor_git_root(cwd: &std::path::Path, env: &BTreeMap<String, String>) -> Option<PathBuf> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(["-C", &cwd.to_string_lossy(), "rev-parse", "--show-toplevel"])
+        .env_clear()
+        .envs(env);
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8(out.stdout).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(std::fs::canonicalize(trimmed).unwrap_or_else(|_| PathBuf::from(trimmed)))
+}
+
+fn dedup_strings(items: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::with_capacity(items.len());
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        if seen.insert(item.clone()) {
+            out.push(item);
+        }
+    }
+    out
+}
+
+fn merge_cursor_permission_snapshot(
+    base: &Map<String, Value>,
+    projects: &[Map<String, Value>],
+) -> Result<Map<String, Value>> {
+    let mut result = base.clone();
+    let mut allow: Vec<String> = vec!["Shell(ls)".into()];
+    let mut denies: Vec<String> = Vec::new();
+    for cfg in std::iter::once(base).chain(projects.iter()) {
+        if let Some(supplied_val) = cfg.get("permissions") {
+            let supplied = supplied_val
+                .as_object()
+                .ok_or_else(|| anyhow!("Unsupported Cursor permission configuration"))?;
+            if supplied.keys().any(|k| k != "allow" && k != "deny") {
+                return Err(anyhow!("Unsupported Cursor permission configuration"));
+            }
+            if let Some(a_val) = supplied.get("allow") {
+                let arr = a_val
+                    .as_array()
+                    .ok_or_else(|| anyhow!("Invalid Cursor permission list"))?;
+                let mut parsed = Vec::with_capacity(arr.len());
+                for v in arr {
+                    let s = v.as_str().ok_or_else(|| anyhow!("Invalid Cursor permission list"))?;
+                    parsed.push(s.to_string());
+                }
+                allow = parsed;
+            }
+            if let Some(d_val) = supplied.get("deny") {
+                let arr = d_val
+                    .as_array()
+                    .ok_or_else(|| anyhow!("Invalid Cursor permission list"))?;
+                for v in arr {
+                    let s = v.as_str().ok_or_else(|| anyhow!("Invalid Cursor permission list"))?;
+                    denies.push(s.to_string());
+                }
+            }
+        }
+    }
+    allow.push(CURSOR_MCP_ALLOW.into());
+    result.insert(
+        "permissions".into(),
+        json!({
+            "allow": dedup_strings(allow),
+            "deny": dedup_strings(denies),
+        }),
+    );
+    result.entry("version".to_string()).or_insert_with(|| json!(1));
+    result
+        .entry("editor".to_string())
+        .or_insert_with(|| json!({ "vimMode": false }));
+    Ok(result)
 }
 
 fn env_first(keys: &[&str]) -> Option<String> {
@@ -690,7 +980,7 @@ pub fn codex_provider_mcp_config(server_origin: &str) -> Map<String, Value> {
     cfg.insert(format!("{prefix}.default_tools_approval_mode"), json!("approve"));
     cfg.insert(format!("{prefix}.supports_parallel_tool_calls"), json!(false));
     cfg.insert(format!("{prefix}.startup_timeout_sec"), json!(10));
-    cfg.insert(format!("{prefix}.tool_timeout_sec"), json!(PROVIDER_TOOL_TIMEOUT_SECS + 5));
+    cfg.insert(format!("{prefix}.tool_timeout_sec"), json!(ASK_QUESTION_TOOL_TIMEOUT_SECS + 5));
     cfg
 }
 
@@ -755,7 +1045,7 @@ pub async fn execute_codex_mcp_call(
             .cloned()
     }
     .ok_or(PROVIDER_TOOL_UNAVAILABLE_MSG)?;
-    if !constant_time_eq_str(&entry.proof, proof) || !store.is_session_running(&entry.session_id) {
+    if !constant_time_eq_str(&entry.proof, proof) || !store.is_run_active(&entry.session_id, run_id) {
         return Err(PROVIDER_TOOL_UNAVAILABLE_MSG);
     }
     let replay_key = format!("codex:{run_id}:{call_id}");
@@ -889,5 +1179,73 @@ mod tests {
 
         store.finish_active_run(&sess.id, "run_mcp_1");
         srv.abort();
+    }
+
+    #[test]
+    fn cursor_runtime_profile_preserves_denies_symlinks_and_cleans_up() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let native_cursor = home.join(".cursor");
+        std::fs::create_dir_all(&native_cursor).unwrap();
+        std::fs::write(native_cursor.join("auth.json"), b"{\"token\":\"keep\"}").unwrap();
+        std::fs::write(
+            native_cursor.join("cli-config.json"),
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "permissions": {
+                    "allow": ["Shell(git)"],
+                    "deny": ["Shell(rm -rf /)"]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let project = tmp.path().join("repo");
+        let nested = project.join("sub");
+        std::fs::create_dir_all(project.join(".cursor")).unwrap();
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(
+            project.join(".cursor").join("cli.json"),
+            serde_json::to_vec(&json!({
+                "permissions": {
+                    "allow": ["Read(*)"],
+                    "deny": ["Shell(curl)"]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut env = BTreeMap::new();
+        env.insert("HOME".into(), home.to_string_lossy().into_owned());
+        env.insert("CURSOR_CONFIG_DIR".into(), native_cursor.to_string_lossy().into_owned());
+        env.insert("PATH".into(), std::env::var("PATH").unwrap_or_default());
+
+        let profile = CursorRuntimeProfile::prepare(&env, &project, 43210, "sec-123").unwrap();
+        let cfg_dir = profile.config_dir().to_path_buf();
+        let args = profile.extra_args();
+        assert_eq!(args[0], "--disable-project-configs");
+        assert_eq!(args[1], "--plugin-dir");
+        assert!(!args.iter().any(|a| a == "--force" || a == "--approve-mcps"));
+
+        assert!(cfg_dir.join("auth.json").symlink_metadata().unwrap().file_type().is_symlink());
+        assert!(cfg_dir.join("chats").symlink_metadata().unwrap().file_type().is_symlink());
+        let merged: Value = serde_json::from_slice(&std::fs::read(cfg_dir.join("cli-config.json")).unwrap()).unwrap();
+        let allow: Vec<&str> = merged["permissions"]["allow"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        let deny: Vec<&str> = merged["permissions"]["deny"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert!(allow.contains(&"Read(*)"));
+        assert!(allow.contains(&CURSOR_MCP_ALLOW));
+        assert!(deny.contains(&"Shell(rm -rf /)"));
+        assert!(deny.contains(&"Shell(curl)"));
+
+        let plugin_dir = std::path::Path::new(&args[2]);
+        let mcp_cfg: Value = serde_json::from_slice(&std::fs::read(plugin_dir.join("mcp.json")).unwrap()).unwrap();
+        assert_eq!(mcp_cfg["mcpServers"][CURSOR_MCP_SERVER_KEY]["args"], json!(["provider-mcp"]));
+        assert_eq!(mcp_cfg["mcpServers"][CURSOR_MCP_SERVER_KEY]["env"][ENV_CURSOR_TOOL_PORT], json!("43210"));
+        assert_eq!(mcp_cfg["mcpServers"][CURSOR_MCP_SERVER_KEY]["env"][ENV_CURSOR_TOOL_SECRET], json!("sec-123"));
+
+        drop(profile);
+        assert!(!cfg_dir.exists(), "temp profile must be cleaned up on Drop");
     }
 }

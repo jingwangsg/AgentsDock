@@ -5984,6 +5984,51 @@ describe('bootstrap', () => {
     resolveRoutes({ routes: [freshRoute], max_routes: 16 })
     await vi.waitFor(() => expect(useAppStore.getState().agentRoutesBySession['chat-a']?.routes).toEqual([freshRoute]))
   })
+
+  it('refreshes agentRoutesBySession when agent_handoff_route_* live events arrive', async () => {
+    const handlers = new Map<string, (payload: any) => void>()
+    const list = vi.fn().mockResolvedValue({ routes: [], max_routes: 16 })
+    Object.defineProperty(window, 'agentsDock', {
+      configurable: true,
+      value: {
+        bootstrap: vi.fn().mockResolvedValue({
+          settings: { serverUrl: 'http://example.test', hasAccessToken: false, serverSetupComplete: true },
+          health: null, sessions: [], jobs: [], runtimeCatalog: null,
+          folderOrder: [], collapsedFolders: [], archivedCollapsed: false
+        }),
+        native: { log: vi.fn().mockResolvedValue(undefined), setBadge: vi.fn().mockResolvedValue(undefined) },
+        agentRoutes: { list },
+        events: { on: vi.fn((channel: string, handler: (payload: any) => void) => { handlers.set(channel, handler); return () => {} }) }
+      } as unknown as AgentsDockAPI
+    })
+    useAppStore.setState({
+      initialized: false, profiles: [], activeProfileId: null, profileGeneration: 0,
+      sessions: [], selectedSessionId: null, chatPanes: { primary: null, secondary: null },
+      snapshots: {}, connected: false, agentRoutesBySession: {}
+    })
+    await useAppStore.getState().initialize()
+    useAppStore.setState({
+      activeProfileId: 'profile-a', profileGeneration: 7,
+      profiles: [{ id: 'profile-a', name: 'Server', serverIdentity: 'server-a' } as PublicServerProfile],
+      sessions: [sessionFor('chat-a')], selectedSessionId: 'chat-a',
+      chatPanes: { primary: 'chat-a', secondary: null }, focusedChatPane: 'primary',
+      health: { ...durableRouteHealth(), server_identity: 'server-a' }, connected: true,
+      agentRoutesBySession: {}
+    })
+
+    for (const [index, type] of (['agent_handoff_route_created', 'agent_handoff_route_updated', 'agent_handoff_route_deleted'] as const).entries()) {
+      list.mockClear()
+      handlers.get('server:event')?.({
+        profileId: 'profile-a',
+        profileGeneration: 7,
+        event: { id: `route-evt-${index}`, seq: index + 1, session_id: 'chat-a', ts: '2026-12-09T00:00:00Z', type }
+      })
+      await vi.waitFor(() => expect(list).toHaveBeenCalledWith(
+        { profileId: 'profile-a', profileGeneration: 7, serverIdentity: 'server-a' },
+        'chat-a'
+      ))
+    }
+  })
 })
 
 describe('live reasoning summary store integration', () => {

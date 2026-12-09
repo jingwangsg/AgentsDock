@@ -1267,7 +1267,7 @@ impl ServerStore {
             "live_exchanges": true,
             "handover_template": true,
             "digest": true,
-            "actions": ["route", "request_reply", "instruction", "final_result"],
+            "actions": ["route", "request_reply", "instruction"],
             "default_action": "route",
             "artifact_grants": false,
             "supported_target_backends": ["codex", "claude", "cursor", "gemini"],
@@ -1887,6 +1887,8 @@ impl ServerStore {
             .local
             .get_session(PROFILE_LOCAL, session_id)?
             .ok_or_else(|| anyhow!("session not found: {}", session_id))?;
+        let prev_archived = sess.archived;
+        let prev_handover = sess.handover_and_archive;
         let mut cancel_auto_title = false;
         if let Some(t) = patch.get("title").and_then(|v| v.as_str()) {
             sess.title = t.to_string();
@@ -1910,6 +1912,7 @@ impl ServerStore {
             sess.archived = a;
             sess.archived_at = if a { Some(Utc::now().to_rfc3339()) } else { None };
             if a {
+                sess.handover_and_archive = false;
                 cancel_auto_title = true;
             }
         }
@@ -2076,6 +2079,24 @@ impl ServerStore {
         let _ = self.summary_tx.send(sess.clone());
         if cancel_auto_title {
             crate::session_titles::cancel_generated_title(session_id);
+        }
+        let archived_changed = sess.archived != prev_archived;
+        let handover_cleared = (prev_handover && !sess.handover_and_archive)
+            || patch.get("handover_and_archive").and_then(|v| v.as_bool()) == Some(false)
+            || (sess.archived && !prev_archived);
+        if archived_changed || handover_cleared {
+            if let Some(queue) = self.queue_owner.read().upgrade() {
+                if handover_cleared {
+                    if let Some(mb) = queue.mailbox() {
+                        mb.clear_handover_for_target(session_id);
+                    }
+                }
+                if archived_changed {
+                    if let Some(cs) = queue.cross_server_mail() {
+                        cs.on_session_archive_changed(session_id, sess.archived);
+                    }
+                }
+            }
         }
         Ok(sess)
     }
@@ -2457,6 +2478,14 @@ impl ServerStore {
         })();
         self.deleting_sessions.lock().remove(session_id);
         if matches!(res, Ok(true)) {
+            if let Some(queue) = self.queue_owner.read().upgrade() {
+                if let Some(mb) = queue.mailbox() {
+                    mb.on_session_deleted(session_id);
+                }
+                if let Some(cs) = queue.cross_server_mail() {
+                    cs.on_session_deleted(session_id);
+                }
+            }
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 let sid = session_id.to_string();
                 handle.spawn(async move {
@@ -2614,10 +2643,75 @@ impl ServerStore {
     }
 
     pub fn run_purpose(&self, session_id: &str, run_id: &str) -> Option<String> {
-        self.scheduled_run_meta
+        if self
+            .scheduled_run_meta
             .lock()
             .contains_key(&(session_id.to_string(), run_id.to_string()))
-            .then(|| "scheduled_job".to_string())
+        {
+            return Some("scheduled_job".to_string());
+        }
+        self.load_session_events_by_types(session_id, &["turn_started"])
+            .ok()
+            .and_then(|evs| {
+                evs.into_iter()
+                    .rev()
+                    .find(|e| e.run_id.as_deref() == Some(run_id))
+                    .and_then(|e| {
+                        e.purpose
+                            .or_else(|| {
+                                e.extra
+                                    .get("purpose")
+                                    .and_then(|v| v.as_str())
+                                    .map(ToString::to_string)
+                            })
+                    })
+                    .filter(|p| !p.trim().is_empty())
+            })
+    }
+
+    pub fn run_chat_references(
+        &self,
+        session_id: &str,
+        run_id: &str,
+    ) -> Vec<agentsdock_proto::ChatReference> {
+        self.load_session_events_by_types(session_id, &["turn_started"])
+            .ok()
+            .and_then(|evs| {
+                evs.into_iter()
+                    .rev()
+                    .find(|e| e.run_id.as_deref() == Some(run_id))
+                    .map(|e| e.chat_references)
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn run_exchange_context(&self, session_id: &str, run_id: &str) -> (Option<String>, Option<String>) {
+        self.load_session_events_by_types(session_id, &["turn_started"])
+            .ok()
+            .and_then(|evs| {
+                evs.into_iter()
+                    .rev()
+                    .find(|e| e.run_id.as_deref() == Some(run_id))
+                    .map(|e| {
+                        let ex_id = e
+                            .extra
+                            .get("cross_chat_exchange_id")
+                            .or_else(|| e.extra.get("exchange_id"))
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string);
+                        let route_id = e
+                            .extra
+                            .get("response_route_id")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string);
+                        (ex_id, route_id)
+                    })
+            })
+            .unwrap_or((None, None))
     }
 
     pub fn is_run_active(&self, session_id: &str, run_id: &str) -> bool {
@@ -3009,12 +3103,23 @@ impl ServerStore {
             .remove(&(session_id.to_string(), run_id.to_string()));
         if let Some(entry) = removed {
             let _ = self.set_session_running(session_id, false);
-            if !entry.stopping {
-                if let Some(queue) = self.queue_owner.read().upgrade() {
+            if let Some(queue) = self.queue_owner.read().upgrade() {
+                if let Some(mb) = queue.mailbox() {
+                    mb.complete_wake(session_id, run_id);
+                }
+                if !entry.stopping {
                     let session_id = session_id.to_owned();
                     tokio::spawn(async move {
-                        if let Err((status, detail)) = queue.drain_next_queued_turn(&session_id).await {
-                            tracing::warn!(%session_id, %status, %detail, "Could not start the next queued turn");
+                        match queue.drain_next_queued_turn(&session_id).await {
+                            Ok(None) => {
+                                if let Some(mb) = queue.mailbox() {
+                                    mb.wake_notify.notify_one();
+                                }
+                            }
+                            Ok(Some(_)) => {}
+                            Err((status, detail)) => {
+                                tracing::warn!(%session_id, %status, %detail, "Could not start the next queued turn");
+                            }
                         }
                     });
                 }

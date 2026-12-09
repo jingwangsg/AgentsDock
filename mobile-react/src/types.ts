@@ -711,7 +711,7 @@ export interface AgentCrossChatRoute {
 
 export interface AgentCrossChatRoutesSnapshot {
   routes: AgentCrossChatRoute[]
-  max_routes: number
+  max_routes: number | null
 }
 
 export interface DeleteAgentCrossChatRouteResponse {
@@ -999,6 +999,9 @@ export interface CrossChatHandoff extends CrossChatHandoffSummary {
   body: string
   body_chars: number
   body_sha256: string
+  target_body?: string | null
+  message_edited_by_user?: boolean | null
+  message_revision?: number | null
 }
 
 export type CrossChatExchangeStatus = 'waiting_request' | 'active' | 'completed' | 'failed' | 'cancelled' | 'expired'
@@ -1211,6 +1214,8 @@ export interface Event {
   conversation_mode?: 'async_route_v1' | null
   delivery_mode?: 'mailbox' | null
   inbox_state?: 'unread' | 'read' | 'cancelled' | 'deleted' | null
+  message_edited_by_user?: boolean | null
+  message_revision?: number | null
   received_at?: string | null
   read_at?: string | null
   conversation_id?: string | null
@@ -1271,7 +1276,7 @@ export interface Event {
   kind?: string | null
   title?: string | null
   recipients?: Array<{ kind: 'server' | 'human' | 'all'; display_name: string }> | null
-  attachments?: number | null
+  attachments?: number | AgentFile[] | null
   error?: JsonValue
   emergency_alert?: EmergencyAlert | null
   emergency_alert_id?: string | null

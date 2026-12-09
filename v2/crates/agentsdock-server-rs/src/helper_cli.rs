@@ -476,10 +476,10 @@ struct AuthorityLeaseContext {
     token: String,
     server_origin: String,
     session_id: String,
-    #[allow(dead_code)]
     run_id: String,
     helper_socket: Option<PathBuf>,
     exchange_id: Option<String>,
+    response_route_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -736,11 +736,23 @@ fn load_authority_context(
         });
 
     let exchange_id = env
-        .get("AGENTSDOCK_EXCHANGE_ID")
+        .get("AGENTSDOCK_CROSS_CHAT_RESPONSE_EXCHANGE_ID")
+        .or_else(|| env.get("AGENTSDOCK_EXCHANGE_ID"))
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .or_else(|| {
             val.get("exchange_id")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+
+    let response_route_id = env
+        .get("AGENTSDOCK_CROSS_CHAT_RESPONSE_ROUTE_ID")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            val.get("response_route_id")
                 .and_then(Value::as_str)
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
@@ -753,6 +765,7 @@ fn load_authority_context(
         run_id,
         helper_socket,
         exchange_id,
+        response_route_id,
     })
 }
 
@@ -859,78 +872,373 @@ fn handle_chats(
     stdin: Option<&[u8]>,
 ) -> std::result::Result<Value, CliErr> {
     let Some(cmd) = args.first().map(String::as_str) else {
-        return Err(CliErr::usage("chats requires a subcommand (list, title, send, ask, new, respond-current, archive, unarchive, mark-read, mark-unread, pin, unpin, move)"));
+        return Err(CliErr::usage("chats requires a subcommand (list, inbox, read, wait, title, send, ask, new, respond-current, archive, unarchive, mark-read, mark-unread, pin, unpin, move)"));
     };
     let rest = &args[1..];
     match cmd {
-        "list" => api_json(ctx, "GET", "/api/agent/cross-chat/routes", None),
-        "inbox" => api_json(ctx, "GET", "/api/agent/cross-chat/inbox", None),
+        "list" => {
+            let p = parse_args(rest, &["json"])?;
+            let mut q = Vec::new();
+            if let Some(c) = p.flags.get("cursor").map(String::as_str).filter(|s| !s.is_empty()) {
+                q.push(format!("cursor={}", pct_encode(c)));
+            }
+            if let Some(rid) = p
+                .flags
+                .get("route-id")
+                .or_else(|| p.flags.get("route"))
+                .map(String::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                q.push(format!("route_id={}", pct_encode(rid)));
+            }
+            let path = if q.is_empty() {
+                "/api/agent/cross-chat/routes".to_string()
+            } else {
+                format!("/api/agent/cross-chat/routes?{}", q.join("&"))
+            };
+            api_json(ctx, "GET", &path, None)
+        }
+        "inbox" => {
+            let p = parse_args(rest, &["json"])?;
+            let mut q = Vec::new();
+            if let Some(c) = p.flags.get("cursor").map(String::as_str).filter(|s| !s.is_empty()) {
+                q.push(format!("cursor={}", pct_encode(c)));
+            }
+            if let Some(lim) = p.flags.get("limit").map(String::as_str).filter(|s| !s.is_empty()) {
+                q.push(format!("limit={}", pct_encode(lim)));
+            }
+            if let Some(rid) = p
+                .flags
+                .get("route-id")
+                .or_else(|| p.flags.get("route"))
+                .map(String::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                q.push(format!("route_id={}", pct_encode(rid)));
+            }
+            let path = if q.is_empty() {
+                "/api/agent/cross-chat/inbox".to_string()
+            } else {
+                format!("/api/agent/cross-chat/inbox?{}", q.join("&"))
+            };
+            api_json(ctx, "GET", &path, None)
+        }
+        "read" => {
+            let p = parse_args(rest, &["json"])?;
+            let sender = p
+                .flags
+                .get("sender")
+                .or_else(|| p.flags.get("source-session-id"))
+                .or_else(|| p.positionals.first())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| CliErr::usage("chats read requires --sender SOURCE_SESSION_ID"))?;
+            let request_id = p
+                .flags
+                .get("request-id")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("read_{}", Uuid::new_v4().simple()));
+            let after_seq = match p.flags.get("after-seq").or_else(|| p.flags.get("cursor")) {
+                Some(raw) => raw
+                    .trim()
+                    .parse::<i64>()
+                    .map_err(|_| CliErr::usage("invalid --after-seq/--cursor integer"))?,
+                None => 0,
+            };
+            let limit = match p.flags.get("limit") {
+                Some(raw) => raw
+                    .trim()
+                    .parse::<i64>()
+                    .map_err(|_| CliErr::usage("invalid --limit integer"))?,
+                None => 25,
+            };
+            api_json(
+                ctx,
+                "POST",
+                "/api/agent/cross-chat/inbox/read",
+                Some(json!({
+                    "source_session_id": sender,
+                    "request_id": request_id,
+                    "after_seq": after_seq,
+                    "limit": limit,
+                })),
+            )
+        }
+        "wait" => {
+            let p = parse_args(rest, &["json"])?;
+            let exchange = p
+                .flags
+                .get("exchange")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| CliErr::usage("chats wait requires --exchange ID"))?;
+            let leg = p
+                .flags
+                .get("inbound-leg")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| CliErr::usage("chats wait requires --inbound-leg ID"))?;
+            let lease = p
+                .flags
+                .get("lease")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| CliErr::usage("chats wait requires --lease ID"))?;
+            let timeout = match p.flags.get("timeout-seconds") {
+                Some(raw) => raw
+                    .trim()
+                    .parse::<u64>()
+                    .map_err(|_| CliErr::usage("invalid --timeout-seconds integer"))?,
+                None => 20,
+            };
+            let path = format!(
+                "/api/agent/cross-chat/exchanges/{}/legs/{}/live-response?lease_id={}&timeout_seconds={}",
+                pct_encode(exchange),
+                pct_encode(leg),
+                pct_encode(lease),
+                timeout
+            );
+            api_json_with_timeout(ctx, "GET", &path, None, Duration::from_secs(timeout.saturating_add(15)))
+        }
         "title" => {
-            let p = parse_args(rest, &[])?;
-            let title = p.positionals.join(" ").trim().to_string();
+            let p = parse_args(rest, &["json"])?;
+            let title = p
+                .flags
+                .get("title")
+                .cloned()
+                .unwrap_or_else(|| p.positionals.join(" "))
+                .trim()
+                .to_string();
             if title.is_empty() {
                 return Err(CliErr::usage("chats title requires a TITLE"));
             }
             let mut body = Map::new();
             body.insert("title".into(), json!(title));
-            if let Some(rid) = p.flags.get("route") {
+            if let Some(rid) = p.flags.get("route").or_else(|| p.flags.get("route-id")) {
                 body.insert("route_id".into(), json!(rid));
             }
             api_json(ctx, "POST", "/api/agent/cross-chat/title", Some(Value::Object(body)))
         }
         "send" | "ask" => {
-            let p = parse_args(rest, &[])?;
-            let msg = read_body_text(p.flags.get("message"), stdin, "message")?;
-            let wait_for_response = cmd == "ask";
-            let action = if wait_for_response { "question" } else { "instruction" };
+            let p = parse_args(rest, &["async-response", "message-stdin", "wait", "json"])?;
+            let msg_flag = if p.bools.get("message-stdin").copied().unwrap_or(false) {
+                None
+            } else {
+                p.flags.get("message")
+            };
+            let msg = read_body_text(msg_flag, stdin, "message")?;
+            let async_response = p.bools.get("async-response").copied().unwrap_or(false);
+            let mode = p
+                .flags
+                .get("mode")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let explicit_wait = p.bools.get("wait").copied().unwrap_or(false);
+            let wait_for_response = (cmd == "ask" || explicit_wait)
+                && !async_response
+                && mode.as_deref() != Some("async_route_v1");
+            let action = if cmd == "ask" { "question" } else { "instruction" };
+
+            let mut attachments: Vec<String> = Vec::new();
+            let mut att_sig = String::new();
+            if let Some(raw_atts) = p.multi_flags.get("attach") {
+                for raw in raw_atts {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let path = Path::new(trimmed);
+                    let abs = if path.is_absolute() {
+                        path.to_path_buf()
+                    } else {
+                        std::env::current_dir()
+                            .map_err(|e| CliErr::runtime(format!("resolve cwd: {e}")))?
+                            .join(path)
+                    };
+                    let meta = fs::metadata(&abs).map_err(|_| {
+                        CliErr::usage(format!("--attach file not found: {}", abs.display()))
+                    })?;
+                    if !meta.is_file() {
+                        return Err(CliErr::usage(format!(
+                            "--attach must reference a regular file: {}",
+                            abs.display()
+                        )));
+                    }
+                    let abs_str = abs.to_string_lossy().into_owned();
+                    let mtime_ns = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0);
+                    att_sig.push_str(&format!("\0attach:{}:{}:{}", abs_str, meta.len(), mtime_ns));
+                    attachments.push(abs_str);
+                }
+            }
+
+            let destination = p
+                .flags
+                .get("route")
+                .or_else(|| p.flags.get("route-id"))
+                .or_else(|| p.flags.get("target"))
+                .cloned()
+                .unwrap_or_default();
+            let reply_to = p
+                .flags
+                .get("reply-to")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let idempotency_key = p
+                .flags
+                .get("idempotency-key")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    use sha2::{Digest, Sha256};
+                    let mut h = Sha256::new();
+                    h.update(ctx.session_id.as_bytes());
+                    h.update(b"\0");
+                    h.update(ctx.run_id.as_bytes());
+                    h.update(b"\0");
+                    h.update(cmd.as_bytes());
+                    h.update(b"\0");
+                    h.update(destination.as_bytes());
+                    h.update(b"\0");
+                    h.update(msg.as_bytes());
+                    if let Some(ref rt) = reply_to {
+                        h.update(b"\0reply:");
+                        h.update(rt.as_bytes());
+                    }
+                    h.update(att_sig.as_bytes());
+                    format!("cli_{}", hex::encode(h.finalize()))
+                });
+
+            let timeout_secs = match p.flags.get("timeout-seconds") {
+                Some(ts) => Some(
+                    ts.trim()
+                        .parse::<u64>()
+                        .map_err(|_| CliErr::usage("invalid --timeout-seconds integer"))?,
+                ),
+                None => None,
+            };
+
             let mut body = Map::new();
             body.insert("body".into(), json!(msg));
             body.insert("action".into(), json!(action));
             body.insert("wait_for_response".into(), json!(wait_for_response));
-            if let Some(reply_to) = p.flags.get("reply-to") {
-                body.insert("reply_to_message_id".into(), json!(reply_to));
+            body.insert("idempotency_key".into(), json!(idempotency_key));
+            if let Some(ref m) = mode {
+                body.insert("mode".into(), json!(m));
             }
-            if let Some(rid) = p.flags.get("route") {
+            if let Some(ref rt) = reply_to {
+                body.insert("reply_to_message_id".into(), json!(rt));
+            }
+            if !attachments.is_empty() {
+                body.insert("attachments".into(), json!(attachments));
+            }
+            if let Some(secs) = timeout_secs {
+                body.insert("response_timeout_seconds".into(), json!(secs));
+            }
+            let sent = if let Some(rid) = p.flags.get("route").or_else(|| p.flags.get("route-id")) {
                 let path = format!("/api/agent/cross-chat/routes/{}/handoffs", pct_encode(rid));
-                api_json(ctx, "POST", &path, Some(Value::Object(body)))
+                api_json(ctx, "POST", &path, Some(Value::Object(body)))?
             } else if let Some(target) = p.flags.get("target") {
                 body.insert("target_session_id".into(), json!(target));
-                api_json(ctx, "POST", "/api/agent/cross-chat/handoffs", Some(Value::Object(body)))
+                api_json(ctx, "POST", "/api/agent/cross-chat/handoffs", Some(Value::Object(body)))?
             } else {
-                Err(CliErr::usage(format!("chats {cmd} requires --route ID")))
+                return Err(CliErr::usage(format!("chats {cmd} requires --route ID")));
+            };
+            if wait_for_response {
+                if let (Some(eid), Some(lid), Some(lease)) = (
+                    sent.get("exchange_id").and_then(Value::as_str),
+                    sent.get("inbound_leg_id").and_then(Value::as_str),
+                    sent.get("wait_lease_id").and_then(Value::as_str),
+                ) {
+                    let wait_t = timeout_secs.unwrap_or(30).clamp(1, 300);
+                    let wait_path = format!(
+                        "/api/agent/cross-chat/exchanges/{}/legs/{}/live-response?lease_id={}&timeout_seconds={}",
+                        pct_encode(eid),
+                        pct_encode(lid),
+                        pct_encode(lease),
+                        wait_t
+                    );
+                    if let Ok(mut waited) = api_json_with_timeout(
+                        ctx,
+                        "GET",
+                        &wait_path,
+                        None,
+                        Duration::from_secs(wait_t.saturating_add(15)),
+                    ) {
+                        if waited.get("exchange").is_none() {
+                            if let Some(ex) = sent.get("exchange") {
+                                waited["exchange"] = ex.clone();
+                            }
+                        }
+                        return Ok(waited);
+                    }
+                }
             }
+            Ok(sent)
         }
         "new" => {
-            let p = parse_args(rest, &[])?;
-            let title = p.positionals.join(" ").trim().to_string();
+            let p = parse_args(rest, &["json"])?;
+            let title = p
+                .flags
+                .get("title")
+                .cloned()
+                .unwrap_or_else(|| p.positionals.join(" "))
+                .trim()
+                .to_string();
             if title.is_empty() {
                 return Err(CliErr::usage("chats new requires a TITLE"));
             }
             let mut body = Map::new();
             body.insert("title".into(), json!(title));
-            for key in ["backend", "model", "effort", "cwd", "folder"] {
+            for key in ["backend", "model", "effort", "cwd", "folder", "idempotency-key"] {
                 if let Some(val) = p.flags.get(key) {
-                    body.insert(key.into(), json!(val));
+                    let out_key = if key == "idempotency-key" { "idempotency_key" } else { key };
+                    body.insert(out_key.into(), json!(val));
                 }
             }
             api_json(ctx, "POST", "/api/agent/cross-chat/new-chat", Some(Value::Object(body)))
         }
         "respond-current" => {
-            let p = parse_args(rest, &[])?;
-            let exchange_id = p
+            let p = parse_args(rest, &["request-response", "message-stdin", "json"])?;
+            let msg_flag = if p.bools.get("message-stdin").copied().unwrap_or(false) {
+                None
+            } else {
+                p.flags.get("message")
+            };
+            let msg = read_body_text(msg_flag, stdin, "response message")?;
+            if let Some(exchange_id) = p
                 .flags
                 .get("exchange")
                 .cloned()
                 .or_else(|| ctx.exchange_id.clone())
-                .ok_or_else(|| {
-                    CliErr::usage("chats respond-current requires --exchange ID or AGENTSDOCK_EXCHANGE_ID")
-                })?;
-            let msg = read_body_text(p.flags.get("message"), stdin, "response message")?;
-            let path = format!(
-                "/api/agent/cross-chat/exchanges/{}/responses",
-                pct_encode(&exchange_id)
-            );
-            api_json(ctx, "POST", &path, Some(json!({ "body": msg })))
+            {
+                let path = format!(
+                    "/api/agent/cross-chat/exchanges/{}/responses",
+                    pct_encode(&exchange_id)
+                );
+                return api_json(ctx, "POST", &path, Some(json!({ "body": msg })));
+            }
+            if let Some(rid) = p
+                .flags
+                .get("route")
+                .or_else(|| p.flags.get("route-id"))
+                .cloned()
+                .or_else(|| ctx.response_route_id.clone())
+            {
+                let path = format!("/api/agent/cross-chat/routes/{}/handoffs", pct_encode(&rid));
+                return api_json(
+                    ctx,
+                    "POST",
+                    &path,
+                    Some(json!({ "body": msg, "action": "instruction", "mode": "async_route_v1" })),
+                );
+            }
+            Err(CliErr::usage("chats respond-current requires --exchange ID, --route ID, or AGENTSDOCK_EXCHANGE_ID"))
         }
         "archive" | "unarchive" | "mark-read" | "mark-unread" | "pin" | "unpin" | "delete" => {
             let p = parse_args(rest, &[])?;
@@ -1568,18 +1876,19 @@ fn send_request_with_timeout(
     #[cfg(unix)]
     if let Some(sock_path) = ctx.helper_socket.as_deref() {
         if sock_path.exists() {
-            let mut stream = std::os::unix::net::UnixStream::connect(sock_path)
-                .with_context(|| format!("connect UDS {}", sock_path.display()))?;
-            let _ = stream.set_read_timeout(Some(timeout));
-            let _ = stream.set_write_timeout(Some(timeout));
-            return exchange_http1(
-                &mut stream,
-                "127.0.0.1",
-                method,
-                path_and_query,
-                &ctx.token,
-                body,
-            );
+            if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(sock_path) {
+                let _ = stream.set_read_timeout(Some(timeout));
+                let _ = stream.set_write_timeout(Some(timeout));
+                return exchange_http1(
+                    &mut stream,
+                    "127.0.0.1",
+                    method,
+                    path_and_query,
+                    &ctx.token,
+                    body,
+                );
+            }
+            // Fall through to TCP server_origin when a stale helper.sock cannot be connected.
         }
     }
 
@@ -1966,6 +2275,8 @@ mod tests {
                 "ask".into(),
                 "--route".into(),
                 route_id.clone(),
+                "--timeout-seconds".into(),
+                "1".into(),
                 "--message".into(),
                 "status check?".into(),
             ],
@@ -1976,6 +2287,40 @@ mod tests {
         let ask_json: Value = serde_json::from_str(&ask_out.stdout).unwrap();
         let exchange_id = ask_json["exchange"]["exchange_id"].as_str().unwrap().to_string();
 
+        // Requester cannot respond to its own exchange (403 ownership check).
+        let spoof_resp = execute_helper_cli_with_io(
+            &[
+                "chats".into(),
+                "respond-current".into(),
+                "--exchange".into(),
+                exchange_id.clone(),
+                "--message".into(),
+                "spoofed".into(),
+            ],
+            &env,
+            None,
+        );
+        assert_ne!(spoof_resp.exit_code, 0, "requester must not be allowed to answer its own exchange");
+
+        // Peer session responds with its own capability lease.
+        let (peer_minted, _peer_lease) = registry
+            .mint_leased(MintCapabilityRequest::new(
+                &peer_sess.id,
+                "run_uds_peer_1",
+                [AgentScope::Chats],
+            ))
+            .unwrap();
+        let peer_env = HashMap::from([
+            (
+                "AGENTSDOCK_PROVIDER_AUTHORITY_FILE".to_string(),
+                peer_minted.authority_file.to_string_lossy().to_string(),
+            ),
+            (
+                "AGENTSDOCK_HELPER_SOCKET".to_string(),
+                sock_path.to_string_lossy().to_string(),
+            ),
+            ("AGENTSDOCK_CHAT_ID".to_string(), peer_sess.id.clone()),
+        ]);
         let resp_out = execute_helper_cli_with_io(
             &[
                 "chats".into(),
@@ -1985,7 +2330,7 @@ mod tests {
                 "--message".into(),
                 "all green".into(),
             ],
-            &env,
+            &peer_env,
             None,
         );
         assert_eq!(resp_out.exit_code, 0, "respond-current stderr: {}", resp_out.stderr);

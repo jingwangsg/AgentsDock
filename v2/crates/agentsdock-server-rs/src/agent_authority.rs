@@ -107,6 +107,9 @@ pub struct MintCapabilityRequest {
     pub provider_jobs_access: Option<String>,
     pub server_origin: Option<String>,
     pub helper_socket: Option<PathBuf>,
+    pub mentioned_targets: HashSet<String>,
+    pub exchange_id: Option<String>,
+    pub response_route_id: Option<String>,
 }
 
 impl MintCapabilityRequest {
@@ -120,6 +123,9 @@ impl MintCapabilityRequest {
             provider_jobs_access: None,
             server_origin: None,
             helper_socket: None,
+            mentioned_targets: HashSet::new(),
+            exchange_id: None,
+            response_route_id: None,
         }
     }
 }
@@ -141,6 +147,12 @@ pub struct CapabilityRecord {
     pub emergency_requests: HashMap<String, String>,
     #[serde(default)]
     pub new_chats_created: usize,
+    #[serde(default)]
+    pub mentioned_targets: HashSet<String>,
+    #[serde(default)]
+    pub exchange_id: Option<String>,
+    #[serde(default)]
+    pub response_route_id: Option<String>,
 }
 
 impl CapabilityRecord {
@@ -238,6 +250,8 @@ impl AgentAuthorityRegistry {
             "helper_socket": helper_socket.to_string_lossy(),
             "scopes": scope_list,
             "purpose": req.purpose,
+            "exchange_id": req.exchange_id,
+            "response_route_id": req.response_route_id,
             "expires_at": expires_at,
         });
         write_private_json_atomic(&self.authority_dir, &authority_file, &file_payload)?;
@@ -254,6 +268,9 @@ impl AgentAuthorityRegistry {
             raw_token: token.clone(),
             emergency_requests: HashMap::new(),
             new_chats_created: 0,
+            mentioned_targets: req.mentioned_targets,
+            exchange_id: req.exchange_id,
+            response_route_id: req.response_route_id,
         };
         self.tokens.write().insert(token_hash.clone(), record.clone());
         Ok(MintedCapability { token, token_hash, authority_file, helper_socket, record })

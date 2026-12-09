@@ -1969,6 +1969,92 @@ fn markdown_inline_code(text: &str) -> String {
     }
 }
 
+fn extract_cross_chat_export<'a>(ev: &'a Event) -> (&'a str, &'a str) {
+    let et = ev.event_type.as_str();
+    let incoming = et == "cross_chat_incoming"
+        || et.ends_with("_received")
+        || et.ends_with("_incoming")
+        || ev.extra.get("direction").and_then(|v| v.as_str()) == Some("incoming")
+        || (!ev.session_id.is_empty()
+            && ev.target_session_id.as_deref() == Some(ev.session_id.as_str())
+            && ev.source_session_id.as_deref() != Some(ev.session_id.as_str())
+            && et != "chat_conversation_message_registered");
+    let peer = if incoming {
+        ev.source_title
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or(ev.source_session_id.as_deref().filter(|s| !s.trim().is_empty()))
+            .unwrap_or("Peer chat")
+    } else {
+        ev.target_title
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or(ev.target_session_id.as_deref().filter(|s| !s.trim().is_empty()))
+            .unwrap_or("Peer chat")
+    };
+    let preview = ev
+        .extra
+        .get("handoff_preview")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            ev.extra
+                .get("message_body")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| ev.text.as_deref().filter(|s| !s.trim().is_empty()))
+        .or_else(|| {
+            ev.extra
+                .get("summary")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| {
+            ev.extra
+                .get("digest")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| {
+            ev.extra
+                .get("body")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| ev.message.as_deref().filter(|s| !s.trim().is_empty()))
+        .unwrap_or("");
+    (peer, preview)
+}
+
+fn format_route_audit_export(ev: &Event) -> String {
+    if let Some(msg) = ev.message.as_deref().filter(|s| !s.trim().is_empty()) {
+        return msg.to_string();
+    }
+    let target = ev
+        .target_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            ev.extra
+                .get("alias")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    match (ev.event_type.as_str(), target) {
+        ("agent_handoff_route_created", Some(t)) => format!("Cross-chat route created for {t}"),
+        ("agent_handoff_route_updated", Some(t)) => format!("Cross-chat route updated for {t}"),
+        ("agent_handoff_route_deleted", Some(t)) => format!("Cross-chat route removed for {t}"),
+        ("agent_handoff_route_created", None) => "Cross-chat route created".into(),
+        ("agent_handoff_route_updated", None) => "Cross-chat route updated".into(),
+        ("agent_handoff_route_deleted", None) => "Cross-chat route removed".into(),
+        ("agent_handoff_chat_archived", Some(t)) => format!("Linked chat archived: {t}"),
+        _ => ev.event_type.clone(),
+    }
+}
+
 pub fn export_session_markdown(session: &Session, events: &[Event]) -> String {
     let mut out = format!(
         "# {}\n\n- Session: `{}`\n- Backend: `{}`\n\n---\n\n",
@@ -2024,6 +2110,24 @@ pub fn export_session_markdown(session: &Session, events: &[Event]) -> String {
                     suffix,
                     format_fenced_code_block(&body)
                 ));
+            }
+            et if et.starts_with("cross_chat_")
+                || et.starts_with("chat_conversation_message_")
+                || et.starts_with("handoff_digest_") =>
+            {
+                let (peer, preview) = extract_cross_chat_export(ev);
+                if preview.is_empty() {
+                    out.push_str(&format!("## Cross-Chat ({}, {})\n\n", peer, ev.ts));
+                } else {
+                    out.push_str(&format!(
+                        "## Cross-Chat ({}, {})\n\n{}\n\n",
+                        peer, ev.ts, preview
+                    ));
+                }
+            }
+            et if et.starts_with("agent_handoff_route_") || et == "agent_handoff_chat_archived" => {
+                let msg = format_route_audit_export(ev);
+                out.push_str(&format!("**Route ({}):** {}\n\n", ev.ts, msg));
             }
             "error" => {
                 if let Some(msg) = ev.message.as_deref().filter(|s| !s.is_empty()) {
@@ -2110,29 +2214,22 @@ pub fn export_session_html(session: &Session, events: &[Event]) -> String {
                     escape_html(&body)
                 ));
             }
-            et if et.starts_with("cross_chat_") => {
-                let incoming = et == "cross_chat_incoming"
-                    || ev.target_session_id.as_deref() == Some(ev.session_id.as_str());
-                let peer = if incoming {
-                    ev.source_title
-                        .as_deref()
-                        .or(ev.source_session_id.as_deref())
-                        .unwrap_or("Peer chat")
-                } else {
-                    ev.target_title
-                        .as_deref()
-                        .or(ev.target_session_id.as_deref())
-                        .unwrap_or("Peer chat")
-                };
-                let preview = ev
-                    .text
-                    .as_deref()
-                    .or(ev.message.as_deref())
-                    .unwrap_or("");
+            et if et.starts_with("cross_chat_")
+                || et.starts_with("chat_conversation_message_")
+                || et.starts_with("handoff_digest_") =>
+            {
+                let (peer, preview) = extract_cross_chat_export(ev);
                 parts.push(format!(
                     "<article class=\"cross-chat\"><h3>Cross-Chat ({})</h3><pre>{}</pre></article>",
                     escape_html(peer),
                     escape_html(preview)
+                ));
+            }
+            et if et.starts_with("agent_handoff_route_") || et == "agent_handoff_chat_archived" => {
+                let msg = format_route_audit_export(ev);
+                parts.push(format!(
+                    "<article class=\"cross-chat\"><h3>Agent Route</h3><pre>{}</pre></article>",
+                    escape_html(&msg)
                 ));
             }
             "error" => {
@@ -2749,5 +2846,77 @@ mod tests {
         assert!(!jsonl.contains("secret server note"));
         assert!(jsonl.contains("Show a rust snippet"));
         assert_eq!(jsonl.lines().count(), 11);
+    }
+
+    #[test]
+    fn export_markdown_and_html_include_dm_mail_routes_and_digests_using_preview_body() {
+        let sess = Session {
+            id: "s_dm_exp".into(),
+            title: "DM Export".into(),
+            backend: Backend::Codex,
+            ..Default::default()
+        };
+        let mut mail_ev = Event {
+            seq: 1,
+            id: "e_mail".into(),
+            session_id: "s_dm_exp".into(),
+            event_type: "chat_conversation_message_received".into(),
+            ts: "2026-12-09T03:00:00Z".into(),
+            source_session_id: Some("s_peer".into()),
+            target_session_id: Some("s_dm_exp".into()),
+            source_title: Some("Peer <1>".into()),
+            message: Some("Agent mail stored in the chat inbox.".into()),
+            ..Default::default()
+        };
+        mail_ev
+            .extra
+            .insert("handoff_preview".into(), serde_json::json!("Check build #42"));
+        let mut digest_ev = Event {
+            seq: 2,
+            id: "e_digest".into(),
+            session_id: "s_dm_exp".into(),
+            event_type: "handoff_digest_received".into(),
+            ts: "2026-12-09T03:00:01Z".into(),
+            source_title: Some("Upstream".into()),
+            ..Default::default()
+        };
+        digest_ev
+            .extra
+            .insert("message_body".into(), serde_json::json!("Digest payload body"));
+        let route_ev = Event {
+            seq: 3,
+            id: "e_route".into(),
+            session_id: "s_dm_exp".into(),
+            event_type: "agent_handoff_route_created".into(),
+            ts: "2026-12-09T03:00:02Z".into(),
+            target_title: Some("Worker".into()),
+            message: Some("Granted cross-chat route to Worker".into()),
+            ..Default::default()
+        };
+        let hidden_wake = Event {
+            seq: 4,
+            id: "e_wake".into(),
+            session_id: "s_dm_exp".into(),
+            event_type: "turn_started".into(),
+            ts: "2026-12-09T03:00:03Z".into(),
+            purpose: Some("chat_mailbox_wake".into()),
+            prompt: Some("Hidden wake text".into()),
+            ..Default::default()
+        };
+
+        let events = vec![mail_ev, digest_ev, route_ev, hidden_wake];
+        let md = export_session_markdown(&sess, &events);
+        assert!(md.contains("## Cross-Chat (Peer <1>, 2026-12-09T03:00:00Z)\n\nCheck build #42"));
+        assert!(!md.contains("Agent mail stored in the chat inbox."));
+        assert!(md.contains("## Cross-Chat (Upstream, 2026-12-09T03:00:01Z)\n\nDigest payload body"));
+        assert!(md.contains("**Route (2026-12-09T03:00:02Z):** Granted cross-chat route to Worker"));
+        assert!(!md.contains("Hidden wake text"));
+
+        let html = export_session_html(&sess, &events);
+        assert!(html.contains("<article class=\"cross-chat\"><h3>Cross-Chat (Peer &lt;1&gt;)</h3><pre>Check build #42</pre></article>"));
+        assert!(html.contains("<article class=\"cross-chat\"><h3>Cross-Chat (Upstream)</h3><pre>Digest payload body</pre></article>"));
+        assert!(html.contains("<article class=\"cross-chat\"><h3>Agent Route</h3><pre>Granted cross-chat route to Worker</pre></article>"));
+        assert!(!html.contains("Agent mail stored in the chat inbox."));
+        assert!(!html.contains("Hidden wake text"));
     }
 }

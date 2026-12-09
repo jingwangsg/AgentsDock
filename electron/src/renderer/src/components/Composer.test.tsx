@@ -7464,6 +7464,238 @@ describe('Composer', () => {
     expect(useAppStore.getState().chatReferencesBySession['chat-1']).toEqual([])
     expect(get).not.toHaveBeenCalledWith('draft-chat-references:chat-1', expect.anything())
   })
+
+  it('falls back to health.server_identity for cross-server mention/pairing and searches remote cwd, backend, and Hub', async () => {
+    const chats = vi.fn().mockResolvedValue({
+      servers: [
+        { server_identity: 'server-a', name: 'worker-a', chats: [] },
+        { server_identity: 'srv-hub', name: '', chats: [{ id: 'hub-1', title: 'Coordinator', folder: 'Ops', cwd: '/srv/hub-repo', backend: 'claude', cross_chat_handoff_supported: true }] },
+        { server_identity: 'srv-l40', name: 'gpu-box', chats: [{ id: 'r1', title: 'Trainer', folder: 'Lab', cwd: '/data/vision', backend: 'gemini', cross_chat_handoff_supported: true }] }
+      ],
+      create_chats: true
+    } satisfies CrossServerChatsSnapshot)
+    const pair = vi.fn().mockResolvedValue(undefined)
+    const send = vi.fn().mockResolvedValue({ session: { id: 'chat-1', title: 'Chat', backend: 'codex' }, queued: false })
+    Object.defineProperty(window, 'agentsDock', {
+      configurable: true,
+      value: {
+        preferences: { get: vi.fn().mockResolvedValue(''), set: vi.fn().mockResolvedValue(undefined) },
+        agentRoutes: { list: vi.fn().mockResolvedValue({ routes: [], max_routes: 16 }) },
+        crossServer: { chats, pair },
+        turns: { send }
+      } as unknown as AgentsDockAPI
+    })
+    useAppStore.setState({
+      activeProfileId: 'profile-a', profileGeneration: 7, connected: true,
+      profiles: [{ id: 'profile-a', name: 'Worker', serverIdentity: null } as unknown as PublicServerProfile],
+      sessions: [{ id: 'chat-1', title: 'Chat', backend: 'codex' }],
+      health: {
+        ok: true,
+        server_identity: 'server-a',
+        capabilities: {
+          cross_chat_handoffs_v1: durableComposerCapability(),
+          cross_server_mail_v1: { available: true, required: false, message: '', action: null }
+        }
+      }
+    })
+    const user = userEvent.setup()
+    render(<Composer />)
+    const editor = screen.getByPlaceholderText('Message')
+
+    await user.type(editor, '@/data/vision')
+    expect(await screen.findByRole('option', { name: /Trainer/ })).toBeInTheDocument()
+
+    await user.clear(editor)
+    await user.type(editor, '@Hub')
+    expect(await screen.findByRole('option', { name: /Coordinator/ })).toBeInTheDocument()
+
+    await user.clear(editor)
+    await user.type(editor, '@Gemini')
+    const option = await screen.findByRole('option', { name: /Trainer/ })
+    await user.click(option)
+    await user.type(editor, 'check status')
+    await user.click(screen.getByRole('button', { name: 'Send message' }))
+
+    await waitFor(() => expect(pair).toHaveBeenCalledWith(expect.anything(), {
+      source_server_identity: 'server-a',
+      source_session_id: 'chat-1',
+      target_server_identity: 'srv-l40',
+      target_session_id: 'r1',
+      target_label: 'Trainer'
+    }))
+  })
+
+  it('refreshes a cached hub list once per paste for a newly created remote chat and clears paste/newAgent state on switch or error', async () => {
+    const newRemote = 'sess_1122334455667788'
+    const chats = vi.fn()
+      .mockResolvedValueOnce({
+        servers: [
+          { server_identity: 'server-a', name: '', chats: [] },
+          { server_identity: 'srv-l40', name: 'gpu-box', chats: [] }
+        ]
+      } satisfies CrossServerChatsSnapshot)
+      .mockResolvedValueOnce({
+        servers: [
+          { server_identity: 'server-a', name: '', chats: [] },
+          { server_identity: 'srv-l40', name: 'gpu-box', chats: [{ id: newRemote, title: 'Fresh remote', folder: 'Lab', backend: 'claude', cross_chat_handoff_supported: true }] }
+        ]
+      } satisfies CrossServerChatsSnapshot)
+      .mockRejectedValueOnce(new Error('hub down'))
+      .mockResolvedValue({
+        servers: [
+          { server_identity: 'server-a', name: '', chats: [] },
+          { server_identity: 'srv-l40', name: 'gpu-box', chats: [] }
+        ]
+      } satisfies CrossServerChatsSnapshot)
+    Object.defineProperty(window, 'agentsDock', {
+      configurable: true,
+      value: {
+        preferences: { get: vi.fn().mockResolvedValue(''), set: vi.fn().mockResolvedValue(undefined) },
+        agentRoutes: { list: vi.fn().mockResolvedValue({ routes: [], max_routes: 16 }) },
+        crossServer: { chats, pair: vi.fn() }
+      } as unknown as AgentsDockAPI
+    })
+    useAppStore.setState({
+      activeProfileId: 'profile-a', profileGeneration: 7, connected: true,
+      profiles: [{ id: 'profile-a', name: 'Hub', serverIdentity: 'server-a' } as PublicServerProfile],
+      sessions: [
+        { id: 'chat-1', title: 'Chat 1', backend: 'codex' },
+        { id: 'chat-2', title: 'Chat 2', backend: 'codex' }
+      ],
+      health: {
+        ok: true,
+        capabilities: {
+          cross_chat_handoffs_v1: durableComposerCapability(),
+          cross_server_mail_v1: { available: true, required: false, message: '', action: null }
+        }
+      }
+    })
+    const user = userEvent.setup()
+    render(<Composer />)
+    const editor = screen.getByPlaceholderText('Message') as HTMLTextAreaElement
+
+    // Populate cache via @ picker then close it.
+    await user.type(editor, '@')
+    await waitFor(() => expect(chats).toHaveBeenCalledTimes(1))
+    await user.keyboard('{Escape}')
+    await user.clear(editor)
+
+    // Paste newly created remote chat ID: must refresh once despite cache and chip it.
+    editor.focus()
+    fireEvent.paste(editor, { clipboardData: { files: [], getData: () => `@${newRemote}` } })
+    await waitFor(() => expect(chats).toHaveBeenCalledTimes(2))
+    await waitFor(() => expect(editor).toHaveValue('@Fresh remote · gpu-box '))
+    await act(async () => undefined)
+    expect(chats).toHaveBeenCalledTimes(2)
+
+    // Paste another unknown ID when fetch rejects: clears pasteAwaitingHub cleanly (no loop).
+    await user.clear(editor)
+    editor.focus()
+    fireEvent.paste(editor, { clipboardData: { files: [], getData: () => '@sess_aaaaaaaaaaaaaaaa' } })
+    await waitFor(() => expect(chats).toHaveBeenCalledTimes(3))
+    await act(async () => undefined)
+    expect(chats).toHaveBeenCalledTimes(3)
+
+    // Open NewAgentDialog then switch session: dialog closes cleanly.
+    await user.clear(editor)
+    await user.type(editor, '@')
+    await user.click(await screen.findByRole('option', { name: /Create new agent/ }))
+    expect(await screen.findByRole('dialog', { name: 'New agent' })).toBeInTheDocument()
+    act(() => useAppStore.setState({ selectedSessionId: 'chat-2' }))
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'New agent' })).not.toBeInTheDocument())
+  })
+
+  it('preserves target_label "New agent" when crossServerMention is null and gates handover_archive on new_agent_handover_and_archive', async () => {
+    const pair = vi.fn().mockResolvedValue(undefined)
+    const createChat = vi.fn().mockResolvedValue({ id: 'remote-new', title: 'run task', backend: 'codex' })
+    const createdLocal = { id: 'local-new', title: 'run local', backend: 'codex' } as Session
+    const createLocal = vi.fn().mockResolvedValue(createdLocal)
+    const refreshSessions = vi.fn(async () => {
+      useAppStore.setState(state => ({ sessions: [...state.sessions, createdLocal] }))
+    })
+    const send = vi.fn().mockResolvedValue({ session: { id: 'chat-1', title: 'Chat', backend: 'codex' }, queued: false })
+    Object.defineProperty(window, 'agentsDock', {
+      configurable: true,
+      value: {
+        preferences: { get: vi.fn().mockResolvedValue(''), set: vi.fn().mockResolvedValue(undefined) },
+        agentRoutes: { list: vi.fn().mockResolvedValue({ routes: [], max_routes: 16 }) },
+        sessions: { create: createLocal },
+        crossServer: { chats: vi.fn().mockRejectedValue(new Error('offline')), pair, createChat },
+        turns: { send }
+      } as unknown as AgentsDockAPI
+    })
+    useAppStore.setState({
+      activeProfileId: 'profile-a', profileGeneration: 7, connected: true,
+      profiles: [{ id: 'profile-a', name: 'Hub', serverIdentity: 'server-a' } as PublicServerProfile],
+      sessions: [{ id: 'chat-1', title: 'Chat', backend: 'codex' }],
+      refreshSessions,
+      drafts: { 'chat-1': '@New agent · gpu-box retry task' },
+      chatReferencesBySession: {
+        'chat-1': [{
+          session_id: 'remote-existing',
+          display_title_snapshot: 'New agent · gpu-box',
+          source_text_start: 0,
+          source_text_end: '@New agent · gpu-box'.length,
+          action: 'route',
+          target_kind: 'cross_server',
+          target_server_identity: 'srv-l40'
+        }]
+      },
+      health: {
+        ok: true,
+        capabilities: {
+          cross_chat_handoffs_v1: {
+            ...durableComposerCapability(),
+            features: {
+              ...durableComposerCapability().features,
+              handover_archive_routes: true,
+              new_agent_handover_and_archive: false
+            }
+          },
+          cross_server_mail_v1: { available: true, required: false, message: '', action: null }
+        }
+      }
+    })
+    const user = userEvent.setup()
+    const view = render(<Composer />)
+    await user.click(screen.getByRole('button', { name: 'Send message' }))
+    await waitFor(() => expect(pair).toHaveBeenCalledWith(expect.anything(), {
+      source_server_identity: 'server-a',
+      source_session_id: 'chat-1',
+      target_server_identity: 'srv-l40',
+      target_session_id: 'remote-existing',
+      target_label: 'New agent'
+    }))
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(1))
+
+    // Stored local new_agent with handover_and_archive must NOT emit handover_archive without new_agent_handover_and_archive.
+    view.unmount()
+    send.mockClear()
+    useAppStore.setState({
+      activeSessionIds: new Set(),
+      drafts: { 'chat-1': '@New agent run local' },
+      chatReferencesBySession: {
+        'chat-1': [{
+          session_id: 'new-agent',
+          display_title_snapshot: 'New agent',
+          source_text_start: 0,
+          source_text_end: '@New agent'.length,
+          action: 'route',
+          grant_intent: true,
+          target_kind: 'new_agent',
+          new_agent: { backend: 'codex', model: null, effort: null, server_identity: null, folder: 'General', cwd: '', handover_and_archive: true }
+        }]
+      }
+    })
+    render(<Composer />)
+    await user.click(screen.getByRole('button', { name: 'Send message' }))
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(1))
+    expect(send.mock.calls[0][0].chatReferences).toEqual([expect.objectContaining({
+      session_id: 'local-new',
+      grant_intent: true
+    })])
+    expect(send.mock.calls[0][0].chatReferences[0].handover_archive).toBeUndefined()
+  })
 })
 
 function definedValues(patch: Record<string, unknown>): Record<string, unknown> {

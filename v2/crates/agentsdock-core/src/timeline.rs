@@ -111,7 +111,10 @@ pub fn is_internal_hidden_event(ev: &Event) -> bool {
         .purpose
         .as_deref()
         .or_else(|| ev.extra.get("purpose").and_then(|v| v.as_str()));
-    if purpose == Some("cross_chat_handoff_delivery") {
+    if matches!(
+        purpose,
+        Some("cross_chat_handoff_delivery" | "chat_mailbox_wake" | "handoff_digest_delivery")
+    ) {
         return true;
     }
     if ev.provider_generated && matches!(ev.event_type.as_str(), "user_message" | "turn_started") {
@@ -513,6 +516,28 @@ pub enum TimelineRow {
         status: String,
         preview: String,
         handoff_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conversation_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conversation_mode: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delivery_mode: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inbox_state: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to_message_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_server_identity: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_server_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_server_identity: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_server_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attachments: Option<serde_json::Value>,
     },
     SubagentSummaryRow {
         subagent_id: String,
@@ -586,6 +611,10 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
     let mut open_tools_by_id: HashMap<String, usize> = HashMap::new();
     // Track Gemini invoke_subagent tool rows kept in "running" after async launch receipts.
     let mut async_running_tool_indices: HashSet<usize> = HashSet::new();
+    // Coalesce cross-chat / mailbox lifecycle events sharing an envelope/handoff/message/exchange ID.
+    let mut cross_chat_rows_by_key: HashMap<String, usize> = HashMap::new();
+    // Defer removal of deleted incoming mailbox cards until loop end so existing row indices stay valid.
+    let mut suppressed_row_indices: HashSet<usize> = HashSet::new();
 
     // Collect closed `[from_seq, through_seq]` ranges from any `history_rewound` tombstones so
     // stale or unpruned rows inside a rewound range are never projected alongside replacement turns.
@@ -607,14 +636,52 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
             latest_seq = latest_seq.max(ev_end_seq);
         }
 
-        if is_internal_hidden_event(ev) {
-            continue;
-        }
         if !rewound_ranges.is_empty()
             && rewound_ranges
                 .iter()
                 .any(|&(f, t, tseq)| ev.seq >= f && ev.seq <= t && ev.seq != tseq)
         {
+            continue;
+        }
+
+        if is_internal_hidden_event(ev) {
+            // Wake / DM / digest delivery `turn_started` events hide the synthetic UserMessage
+            // bubble, but MUST still register the run so `active_run_id` stays accurate while running.
+            if ev.event_type == "turn_started" {
+                open_assistant_idx = None;
+                open_reasoning_idx = None;
+                let effective_backend = ev.backend.unwrap_or(session_backend);
+                if let Some(ref rid) = ev.run_id {
+                    let entry = runs_map.entry(rid.clone()).or_insert_with(|| SemanticRun {
+                        run_id: rid.clone(),
+                        start_seq: ev.seq,
+                        end_seq: ev_end_seq,
+                        backend: Some(effective_backend),
+                        active: true,
+                        interrupted: false,
+                        tool_count: 0,
+                        reasoning_count: 0,
+                    });
+                    entry.end_seq = entry.end_seq.max(ev_end_seq);
+                    active_run_id = Some(rid.clone());
+                }
+            } else if ev.event_type == "turn_finished" || ev.event_type == "turn_stopped" {
+                if let Some(ref rid) = ev.run_id {
+                    if let Some(run) = runs_map.get_mut(rid) {
+                        run.active = false;
+                        run.end_seq = run.end_seq.max(ev_end_seq);
+                        run.interrupted = ev.event_type == "turn_stopped"
+                            || ev
+                                .extra
+                                .get("stopped")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                    }
+                    if active_run_id.as_deref() == Some(rid.as_str()) {
+                        active_run_id = None;
+                    }
+                }
+            }
             continue;
         }
 
@@ -745,6 +812,30 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
         if is_cross_chat_event_type(ev_type) {
             open_assistant_idx = None;
             open_reasoning_idx = None;
+            let extra_trimmed = |key: &str| -> Option<String> {
+                ev.extra
+                    .get(key)
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+            };
+            let extra_text = |key: &str| -> Option<String> {
+                ev.extra
+                    .get(key)
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(ToString::to_string)
+            };
+            let inbox_state_rank = |state: &str| -> u8 {
+                match state {
+                    "unread" => 1,
+                    "read" => 2,
+                    "cancelled" => 3,
+                    "deleted" => 4,
+                    _ => 0,
+                }
+            };
             let incoming = if ev_type == "cross_chat_incoming"
                 || ev_type.ends_with("_received")
                 || ev_type.ends_with("_incoming")
@@ -754,112 +845,223 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
             } else if ev_type == "cross_chat_outgoing"
                 || ev_type.ends_with("_sent")
                 || ev_type.ends_with("_outgoing")
+                || ev_type == "chat_conversation_message_registered"
                 || ev.extra.get("direction").and_then(|v| v.as_str()) == Some("outgoing")
             {
                 false
             } else {
                 !ev.session_id.is_empty()
                     && ev.target_session_id.as_deref() == Some(ev.session_id.as_str())
+                    && ev.source_session_id.as_deref() != Some(ev.session_id.as_str())
             };
             let peer_session_id = if incoming {
                 ev.source_session_id
                     .clone()
-                    .or_else(|| {
-                        ev.extra
-                            .get("counterpart_session_id")
-                            .and_then(|v| v.as_str())
-                            .map(ToString::to_string)
-                    })
+                    .or_else(|| extra_trimmed("counterpart_session_id"))
                     .unwrap_or_default()
             } else {
                 ev.target_session_id
                     .clone()
-                    .or_else(|| {
-                        ev.extra
-                            .get("counterpart_session_id")
-                            .and_then(|v| v.as_str())
-                            .map(ToString::to_string)
-                    })
+                    .or_else(|| extra_trimmed("counterpart_session_id"))
                     .unwrap_or_default()
             };
             let peer_title = if incoming {
                 ev.source_title
                     .clone()
-                    .or_else(|| {
-                        ev.extra
-                            .get("counterpart_title")
-                            .and_then(|v| v.as_str())
-                            .map(ToString::to_string)
-                    })
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| extra_trimmed("counterpart_title"))
                     .unwrap_or_else(|| "Peer chat".into())
             } else {
                 ev.target_title
                     .clone()
-                    .or_else(|| {
-                        ev.extra
-                            .get("counterpart_title")
-                            .and_then(|v| v.as_str())
-                            .map(ToString::to_string)
-                    })
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| extra_trimmed("counterpart_title"))
                     .unwrap_or_else(|| "Peer chat".into())
             };
-            let status = ev
-                .handoff_status
-                .clone()
+            let delivery_mode = ev
+                .delivery_mode
+                .as_deref()
+                .map(str::trim)
                 .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| extra_trimmed("delivery_mode"));
+            let is_mailbox = delivery_mode.as_deref() == Some("mailbox")
+                || ev_type.starts_with("chat_conversation_message_");
+            let ev_inbox_state = extra_trimmed("inbox_state")
+                .filter(|s| inbox_state_rank(s) > 0)
                 .or_else(|| {
-                    ev.extra
-                        .get("status")
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty())
-                        .map(ToString::to_string)
-                })
-                .unwrap_or_else(|| "delivered".into());
-            let handoff_id = ev
-                .handoff_id
-                .clone()
-                .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    ev.extra
-                        .get("cross_chat_envelope_id")
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty())
-                        .map(ToString::to_string)
-                })
-                .or_else(|| {
-                    ev.extra
-                        .get("cross_chat_exchange_id")
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty())
-                        .map(ToString::to_string)
+                    if is_mailbox && ev_type.ends_with("_deleted") {
+                        Some("deleted".into())
+                    } else if is_mailbox && ev_type.ends_with("_read") {
+                        Some("read".into())
+                    } else {
+                        None
+                    }
                 });
-            let preview = ev
-                .text
+            let suffix_status = if ev_type.ends_with("_deleted") {
+                Some("deleted")
+            } else if ev_type.ends_with("_cancelled") || ev_type.ends_with("_canceled") {
+                Some("cancelled")
+            } else if ev_type.ends_with("_failed") || ev_type.ends_with("_error") {
+                Some("failed")
+            } else if ev_type.ends_with("_read") {
+                Some("read")
+            } else if ev_type.ends_with("_delivered") {
+                Some("delivered")
+            } else if ev_type.ends_with("_started") {
+                Some("started")
+            } else if ev_type.ends_with("_queued") {
+                Some("queued")
+            } else {
+                None
+            };
+            let status = ev_inbox_state
                 .clone()
-                .filter(|s| !s.is_empty())
-                .or_else(|| ev.message.clone().filter(|s| !s.is_empty()))
+                .or_else(|| suffix_status.map(ToString::to_string))
+                .or_else(|| ev.handoff_status.clone().filter(|s| !s.is_empty()))
+                .or_else(|| extra_trimmed("status"))
+                .unwrap_or_else(|| "delivered".into());
+            let message_id = extra_trimmed("message_id");
+            let handoff_id = extra_trimmed("cross_chat_envelope_id")
                 .or_else(|| {
-                    ev.extra
-                        .get("summary")
-                        .and_then(|v| v.as_str())
+                    ev.handoff_id
+                        .as_deref()
+                        .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(ToString::to_string)
                 })
-                .or_else(|| {
-                    ev.extra
-                        .get("body")
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty())
-                        .map(ToString::to_string)
-                })
-                .or_else(|| {
-                    ev.extra
-                        .get("message_body")
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty())
-                        .map(ToString::to_string)
-                })
+                .or_else(|| message_id.clone())
+                .or_else(|| extra_trimmed("exchange_id"))
+                .or_else(|| extra_trimmed("cross_chat_exchange_id"));
+            let explicit_preview = extra_text("handoff_preview")
+                .or_else(|| extra_text("message_body"))
+                .or_else(|| ev.text.clone().filter(|s| !s.trim().is_empty()))
+                .or_else(|| extra_text("summary"))
+                .or_else(|| extra_text("body"))
+                .or_else(|| extra_text("digest"));
+            let preview = explicit_preview
+                .clone()
+                .or_else(|| ev.message.clone().filter(|s| !s.trim().is_empty()))
                 .unwrap_or_default();
+            let conversation_id = extra_trimmed("conversation_id");
+            let conversation_mode = extra_trimmed("conversation_mode");
+            let reply_to_message_id = extra_trimmed("reply_to_message_id")
+                .or_else(|| extra_trimmed("in_reply_to_message_id"));
+            let source_server_identity = extra_trimmed("source_server_identity");
+            let source_server_name = extra_trimmed("source_server_name");
+            let target_server_identity = extra_trimmed("target_server_identity");
+            let target_server_name = extra_trimmed("target_server_name");
+            let attachments = ev.extra.get("attachments").and_then(|v| match v {
+                serde_json::Value::Null => None,
+                serde_json::Value::Array(arr) if arr.is_empty() => None,
+                other => Some(other.clone()),
+            });
+            let is_deleted_event =
+                ev_type.ends_with("_deleted") || ev_inbox_state.as_deref() == Some("deleted");
+
+            if let Some(ref key) = handoff_id {
+                if let Some(&existing_idx) = cross_chat_rows_by_key.get(key) {
+                    if let TimelineRow::CrossChatCard {
+                        direction: ex_dir,
+                        peer_session_id: ex_peer_sid,
+                        peer_title: ex_peer_title,
+                        status: ex_status,
+                        preview: ex_preview,
+                        message_id: ex_msg_id,
+                        conversation_id: ex_conv_id,
+                        conversation_mode: ex_conv_mode,
+                        delivery_mode: ex_delivery_mode,
+                        inbox_state: ex_inbox_state,
+                        reply_to_message_id: ex_reply_to,
+                        source_server_identity: ex_src_srv_id,
+                        source_server_name: ex_src_srv_name,
+                        target_server_identity: ex_tgt_srv_id,
+                        target_server_name: ex_tgt_srv_name,
+                        attachments: ex_attachments,
+                        ..
+                    } = &mut rows[existing_idx]
+                    {
+                        if !peer_session_id.is_empty() {
+                            *ex_peer_sid = peer_session_id;
+                        }
+                        if !peer_title.is_empty()
+                            && (peer_title != "Peer chat" || ex_peer_title == "Peer chat")
+                        {
+                            *ex_peer_title = peer_title;
+                        }
+                        if explicit_preview.is_some()
+                            || (ex_preview.is_empty() && !preview.is_empty())
+                        {
+                            *ex_preview = preview;
+                        }
+                        if let Some(next_is) = ev_inbox_state {
+                            let cur_rank = ex_inbox_state
+                                .as_deref()
+                                .map(inbox_state_rank)
+                                .unwrap_or(0);
+                            if inbox_state_rank(&next_is) >= cur_rank {
+                                *ex_inbox_state = Some(next_is);
+                            }
+                        }
+                        let cur_is_rank = ex_inbox_state
+                            .as_deref()
+                            .map(inbox_state_rank)
+                            .unwrap_or(0);
+                        if cur_is_rank > 0 && inbox_state_rank(&status) < cur_is_rank {
+                            if let Some(ref pinned) = ex_inbox_state {
+                                *ex_status = pinned.clone();
+                            }
+                        } else {
+                            *ex_status = ex_inbox_state.clone().unwrap_or(status);
+                        }
+                        if message_id.is_some() {
+                            *ex_msg_id = message_id;
+                        }
+                        if conversation_id.is_some() {
+                            *ex_conv_id = conversation_id;
+                        }
+                        if conversation_mode.is_some() {
+                            *ex_conv_mode = conversation_mode;
+                        }
+                        if delivery_mode.is_some() {
+                            *ex_delivery_mode = delivery_mode;
+                        }
+                        if reply_to_message_id.is_some() {
+                            *ex_reply_to = reply_to_message_id;
+                        }
+                        if source_server_identity.is_some() {
+                            *ex_src_srv_id = source_server_identity;
+                        }
+                        if source_server_name.is_some() {
+                            *ex_src_srv_name = source_server_name;
+                        }
+                        if target_server_identity.is_some() {
+                            *ex_tgt_srv_id = target_server_identity;
+                        }
+                        if target_server_name.is_some() {
+                            *ex_tgt_srv_name = target_server_name;
+                        }
+                        if attachments.is_some() {
+                            *ex_attachments = attachments;
+                        }
+                        if ex_dir == "incoming"
+                            && (is_mailbox || ex_delivery_mode.as_deref() == Some("mailbox"))
+                            && (is_deleted_event || ex_inbox_state.as_deref() == Some("deleted"))
+                        {
+                            suppressed_row_indices.insert(existing_idx);
+                        }
+                    }
+                    continue;
+                }
+            }
+
+            if incoming && is_mailbox && is_deleted_event {
+                continue;
+            }
+            let row_idx = rows.len();
+            if let Some(ref key) = handoff_id {
+                cross_chat_rows_by_key.insert(key.clone(), row_idx);
+            }
             rows.push(TimelineRow::CrossChatCard {
                 seq: ev.seq,
                 ts: ev.ts.clone(),
@@ -869,6 +1071,17 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
                 status,
                 preview,
                 handoff_id,
+                message_id,
+                conversation_id,
+                conversation_mode,
+                delivery_mode,
+                inbox_state: ev_inbox_state,
+                reply_to_message_id,
+                source_server_identity,
+                source_server_name,
+                target_server_identity,
+                target_server_name,
+                attachments,
             });
             continue;
         }
@@ -1882,6 +2095,82 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
                 });
             }
 
+            "agent_handoff_route_created"
+            | "agent_handoff_route_updated"
+            | "agent_handoff_route_deleted" => {
+                open_assistant_idx = None;
+                open_reasoning_idx = None;
+                let target = ev
+                    .target_title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        ev.extra
+                            .get("alias")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    });
+                let fallback = match (ev_type, target) {
+                    ("agent_handoff_route_created", Some(t)) => {
+                        format!("Cross-chat route created for {t}")
+                    }
+                    ("agent_handoff_route_updated", Some(t)) => {
+                        format!("Cross-chat route updated for {t}")
+                    }
+                    ("agent_handoff_route_deleted", Some(t)) => {
+                        format!("Cross-chat route removed for {t}")
+                    }
+                    ("agent_handoff_route_created", None) => "Cross-chat route created".into(),
+                    ("agent_handoff_route_updated", None) => "Cross-chat route updated".into(),
+                    _ => "Cross-chat route removed".into(),
+                };
+                let message = ev
+                    .message
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(fallback);
+                rows.push(TimelineRow::SystemNotice {
+                    seq: ev.seq,
+                    ts: ev.ts.clone(),
+                    level: "info".into(),
+                    message,
+                });
+            }
+
+            "agent_handoff_chat_archived" => {
+                open_assistant_idx = None;
+                open_reasoning_idx = None;
+                let target = ev
+                    .target_title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let handover = ev
+                    .extra
+                    .get("handover_and_archive")
+                    .and_then(|v| v.as_bool())
+                    == Some(true);
+                let fallback = match (handover, target) {
+                    (true, Some(t)) => format!("Handed over and archived {t}"),
+                    (true, None) => "Handed over and archived peer chat".into(),
+                    (false, Some(t)) => format!("Linked chat archived: {t}"),
+                    (false, None) => "Linked chat archived".into(),
+                };
+                let message = ev
+                    .message
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(fallback);
+                rows.push(TimelineRow::SystemNotice {
+                    seq: ev.seq,
+                    ts: ev.ts.clone(),
+                    level: "info".into(),
+                    message,
+                });
+            }
+
             "error" => {
                 open_assistant_idx = None;
                 open_reasoning_idx = None;
@@ -1898,6 +2187,15 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
 
             _ => {}
         }
+    }
+
+    if !suppressed_row_indices.is_empty() {
+        let mut idx = 0usize;
+        rows.retain(|_| {
+            let keep = !suppressed_row_indices.contains(&idx);
+            idx += 1;
+            keep
+        });
     }
 
     let subagents: Vec<SubagentProjection> = subagent_map.into_values().collect();
@@ -3621,5 +3919,288 @@ mod tests {
             exported_text,
             "不是逻辑报错：\n- `41819116`（完成）\n- `4fe7921b-697b`（完成）\n完整收尾。 后续。"
         );
+    }
+
+    #[test]
+    fn hidden_wake_and_digest_turns_suppress_user_row_but_track_active_run_id() {
+        let wake_start = Event {
+            seq: 1,
+            session_id: "s1".into(),
+            event_type: "turn_started".into(),
+            run_id: Some("run_wake_1".into()),
+            purpose: Some("chat_mailbox_wake".into()),
+            prompt: Some("Internal wake prompt".into()),
+            ..Default::default()
+        };
+        let digest_start = Event {
+            seq: 2,
+            session_id: "s1".into(),
+            event_type: "turn_started".into(),
+            run_id: Some("run_digest_1".into()),
+            purpose: Some("handoff_digest_delivery".into()),
+            prompt: Some("# AgentsDock Context Digest".into()),
+            ..Default::default()
+        };
+        assert!(is_internal_hidden_event(&wake_start));
+        assert!(is_internal_hidden_event(&digest_start));
+
+        // Active wake run: UserMessage suppressed, active_run_id and runs_map still recorded.
+        let tl_active = project_semantic_timeline(std::slice::from_ref(&wake_start), Backend::Codex);
+        assert!(tl_active.rows.is_empty());
+        assert_eq!(tl_active.active_run_id.as_deref(), Some("run_wake_1"));
+        assert_eq!(tl_active.runs.len(), 1);
+        assert!(tl_active.runs[0].active);
+
+        // Once assistant replies and turn finishes, active_run_id clears cleanly.
+        let tl_done = project_semantic_timeline(
+            &[
+                wake_start,
+                Event {
+                    seq: 2,
+                    session_id: "s1".into(),
+                    event_type: "assistant_text".into(),
+                    run_id: Some("run_wake_1".into()),
+                    text: Some("Handled the mailbox DM.".into()),
+                    ..Default::default()
+                },
+                Event {
+                    seq: 3,
+                    session_id: "s1".into(),
+                    event_type: "turn_finished".into(),
+                    run_id: Some("run_wake_1".into()),
+                    ..Default::default()
+                },
+            ],
+            Backend::Codex,
+        );
+        assert_eq!(tl_done.active_run_id, None);
+        assert_eq!(tl_done.rows.len(), 1);
+        assert!(matches!(
+            &tl_done.rows[0],
+            TimelineRow::AssistantMessage { text, .. } if text == "Handled the mailbox DM."
+        ));
+    }
+
+    #[test]
+    fn coalesces_dm_lifecycle_cards_preserves_metadata_suppresses_deleted_and_projects_route_audits() {
+        let mut received = Event {
+            seq: 10,
+            session_id: "s_tgt".into(),
+            event_type: "chat_conversation_message_received".into(),
+            ts: "2026-12-09T01:00:00Z".into(),
+            message: Some("Agent mail stored in the chat inbox.".into()),
+            source_session_id: Some("cross_server:srv-a:s_src".into()),
+            target_session_id: Some("s_tgt".into()),
+            source_title: Some("Alpha (GPU-1)".into()),
+            target_title: Some("Beta".into()),
+            handoff_status: Some("stored".into()),
+            delivery_mode: Some("mailbox".into()),
+            ..Default::default()
+        };
+        received
+            .extra
+            .insert("cross_chat_envelope_id".into(), serde_json::json!("mail_1"));
+        received
+            .extra
+            .insert("message_id".into(), serde_json::json!("mail_1"));
+        received
+            .extra
+            .insert("conversation_id".into(), serde_json::json!("pair_1"));
+        received
+            .extra
+            .insert("conversation_mode".into(), serde_json::json!("async_route_v1"));
+        received
+            .extra
+            .insert("inbox_state".into(), serde_json::json!("unread"));
+        received
+            .extra
+            .insert("handoff_preview".into(), serde_json::json!("Check GPU 0"));
+        received
+            .extra
+            .insert("message_body".into(), serde_json::json!("Check GPU 0 logs"));
+        received
+            .extra
+            .insert("reply_to_message_id".into(), serde_json::json!("mail_0"));
+        received
+            .extra
+            .insert("source_server_identity".into(), serde_json::json!("srv-a"));
+        received
+            .extra
+            .insert("source_server_name".into(), serde_json::json!("GPU-1"));
+        received.extra.insert(
+            "attachments".into(),
+            serde_json::json!([{ "id": "f1", "filename": "trace.log" }]),
+        );
+
+        let mut read_ev = Event {
+            seq: 11,
+            session_id: "s_tgt".into(),
+            event_type: "chat_conversation_message_read".into(),
+            ts: "2026-12-09T01:00:05Z".into(),
+            message: Some("Agent mail read.".into()),
+            delivery_mode: Some("mailbox".into()),
+            ..Default::default()
+        };
+        read_ev
+            .extra
+            .insert("message_id".into(), serde_json::json!("mail_1"));
+        read_ev
+            .extra
+            .insert("inbox_state".into(), serde_json::json!("read"));
+
+        // Second incoming message that gets deleted -> must be completely suppressed.
+        let mut del_recv = Event {
+            seq: 12,
+            session_id: "s_tgt".into(),
+            event_type: "chat_conversation_message_received".into(),
+            source_session_id: Some("s_src".into()),
+            target_session_id: Some("s_tgt".into()),
+            source_title: Some("Alpha".into()),
+            delivery_mode: Some("mailbox".into()),
+            ..Default::default()
+        };
+        del_recv
+            .extra
+            .insert("message_id".into(), serde_json::json!("mail_del"));
+        del_recv
+            .extra
+            .insert("handoff_preview".into(), serde_json::json!("Delete me"));
+        let mut del_ev = Event {
+            seq: 13,
+            session_id: "s_tgt".into(),
+            event_type: "chat_conversation_message_deleted".into(),
+            delivery_mode: Some("mailbox".into()),
+            ..Default::default()
+        };
+        del_ev
+            .extra
+            .insert("message_id".into(), serde_json::json!("mail_del"));
+        del_ev
+            .extra
+            .insert("inbox_state".into(), serde_json::json!("deleted"));
+
+        // Exchange event falling back to `exchange_id` + suffix status `_failed`.
+        let mut ex_ev = Event {
+            seq: 14,
+            session_id: "s_tgt".into(),
+            event_type: "cross_chat_exchange_failed".into(),
+            target_session_id: Some("s_peer".into()),
+            target_title: Some("Peer".into()),
+            ..Default::default()
+        };
+        ex_ev
+            .extra
+            .insert("exchange_id".into(), serde_json::json!("ex_77"));
+        ex_ev
+            .extra
+            .insert("message_body".into(), serde_json::json!("Timed out waiting"));
+
+        // Route audit & handover archive notices.
+        let route_created = Event {
+            seq: 15,
+            session_id: "s_tgt".into(),
+            event_type: "agent_handoff_route_created".into(),
+            target_title: Some("Worker".into()),
+            message: Some("Granted cross-chat route to Worker".into()),
+            ..Default::default()
+        };
+        let route_updated = Event {
+            seq: 16,
+            session_id: "s_tgt".into(),
+            event_type: "agent_handoff_route_updated".into(),
+            target_title: Some("Worker".into()),
+            ..Default::default()
+        };
+        let route_deleted = Event {
+            seq: 17,
+            session_id: "s_tgt".into(),
+            event_type: "agent_handoff_route_deleted".into(),
+            target_title: Some("Worker".into()),
+            ..Default::default()
+        };
+        let mut archived = Event {
+            seq: 18,
+            session_id: "s_tgt".into(),
+            event_type: "agent_handoff_chat_archived".into(),
+            target_title: Some("Worker".into()),
+            ..Default::default()
+        };
+        archived
+            .extra
+            .insert("handover_and_archive".into(), serde_json::json!(true));
+
+        let tl = project_semantic_timeline(
+            &[
+                received,
+                read_ev,
+                del_recv,
+                del_ev,
+                ex_ev,
+                route_created,
+                route_updated,
+                route_deleted,
+                archived,
+            ],
+            Backend::Claude,
+        );
+
+        // Expect: 1 coalesced mail_1 card (mail_del suppressed) + 1 exchange card + 4 SystemNotice rows = 6 rows.
+        assert_eq!(tl.rows.len(), 6, "rows: {:?}", tl.rows);
+        assert!(matches!(
+            &tl.rows[0],
+            TimelineRow::CrossChatCard {
+                seq: 10,
+                direction,
+                peer_title,
+                status,
+                preview,
+                handoff_id: Some(hid),
+                message_id: Some(mid),
+                conversation_id: Some(cid),
+                conversation_mode: Some(cmode),
+                delivery_mode: Some(dmode),
+                inbox_state: Some(istate),
+                reply_to_message_id: Some(reply),
+                source_server_identity: Some(srv_id),
+                source_server_name: Some(srv_name),
+                attachments: Some(atts),
+                ..
+            } if direction == "incoming"
+                && peer_title == "Alpha (GPU-1)"
+                && status == "read"
+                && preview == "Check GPU 0"
+                && hid == "mail_1"
+                && mid == "mail_1"
+                && cid == "pair_1"
+                && cmode == "async_route_v1"
+                && dmode == "mailbox"
+                && istate == "read"
+                && reply == "mail_0"
+                && srv_id == "srv-a"
+                && srv_name == "GPU-1"
+                && atts.as_array().map(|a| a.len()) == Some(1)
+        ));
+        assert!(matches!(
+            &tl.rows[1],
+            TimelineRow::CrossChatCard {
+                seq: 14,
+                status,
+                preview,
+                handoff_id: Some(hid),
+                ..
+            } if status == "failed" && preview == "Timed out waiting" && hid == "ex_77"
+        ));
+        for (i, needle) in [
+            (2, "Granted cross-chat route to Worker"),
+            (3, "Cross-chat route updated for Worker"),
+            (4, "Cross-chat route removed for Worker"),
+            (5, "Handed over and archived Worker"),
+        ] {
+            assert!(
+                matches!(&tl.rows[i], TimelineRow::SystemNotice { level, message, .. } if level == "info" && message == needle),
+                "unexpected notice at {i}: {:?}",
+                tl.rows[i]
+            );
+        }
     }
 }

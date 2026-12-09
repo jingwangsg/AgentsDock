@@ -191,11 +191,27 @@ export function chatReferenceDisplayText(
  * only the name at send time, `New agent` for a chat created on send.
  */
 export function liveChatReferenceTitle(
-  reference: Pick<ChatReference, 'session_id' | 'display_title_snapshot' | 'target_kind'>,
+  reference: Pick<ChatReference, 'session_id' | 'display_title_snapshot' | 'target_kind' | 'target_server_identity'>,
   source: LiveChatTitleSource,
   sourceSessionId?: string
 ): string {
-  if (reference.target_kind !== undefined || !sourceSessionId || !source.sessions.some(session => session.id === sourceSessionId)) {
+  if (!sourceSessionId || !source.sessions.some(session => session.id === sourceSessionId)) {
+    return reference.display_title_snapshot
+  }
+  if (reference.target_kind === 'cross_server') {
+    const serverIdentity = reference.target_server_identity?.trim()
+    if (!serverIdentity) return reference.display_title_snapshot
+    const title = liveChatTitle(source, `${serverIdentity}/${reference.session_id}`)
+    if (!title || title.startsWith('@') || /[\u0000-\u001f\u007f]/.test(title)) {
+      return reference.display_title_snapshot
+    }
+    const separator = reference.display_title_snapshot.lastIndexOf(' · ')
+    const suffix = separator >= 0 && separator + 3 < reference.display_title_snapshot.length
+      ? reference.display_title_snapshot.slice(separator)
+      : ''
+    return suffix && !title.endsWith(suffix) ? `${title}${suffix}` : title
+  }
+  if (reference.target_kind !== undefined) {
     return reference.display_title_snapshot
   }
   const title = liveChatTitle(source, reference.session_id)

@@ -47,7 +47,7 @@ const mocks = {
 const outfile = path.resolve('build/tmp', `async-cross-chat-rendering-${process.pid}.mjs`)
 await mkdir(path.dirname(outfile), { recursive: true })
 await build({
-  stdin: { contents: `export { TimelineRowView } from './src/components/TimelineRows'; export { projectTimeline } from './src/lib/timeline'; export { MarkdownContent } from './src/components/MarkdownContent'; export { dark, light } from './src/theme';`, resolveDir: process.cwd(), loader: 'ts' },
+  stdin: { contents: `export { TimelineRowView } from './src/components/TimelineRows'; export { ChatReferenceChips } from './src/components/CrossChatTimelineCards'; export { projectTimeline } from './src/lib/timeline'; export { MarkdownContent } from './src/components/MarkdownContent'; export { dark, light } from './src/theme';`, resolveDir: process.cwd(), loader: 'ts' },
   outfile, bundle: true, format: 'esm', platform: 'node', packages: 'external', jsx: 'automatic', loader: { '.js': 'jsx' }, logLevel: 'silent',
   banner: { js: "import { createRequire as createTestRequire } from 'node:module'; const require = createTestRequire(import.meta.url);" },
   plugins: [{ name: 'async-chat-native-hosts', setup(context) {
@@ -65,7 +65,7 @@ await build({
   } }],
 })
 after(async () => { await unlink(outfile); delete globalThis.__asyncChatMessageFixture })
-const { TimelineRowView, projectTimeline, MarkdownContent, dark, light } = await import(pathToFileURL(outfile).href)
+const { TimelineRowView, ChatReferenceChips, projectTimeline, MarkdownContent, dark, light } = await import(pathToFileURL(outfile).href)
 const event = (patch = {}) => ({
   id: 'event-a', session_id: 'recipient', seq: 1, ts: '2026-09-10T10:00:00Z',
   type: 'chat_conversation_message_started', conversation_mode: 'async_route_v1',
@@ -124,7 +124,11 @@ for (const theme of ['dark', 'light']) for (const width of [320, 834]) test(`${t
   try {
     assert.match(visible(renderer), /Renamed agent/)
     assert.doesNotMatch(visible(renderer), /Research agent|Agent conversation|Reply expected|End conversation|Source request|Provider authority/)
-    assert.equal(renderer.root.findAllByType('Pressable').length, 0, 'A complete short message has no exchange or routing actions')
+    assert.deepEqual(
+      renderer.root.findAllByType('Pressable').map(node => node.props.testID),
+      ['cross-chat-async-message-message-a-peer'],
+      'A complete short message has only its peer navigation link and no exchange or routing actions',
+    )
     const surface = flatten(byID(renderer, 'cross-chat-async-message-message-a-surface')[0].props.style)
     assert.equal(surface.alignSelf, 'flex-end')
     assert.equal(surface.width, width > 720 ? '82%' : '94%')
@@ -314,7 +318,10 @@ test('message body and sender labels cannot create chat routes or reply controls
     assert.match(visible(renderer), /@Different chat/)
     assert.match(visible(renderer), /@Research agent/)
     assert.equal(renderer.root.findAll(node => node.type === 'SelectableText' && node.props.onPress).length, 0)
-    assert.equal(renderer.root.findAllByType('Pressable').length, 0)
+    assert.deepEqual(
+      renderer.root.findAllByType('Pressable').map(node => node.props.testID),
+      ['cross-chat-async-message-message-a-peer'],
+    )
     assert.deepEqual(calls, [])
   } finally { await act(async () => renderer.unmount()) }
 })
@@ -452,4 +459,109 @@ test('incoming mailbox messages render immediately on receipt and update from Un
     assert.match(visible(renderer), /Read/)
     assert.doesNotMatch(visible(renderer), /Unread/)
   } finally { await act(async () => renderer.unmount()) }
+})
+
+test('DM card renders attachments, edited incoming target_body + badge, local peer navigation, and local-only mailbox Cancel', async () => {
+  reset()
+  const selected = []
+  fixture.state.selectSession = async (...args) => { selected.push(args) }
+  const attachment = { id: 'art_1', session_id: 'recipient', filename: 'report.pdf', size: 1024, content_type: 'application/pdf' }
+  client.crossChatHandoff = async () => handoff({
+    body: 'Immutable original body.',
+    target_body: 'Edited recipient body.',
+    message_edited_by_user: true,
+    message_revision: 1,
+  })
+  const incomingEvent = event({
+    handoff_body_truncated: true,
+    attachments: [attachment],
+  })
+  const renderer = await render(incomingEvent)
+  try {
+    // Attachments render via MediaGrid for non-cancelled DM cards.
+    const grids = renderer.root.findAll(node => node.type === 'MediaGrid')
+    assert.equal(grids.length, 1)
+    assert.deepEqual(grids[0].props.files, [attachment])
+
+    // Tapping local peer title navigates via openTargetSession.
+    await pressID(renderer, 'cross-chat-async-message-message-a-peer')
+    assert.deepEqual(selected, [['sender', 1]])
+
+    // Expanding an edited incoming DM renders target_body and the "Edited by you" badge.
+    await press(renderer)
+    assert.equal(content(renderer), 'Edited recipient body.')
+    assert.match(visible(renderer), /Edited by you/)
+  } finally { await act(async () => renderer.unmount()) }
+
+  // Outgoing local unread mailbox DM exposes Cancel calling cancelCrossChatHandoff.
+  reset()
+  publish({ selectedSessionId: 'sender' })
+  const cancelledIds = []
+  client.cancelCrossChatHandoff = async id => {
+    cancelledIds.push(id)
+    return handoff({ status: 'cancelled' })
+  }
+  const outgoingLocal = event({
+    session_id: 'sender',
+    type: 'chat_conversation_message_registered',
+    delivery_mode: 'mailbox',
+    inbox_state: 'unread',
+    handoff_status: 'stored',
+  })
+  const localOutRenderer = await render(outgoingLocal)
+  try {
+    assert.equal(byID(localOutRenderer, 'cross-chat-async-message-message-a-cancel').length, 1)
+    await pressID(localOutRenderer, 'cross-chat-async-message-message-a-cancel')
+    assert.deepEqual(cancelledIds, ['message-a'])
+    assert.match(visible(localOutRenderer), /Cancelled/)
+    assert.equal(byID(localOutRenderer, 'cross-chat-async-message-message-a-cancel').length, 0)
+  } finally { await act(async () => localOutRenderer.unmount()) }
+
+  // Outgoing cross-server unread mailbox DM hides Cancel and makes peer title non-interactive.
+  reset()
+  publish({ selectedSessionId: 'sender', remoteChatTitles: { 'srv-b/remote-1': 'Remote Beta' } })
+  const outgoingRemote = event({
+    session_id: 'sender',
+    target_session_id: 'srv-b/remote-1',
+    target_title: 'Remote Beta',
+    type: 'chat_conversation_message_registered',
+    delivery_mode: 'mailbox',
+    inbox_state: 'unread',
+    handoff_status: 'stored',
+  })
+  const remoteOutRenderer = await render(outgoingRemote)
+  try {
+    assert.equal(byID(remoteOutRenderer, 'cross-chat-async-message-message-a-cancel').length, 0)
+    assert.equal(byID(remoteOutRenderer, 'cross-chat-async-message-message-a-peer').length, 0)
+  } finally { await act(async () => remoteOutRenderer.unmount()) }
+})
+
+test('ChatReferenceChips labels only secure_peer as secure paired server and route audit resolves remote titles via liveChatTitle', async () => {
+  reset()
+  publish({ remoteChatTitles: { 'srv-b/remote-1': 'Live Remote Name' } })
+  let chipRenderer
+  await act(async () => {
+    chipRenderer = TestRenderer.create(React.createElement(ChatReferenceChips, {
+      sessionId: 'sender',
+      references: [
+        { session_id: 'remote-1', display_title_snapshot: 'Launch · gpu-box', source_text_start: 0, source_text_end: 17, action: 'route', target_kind: 'cross_server', target_server_identity: 'srv-b' },
+        { session_id: 'route-1', display_title_snapshot: 'Paired chat', source_text_start: 18, source_text_end: 30, action: 'instruction', target_kind: 'secure_peer', target_server_identity: 'srv-peer', target_connection_id: 'c', target_route_id: 'route-1', target_route_revision: 'rev_a' },
+      ],
+    }))
+  })
+  try {
+    const crossChip = byID(chipRenderer, 'sent-chat-reference-remote-1-0')[0]
+    const secureChip = byID(chipRenderer, 'sent-chat-reference-route-1-18')[0]
+    assert.doesNotMatch(crossChip.props.accessibilityLabel, /secure paired server/)
+    assert.match(secureChip.props.accessibilityLabel, /secure paired server/)
+  } finally { await act(async () => chipRenderer.unmount()) }
+
+  const routeEvent = {
+    id: 'evt-route', session_id: 'sender', seq: 3, ts: '2026-09-10T10:00:00Z',
+    type: 'agent_handoff_route_created', target_session_id: 'cross_server:srv-b:remote-1', target_title: 'Old Remote Name',
+  }
+  const routeRenderer = await render(routeEvent)
+  try {
+    assert.match(visible(routeRenderer), /Live Remote Name/)
+  } finally { await act(async () => routeRenderer.unmount()) }
 })

@@ -546,4 +546,70 @@ describe('Chat menu Handover to… (Desktop)', () => {
     expect(onConfirm.mock.calls[1][1].server_identity).toBe('server-b')
     expect(onConfirm.mock.calls[1][1].handover_and_archive).toBeUndefined()
   })
+
+  it('NewAgentDialog gates Handover and archive on new_agent_handover_and_archive and preserves edits across background prop updates', async () => {
+    setupMocks()
+    const health = useAppStore.getState().health!
+    useAppStore.setState({
+      health: {
+        ...health,
+        capabilities: {
+          ...health.capabilities,
+          cross_chat_handoffs_v1: {
+            ...health.capabilities!.cross_chat_handoffs_v1!,
+            features: {
+              ...health.capabilities!.cross_chat_handoffs_v1!.features,
+              handover_archive_routes: true,
+              new_agent_handover_and_archive: false
+            }
+          }
+        }
+      }
+    })
+    const onConfirm = vi.fn()
+    const user = userEvent.setup()
+    const trigger = { kind: '@' as const, start: 0, end: 1, query: '' }
+    const { rerender } = render(
+      <NewAgentDialog
+        trigger={trigger}
+        session={sourceSession}
+        backends={['claude', 'codex']}
+        servers={[]}
+        localServerName="Alpha"
+        onOpenChange={() => {}}
+        onConfirm={onConfirm}
+      />
+    )
+    expect(screen.queryByRole('checkbox', { name: /Handover and archive/i })).not.toBeInTheDocument()
+
+    const folderInput = screen.getByRole('combobox', { name: 'Folder' })
+    await user.clear(folderInput)
+    await user.type(folderInput, 'CustomFolder')
+    // Background session update while dialog remains open must not reset user input.
+    rerender(
+      <NewAgentDialog
+        trigger={trigger}
+        session={{ ...sourceSession, folder: 'UpdatedFolder', model: 'gpt-5-codex' }}
+        backends={['claude', 'codex']}
+        servers={[]}
+        localServerName="Alpha"
+        onOpenChange={() => {}}
+        onConfirm={onConfirm}
+      />
+    )
+    expect(folderInput).toHaveValue('CustomFolder')
+  })
+
+  it('HandoverChatDialog resolves cross-server candidates when profile.serverIdentity is null and health.server_identity is set', async () => {
+    setupMocks()
+    useAppStore.setState({
+      profiles: [{ id: 'profile-a', name: 'Local', serverIdentity: null } as unknown as PublicServerProfile],
+      health: { ...useAppStore.getState().health!, server_identity: 'server-a' }
+    })
+    render(<HandoverChatDialog />)
+    act(() => {
+      window.dispatchEvent(new CustomEvent('agentsdock:handover-chat', { detail: sourceSession }))
+    })
+    expect(await screen.findByText('Remote Beta Chat')).toBeInTheDocument()
+  })
 })

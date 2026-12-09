@@ -63,10 +63,13 @@ export function NewAgentSheet({ hosts, backends, backend, model, effort, folder,
     setModelDraft(value === backend ? model ?? '' : '')
     setEffortDraft(value === backend ? effort ?? '' : '')
   }
+  const wasOpenRef = useRef(false)
   // Each opening starts from the current chat's values, the inherited defaults.
-  // The candidate list is keyed by its contents: its identity follows every health poll.
+  // Background session/health updates while the sheet is open must not reset in-progress edits.
   useEffect(() => {
-    if (!open) return
+    const opening = open && !wasOpenRef.current
+    wasOpenRef.current = open
+    if (!opening) return
     // A chat on a backend without handoffs (Cursor) defaults to the first backend that has them.
     selectBackend(backends.includes(backend) ? backend : (backends[0] ?? backend))
     setServerIdentity(null)

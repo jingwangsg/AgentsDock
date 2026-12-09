@@ -110,6 +110,40 @@ describe('timeline pin state', () => {
     expect(loadHandoff).not.toHaveBeenCalled()
   })
 
+  it('hides Cancel for outgoing cross-server mailbox DMs and isolates cancel errors from load errors', async () => {
+    const cancel = vi.fn().mockRejectedValue(new Error('nope'))
+    Object.assign(window.agentsDock.handoffs, { cancel })
+    useAppStore.setState({
+      selectedSessionId: 'chat-1',
+      health: {
+        ok: true,
+        server_instance_id: 'instance-a',
+        capabilities: {
+          cross_chat_handoffs_v1: { available: true, required: false, message: '', action: null, features: { chat_mailbox_v1: true } }
+        }
+      }
+    })
+    const baseEvent: Event = {
+      id: 'mailbox-cancel', seq: 1, session_id: 'chat-1', ts: '2026-09-12T00:00:00Z',
+      type: 'chat_conversation_message_registered', conversation_mode: 'async_route_v1',
+      delivery_mode: 'mailbox', conversation_id: 'pair-one', message_id: 'message-one',
+      source_session_id: 'chat-1', target_session_id: 'srv-b/chat-2', target_title: 'Remote',
+      handoff_status: 'stored', inbox_state: 'unread', handoff_preview: 'Hello remote'
+    }
+    const remoteView = render(<TimelineRowView item={{ kind: 'system', id: 'mailbox-remote', key: 'mailbox-remote', seq: 1,
+      event: baseEvent, events: [baseEvent], crossChatMessage: true }} sessionId="chat-1" onFindFile={() => {}} pinnedItemIds={new Set()} />)
+    expect(screen.queryByRole('button', { name: 'Cancel message' })).not.toBeInTheDocument()
+    remoteView.unmount()
+
+    const localEvent: Event = { ...baseEvent, id: 'mailbox-local', target_session_id: 'chat-2', target_title: 'Training' }
+    render(<TimelineRowView item={{ kind: 'system', id: 'mailbox-local', key: 'mailbox-local', seq: 1,
+      event: localEvent, events: [localEvent], crossChatMessage: true }} sessionId="chat-1" onFindFile={() => {}} pinnedItemIds={new Set()} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel message' }))
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent('Could not cancel this message. Try again.')
+    expect(alert).not.toHaveTextContent('Could not load full message')
+  })
+
   it('updates memoized message controls when language changes and preserves authored text', () => {
     const event: Event = {
       id: 'locale-message', session_id: 'chat-1', seq: 1, type: 'assistant_text',

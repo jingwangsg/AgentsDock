@@ -773,7 +773,11 @@ async fn post_claude_mcp(State(st): State<ClaudeRouterState>, headers: HeaderMap
         for s in &mut ctrl.mcp_servers { if s.enabled { s.status = "connected".into(); } }
     } else {
         let Some(name) = req.server_name.as_deref().filter(|s| !s.is_empty()) else { return mcp_err(StatusCode::BAD_REQUEST, "claude_mcp_invalid_request", "Canonical server name required.", false); };
-        if name == CLAUDE_PROVIDER_MCP_SERVER_NAME { return mcp_err(StatusCode::NOT_FOUND, "claude_mcp_server_not_found", "Not user-manageable.", false); }
+        if name == CLAUDE_PROVIDER_MCP_SERVER_NAME
+            || name == crate::provider_mcp::PROVIDER_MCP_SERVER_NAME
+        {
+            return mcp_err(StatusCode::NOT_FOUND, "claude_mcp_server_not_found", "Not user-manageable.", false);
+        }
         let Some(srv) = ctrl.mcp_servers.iter_mut().find(|s| s.name == name) else { return mcp_err(StatusCode::NOT_FOUND, "claude_mcp_server_not_found", "MCP server not found.", false); };
         match req.action.as_str() {
             "enable" => { srv.enabled = true; srv.status = "connected".into(); }

@@ -2965,6 +2965,58 @@ fn is_scoped_helper_permission_request(params: &serde_json::Value) -> bool {
     starts_with_helper_var || starts_with_exe
 }
 
+/// Allow `session/request_permission` for the run-bound AgentsDock internal MCP server
+/// (`agentsdock_internal_provider_9f3a2c71`) outside `full_access` without opening any other MCP
+/// server or file-mutation tool.
+fn is_scoped_provider_mcp_permission_request(params: &serde_json::Value) -> bool {
+    let Some(tool) = params.get("toolCall") else {
+        return false;
+    };
+    let kind = tool.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+    if matches!(kind, "execute" | "edit" | "delete" | "write") {
+        return false;
+    }
+    let matches_internal = |raw: &str| {
+        let s = raw.trim();
+        s == MCP_SERVER_NAME
+            || s == format!("mcp__{MCP_SERVER_NAME}__run")
+            || s == format!("{MCP_SERVER_NAME}:run")
+            || s == format!("{MCP_SERVER_NAME}/run")
+            || s == format!("{MCP_SERVER_NAME}.run")
+            || s.contains(MCP_SERVER_NAME)
+    };
+    let name_match = tool.get("name").and_then(|v| v.as_str()).is_some_and(matches_internal);
+    let title_match = tool.get("title").and_then(|v| v.as_str()).is_some_and(matches_internal);
+    let server_match = tool
+        .get("serverName")
+        .or_else(|| tool.get("mcpServer"))
+        .or_else(|| tool.pointer("/rawInput/serverName"))
+        .or_else(|| tool.pointer("/rawInput/mcpServer"))
+        .or_else(|| tool.pointer("/_meta/mcpServer"))
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| s.trim() == MCP_SERVER_NAME);
+    name_match || title_match || server_match
+}
+
+fn build_allow_once_permission_reply(params: &serde_json::Value) -> serde_json::Value {
+    let allow_id = params
+        .get("options")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| {
+            arr.iter().find_map(|opt| {
+                (opt.get("kind").and_then(|v| v.as_str()) == Some("allow_once"))
+                    .then(|| opt.get("optionId").and_then(|v| v.as_str()))
+                    .flatten()
+            })
+        });
+    match allow_id {
+        Some(opt_id) => serde_json::json!({
+            "result": { "outcome": { "outcome": "selected", "optionId": opt_id } }
+        }),
+        None => build_decline_permission_reply(params),
+    }
+}
+
 /// Return only known, public, credential/prompt-free failure messages (never leak raw prompts).
 pub fn map_public_acp_failure(raw: &str) -> String {
     if raw.contains("Authentication required") {
@@ -3878,6 +3930,8 @@ pub async fn run_gemini_acp_turn(
                                         let reply = if in_method == "session/request_permission" {
                                             if full_access {
                                                 build_allow_all_permission_reply(&in_params)
+                                            } else if is_scoped_provider_mcp_permission_request(&in_params) {
+                                                build_allow_once_permission_reply(&in_params)
                                             } else if is_scoped_helper_permission_request(&in_params) {
                                                 build_allow_commands_permission_reply(&in_params, true)
                                             } else {

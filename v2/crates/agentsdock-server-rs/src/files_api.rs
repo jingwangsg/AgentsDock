@@ -208,6 +208,74 @@ impl FilesStore {
         self.commit_file_record(session_id, &dest_dir, meta, kind, run_id, extra_fields)
     }
 
+    /// Copies an attachment file into `session_id`'s private files directory and registers it
+    /// in `meta.json` + SQLite (`upsert_file`) without emitting a standalone `file_uploaded` event.
+    pub fn store_mailbox_attachment(
+        &self,
+        session_id: &str,
+        source_path: &FsPath,
+        filename_override: Option<&str>,
+        content_type_override: Option<&str>,
+        max_bytes: u64,
+    ) -> Result<AgentFile, (StatusCode, String)> {
+        if !source_path.is_file() {
+            return Err((StatusCode::NOT_FOUND, format!("source file not found: {}", source_path.display())));
+        }
+        let raw_name = filename_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| source_path.file_name().and_then(|n| n.to_str()).map(ToString::to_string))
+            .unwrap_or_else(|| "attachment.bin".into());
+        let filename = sanitize_filename(&decode_rfc5987_filename(&raw_name));
+        let file_id = format!("file_{}", &Uuid::new_v4().simple().to_string()[..16]);
+        let dest_dir = self.file_dir(session_id, &file_id);
+        std::fs::create_dir_all(&dest_dir).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let dest_path = dest_dir.join(&filename);
+        let mut src = std::fs::File::open(source_path).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let mut dst = std::fs::File::create(&dest_path).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let (mut hasher, mut buf, mut size) = (Sha256::new(), [0u8; 64 * 1024], 0u64);
+        loop {
+            let n = src.read(&mut buf).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            if n == 0 { break; }
+            size += n as u64;
+            if size > max_bytes {
+                let _ = std::fs::remove_dir_all(&dest_dir);
+                return Err((StatusCode::PAYLOAD_TOO_LARGE, format!("file exceeds {max_bytes} bytes")));
+            }
+            hasher.update(&buf[..n]);
+            dst.write_all(&buf[..n]).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        }
+        let meta = AgentFile {
+            id: file_id,
+            session_id: session_id.to_string(),
+            name: filename.clone(),
+            size,
+            mime_type: effective_content_type(&filename, content_type_override),
+            sha256: Some(hex::encode(hasher.finalize())),
+            thumbnail_blob_sha256: None,
+            created_at: Utc::now().to_rfc3339(),
+            path: Some(dest_path.to_string_lossy().to_string()),
+            source_path: None,
+            kind: Some("chat_attachment".into()),
+            title: None,
+            text: None,
+            source: Some("chat_attachment".into()),
+            event_id: None,
+            seq: None,
+            event_seq: None,
+            extra: BTreeMap::new(),
+        };
+        let _ = atomic_write_json(&dest_dir.join("meta.json"), &meta);
+        let _ = self.store.upsert_file(&meta);
+        Ok(meta)
+    }
+
+    pub fn remove_session_file(&self, session_id: &str, file_id: &str) {
+        let dest_dir = self.file_dir(session_id, file_id);
+        let _ = std::fs::remove_dir_all(dest_dir);
+    }
+
     pub fn list_session_files(&self, session_id: &str) -> Vec<AgentFile> {
         let mut by_id: HashMap<String, AgentFile> = HashMap::new();
         for f in self.store.list_files(session_id).unwrap_or_default() {

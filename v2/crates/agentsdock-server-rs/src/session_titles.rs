@@ -51,9 +51,11 @@ pub const PROVIDER_MCP_TOOL_DESCRIPTION: &str =
      `chats title [--route ROUTE_ID] TITLE`; set it once the task is clear and update it \
      when the focus changes (a scheduled job's run chat keeps the job's title). \
      To message another chat, pass its route_id as --route to `chats send` or `chats ask` \
-     (match @Title routes in `[AgentsDock chat reference routes]`, or run `chats list`); \
-     read unread peer mail with `chats inbox` / `chats read`, reply to an inbound exchange \
-     with `chats respond-current`, and create a new agent chat when asked with `chats new TITLE`. \
+     (match @Title routes in `[AgentsDock chat reference routes]`, or run `chats list`; \
+     optional `--attach /abs/path` and `--reply-to MESSAGE_ID`); \
+     read unread peer mail with `chats inbox` / `chats read --sender SENDER`, wait for a live \
+     exchange with `chats wait`, reply to an inbound exchange with `chats respond-current`, and \
+     create a new agent chat when asked with `chats new TITLE`. \
      Publish user-facing files/images with `publish` (`--entry-json '{\"path\":\"/abs/path\",\"title\":\"...\"}'` or `/abs/path`). \
      Jobs: `list|get|runs|create|update|delete`.";
 
@@ -79,7 +81,7 @@ pub fn build_provider_runtime_instructions(
         "- Chat title: name this chat after the task with `chats title \"<title>\"` (or `--route <route_id>` for a chat behind one of your instruction routes) as soon as the task is clear, and update it when the focus changes. Use the user's language, keep it concise (one line, no leading `@`). A scheduled job's run chat keeps the job's title.\n",
     );
     ctx.push_str(
-        "- Cross-chat DMs/handoffs: match each @Title to its exact `route_id` in `[AgentsDock chat reference routes]` and use `chats list|send|ask|inbox|read|new|respond-current`.\n",
+        "- Cross-chat DMs/handoffs: match each @Title to its exact `route_id` in `[AgentsDock chat reference routes]` and use `chats list|send|ask|inbox|read|wait|new|respond-current` (`send`/`ask` support `--attach /abs/path` and `--reply-to <message_id>`).\n",
     );
     ctx.push_str(
         "- Scheduled jobs: manage recurring or one-shot jobs for this chat with `jobs list|get|runs|create|update|delete` (do not replace scheduled jobs with ad-hoc `/loop` or shell `sleep` polling loops).\n",

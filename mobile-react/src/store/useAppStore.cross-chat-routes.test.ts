@@ -242,6 +242,50 @@ try {
     assert.deepEqual(sentReferences, [local, remote])
   })
 
+  await test('updateQueued accepts cross-server @Chat chips when supported, strips them on older servers, and rejects when cross_server_mail_v1 is unavailable', async () => {
+    const local = { session_id: 'target', display_title_snapshot: 'Target', source_text_start: 0, source_text_end: 7, action: 'route' as const, grant_intent: true as const }
+    const remote = { session_id: 'remote-chat', display_title_snapshot: 'Launch · l40', source_text_start: 8, source_text_end: 21, action: 'route' as const, target_kind: 'cross_server' as const, target_server_identity: 'srv-l40' }
+    const text = '@Target @Launch · l40 updated'
+    let savedReferences: unknown = null
+    const setupQueued = (patchHealth: Health) => {
+      reset()
+      savedReferences = null
+      publicQueue = [{ queued_id: 'q-cross', prompt: '@Target @Launch · l40 original', file_ids: [], chat_references: [local, remote] }]
+      useAppStore.setState({
+        health: patchHealth,
+        snapshots: { source: { ...useAppStore.getState().snapshots.source, queuedTurns: publicQueue } },
+      })
+      client.updateQueued = async (_sid, _qid, _prompt, refs) => { savedReferences = refs; return publicQueue[0] }
+    }
+
+    // Supported server with cross_server_chat_references + cross_server_mail_v1 keeps cross_server chips.
+    setupQueued({
+      ...health,
+      capabilities: {
+        cross_chat_handoffs_v1: { ...capability, features: { ...capability.features, cross_server_chat_references: true } },
+        cross_server_mail_v1: { available: true, required: false, message: '', action: null },
+      },
+    })
+    assert.equal(await useAppStore.getState().updateQueued('source', 'q-cross', text, [local, remote], 0), true)
+    assert.deepEqual(savedReferences, [local, remote])
+
+    // Older server without cross_server_chat_references filters cross_server chips out cleanly.
+    setupQueued(health)
+    assert.equal(await useAppStore.getState().updateQueued('source', 'q-cross', text, [local, remote], 0), true)
+    assert.deepEqual(savedReferences, [local])
+
+    // Server advertising cross_server_chat_references without cross_server_mail_v1 rejects.
+    setupQueued({
+      ...health,
+      capabilities: {
+        cross_chat_handoffs_v1: { ...capability, features: { ...capability.features, cross_server_chat_references: true } },
+        cross_server_mail_v1: { available: false, required: false, message: 'offline', action: null },
+      },
+    })
+    assert.equal(await useAppStore.getState().updateQueued('source', 'q-cross', text, [local, remote], 0), false)
+    assert.equal(savedReferences, null)
+  })
+
   await test('API route reads and revision deletes encode opaque identifiers; async skip sends its envelope', async () => {
     const requests: Array<{ url: string; method: string; body: unknown }> = []
     globalThis.fetch = async (input, init) => { requests.push({ url: String(input), method: init?.method ?? 'GET', body: init?.body ? JSON.parse(String(init.body)) : null }); return new Response(JSON.stringify({ ok: true, routes: [], max_routes: 16, deleted: true, route_id: 'r /?' }), { status: 200 }) }

@@ -167,8 +167,10 @@ function composerHealthContractRevisions(health: Health | null): ComposerHealthC
     composer: JSON.stringify([
       health.ok === true,
       health.api_contract_version ?? null,
+      health.server_identity ?? null,
       health.server_instance_id ?? null,
       capabilities?.cross_chat_handoffs_v1 ?? null,
+      capabilities?.cross_server_mail_v1 ?? null,
       capabilities?.agent_team_messages_v1 ?? null,
       capabilities?.team_bulletin_alias_v1 ?? null,
       capabilities?.team_all_servers_alias_v1 ?? null,
@@ -270,13 +272,26 @@ export type ChatMentionCandidate =
  * The hub's chat list for the @ picker, seen from the active server; null when it cannot pair across servers.
  * `localSessionIds` holds this server's session ids by chat id, as the hub lists them.
  */
-export type CrossServerMention = { localTag: string; localSessionIds: ReadonlyMap<string, string | null | undefined>; servers: CrossServerChats[]; createChats: boolean }
+export type CrossServerMention = {
+  localTag: string
+  localSessionIds: ReadonlyMap<string, string | null | undefined>
+  servers: CrossServerChats[]
+  createChats: boolean
+  refreshNonce: number
+}
 
-export function useCrossServerMention(enabled: boolean, crossServerAvailable: boolean): CrossServerMention | null {
+export function useCrossServerMention(
+  enabled: boolean,
+  crossServerAvailable: boolean,
+  options?: { refreshNonce?: number; onFetchError?: () => void }
+): CrossServerMention | null {
   const activeProfileId = useAppStore(state => state.activeProfileId)
   const profileGeneration = useAppStore(state => state.profileGeneration)
-  const serverIdentity = useAppStore(state => activeIdentity(state))
-  const [snapshot, setSnapshot] = useState<{ key: string; servers: CrossServerChats[]; createChats: boolean } | null>(null)
+  const serverIdentity = useAppStore(state => runtimeServerIdentity(state))
+  const refreshNonce = options?.refreshNonce ?? 0
+  const onFetchErrorRef = useRef(options?.onFetchError)
+  onFetchErrorRef.current = options?.onFetchError
+  const [snapshot, setSnapshot] = useState<{ key: string; servers: CrossServerChats[]; createChats: boolean; refreshNonce: number } | null>(null)
   const crossServerKey = `${activeProfileId}:${profileGeneration}:${serverIdentity ?? ''}`
   // One hub request each time the @ picker opens or a paste waits for it, never per keystroke.
   // Until it answers (or when a server is unreachable) the picker lists this server's chats.
@@ -289,11 +304,13 @@ export function useCrossServerMention(enabled: boolean, crossServerAvailable: bo
       .then(result => {
         // Outside the picker guard: these titles name chats everywhere, not just here.
         useAppStore.getState().rememberRemoteChatTitles(result.servers)
-        if (current) setSnapshot({ key: crossServerKey, servers: result.servers, createChats: result.create_chats === true })
+        if (current) setSnapshot({ key: crossServerKey, servers: result.servers, createChats: result.create_chats === true, refreshNonce })
       })
-      .catch(() => undefined)
+      .catch(() => {
+        if (current) onFetchErrorRef.current?.()
+      })
     return () => { current = false }
-  }, [crossServerAvailable, crossServerKey, enabled])
+  }, [crossServerAvailable, crossServerKey, enabled, refreshNonce])
   return useMemo<CrossServerMention | null>(() => {
     if (!crossServerAvailable || snapshot?.key !== crossServerKey) return null
     const local = snapshot.servers.find(server => server.server_identity === serverIdentity)
@@ -303,7 +320,8 @@ export function useCrossServerMention(enabled: boolean, crossServerAvailable: bo
       localTag: local.name,
       localSessionIds: new Map(local.chats.map(chat => [chat.id, chat.provider_session_id])),
       servers: snapshot.servers.filter(server => server !== local && !server.hidden),
-      createChats: snapshot.createChats
+      createChats: snapshot.createChats,
+      refreshNonce: snapshot.refreshNonce
     }
   }, [crossServerAvailable, crossServerKey, snapshot, serverIdentity])
 }
@@ -690,7 +708,9 @@ export const Composer = memo(function Composer({ dropActive = false, sessionId, 
   const [newAgentTrigger, setNewAgentTrigger] = useState<ChatMentionTrigger | null>(null)
   // A paste whose id tokens name no chat this composer lists yet, kept until the hub's chat list arrives:
   // the draft the paste left and the span it inserted.
-  const [pasteAwaitingHub, setPasteAwaitingHub] = useState<{ sessionId: string; draft: string; start: number; end: number } | null>(null)
+  const [pasteAwaitingHub, setPasteAwaitingHub] = useState<{ sessionId: string; draft: string; start: number; end: number; refreshNonce: number } | null>(null)
+  const [crossServerRefreshNonce, setCrossServerRefreshNonce] = useState(0)
+  const crossServerRefreshNonceRef = useRef(0)
   useEffect(() => {
     providerCommandRequestRef.current += 1
     providerCommandBindingRef.current = null
@@ -811,7 +831,12 @@ export const Composer = memo(function Composer({ dropActive = false, sessionId, 
   const newAgentSupported = crossChatSupported && newAgentBackends.length > 0
   // The new-agent dialog lists the other servers too, so the request outlives the picker.
   const mentionOpen = mention !== null || newAgentTrigger !== null
-  const crossServerMention = useCrossServerMention(mentionOpen || Boolean(pasteAwaitingHub), crossServerAvailable)
+  const clearPasteAwaitingHub = useCallback(() => { setPasteAwaitingHub(null) }, [])
+  const crossServerMention = useCrossServerMention(
+    mentionOpen || Boolean(pasteAwaitingHub),
+    crossServerAvailable,
+    { refreshNonce: crossServerRefreshNonce, onFetchError: clearPasteAwaitingHub }
+  )
   const grantedTargetIds = useMemo(
     () => new Set(grantedRoutes.map(route => route.target_session_id)),
     [grantedRoutes]
@@ -1079,6 +1104,8 @@ export const Composer = memo(function Composer({ dropActive = false, sessionId, 
     setMcpDialogOpen(false)
     setGoalDialogBackend(null)
     setWorkingDirectoryOpen(false)
+    setNewAgentTrigger(null)
+    setPasteAwaitingHub(null)
     if (!selectedId) {
       draftRef.current = ''
       draftDirtyRef.current = false
@@ -1535,13 +1562,15 @@ export const Composer = memo(function Composer({ dropActive = false, sessionId, 
       }
       if (!composerSessionIsCurrent(activeProfileId, profileGeneration, serverIdentity, session.id, draftContextRef, mountedRef)) return
       const newAgentReference = outgoingReferences.find(reference => reference.target_kind === 'new_agent')
+      let newAgentReplacement: ChatReference | null = null
       if (newAgentReference?.new_agent) {
         // The chat exists before the turn starts, so its route is granted (or, on another
         // server, paired below under the chip's label) like any @Chat's. The staged submission
         // is renamed to the created chat at once: a failed or abandoned send restores that
         // chip, so a retry pairs or grants again instead of creating a second chat.
         const settings = newAgentReference.new_agent
-        const otherServer = settings.server_identity !== null && settings.server_identity !== serverIdentity
+        const currentServerIdentity = runtimeServerIdentity(useAppStore.getState())
+        const otherServer = settings.server_identity !== null && settings.server_identity !== currentServerIdentity
         // The task's first words name the chat: the text without its chips, at the width of
         // the server's own first-line titles; a title may not begin with @.
         const withoutChips = [...outgoingReferences].sort((a, b) => b.source_text_start - a.source_text_start)
@@ -1579,7 +1608,9 @@ export const Composer = memo(function Composer({ dropActive = false, sessionId, 
           source_text_end: newAgentReference.source_text_end,
           action: 'route' as const
         }
-        const handoverArchiveSupported = useAppStore.getState().health?.capabilities?.cross_chat_handoffs_v1?.features?.handover_archive_routes === true
+        const handoffFeatures = useAppStore.getState().health?.capabilities?.cross_chat_handoffs_v1?.features
+        const handoverArchiveSupported = handoffFeatures?.handover_archive_routes === true
+          && handoffFeatures?.new_agent_handover_and_archive === true
         const replacement = otherServer
           ? { ...createdReference, target_kind: 'cross_server' as const, target_server_identity: settings.server_identity! }
           : {
@@ -1589,6 +1620,7 @@ export const Composer = memo(function Composer({ dropActive = false, sessionId, 
                 ? { handover_archive: true as const, handover_archive_mode: 'new_agent' as const }
                 : {})
             }
+        newAgentReplacement = replacement
         outgoingReferences = outgoingReferences.map(reference => reference === newAgentReference ? replacement : reference)
         useAppStore.getState().replacePendingTurnSubmissionChatReferences(session.id, admissionToken, outgoingReferences)
         if (!composerSessionIsCurrent(activeProfileId, profileGeneration, serverIdentity, session.id, draftContextRef, mountedRef)) return
@@ -1596,19 +1628,25 @@ export const Composer = memo(function Composer({ dropActive = false, sessionId, 
       const crossServerReferences = outgoingReferences.filter(reference => reference.target_kind === 'cross_server')
       if (crossServerReferences.length) {
         // The hub pairs the chats first, so this turn's agent already sees the route.
-        const scope = captureWorkspaceScope(useAppStore.getState())
+        const currentState = useAppStore.getState()
+        const scope = captureWorkspaceScope(currentState)
+        const currentServerIdentity = runtimeServerIdentity(currentState)
         try {
-          if (!scope || !serverIdentity) throw new Error(t('ui.composer.crossServer.unavailable'))
+          if (!scope || !currentServerIdentity) throw new Error(t('ui.composer.crossServer.unavailable'))
           for (const reference of crossServerReferences) {
             // The pair's label on this side is the chip's title part; a new agent's chip says
             // "New agent" whatever its chat is named.
             const server = crossServerMention?.servers.find(candidate => candidate.server_identity === reference.target_server_identity)
             const tag = server?.name ? ` · ${server.name}` : ''
-            const label = server && reference.display_title_snapshot.endsWith(tag)
-              ? reference.display_title_snapshot.slice(0, reference.display_title_snapshot.length - tag.length)
-              : null
+            const label = reference === newAgentReplacement
+              || reference.display_title_snapshot === NEW_AGENT_DISPLAY_TITLE
+              || reference.display_title_snapshot.startsWith(`${NEW_AGENT_DISPLAY_TITLE} · `)
+              ? NEW_AGENT_DISPLAY_TITLE
+              : server && reference.display_title_snapshot.endsWith(tag)
+                ? reference.display_title_snapshot.slice(0, reference.display_title_snapshot.length - tag.length)
+                : null
             await window.agentsDock.crossServer.pair(scope, {
-              source_server_identity: serverIdentity,
+              source_server_identity: currentServerIdentity,
               source_session_id: session.id,
               target_server_identity: reference.target_server_identity!,
               target_session_id: reference.session_id,
@@ -2060,7 +2098,7 @@ export const Composer = memo(function Composer({ dropActive = false, sessionId, 
     return { end: end + shift, unresolved }
   }
   useEffect(() => {
-    if (!pasteAwaitingHub || !crossServerMention) return
+    if (!pasteAwaitingHub || !crossServerMention || crossServerMention.refreshNonce !== pasteAwaitingHub.refreshNonce) return
     setPasteAwaitingHub(null)
     // Chipping moves the caret and focuses the composer, so it runs only on the paste as it was left:
     // the same chat and text, the composer focused, the caret right after the paste.
@@ -2425,9 +2463,12 @@ export const Composer = memo(function Composer({ dropActive = false, sessionId, 
             // renders the caret into place, so a paste of the selected text itself collapses it here.
             if (draftRef.current === draftBefore) event.currentTarget.setSelectionRange(start + pasted.length, start + pasted.length)
             else pendingCaretRef.current = chipped.end
-            // Chats on other servers are known once the hub's list arrives; the effect above then chips their tokens.
-            if (chipped.unresolved && crossServerAvailable && !crossServerMention) {
-              setPasteAwaitingHub({ sessionId: selectedId!, draft: draftRef.current, start: pasteStart, end: chipped.end })
+            // Chats on other servers are known once the hub's list arrives; refresh even if cached
+            // so a newly created remote chat resolves once per paste.
+            if (chipped.unresolved && crossServerAvailable) {
+              const refreshNonce = ++crossServerRefreshNonceRef.current
+              setCrossServerRefreshNonce(refreshNonce)
+              setPasteAwaitingHub({ sessionId: selectedId!, draft: draftRef.current, start: pasteStart, end: chipped.end, refreshNonce })
             }
           }}
         />
@@ -2733,6 +2774,8 @@ function currentMentionCandidates(
   const remote: ChatMentionCandidate[] = (crossServer?.servers ?? []).flatMap(server => server.chats
     .filter(chat => chat.cross_chat_handoff_supported)
     .map(chat => ({ kind: 'remote' as const, id: `remote-${server.server_identity}-${chat.id}`, server, chat })))
+  const needle = mention.query.trim().toLocaleLowerCase()
+  const hubLabel = t('ui.composer.newAgent.hub')
   return rankMentionRows(
     [...newAgent, ...local, ...remote],
     mention.query,
@@ -2740,7 +2783,14 @@ function currentMentionCandidates(
       ? [t('ui.composer.newAgent.option')]
       : candidate.kind === 'local'
         ? [candidate.session.title, candidate.session.folder, candidate.tag]
-        : [candidate.chat.title, candidate.chat.folder, candidate.server.name],
+        : [
+            candidate.chat.title,
+            candidate.chat.folder,
+            candidate.server.name || hubLabel,
+            candidate.chat.cwd,
+            candidate.chat.backend,
+            backendLabel(candidate.chat.backend)
+          ],
     // The chat id and the session id the chat header shows. The chat list carries no session id until a
     // chat is opened, so the picker also reads it from the hub's list, which holds at most 500 chats per
     // server. Both count: a chat opened earlier may hold the id it had before a rewind on another device.
@@ -2751,7 +2801,18 @@ function currentMentionCandidates(
         ? [candidate.session.id, providerSessionId(candidate.session), crossServer?.localSessionIds.get(candidate.session.id)]
         : [candidate.chat.id, candidate.chat.provider_session_id],
     // What the sidebar search also covers (backend, model, folder path).
-    candidate => candidate.kind === 'local' && sessionMatchesQuery(candidate.session, mention.query)
+    candidate => candidate.kind === 'local'
+      ? sessionMatchesQuery(candidate.session, mention.query)
+      : candidate.kind === 'remote' && [
+          candidate.chat.id,
+          candidate.chat.title,
+          candidate.chat.folder,
+          candidate.chat.cwd,
+          candidate.chat.backend,
+          backendLabel(candidate.chat.backend),
+          candidate.chat.provider_session_id,
+          candidate.server.name || hubLabel
+        ].filter(Boolean).join(' ').toLocaleLowerCase().includes(needle)
   )
 }
 
@@ -3332,7 +3393,10 @@ export function NewAgentDialog({
   const catalog = useAppStore(state => state.runtimeCatalog)
   const defaultCwd = useAppStore(state => state.health?.default_cwd?.trim() || '')
   const directoryCompletionAvailable = useAppStore(state => state.health ? state.health.capabilities?.working_directory_completion?.available === true : null)
-  const handoverArchiveSupported = useAppStore(state => state.health?.capabilities?.cross_chat_handoffs_v1?.features?.handover_archive_routes === true)
+  const handoverArchiveSupported = useAppStore(state => {
+    const features = state.health?.capabilities?.cross_chat_handoffs_v1?.features
+    return features?.handover_archive_routes === true && features?.new_agent_handover_and_archive === true
+  })
   const folderListId = `new-agent-folders-${useId().replace(/:/g, '')}`
   const open = trigger !== null
   const [backend, setBackend] = useState<Backend>(session.backend)
@@ -3348,8 +3412,11 @@ export function NewAgentDialog({
     setModel(value === session.backend ? session.model ?? '' : '')
     setEffort(value === session.backend ? session.effort ?? '' : '')
   }
+  const wasOpenRef = useRef(false)
   useEffect(() => {
-    if (!open) return
+    const opening = open && !wasOpenRef.current
+    wasOpenRef.current = open
+    if (!opening) return
     // A chat on a backend without handoffs (Cursor) defaults to the first backend that has them.
     selectBackend(backends.includes(session.backend) ? session.backend : (backends[0] ?? session.backend))
     setServerIdentity(null)
@@ -5103,6 +5170,10 @@ function profileIsActive(profileId: string | null, profileGeneration: number): b
 
 function activeIdentity(state: ReturnType<typeof useAppStore.getState>): string | null {
   return state.profiles.find(profile => profile.id === state.activeProfileId)?.serverIdentity ?? null
+}
+
+function runtimeServerIdentity(state: ReturnType<typeof useAppStore.getState>): string | null {
+  return activeIdentity(state)?.trim() || state.health?.server_identity?.trim() || null
 }
 
 function draftPreferenceScope(context: DraftContext) {

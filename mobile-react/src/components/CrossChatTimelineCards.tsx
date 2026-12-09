@@ -10,6 +10,7 @@ import { formatDateTime, messageText } from '../lib/format'
 import { liveChatTitle } from '../lib/live-chat-title'
 import { liveChatReferenceTitle, timelineChatReferenceIsRemote, timelineChatReferenceKey } from '../lib/timeline-inline-references'
 import type {
+  AgentFile,
   ChatReference,
   CrossChatExchange,
   CrossChatExchangeLeg,
@@ -21,6 +22,7 @@ import { usePalette, type Palette } from '../theme'
 import { fonts } from '../lib/typography'
 import { Text } from './AppText'
 import { MarkdownContent } from './MarkdownContent'
+import { MediaGrid } from './MediaGrid'
 
 const CROSS_CHAT_BODY_CHUNK = 4_000
 const CROSS_CHAT_INLINE_TEXT_LIMIT = 2_000
@@ -165,14 +167,15 @@ export function ChatReferenceChips({
     {unique.map((reference, index) => {
       const key = timelineChatReferenceKey(reference)
       const remote = timelineChatReferenceIsRemote(reference)
+      const securePeer = reference.target_kind === 'secure_peer'
       const readOnly = remote || readOnlyReferenceKeys.has(key)
-      const label = `${timelineReferencePrefix(reference)}${titles[index]}${remote ? ' · secure paired server' : ''}`
+      const label = `${timelineReferencePrefix(reference)}${titles[index]}${securePeer ? ' · secure paired server' : ''}`
       const content = <>
         <MessageSquareShare size={13} color={readOnly ? colors.muted : colors.blue} />
         <Text style={[styles.referenceText, { color: readOnly ? colors.muted : colors.blue }]} numberOfLines={2}>
           {timelineReferencePrefix(reference)}
           <Text style={styles.referenceStrong}>{titles[index]}</Text>
-          {remote ? ' · secure paired server' : ''}
+          {securePeer ? ' · secure paired server' : ''}
         </Text>
       </>
       if (readOnly) return <View
@@ -217,6 +220,10 @@ export function CrossChatMessageCard(props: CrossChatMessageCardProps) {
   return <CrossChatMessageCardScoped key={`${profileGeneration}:${props.sessionId}:${props.rowKey}`} {...props} profileGeneration={profileGeneration} />
 }
 
+function isCrossServerPeer(peerId: string): boolean {
+  return peerId.includes('/') || peerId.startsWith('cross_server:')
+}
+
 function CrossChatMessageCardScoped({
   event, events, rowKey, sessionId, anchorTs, layoutWidth = 640, fontScale = 1, profileGeneration,
 }: CrossChatMessageCardProps & { profileGeneration: number }) {
@@ -231,6 +238,18 @@ function CrossChatMessageCardScoped({
   const counterpartId = incoming ? sourceId : targetId
   const savedTitle = latestExchangeString(lifecycle, value => incoming ? value.source_title : value.target_title)
   const counterpartTitle = useAppStore(state => liveChatTitle(state, counterpartId, savedTitle)) || 'Unknown agent'
+  const isCrossServerCounterpart = isCrossServerPeer(counterpartId)
+  const counterpartAvailable = useAppStore(state => Boolean(
+    counterpartId
+    && !isCrossServerCounterpart
+    && counterpartId !== sessionId
+    && (sourceId === sessionId || targetId === sessionId)
+    && state.sessions.some(candidate => candidate.id === counterpartId && !candidate.archived),
+  ))
+  const editedByUserFromEvent = incoming && lifecycle.some(value => value.message_edited_by_user === true)
+  const attachments: AgentFile[] = Array.isArray(event.attachments)
+    ? event.attachments
+    : (lifecycle.find(value => Array.isArray(value.attachments))?.attachments as AgentFile[] | undefined) ?? []
   const preview = latestExchangeString(lifecycle, value => value.handoff_preview)
   const bodyChars = latestExchangeNumber(lifecycle, value => value.handoff_body_chars)
   const truncated = latestExchangeBoolean(lifecycle, value => value.handoff_body_truncated) === true
@@ -238,19 +257,38 @@ function CrossChatMessageCardScoped({
   const moreBodyAvailable = truncated || (bodyChars ?? 0) > preview.length || /(?:…|\.\.\.)$/u.test(preview)
   const longBody = (bodyChars ?? preview.length) > CROSS_CHAT_LONG_MESSAGE_CHARS || preview.split('\n').length > CROSS_CHAT_LONG_MESSAGE_LINES
   const [body, setBody] = useState<string | null>(null)
+  const [loadedEditedByUser, setLoadedEditedByUser] = useState(false)
   const [expanded, setExpanded] = useState(false)
   const [loading, setLoading] = useState(false)
   const [loadError, setLoadError] = useState('')
+  const [cancelling, setCancelling] = useState(false)
+  const [cancelledLocally, setCancelledLocally] = useState(false)
+  const [cancelError, setCancelError] = useState('')
+  const [openError, setOpenError] = useState('')
   const requestGeneration = useRef(0)
+  const cancelRequest = useRef(0)
   const loadingRef = useRef(false)
+  const cancellingRef = useRef(false)
   useEffect(() => {
     requestGeneration.current += 1
+    cancelRequest.current += 1
     loadingRef.current = false
+    cancellingRef.current = false
     setBody(null)
+    setLoadedEditedByUser(false)
     setExpanded(false)
     setLoading(false)
     setLoadError('')
-    return () => { requestGeneration.current += 1; loadingRef.current = false }
+    setCancelling(false)
+    setCancelledLocally(false)
+    setCancelError('')
+    setOpenError('')
+    return () => {
+      requestGeneration.current += 1
+      cancelRequest.current += 1
+      loadingRef.current = false
+      cancellingRef.current = false
+    }
   }, [rowKey, sessionId, profileGeneration, workspaceRevision, envelopeId, conversationId, sourceId, targetId, preview, bodyHash])
 
   const showFullMessage = async () => {
@@ -281,10 +319,13 @@ function CrossChatMessageCardScoped({
       if (loaded.source_session_id !== sourceId || loaded.target_session_id !== targetId) {
         throw new Error('AgentsServer returned different message participants')
       }
-      if (typeof loaded.body !== 'string' || !loaded.body.trim()) {
+      const editedIncoming = incoming && (loaded.message_edited_by_user === true || editedByUserFromEvent)
+      const effectiveBody = editedIncoming ? (loaded.target_body ?? loaded.body) : loaded.body
+      if (typeof effectiveBody !== 'string' || !effectiveBody.trim()) {
         throw new Error('AgentsServer did not return a message body')
       }
-      setBody(loaded.body)
+      setBody(effectiveBody)
+      if (incoming && loaded.message_edited_by_user === true) setLoadedEditedByUser(true)
       setExpanded(true)
     } catch (error) {
       if (request === requestGeneration.current && timelineWorkspaceScopeCurrent(scope)) setLoadError(timelineActionError(error))
@@ -299,7 +340,50 @@ function CrossChatMessageCardScoped({
   const mailbox = lifecycle.some(value => value.delivery_mode === 'mailbox')
   const inboxState = event.inbox_state ?? null
   const failed = status === 'failed' || event.type === 'chat_conversation_message_failed'
-  const cancelled = status === 'cancelled' || inboxState === 'cancelled' || event.type === 'chat_conversation_message_cancelled'
+  const cancelled = cancelledLocally || status === 'cancelled' || inboxState === 'cancelled' || event.type === 'chat_conversation_message_cancelled'
+  const canCancelMailbox = !incoming
+    && sourceId === sessionId
+    && Boolean(envelopeId)
+    && mailbox
+    && inboxState === 'unread'
+    && !failed
+    && !cancelled
+    && !isCrossServerPeer(targetId)
+  const cancelMailbox = async () => {
+    if (!canCancelMailbox || cancellingRef.current) return
+    const scope = captureTimelineWorkspaceScope(sessionId)
+    if (scope.profileGeneration !== profileGeneration || !timelineWorkspaceScopeCurrent(scope)) {
+      setCancelError('This chat changed before the cancel request could run.')
+      return
+    }
+    const request = ++cancelRequest.current
+    cancellingRef.current = true
+    setCancelling(true)
+    setCancelError('')
+    try {
+      const result = await scope.connection.cancelCrossChatHandoff(envelopeId)
+      if (request !== cancelRequest.current || !timelineWorkspaceScopeCurrent(scope)) return
+      if (result.id !== envelopeId) throw new Error('AgentsServer returned the wrong handoff')
+      if (result.source_session_id !== sourceId || result.target_session_id !== targetId) {
+        throw new Error('AgentsServer returned different message participants')
+      }
+      if (result.conversation_id && conversationId && result.conversation_id !== conversationId) {
+        throw new Error('AgentsServer returned the wrong handoff')
+      }
+      if (result.status !== 'cancelled') {
+        throw new Error(`The message is ${statusLabel(result.status).toLowerCase()}; cancellation was not confirmed.`)
+      }
+      setCancelledLocally(true)
+    } catch (error) {
+      if (request === cancelRequest.current && timelineWorkspaceScopeCurrent(scope)) setCancelError(timelineActionError(error))
+    } finally {
+      if (request === cancelRequest.current && timelineWorkspaceScopeCurrent(scope)) {
+        cancellingRef.current = false
+        setCancelling(false)
+      }
+    }
+  }
+  const editedByUser = incoming && (editedByUserFromEvent || loadedEditedByUser)
   const mailboxStatusLabel = mailbox && !failed && !cancelled
     ? inboxState === 'read' ? 'Read' : inboxState === 'deleted' ? 'Deleted' : 'Unread'
     : ''
@@ -319,9 +403,25 @@ function CrossChatMessageCardScoped({
     ]}>
       <View style={styles.asyncMessageHeader}>
         <MessageSquareShare size={13} color={colors.muted} />
-        <Text accessibilityRole="header" style={[styles.asyncMessageTitle, { color: colors.text }]} numberOfLines={2}>{title}</Text>
+        {counterpartAvailable ? (
+          <Pressable
+            testID={`${identity}-peer`}
+            accessibilityRole="button"
+            accessibilityLabel={`Open ${counterpartTitle}`}
+            onPress={() => {
+              setOpenError('')
+              openTargetSession(counterpartId, sessionId, profileGeneration, setOpenError)
+            }}
+            style={({ pressed }) => [styles.asyncMessageTitleLink, { opacity: pressed ? 0.72 : 1 }]}
+          >
+            <Text accessibilityRole="header" style={[styles.asyncMessageTitle, { color: colors.blue }]} numberOfLines={2}>{title}</Text>
+          </Pressable>
+        ) : (
+          <Text accessibilityRole="header" style={[styles.asyncMessageTitle, { color: colors.text }]} numberOfLines={2}>{title}</Text>
+        )}
         {time ? <Text style={[styles.conversationTime, { color: colors.muted }]}>{time}</Text> : null}
       </View>
+      {editedByUser ? <Text style={[styles.note, { color: colors.muted }]}>Edited by you</Text> : null}
       {text ? <MarkdownContent value={text} compact fontScale={fontScale} color={colors.text} />
         : <Text style={[styles.note, { color: colors.muted }]}>Message body available on demand.</Text>}
       {moreBodyAvailable || longBody ? <Pressable
@@ -333,9 +433,21 @@ function CrossChatMessageCardScoped({
         onPress={() => expanded ? setExpanded(false) : void showFullMessage()}
         style={({ pressed }) => [styles.conversationBodyToggle, { opacity: loading ? 0.6 : pressed ? 0.72 : 1 }]}
       ><Text style={[styles.conversationBodyToggleText, { color: colors.muted }]}>{toggleLabel}</Text></Pressable> : null}
+      {attachments.length > 0 && !cancelled ? <MediaGrid files={attachments} sessionId={targetId || sessionId} compact ownerKey={`${rowKey}:attachments`} /> : null}
       {failed ? <InlineError message={latestExchangeString(lifecycle, value => value.message) || "Couldn't complete"} /> : null}
       {cancelled ? <Text style={[styles.note, { color: colors.muted }]}>Cancelled</Text> : null}
       {mailboxStatusLabel ? <Text style={[styles.note, { color: colors.muted }]}>{mailboxStatusLabel}</Text> : null}
+      {canCancelMailbox ? <Pressable
+        testID={`${identity}-cancel`}
+        accessibilityRole="button"
+        accessibilityLabel={cancelling ? 'Cancelling message…' : 'Cancel message'}
+        accessibilityState={{ disabled: cancelling, busy: cancelling }}
+        disabled={cancelling}
+        onPress={() => void cancelMailbox()}
+        style={({ pressed }) => [styles.conversationBodyToggle, { opacity: cancelling ? 0.6 : pressed ? 0.72 : 1 }]}
+      ><Text style={[styles.conversationBodyToggleText, { color: colors.red }]}>{cancelling ? 'Cancelling…' : 'Cancel message'}</Text></Pressable> : null}
+      {openError ? <InlineError prefix="Could not open referenced chat" message={openError} /> : null}
+      {cancelError ? <InlineError prefix="Could not cancel message" message={cancelError} /> : null}
       {loadError ? <InlineError prefix="Could not load full message" message={loadError} /> : null}
     </View>
   </View>
@@ -1416,6 +1528,7 @@ const styles = StyleSheet.create({
   asyncMessage: { minWidth: 0, marginHorizontal: 14, marginVertical: 8 },
   asyncMessageSurface: { minWidth: 0, maxWidth: 760, paddingVertical: 10, paddingHorizontal: 13, borderWidth: 1, borderRadius: 10 },
   asyncMessageHeader: { minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 7, marginBottom: 7 },
+  asyncMessageTitleLink: { flex: 1, minWidth: 0 },
   asyncMessageTitle: { flex: 1, minWidth: 0, fontSize: 11, lineHeight: 16, fontWeight: '700' },
   referenceList: { gap: 6, marginTop: 8 },
   referenceChip: { minHeight: 44, borderRadius: 7, borderWidth: StyleSheet.hairlineWidth, paddingHorizontal: 10, paddingVertical: 7, flexDirection: 'row', alignItems: 'center', gap: 7 },

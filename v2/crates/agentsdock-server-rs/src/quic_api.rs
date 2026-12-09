@@ -979,9 +979,119 @@ async fn execute_control_cmd(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| (400, "queued_id is required".into()))?;
+            let queue_opt = { store.queue_owner.read().upgrade() };
+            if let Some(queue) = queue_opt {
+                let remaining = queue
+                    .delete_queued_turn(&cmd.session_id, qid)
+                    .await
+                    .map_err(|(st, val)| {
+                        let msg = val.as_str().map(ToString::to_string).unwrap_or_else(|| val.to_string());
+                        (st.as_u16() as u32, msg)
+                    })?;
+                return serde_json::to_vec(&serde_json::json!({ "deleted": true, "queued_id": qid, "queue": remaining }))
+                    .map_err(|e| (500, e.to_string()));
+            }
             let deleted = delete_queued_turn_in_sqlite(db_path, &cmd.session_id, qid)
                 .map_err(|e| (500, e.to_string()))?;
             serde_json::to_vec(&serde_json::json!({ "deleted": deleted > 0, "queued_id": qid }))
+                .map_err(|e| (500, e.to_string()))
+        }
+        "edit_queued_turn" => {
+            let qid = parsed
+                .get("queued_id")
+                .or_else(|| parsed.get("id"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| (400, "queued_id is required".into()))?;
+            let queue = { store.queue_owner.read().upgrade() }
+                .ok_or_else(|| (503, "queue coordinator unavailable".into()))?;
+            let body: crate::queue_ops::UpdateQueuedTurnBody =
+                serde_json::from_value(parsed.clone()).map_err(|e| (422, format!("invalid queued turn patch: {e}")))?;
+            let (updated, queue_list) = queue
+                .patch_queued_turn(&cmd.session_id, qid, body)
+                .await
+                .map_err(|(st, val)| {
+                    let msg = val.as_str().map(ToString::to_string).unwrap_or_else(|| val.to_string());
+                    (st.as_u16() as u32, msg)
+                })?;
+            serde_json::to_vec(&serde_json::json!({ "ok": true, "queued_turn": updated, "queue": queue_list }))
+                .map_err(|e| (500, e.to_string()))
+        }
+        "reorder_queue" => {
+            let qid = parsed
+                .get("queued_id")
+                .or_else(|| parsed.get("id"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| (400, "queued_id is required".into()))?;
+            let queue = { store.queue_owner.read().upgrade() }
+                .ok_or_else(|| (503, "queue coordinator unavailable".into()))?;
+            let mut body: crate::queue_ops::MoveQueuedTurnBody =
+                serde_json::from_value(parsed.clone()).unwrap_or_default();
+            if body.position.is_none() {
+                body.position = parsed.get("new_index").and_then(|v| v.as_u64()).map(|n| n as usize);
+            }
+            let queue_list = queue
+                .move_queued_turn(&cmd.session_id, qid, body)
+                .await
+                .map_err(|(st, val)| {
+                    let msg = val.as_str().map(ToString::to_string).unwrap_or_else(|| val.to_string());
+                    (st.as_u16() as u32, msg)
+                })?;
+            serde_json::to_vec(&serde_json::json!({ "ok": true, "queue": queue_list }))
+                .map_err(|e| (500, e.to_string()))
+        }
+        "steer_queued_turn" => {
+            let qid = parsed
+                .get("queued_id")
+                .or_else(|| parsed.get("id"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| (400, "queued_id is required".into()))?;
+            let queue = { store.queue_owner.read().upgrade() }
+                .ok_or_else(|| (503, "queue coordinator unavailable".into()))?;
+            let receipt = queue
+                .run_queued_turn_now(&cmd.session_id, qid)
+                .await
+                .map_err(|(st, val)| {
+                    let msg = val.as_str().map(ToString::to_string).unwrap_or_else(|| val.to_string());
+                    (st.as_u16() as u32, msg)
+                })?;
+            serde_json::to_vec(&receipt.body).map_err(|e| (500, e.to_string()))
+        }
+        "handover_session" => {
+            let source_sid = parsed
+                .get("source_session_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&cmd.session_id);
+            let target_sid = parsed
+                .get("target_session_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| (400, "target_session_id is required".into()))?;
+            let archive_source = parsed.get("archive_source").and_then(|v| v.as_bool()).unwrap_or(false);
+            let queue = { store.queue_owner.read().upgrade() }
+                .ok_or_else(|| (503, "queue coordinator unavailable".into()))?;
+            let mb = queue
+                .mailbox()
+                .ok_or_else(|| (503, "mailbox unavailable".into()))?;
+            let route = mb
+                .ensure_chat_reference_route_with_handover(
+                    target_sid,
+                    source_sid,
+                    "",
+                    true,
+                    archive_source,
+                    None,
+                )
+                .map_err(|e| (e.status.as_u16() as u32, e.body.to_string()))?;
+            serde_json::to_vec(&serde_json::json!({ "ok": true, "route": route }))
                 .map_err(|e| (500, e.to_string()))
         }
         "add_pin" => {

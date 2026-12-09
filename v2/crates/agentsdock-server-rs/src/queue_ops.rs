@@ -96,7 +96,7 @@ impl QueueCoordinator {
         *self.provider_shared.write() = Some(shared);
     }
 
-    fn admission_lock(&self, sid: &str) -> Result<Arc<AsyncMutex<()>>, (StatusCode, Value)> {
+    pub(crate) fn admission_lock(&self, sid: &str) -> Result<Arc<AsyncMutex<()>>, (StatusCode, Value)> {
         self.load_queue(sid).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Value::String(e.to_string())))?;
         Ok(self.admission_locks.lock().entry(sid.to_string()).or_insert_with(|| Arc::new(AsyncMutex::new(()))).clone())
     }
@@ -196,6 +196,7 @@ impl QueueCoordinator {
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Value::String(e.to_string())))?
             .ok_or_else(|| (StatusCode::NOT_FOUND, Value::String("session not found".into())))?;
         self.validate_session_admissible(&sess)?;
+        self.validate_and_admit_chat_references(&sess, &req)?;
         if self.store.is_session_rewinding(session_id) {
             return Err((
                 StatusCode::CONFLICT,
@@ -330,6 +331,149 @@ impl QueueCoordinator {
         self.mailbox.read().clone()
     }
 
+    pub(crate) fn cross_server_mail(&self) -> Option<Arc<crate::cross_server_mail::CrossServerMailService>> {
+        self.cross_server_mail.read().clone()
+    }
+
+    pub(crate) fn has_any_queued_turn_or_fence(&self, session_id: &str) -> bool {
+        if self.stop_fences.lock().contains(session_id)
+            || self.in_flight_run_now.lock().contains_key(session_id)
+        {
+            return true;
+        }
+        let _ = self.load_queue(session_id);
+        self.queues
+            .lock()
+            .get(session_id)
+            .map(|list| !list.is_empty())
+            .unwrap_or(false)
+    }
+
+    /// Validate `@Chat` references at turn admission (both immediate and queued) and grant
+    /// durable routes / handover-archive permissions ONLY for user-initiated turns.
+    fn validate_and_admit_chat_references(
+        &self,
+        sess: &Session,
+        req: &TurnRequest,
+    ) -> Result<(), (StatusCode, Value)> {
+        if req.chat_references.is_empty() {
+            return Ok(());
+        }
+        let is_user_turn = req.purpose.is_none()
+            && req.job_id.is_none()
+            && req.shared_chat_id.is_none()
+            && sess.extra.get("_group_chat_internal").and_then(Value::as_bool) != Some(true)
+            && !crate::session_titles::is_scheduled_job_run(sess);
+        let mb = self.mailbox.read().clone();
+        let cs = self.cross_server_mail.read().clone();
+        for chip in &req.chat_references {
+            let target_sid = chip.session_id.trim();
+            if target_sid.is_empty() {
+                continue;
+            }
+            if chip.target_kind.as_deref() == Some("cross_server") {
+                let Some(ref cs_svc) = cs else {
+                    return Err((
+                        StatusCode::CONFLICT,
+                        Value::String("Cross-server mail is unavailable on this server.".into()),
+                    ));
+                };
+                let cs_route = chip
+                    .target_route_id
+                    .as_deref()
+                    .and_then(|rid| cs_svc.find_route_by_id(&sess.id, rid))
+                    .or_else(|| {
+                        cs_svc.find_route_by_peer(
+                            &sess.id,
+                            chip.target_server_identity.as_deref(),
+                            target_sid,
+                        )
+                    });
+                match cs_route {
+                    Some(r) if r.peer_archived => {
+                        return Err((
+                            StatusCode::CONFLICT,
+                            Value::String("The referenced cross-server chat is archived.".into()),
+                        ));
+                    }
+                    Some(_) => {}
+                    None => {
+                        return Err((
+                            StatusCode::CONFLICT,
+                            Value::String("The referenced cross-server chat route is not paired or was revoked.".into()),
+                        ));
+                    }
+                }
+                continue;
+            }
+            if chip.target_kind.is_some() {
+                continue;
+            }
+            let is_local_route = matches!(
+                chip.action.as_deref(),
+                None | Some("route" | "instruction" | "request_reply")
+            );
+            if !is_local_route {
+                continue;
+            }
+            if target_sid == sess.id {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Value::String("A chat cannot reference itself.".into()),
+                ));
+            }
+            let Some(target_sess) = self.store.get_session(target_sid).ok().flatten() else {
+                return Err((
+                    StatusCode::NOT_FOUND,
+                    Value::String("The referenced target chat was not found.".into()),
+                ));
+            };
+            if target_sess.archived {
+                return Err((
+                    StatusCode::CONFLICT,
+                    Value::String("The referenced target chat is archived.".into()),
+                ));
+            }
+            if target_sess.backend == Backend::OpenCode {
+                return Err((
+                    StatusCode::CONFLICT,
+                    Value::String("The referenced target chat backend does not support cross-chat routes.".into()),
+                ));
+            }
+            if let Some(ref m) = mb {
+                if is_user_turn {
+                    let alias_hint = chip
+                        .display_title_snapshot
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(target_sess.title.as_str());
+                    let handover = chip.handover_archive == Some(true);
+                    let handover_mode = chip.handover_archive_mode.as_deref();
+                    m.ensure_chat_reference_route_with_handover(
+                        &sess.id,
+                        target_sid,
+                        alias_hint,
+                        true,
+                        handover,
+                        handover_mode,
+                    )
+                    .map_err(|e| (e.status, e.body))?;
+                } else {
+                    // Non-user turns (jobs, wakes, shared chats) may only use already-granted routes.
+                    let existing = m.find_active_route(&sess.id, target_sid).map_err(|e| (e.status, e.body))?;
+                    if existing.is_none() {
+                        return Err((
+                            StatusCode::FORBIDDEN,
+                            Value::String("Non-user turns cannot grant new cross-chat routes.".into()),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn build_provider_prompt(
         &self,
         sess: &Session,
@@ -399,14 +543,20 @@ impl QueueCoordinator {
             let occurrence = prefix.matches(&marker).count() + 1;
             let label = serde_json::to_string(&marker).unwrap_or_else(|_| format!("\"{marker}\""));
             let found = if chip.target_kind.is_none() {
+                // load-bearing: only look up already-admitted routes here; durable grants happen
+                // strictly at user-turn admission so queued edits/jobs/wakes never mint routes.
                 let route_info = mb.as_ref().and_then(|m| {
-                    m.ensure_chat_reference_route(&sess.id, &chip.session_id, &title, true).ok()
+                    m.find_active_route(&sess.id, &chip.session_id).ok().flatten()
                 });
                 match route_info {
                     Some(ref r) => {
                         let rid = r["route_id"].as_str().unwrap_or("");
                         let alias = r["alias"].as_str().unwrap_or(&title);
-                        let ha = if r["handover_and_archive"].as_bool() == Some(true) {
+                        let is_new_agent_ha = chip.handover_archive == Some(true)
+                            && chip.handover_archive_mode.as_deref() == Some("new_agent");
+                        let ha = if is_new_agent_ha {
+                            " handover_and_archive_mode=new_agent (this chat will be archived by the new agent once handover is verified)"
+                        } else if r["handover_and_archive"].as_bool() == Some(true) {
                             " handover_and_archive=true"
                         } else {
                             ""
@@ -429,6 +579,7 @@ impl QueueCoordinator {
                         })
                 });
                 match cs_route {
+                    Some(r) if r.peer_archived => "no route (target chat is archived)".to_string(),
                     Some(r) => {
                         let srv = if r.peer_server_name.trim().is_empty() { "hub" } else { r.peer_server_name.trim() };
                         format!("route_id={} alias={} server={srv}", r.route_id, r.alias)
@@ -589,30 +740,96 @@ impl QueueCoordinator {
         if self.store.get_session(session_id).ok().flatten().is_none() {
             return Err((StatusCode::NOT_FOUND, Value::String("session not found".into())));
         }
-        let mut q = self.queues.lock();
-        let list = q.get_mut(session_id).ok_or_else(|| (StatusCode::NOT_FOUND, Value::String("queued turn not found".into())))?;
-        let item = list.iter_mut().find(|t| t.id == queued_id).ok_or_else(|| (StatusCode::NOT_FOUND, Value::String("queued turn not found".into())))?;
-        if req.expected_message_revision.is_some_and(|exp| item.message_revision.unwrap_or(0) != exp) {
-            return Err((StatusCode::CONFLICT, serde_json::json!({ "code": "queued_message_revision_conflict", "message": "Queued turn was modified by another request." })));
+        let (updated, snapshot, envelope_update) = {
+            let mut q = self.queues.lock();
+            let list = q.get_mut(session_id).ok_or_else(|| (StatusCode::NOT_FOUND, Value::String("queued turn not found".into())))?;
+            let item = list.iter_mut().find(|t| t.id == queued_id).ok_or_else(|| (StatusCode::NOT_FOUND, Value::String("queued turn not found".into())))?;
+            if item.promoted == Some(true) {
+                return Err((StatusCode::CONFLICT, Value::String("queued turn has already been promoted".into())));
+            }
+            if req.expected_message_revision.is_some_and(|exp| item.message_revision.unwrap_or(0) != exp) {
+                return Err((StatusCode::CONFLICT, serde_json::json!({ "code": "queued_message_revision_conflict", "message": "Queued turn was modified by another request." })));
+            }
+            let is_delivery = matches!(
+                item.purpose.as_deref(),
+                Some("cross_chat_handoff_delivery" | "cross_chat_delivery" | "secure_peer_handoff_delivery")
+            );
+            if is_delivery && (req.chat_references.is_some() || req.team_references.is_some() || req.file_ids.is_some()) {
+                return Err((StatusCode::CONFLICT, Value::String("cross-chat delivery references cannot be edited".into())));
+            }
+            if let Some(ref p) = req.prompt {
+                if p.trim().is_empty() {
+                    return Err((StatusCode::UNPROCESSABLE_ENTITY, Value::String("queued prompt must not be empty".into())));
+                }
+            }
+            if let Some(ref mb_txt) = req.message_body {
+                if mb_txt.trim().is_empty() {
+                    return Err((StatusCode::UNPROCESSABLE_ENTITY, Value::String("message_body must not be empty".into())));
+                }
+            }
+            let mut edited = false;
+            if let Some(p) = req.prompt {
+                item.prompt = p.clone();
+                if item.display_prompt.is_some() || is_delivery {
+                    item.display_prompt = Some(p.clone());
+                }
+                if is_delivery && req.message_body.is_none() {
+                    item.message_body = Some(p);
+                }
+                edited = true;
+            }
+            if let Some(mb_txt) = req.message_body {
+                item.message_body = Some(mb_txt.clone());
+                if is_delivery {
+                    item.display_prompt = Some(mb_txt.clone());
+                    item.prompt = mb_txt;
+                }
+                edited = true;
+            }
+            if let Some(m) = req.model { item.model = m; }
+            if let Some(e) = req.effort { item.effort = e; }
+            if let Some(paused) = req.paused { item.paused = Some(paused); if !paused { item.pause_reason = None; } }
+            if let Some(pr) = req.pause_reason { item.pause_reason = pr; }
+            if let Some(fids) = req.file_ids { item.file_ids = fids; }
+            if let Some(sk) = req.skill_selection { item.skill_selection = Some(sk); }
+            if let Some(cr) = req.chat_references { item.chat_references = cr; }
+            if let Some(tr) = req.team_references { item.team_references = tr; }
+            if edited {
+                item.message_edited_by_user = Some(true);
+                item.message_revision = Some(item.message_revision.unwrap_or(0) + 1);
+            }
+            let env_update = if edited {
+                item.cross_chat_envelope_id.clone().map(|eid| {
+                    (
+                        eid,
+                        item.message_body.clone().unwrap_or_else(|| item.prompt.clone()),
+                        item.message_revision.unwrap_or(1),
+                    )
+                })
+            } else {
+                None
+            };
+            let updated = item.clone();
+            let snapshot = list.clone();
+            self.persist_queue(session_id, list);
+            (updated, snapshot, env_update)
+        };
+        if let (Some((eid, target_body, rev)), Some(mb)) = (envelope_update, self.mailbox.read().clone()) {
+            mb.update_envelope_target_body(&eid, &target_body, rev);
         }
-        let mut edited = false;
-        if let Some(p) = req.prompt { item.prompt = p; edited = true; }
-        if let Some(mb) = req.message_body { item.message_body = Some(mb); edited = true; }
-        if let Some(m) = req.model { item.model = m; }
-        if let Some(e) = req.effort { item.effort = e; }
-        if let Some(paused) = req.paused { item.paused = Some(paused); if !paused { item.pause_reason = None; } }
-        if let Some(pr) = req.pause_reason { item.pause_reason = pr; }
-        if let Some(fids) = req.file_ids { item.file_ids = fids; }
-        if let Some(sk) = req.skill_selection { item.skill_selection = Some(sk); }
-        if let Some(cr) = req.chat_references { item.chat_references = cr; }
-        if let Some(tr) = req.team_references { item.team_references = tr; }
-        if edited {
-            item.message_edited_by_user = Some(true);
-            item.message_revision = Some(item.message_revision.unwrap_or(0) + 1);
-        }
-        let updated = item.clone();
-        let snapshot = list.clone();
-        self.persist_queue(session_id, list);
+        let mut extra = BTreeMap::new();
+        extra.insert("queued_turn".into(), serde_json::to_value(&updated).unwrap_or(Value::Null));
+        let _ = self.store.append_event(
+            session_id,
+            Event {
+                event_type: "turn_queue_updated".into(),
+                queued_id: Some(queued_id.to_string()),
+                prompt: Some(updated.prompt.clone()),
+                extra,
+                ..Default::default()
+            },
+            4096,
+        );
         Ok((updated, snapshot))
     }
 
@@ -622,29 +839,44 @@ impl QueueCoordinator {
         if self.store.get_session(session_id).ok().flatten().is_none() {
             return Err((StatusCode::NOT_FOUND, Value::String("session not found".into())));
         }
-        let mut q = self.queues.lock();
-        let list = q.get_mut(session_id).ok_or_else(|| (StatusCode::NOT_FOUND, Value::String("queued turn not found".into())))?;
-        let cur = list.iter().position(|t| t.id == queued_id).ok_or_else(|| (StatusCode::NOT_FOUND, Value::String("queued turn not found".into())))?;
-        let target_idx = if let Some(pos) = req.position {
-            pos.min(list.len().saturating_sub(1))
-        } else {
-            match req.direction.as_deref().map(str::trim) {
-                Some("up") => cur.saturating_sub(1),
-                Some("down") => (cur + 1).min(list.len().saturating_sub(1)),
-                Some("top") => 0,
-                Some("bottom") => list.len().saturating_sub(1),
-                _ => return Err((StatusCode::UNPROCESSABLE_ENTITY, Value::String("provide valid position or direction (up/down/top/bottom)".into()))),
+        let snapshot = {
+            let mut q = self.queues.lock();
+            let list = q.get_mut(session_id).ok_or_else(|| (StatusCode::NOT_FOUND, Value::String("queued turn not found".into())))?;
+            let cur = list.iter().position(|t| t.id == queued_id).ok_or_else(|| (StatusCode::NOT_FOUND, Value::String("queued turn not found".into())))?;
+            let target_idx = if let Some(pos) = req.position {
+                pos.min(list.len().saturating_sub(1))
+            } else {
+                match req.direction.as_deref().map(str::trim) {
+                    Some("up") => cur.saturating_sub(1),
+                    Some("down") => (cur + 1).min(list.len().saturating_sub(1)),
+                    Some("top") => 0,
+                    Some("bottom") => list.len().saturating_sub(1),
+                    _ => return Err((StatusCode::UNPROCESSABLE_ENTITY, Value::String("provide valid position or direction (up/down/top/bottom)".into()))),
+                }
+            };
+            if let Some(ref adj) = req.expected_adjacent_queued_id {
+                if list.get(target_idx).map(|t| t.id.as_str()) != Some(adj.as_str()) {
+                    return Err((StatusCode::CONFLICT, Value::String("adjacent queued item changed; refresh and retry".into())));
+                }
             }
+            reorder_queued_turns(list, queued_id, target_idx);
+            renumber_positions(list);
+            self.persist_queue(session_id, list);
+            list.clone()
         };
-        if let Some(ref adj) = req.expected_adjacent_queued_id {
-            if list.get(target_idx).map(|t| t.id.as_str()) != Some(adj.as_str()) {
-                return Err((StatusCode::CONFLICT, Value::String("adjacent queued item changed; refresh and retry".into())));
-            }
-        }
-        reorder_queued_turns(list, queued_id, target_idx);
-        renumber_positions(list);
-        self.persist_queue(session_id, list);
-        Ok(list.clone())
+        let mut extra = BTreeMap::new();
+        extra.insert("queued_ids".into(), serde_json::json!(snapshot.iter().map(|t| t.id.as_str()).collect::<Vec<_>>()));
+        let _ = self.store.append_event(
+            session_id,
+            Event {
+                event_type: "turn_queue_reordered".into(),
+                queued_id: Some(queued_id.to_string()),
+                extra,
+                ..Default::default()
+            },
+            4096,
+        );
+        Ok(snapshot)
     }
 
     fn cached_run_now(&self, session_id: &str, queued_id: &str) -> Option<TurnReceipt> {
@@ -853,6 +1085,16 @@ impl QueueCoordinator {
                 list.iter().find(|t| t.id == queued_id).cloned()
                     .ok_or_else(|| (StatusCode::NOT_FOUND, Value::String("queued turn not found".into())))?
             };
+            if matches!(
+                item.purpose.as_deref(),
+                Some("scheduled_job" | "cross_chat_handoff_delivery" | "cross_chat_delivery" | "secure_peer_handoff_delivery")
+            ) && item.conversation_mode.as_deref() != Some("async_route_v1")
+            {
+                return Err((
+                    StatusCode::CONFLICT,
+                    Value::String("This queued system or synchronous cross-chat delivery cannot be promoted with Run now.".into()),
+                ));
+            }
             let notify = Arc::new(Notify::new());
             self.in_flight_run_now.lock().insert(session_id.to_string(), (queued_id.to_string(), Arc::clone(&notify)));
             (sess, item, InFlightGuard { coord: self, session_id: session_id.to_string(), notify })
@@ -933,8 +1175,14 @@ impl QueueCoordinator {
             }
 
             // Native Antigravity mid-turn ACP steering: send prompt into the live ACP session
-            // without killing the subprocess; if rejected before acceptance, fall back cleanly.
+            // without killing the subprocess; never steer into a non-user (wake/job/delivery) run.
+            let active_is_user_run = self
+                .store
+                .active_run_id(session_id)
+                .and_then(|rid| self.store.run_purpose(session_id, &rid))
+                .is_none();
             let eligible_gemini_steer = sess.backend == Backend::Gemini
+                && active_is_user_run
                 && crate::gemini_acp::is_gemini_session_steerable(session_id)
                 && item.purpose.is_none()
                 && !item.prompt.trim_start().starts_with('/');
@@ -1130,21 +1378,52 @@ impl QueueCoordinator {
         if self.store.get_session(session_id).ok().flatten().is_none() {
             return Err((StatusCode::NOT_FOUND, Value::String("session not found".into())));
         }
-        let mut q = self.queues.lock();
-        let list = q.get_mut(session_id).ok_or_else(|| (StatusCode::NOT_FOUND, Value::String("queued turn not found".into())))?;
-        let idx = list.iter().position(|t| t.id == queued_id).ok_or_else(|| (StatusCode::NOT_FOUND, Value::String("queued turn not found".into())))?;
-        let item = &list[idx];
-        let matched = if has_env {
-            item.cross_chat_envelope_id.as_deref() == req.cross_chat_envelope_id.as_deref()
-        } else {
-            item.cross_chat_exchange_id.as_deref() == req.cross_chat_exchange_id.as_deref()
-                && item.extra.get("cross_chat_exchange_leg_id").and_then(|v| v.as_str()) == req.cross_chat_exchange_leg_id.as_deref()
+        let (remaining, skipped_env, skipped_exch) = {
+            let mut q = self.queues.lock();
+            let list = q.get_mut(session_id).ok_or_else(|| (StatusCode::NOT_FOUND, Value::String("queued turn not found".into())))?;
+            let idx = list.iter().position(|t| t.id == queued_id).ok_or_else(|| (StatusCode::NOT_FOUND, Value::String("queued turn not found".into())))?;
+            let item = &list[idx];
+            if item.promoted == Some(true) {
+                return Err((StatusCode::CONFLICT, Value::String("queued cross-chat delivery has already been promoted".into())));
+            }
+            if !matches!(
+                item.purpose.as_deref(),
+                Some("cross_chat_handoff_delivery" | "cross_chat_delivery" | "secure_peer_handoff_delivery")
+            ) {
+                return Err((StatusCode::CONFLICT, Value::String("queued item is not a cross-chat delivery".into())));
+            }
+            let matched = if has_env {
+                item.cross_chat_envelope_id.as_deref() == req.cross_chat_envelope_id.as_deref()
+            } else {
+                item.cross_chat_exchange_id.as_deref() == req.cross_chat_exchange_id.as_deref()
+                    && item.extra.get("cross_chat_exchange_leg_id").and_then(|v| v.as_str()) == req.cross_chat_exchange_leg_id.as_deref()
+            };
+            if !matched { return Err((StatusCode::CONFLICT, Value::String("queued item cross-chat identity does not match".into()))); }
+            let env_id = item.cross_chat_envelope_id.clone();
+            let exch_id = item.cross_chat_exchange_id.clone();
+            list.remove(idx);
+            renumber_positions(list);
+            self.persist_queue(session_id, list);
+            (list.clone(), env_id, exch_id)
         };
-        if !matched { return Err((StatusCode::CONFLICT, Value::String("queued item cross-chat identity does not match".into()))); }
-        list.remove(idx);
-        renumber_positions(list);
-        self.persist_queue(session_id, list);
-        Ok(list.clone())
+        if let Some(mb) = self.mailbox.read().clone() {
+            if let Some(eid) = skipped_env.as_deref() {
+                let _ = mb.cancel_handoff_envelope(eid);
+            }
+            if let Some(xid) = skipped_exch.as_deref() {
+                let _ = mb.cancel_exchange_internal(xid);
+            }
+        }
+        let _ = self.store.append_event(
+            session_id,
+            Event {
+                event_type: "turn_unqueued".into(),
+                queued_id: Some(queued_id.to_string()),
+                ..Default::default()
+            },
+            4096,
+        );
+        Ok(remaining)
     }
 
     pub async fn send_now(&self, session_id: &str) -> Result<Value, (StatusCode, Value)> {
@@ -1221,6 +1500,9 @@ impl QueueCoordinator {
         }
 
         self.store.set_scheduled_job_stop_hold(session_id);
+        if let Some(mb) = self.mailbox.read().clone() {
+            mb.suppress_wakes_for_stop(session_id);
+        }
         let mut goal_paused = false;
         if let Ok(Some(sess)) = self.store.get_session(session_id) {
             if sess.backend != Backend::Gemini {

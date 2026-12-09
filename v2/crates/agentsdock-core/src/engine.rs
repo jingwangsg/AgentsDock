@@ -14,10 +14,11 @@ use crate::timeline::{
     NotificationDedupLedger, SemanticTimeline,
 };
 use agentsdock_proto::{
-    codec::ControlCommand, AgentFile, Backend, BandwidthMode, CanvasSummary, ConnectionState,
-    EmergencyAlert, Event, GoalState, GroupChat, Health, Job, NetworkMetrics, PinnedItem,
-    QueuedTurn, RuntimeCatalogSnapshot, SecurePeer, ServerProfile, Session, SideChatThread,
-    Surface, TeamMailMessage, TerminalScreenSnapshot, TransportKind, WorkspaceGitSnapshot,
+    codec::ControlCommand, AgentFile, Backend, BandwidthMode, CanvasSummary, ChatReference,
+    ConnectionState, EmergencyAlert, Event, GoalState, GroupChat, Health, Job, NetworkMetrics,
+    PinnedItem, QueuedTurn, RuntimeCatalogSnapshot, SecurePeer, ServerProfile, Session,
+    SideChatThread, Surface, TeamMailMessage, TerminalScreenSnapshot, TransportKind,
+    WorkspaceGitSnapshot,
 };
 use anyhow::{anyhow, Result};
 use chrono::Utc;
@@ -280,6 +281,8 @@ pub enum EngineCommand {
         mode: String, // start | queue | steer
         #[serde(default)]
         client_request_id: Option<String>,
+        #[serde(default)]
+        chat_references: Vec<ChatReference>,
     },
     ReorderQueue {
         session_id: String,
@@ -2105,6 +2108,7 @@ impl AgentsDockEngine {
                 prompt,
                 mode,
                 client_request_id,
+                chat_references,
             } => {
                 let ns = self.active_cache_namespace()?;
                 let mut sess = self
@@ -2131,7 +2135,7 @@ impl AgentsDockEngine {
                         session_id: session_id.clone(),
                         prompt: prompt.clone(),
                         file_ids: Vec::new(),
-                        chat_references: Vec::new(),
+                        chat_references: chat_references.clone(),
                         team_references: Vec::new(),
                         position: turns.len() as i64,
                         mode: effective_mode.clone(),
@@ -2155,6 +2159,7 @@ impl AgentsDockEngine {
                         run_id: Some(run_id),
                         backend: Some(sess.backend),
                         prompt: Some(prompt.clone()),
+                        chat_references: chat_references.clone(),
                         ..Default::default()
                     };
                     self.add_pending_optimistic(&ns, &session_id, req_id.clone(), ev);
@@ -2167,16 +2172,20 @@ impl AgentsDockEngine {
                 // Clear draft and enqueue idempotent outbox item
                 self.store
                     .set_pref(&ns, &format!("draft:{}", session_id), "")?;
+                let mut payload = serde_json::json!({
+                    "prompt": prompt,
+                    "mode": effective_mode,
+                    "client_request_id": req_id
+                });
+                if !chat_references.is_empty() {
+                    payload["chat_references"] = serde_json::to_value(&chat_references)?;
+                }
                 self.enqueue_action_with_id(
                     req_id.clone(),
                     &ns,
                     &session_id,
                     "send_turn",
-                    serde_json::json!({
-                        "prompt": prompt,
-                        "mode": effective_mode,
-                        "client_request_id": req_id
-                    }),
+                    payload,
                 )?;
                 self.bump();
                 Ok(serde_json::json!({ "client_request_id": req_id, "mode": effective_mode }))
@@ -5060,6 +5069,48 @@ impl AgentsDockEngine {
         Ok(())
     }
 
+    fn complete_outbox_success(
+        &self,
+        pid: &str,
+        ns: &str,
+        item: &OutboxItem,
+        effective_sid: &str,
+        response_val: Option<&serde_json::Value>,
+        id_remap: &mut HashMap<String, String>,
+    ) -> Result<()> {
+        self.store.ack_outbox(&item.client_request_id)?;
+        self.outbox_backoff.lock().remove(&item.client_request_id);
+        self.remove_pending_optimistic_by_req(ns, &item.client_request_id);
+        if item.action == "create_session" || item.action == "fork_session" {
+            if let Some(val) = response_val {
+                let local_id = if item.action == "fork_session" {
+                    serde_json::from_str::<serde_json::Value>(&item.payload_json)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("local_fork_id")
+                                .and_then(|s| s.as_str())
+                                .map(String::from)
+                        })
+                        .unwrap_or_else(|| effective_sid.to_string())
+                } else {
+                    effective_sid.to_string()
+                };
+                if let Some(new_id) = val
+                    .get("session")
+                    .and_then(|s| s.get("id"))
+                    .and_then(|v| v.as_str())
+                    .or_else(|| val.get("id").and_then(|v| v.as_str()))
+                {
+                    if !new_id.is_empty() && new_id != local_id {
+                        id_remap.insert(local_id.clone(), new_id.to_string());
+                    }
+                }
+                let _ = self.reconcile_server_session_id(pid, ns, &local_id, val);
+            }
+        }
+        Ok(())
+    }
+
     async fn flush_outbox_http(
         &self,
         pid: &str,
@@ -5089,34 +5140,14 @@ impl AgentsDockEngine {
                 .await
             {
                 Ok(val) => {
-                    self.store.ack_outbox(&item.client_request_id)?;
-                    self.outbox_backoff.lock().remove(&item.client_request_id);
-                    self.remove_pending_optimistic_by_req(ns, &item.client_request_id);
-                    if item.action == "create_session" || item.action == "fork_session" {
-                        let local_id = if item.action == "fork_session" {
-                            serde_json::from_str::<serde_json::Value>(&item.payload_json)
-                                .ok()
-                                .and_then(|v| {
-                                    v.get("local_fork_id")
-                                        .and_then(|s| s.as_str())
-                                        .map(String::from)
-                                })
-                                .unwrap_or_else(|| effective_sid.clone())
-                        } else {
-                            effective_sid.clone()
-                        };
-                        if let Some(new_id) = val
-                            .get("session")
-                            .and_then(|s| s.get("id"))
-                            .and_then(|v| v.as_str())
-                            .or_else(|| val.get("id").and_then(|v| v.as_str()))
-                        {
-                            if !new_id.is_empty() && new_id != local_id {
-                                id_remap.insert(local_id.clone(), new_id.to_string());
-                            }
-                        }
-                        let _ = self.reconcile_server_session_id(pid, ns, &local_id, &val);
-                    }
+                    self.complete_outbox_success(
+                        pid,
+                        ns,
+                        &item,
+                        &effective_sid,
+                        Some(&val),
+                        &mut id_remap,
+                    )?;
                     flushed += 1;
                 }
                 Err(err) => {
@@ -5141,6 +5172,7 @@ impl AgentsDockEngine {
         pid: &str,
         ns: &str,
         profile: &ServerProfile,
+        health: Option<&Health>,
         addr: SocketAddr,
     ) -> Result<(usize, usize, Option<String>)> {
         let outbox = self.store.list_outbox(ns)?;
@@ -5176,47 +5208,79 @@ impl AgentsDockEngine {
                 .await;
             match reply {
                 Ok(r) if r.ok => {
-                    self.store.ack_outbox(&item.client_request_id)?;
-                    self.outbox_backoff.lock().remove(&item.client_request_id);
-                    self.remove_pending_optimistic_by_req(ns, &item.client_request_id);
-                    if (item.action == "create_session" || item.action == "fork_session")
-                        && !r.body_json.is_empty()
-                    {
-                        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&r.body_json) {
-                            if let Some(new_id) = val
-                                .get("session")
-                                .and_then(|s| s.get("id"))
-                                .and_then(|v| v.as_str())
-                                .or_else(|| val.get("id").and_then(|v| v.as_str()))
-                            {
-                                if !new_id.is_empty() && new_id != effective_sid {
-                                    id_remap.insert(effective_sid.clone(), new_id.to_string());
-                                }
-                            }
-                            let _ = self.reconcile_server_session_id(pid, ns, &effective_sid, &val);
-                        }
-                    }
-                    flushed += 1;
-                }
-                Ok(r) => {
-                    let status = if r.status_code > 0 {
-                        Some(r.status_code as u16)
+                    let parsed_val = if !r.body_json.is_empty() {
+                        serde_json::from_slice::<serde_json::Value>(&r.body_json).ok()
                     } else {
                         None
                     };
-                    let err_msg = if r.error.is_empty() {
-                        format!("QUIC control error (status {})", r.status_code)
-                    } else {
-                        r.error
-                    };
-                    self.record_outbox_error_outcome(
+                    self.complete_outbox_success(
+                        pid,
                         ns,
                         &item,
-                        status,
-                        &err_msg,
-                        &mut dead_lettered,
-                        &mut last_outbox_error,
+                        &effective_sid,
+                        parsed_val.as_ref(),
+                        &mut id_remap,
                     )?;
+                    flushed += 1;
+                }
+                Ok(r) => {
+                    // Older/partial QUIC control servers reject HTTP-only actions (such as
+                    // handover_session and queue edit/reorder/steer) with 400 "unknown control action".
+                    // Fall back to HTTP dispatch instead of dead-lettering them, while keeping
+                    // genuine 400 validation errors terminal.
+                    let unknown_action = r.status_code == 400
+                        && r.error
+                            .to_ascii_lowercase()
+                            .contains("unknown control action");
+                    if unknown_action && !profile.server_url.trim().is_empty() {
+                        match self
+                            .dispatch_outbox_item_http(ns, profile, health, &item, &effective_sid)
+                            .await
+                        {
+                            Ok(val) => {
+                                self.complete_outbox_success(
+                                    pid,
+                                    ns,
+                                    &item,
+                                    &effective_sid,
+                                    Some(&val),
+                                    &mut id_remap,
+                                )?;
+                                flushed += 1;
+                            }
+                            Err(err) => {
+                                let status = err.downcast_ref::<HttpStatusError>().map(|e| e.status);
+                                let msg = err.to_string();
+                                self.record_outbox_error_outcome(
+                                    ns,
+                                    &item,
+                                    status,
+                                    &msg,
+                                    &mut dead_lettered,
+                                    &mut last_outbox_error,
+                                )?;
+                            }
+                        }
+                    } else {
+                        let status = if r.status_code > 0 {
+                            Some(r.status_code as u16)
+                        } else {
+                            None
+                        };
+                        let err_msg = if r.error.is_empty() {
+                            format!("QUIC control error (status {})", r.status_code)
+                        } else {
+                            r.error
+                        };
+                        self.record_outbox_error_outcome(
+                            ns,
+                            &item,
+                            status,
+                            &err_msg,
+                            &mut dead_lettered,
+                            &mut last_outbox_error,
+                        )?;
+                    }
                 }
                 Err(err) => {
                     let msg = err.to_string();
@@ -5341,7 +5405,9 @@ impl AgentsDockEngine {
         let health_verified_upfront = health.is_some();
 
         if health_verified_upfront {
-            let (f, dl, err) = self.flush_outbox_quic(pid, ns, profile, addr).await?;
+            let (f, dl, err) = self
+                .flush_outbox_quic(pid, ns, profile, health.as_ref(), addr)
+                .await?;
             flushed += f;
             dead_lettered += dl;
             if err.is_some() {
@@ -5537,7 +5603,9 @@ impl AgentsDockEngine {
         self.store.set_profile_lsn(pid, cur_lsn)?;
 
         if !health_verified_upfront && fence.matches(&self.state.lock().scope) {
-            let (f, dl, err) = self.flush_outbox_quic(pid, ns, profile, addr).await?;
+            let (f, dl, err) = self
+                .flush_outbox_quic(pid, ns, profile, health.as_ref(), addr)
+                .await?;
             flushed += f;
             dead_lettered += dl;
             if err.is_some() {
@@ -6808,6 +6876,7 @@ mod tests {
             prompt: "Run humanoid eval and explain QUIC".into(),
             mode: "start".into(),
             client_request_id: Some("idem_1".into()),
+            chat_references: Vec::new(),
         });
         assert!(sent.ok);
 
@@ -6818,6 +6887,7 @@ mod tests {
                 prompt: "Queue item A".into(),
                 mode: "queue".into(),
                 client_request_id: None,
+                chat_references: Vec::new(),
             })
             .ok);
         assert!(engine
@@ -6826,6 +6896,7 @@ mod tests {
                 prompt: "Queue item B".into(),
                 mode: "queue".into(),
                 client_request_id: None,
+                chat_references: Vec::new(),
             })
             .ok);
 
@@ -7438,6 +7509,7 @@ mod tests {
                 prompt: "Hello optimistic world".into(),
                 mode: "start".into(),
                 client_request_id: Some("req_opt_1".into()),
+                chat_references: Vec::new(),
             })
             .ok);
         assert_eq!(engine.store().max_local_event_seq("default", &sid).unwrap(), 0);
@@ -8625,5 +8697,275 @@ mod tests {
             snap_json["sessions"][0]["needs_user_action"],
             serde_json::Value::Bool(false)
         );
+    }
+
+    #[test]
+    fn send_turn_propagates_chat_references_to_optimistic_queue_and_outbox() {
+        let engine = AgentsDockEngine::new(":memory:").unwrap();
+        let created = engine.dispatch(EngineCommand::CreateSession {
+            title: "Main Chat".into(),
+            backend: Backend::Claude,
+            folder: None,
+            cwd: None,
+            model: None,
+            effort: None,
+        });
+        let sid = created.data["id"].as_str().unwrap().to_string();
+
+        // JSON command without `chat_references` stays backward-compatible.
+        let legacy_cmd: EngineCommand = serde_json::from_value(serde_json::json!({
+            "type": "send_turn",
+            "session_id": sid,
+            "prompt": "Plain turn",
+            "mode": "start"
+        }))
+        .unwrap();
+        assert!(engine.dispatch(legacy_cmd).ok);
+
+        // JSON command with `chat_references` propagates to queued turn and outbox payload.
+        let dm_cmd: EngineCommand = serde_json::from_value(serde_json::json!({
+            "type": "send_turn",
+            "session_id": sid,
+            "prompt": "Ask @Worker to check logs",
+            "mode": "queue",
+            "client_request_id": "req_dm_queue",
+            "chat_references": [{
+                "session_id": "s_worker",
+                "display_title_snapshot": "Worker",
+                "action": "instruction",
+                "grant_intent": true
+            }]
+        }))
+        .unwrap();
+        assert!(engine.dispatch(dm_cmd).ok);
+
+        let snap = engine.snapshot().unwrap();
+        assert_eq!(snap.queued_turns.len(), 1);
+        assert_eq!(snap.queued_turns[0].chat_references.len(), 1);
+        assert_eq!(snap.queued_turns[0].chat_references[0].session_id, "s_worker");
+        assert_eq!(
+            snap.queued_turns[0].chat_references[0].action.as_deref(),
+            Some("instruction")
+        );
+
+        let outbox = engine.store().list_outbox("default").unwrap();
+        let queued_item = outbox
+            .iter()
+            .find(|i| i.client_request_id == "req_dm_queue")
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&queued_item.payload_json).unwrap();
+        assert_eq!(payload["chat_references"][0]["session_id"], "s_worker");
+        assert_eq!(payload["chat_references"][0]["action"], "instruction");
+
+        // Start mode also attaches chat_references to the optimistic timeline UserMessage.
+        let s2 = engine.dispatch(EngineCommand::CreateSession {
+            title: "Second".into(),
+            backend: Backend::Codex,
+            folder: None,
+            cwd: None,
+            model: None,
+            effort: None,
+        });
+        let sid2 = s2.data["id"].as_str().unwrap().to_string();
+        let start_res = engine.dispatch(EngineCommand::SendTurn {
+            session_id: sid2.clone(),
+            prompt: "Coordinate with @Worker".into(),
+            mode: "start".into(),
+            client_request_id: Some("req_dm_start".into()),
+            chat_references: vec![ChatReference {
+                session_id: "s_worker".into(),
+                display_title_snapshot: Some("Worker".into()),
+                action: Some("direct_message".into()),
+                ..Default::default()
+            }],
+        });
+        assert!(start_res.ok);
+        let snap2 = engine.snapshot().unwrap();
+        assert!(snap2.timeline.rows.iter().any(|r| matches!(
+            r,
+            crate::timeline::TimelineRow::UserMessage { chat_refs, .. }
+                if chat_refs == &vec!["Worker".to_string()]
+        )));
+    }
+
+    #[test]
+    fn flush_outbox_quic_falls_back_to_http_on_unknown_control_action_only() {
+        use agentsdock_proto::codec::{wire_envelope, ControlReply, WireEnvelope};
+        use agentsdock_proto::{FrameFlags, Priority};
+        use agentsdock_proto::quic::{
+            AdkQuicStreamReader, AdkQuicStreamWriter, QuicServer, QuicServerConfig,
+        };
+
+        let engine = AgentsDockEngine::new(":memory:").unwrap();
+        let http_hits = Arc::new(Mutex::new(Vec::<(String, String, String)>::new()));
+        let hits_ref = http_hits.clone();
+
+        let (base_url, http_task) = engine.rt.block_on(spawn_mock_http_server(
+            move |method, path, body| {
+                hits_ref
+                    .lock()
+                    .push((method.to_string(), path.to_string(), body.to_string()));
+                (200, r#"{"ok":true}"#.into())
+            },
+        ));
+
+        let (quic_addr, quic_fp, quic_task) = engine.rt.block_on(async {
+            let srv = QuicServer::bind(QuicServerConfig {
+                bind_addr: "127.0.0.1:0".parse().unwrap(),
+                server_name: "agentsdock.local".into(),
+            })
+            .unwrap();
+            let addr = srv.local_addr().unwrap();
+            let fp = srv.cert_fingerprint_sha256().to_string();
+            let task = tokio::spawn(async move {
+                while let Some(inc) = srv.accept().await {
+                    let Ok(conn) = inc.await else { continue };
+                    tokio::spawn(async move {
+                        while let Ok((send, recv)) = conn.accept_bi().await {
+                            let Ok(mut reader) = AdkQuicStreamReader::new(recv) else {
+                                break;
+                            };
+                            let Ok(Some((_frame, raw))) = reader.read_frame().await else {
+                                break;
+                            };
+                            let Ok(env) = WireEnvelope::from_bytes(&raw) else {
+                                break;
+                            };
+                            if let Some(wire_envelope::Body::ControlCmd(cmd)) = env.body {
+                                let reply = match cmd.action.as_str() {
+                                    "delete_queued_turn" => ControlReply {
+                                        client_request_id: cmd.client_request_id,
+                                        ok: false,
+                                        status_code: 400,
+                                        body_json: Vec::new(),
+                                        error: "queued_id is required".into(),
+                                    },
+                                    other => ControlReply {
+                                        client_request_id: cmd.client_request_id,
+                                        ok: false,
+                                        status_code: 400,
+                                        body_json: Vec::new(),
+                                        error: format!("unknown control action: {other}"),
+                                    },
+                                };
+                                let resp = WireEnvelope {
+                                    body: Some(wire_envelope::Body::ControlReply(reply)),
+                                };
+                                if let Ok(mut writer) =
+                                    AdkQuicStreamWriter::new(send, Priority::P0Control, 2, true)
+                                {
+                                    let _ = writer
+                                        .write_payload(&resp.to_bytes(), FrameFlags::FINAL)
+                                        .await;
+                                    let _ = writer.finish().await;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            (addr, fp, task)
+        });
+
+        let prof = ServerProfile {
+            id: "quic_prof".into(),
+            name: "QUIC".into(),
+            server_url: base_url,
+            quic_addr: Some(quic_addr.to_string()),
+            cert_fingerprint_sha256: Some(quic_fp),
+            access_token: "tok".into(),
+            server_identity: Some("srv-quic-fb".into()),
+            ssh_host: None,
+            hidden: false,
+            preferred_transport: TransportKind::Adk2Quic,
+            bandwidth_mode: BandwidthMode::Auto,
+        };
+        let ns = "srv:srv-quic-fb";
+        engine
+            .enqueue_action_with_id(
+                "req_handover".into(),
+                ns,
+                "s_src",
+                "handover_session",
+                serde_json::json!({
+                    "source_session_id": "s_src",
+                    "target_session_id": "s_tgt",
+                    "detail": "brief"
+                }),
+            )
+            .unwrap();
+        engine
+            .enqueue_action_with_id(
+                "req_edit_q".into(),
+                ns,
+                "s_src",
+                "edit_queued_turn",
+                serde_json::json!({ "queued_id": "q1", "prompt": "edited" }),
+            )
+            .unwrap();
+        engine
+            .enqueue_action_with_id(
+                "req_reorder_q".into(),
+                ns,
+                "s_src",
+                "reorder_queue",
+                serde_json::json!({ "queued_id": "q1", "position": 0 }),
+            )
+            .unwrap();
+        engine
+            .enqueue_action_with_id(
+                "req_steer_q".into(),
+                ns,
+                "s_src",
+                "steer_queued_turn",
+                serde_json::json!({ "queued_id": "q1", "prompt": "run now" }),
+            )
+            .unwrap();
+        // Genuine 400 validation failure must remain terminal and NOT fall back to HTTP.
+        engine
+            .enqueue_action_with_id(
+                "req_bad_400".into(),
+                ns,
+                "s_src",
+                "delete_queued_turn",
+                serde_json::json!({}),
+            )
+            .unwrap();
+
+        let (flushed, dead_lettered, _err) = engine
+            .rt
+            .block_on(engine.flush_outbox_quic("quic_prof", ns, &prof, None, quic_addr))
+            .unwrap();
+        assert_eq!(flushed, 4, "all 4 HTTP-only actions must flush via HTTP fallback");
+        assert_eq!(dead_lettered, 1, "genuine 400 validation error must stay terminal");
+        assert!(engine.store().list_outbox(ns).unwrap().is_empty());
+        assert!(engine
+            .store()
+            .get_pref(ns, "dead_letter:req_bad_400")
+            .unwrap()
+            .is_some());
+        assert!(engine
+            .store()
+            .get_pref(ns, "dead_letter:req_handover")
+            .unwrap()
+            .is_none());
+
+        let hits = http_hits.lock().clone();
+        assert!(hits
+            .iter()
+            .any(|(m, p, _)| m == "POST" && p == "/api/sessions/s_src/digest/send"));
+        assert!(hits
+            .iter()
+            .any(|(m, p, _)| m == "PATCH" && p == "/api/sessions/s_src/queue/q1"));
+        assert!(hits
+            .iter()
+            .any(|(m, p, _)| m == "POST" && p == "/api/sessions/s_src/queue/q1/move"));
+        assert!(hits
+            .iter()
+            .any(|(m, p, _)| m == "POST" && p == "/api/sessions/s_src/queue/q1/run-now"));
+        assert!(!hits.iter().any(|(m, _, _)| m == "DELETE"));
+
+        quic_task.abort();
+        http_task.abort();
     }
 }

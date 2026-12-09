@@ -85,6 +85,7 @@ import {
   crossServerChatReferencesAccepted,
   interactiveClientCapabilities,
   localChatReferenceContractSupported,
+  parseStoredChatReferences,
   reconcileChatReferences,
   removeChatReferencesForSession,
   routeHintMentionsAvailable,
@@ -925,7 +926,14 @@ interface AppState {
   jobs: Job[]
   drafts: Record<string, string>
   /** An earlier user turn being edited in the composer; sending it rewinds the chat first. */
-  editingTurn: Record<string, { runId: string; seq?: number; previousDraft: string; previousUploads: AgentFile[] } | null>
+  editingTurn: Record<string, {
+    runId: string
+    seq?: number
+    previousDraft: string
+    previousUploads: AgentFile[]
+    previousChatReferences: ChatReference[]
+    previousTeamReferences: TeamReference[]
+  } | null>
   chatReferencesBySession: Record<string, ChatReference[]>
   agentRoutesBySession: Record<string, AgentCrossChatRoutesSnapshot>
   agentRouteErrorsBySession: Record<string, string | null>
@@ -1069,7 +1077,15 @@ interface AppState {
   quickCreateSession(expectedGeneration?: number, preset?: { folder: string; backend: Backend }): Promise<boolean>
   setChatDefaults(patch: Partial<ChatDefaults>): void
   forkSession(sessionId: string, expectedGeneration?: number): Promise<void>
-  beginEditingTurn(sessionId: string, runId: string, prompt: string, seq?: number, files?: AgentFile[]): void
+  beginEditingTurn(
+    sessionId: string,
+    runId: string,
+    prompt: string,
+    seq?: number,
+    files?: AgentFile[],
+    chatReferences?: ChatReference[],
+    teamReferences?: TeamReference[],
+  ): void
   cancelEditingTurn(sessionId: string): void
   /** Truncates the chat to the rows before `runId` and rewinds the provider. Resolves false when refused. */
   /** `toSeq` names the turn_started row: imported turns all share their import's run id. */
@@ -4389,12 +4405,26 @@ export const useAppStore = create<AppState>((set, get) => ({
     } catch (error) { if (!isStaleConnectionError(error, scope)) set({ error: errorMessage(error) }) }
     finally { forkSessionInFlight.delete(inFlightKey) }
   },
-  beginEditingTurn(sessionId, runId, prompt, seq, files) {
+  beginEditingTurn(sessionId, runId, prompt, seq, files, chatReferences, teamReferences) {
+    const restoredChatReferences = parseStoredChatReferences(chatReferences ?? [], prompt, sessionId)
+    const restoredTeamReferences = validTeamReferences(prompt, teamReferences ?? [], restoredChatReferences)
     set(state => ({
-      editingTurn: { ...state.editingTurn, [sessionId]: { runId, seq, previousDraft: state.drafts[sessionId] ?? '', previousUploads: state.uploads[sessionId] ?? [] } },
+      editingTurn: {
+        ...state.editingTurn,
+        [sessionId]: {
+          runId,
+          seq,
+          previousDraft: state.drafts[sessionId] ?? '',
+          previousUploads: state.uploads[sessionId] ?? [],
+          previousChatReferences: state.chatReferencesBySession[sessionId] ?? [],
+          previousTeamReferences: state.teamReferencesBySession[sessionId] ?? [],
+        },
+      },
       drafts: { ...state.drafts, [sessionId]: prompt },
       // The edited message's attachments return to the composer, so the resend keeps them.
       uploads: { ...state.uploads, [sessionId]: files ?? [] },
+      chatReferencesBySession: { ...state.chatReferencesBySession, [sessionId]: restoredChatReferences },
+      teamReferencesBySession: { ...state.teamReferencesBySession, [sessionId]: restoredTeamReferences },
     }))
   },
   cancelEditingTurn(sessionId) {
@@ -4406,6 +4436,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         editingTurn: { ...state.editingTurn, [sessionId]: null },
         drafts: { ...state.drafts, [sessionId]: editing.previousDraft },
         uploads: { ...state.uploads, [sessionId]: editing.previousUploads },
+        chatReferencesBySession: { ...state.chatReferencesBySession, [sessionId]: editing.previousChatReferences ?? [] },
+        teamReferencesBySession: { ...state.teamReferencesBySession, [sessionId]: editing.previousTeamReferences ?? [] },
       }
     })
   },
@@ -4716,11 +4748,14 @@ export const useAppStore = create<AppState>((set, get) => ({
       prompt,
       queued?.chat_references ?? [],
     )
-    const requestedReferences = rawReferences.map(reference => ({
-      ...reference,
-      source_text_start: reference.source_text_start - leadingWhitespace,
-      source_text_end: reference.source_text_end - leadingWhitespace,
-    }))
+    const crossServerAccepted = crossServerChatReferencesAccepted(get().health)
+    const requestedReferences = rawReferences
+      .filter(reference => crossServerAccepted || reference.target_kind !== 'cross_server')
+      .map(reference => ({
+        ...reference,
+        source_text_start: reference.source_text_start - leadingWhitespace,
+        source_text_end: reference.source_text_end - leadingWhitespace,
+      }))
     const validReferences = validChatReferences(normalizedPrompt, requestedReferences, sessionId)
     const queuedTeamReferences = queued?.team_references ?? []
     if (validTeamReferences(previousPrompt, queuedTeamReferences).length !== queuedTeamReferences.length) {
@@ -4757,6 +4792,9 @@ export const useAppStore = create<AppState>((set, get) => ({
       return false
     }
     if (validReferences.some(reference => {
+      if (reference.target_kind === 'cross_server') {
+        return state.health?.capabilities?.cross_server_mail_v1?.available !== true
+      }
       const target = state.sessions.find(session => session.id === reference.session_id)
       return !localChatReferenceContractSupported(state.health, reference)
         || !target

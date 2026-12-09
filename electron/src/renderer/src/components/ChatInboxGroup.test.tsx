@@ -116,4 +116,43 @@ describe('sender-grouped chat inbox', () => {
     fireEvent.click(screen.getByText('raw_data_.bin'))
     expect(open).toHaveBeenCalledExactlyOnceWith('recipient', file)
   })
+
+  it('paginates next_cursor beyond 25 messages until all group children are covered and stops on repeated cursors', async () => {
+    const bodyHash = (text: string) => bytesToHex(sha256(utf8ToBytes(text)))
+    const filler = (index: number) => ({
+      message_id: `other-${index}`, source_session_id: 'other', source_title: 'Other',
+      target_session_id: 'recipient', conversation_id: 'pair-other', conversation_mode: 'async_route_v1' as const,
+      delivery_mode: 'mailbox' as const, state: 'unread' as const, body: 'Other body', body_chars: 10,
+      body_sha256: bodyHash('Other body'), message_revision: 0, created_at: '2026-09-11T12:00:00Z',
+      received_at: '2026-09-11T12:00:00Z', read_at: null, reply_to_message_id: null
+    })
+    const targetMsg = (number: number, text: string) => ({
+      message_id: `message-${number}`, source_session_id: 'sender', source_title: 'Actual Sender',
+      target_session_id: 'recipient', conversation_id: 'pair', conversation_mode: 'async_route_v1' as const,
+      delivery_mode: 'mailbox' as const, state: 'unread' as const, body: text, body_chars: text.length,
+      body_sha256: bodyHash(text), message_revision: 0, created_at: '2026-09-11T12:00:00Z',
+      received_at: '2026-09-11T12:00:00Z', read_at: null, reply_to_message_id: null
+    })
+    list
+      .mockResolvedValueOnce({ session_id: 'recipient', messages: [filler(1)], next_cursor: '25', has_more: true, senders: [] })
+      .mockResolvedValueOnce({ session_id: 'recipient', messages: [targetMsg(1, 'Page two body one')], next_cursor: '50', has_more: true, senders: [] })
+      .mockResolvedValueOnce({ session_id: 'recipient', messages: [targetMsg(2, 'Page three body two')], next_cursor: '75', has_more: true, senders: [] })
+    const view = render(<ChatInboxGroup item={group()} sessionId="recipient" profileScope={scope} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Renamed Sender · 2 unread' }))
+    expect(await screen.findByText('Page two body one')).toBeInTheDocument()
+    expect(await screen.findByText('Page three body two')).toBeInTheDocument()
+    expect(list.mock.calls).toEqual([
+      [scope, 'recipient', null, 25],
+      [scope, 'recipient', '25', 25],
+      [scope, 'recipient', '50', 25]
+    ])
+    // Broken server repeating the same cursor cannot infinite-loop.
+    view.unmount()
+    list.mockReset()
+    list.mockResolvedValue({ session_id: 'recipient', messages: [filler(1)], next_cursor: '25', has_more: true, senders: [] })
+    render(<ChatInboxGroup item={group()} sessionId="recipient" profileScope={scope} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Renamed Sender · 2 unread' }))
+    await waitFor(() => expect(list).toHaveBeenCalledTimes(2))
+    expect(list.mock.calls).toEqual([[scope, 'recipient', null, 25], [scope, 'recipient', '25', 25]])
+  })
 })

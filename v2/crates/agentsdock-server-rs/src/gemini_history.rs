@@ -40,7 +40,12 @@ pub const REVIVAL_STATE_FILES: &[&str] = &[
 ];
 
 const FORK_INTERNAL_PURPOSES: &[&str] = &[
-    "restart_resume", "title_generation", "cross_chat_handoff_delivery", "side_chat",
+    "restart_resume",
+    "title_generation",
+    "cross_chat_handoff_delivery",
+    "chat_mailbox_wake",
+    "handoff_digest_delivery",
+    "side_chat",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -146,7 +151,8 @@ pub fn user_prompt_text(content: &str) -> String {
 
 /// Parse `/goal <objective>` from a user prompt (returns `None` for `/goal clear` or empty).
 pub fn gemini_goal_objective(prompt: &str) -> Option<String> {
-    let rest = prompt.trim().strip_prefix("/goal")?;
+    let cleaned = strip_chat_route_blocks(prompt);
+    let rest = cleaned.trim().strip_prefix("/goal")?;
     if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
         return None;
     }
@@ -155,6 +161,33 @@ pub fn gemini_goal_objective(prompt: &str) -> Option<String> {
         return None;
     }
     Some(obj.chars().take(4000).collect())
+}
+
+pub(crate) fn strip_chat_route_blocks(prompt: &str) -> String {
+    let mut text = prompt.to_string();
+    for (start_marker, end_marker) in [
+        ("[AgentsDock chat reference routes]", "[/AgentsDock chat reference routes]"),
+        ("[AgentsDock chat reference routes]", "[End AgentsDock chat reference routes]"),
+        ("[AgentsDock @chat routes]", "[/AgentsDock @chat routes]"),
+        ("[AgentsDock @chat routes]", "[End AgentsDock @chat routes]"),
+    ] {
+        while let Some(start) = text.find(start_marker) {
+            if let Some(rel_end) = text[start..].find(end_marker) {
+                let end = start + rel_end + end_marker.len();
+                let mut head = text[..start].trim_end().to_string();
+                let tail = text[end..].trim_start();
+                if !head.is_empty() && !tail.is_empty() {
+                    head.push_str("\n\n");
+                }
+                head.push_str(tail);
+                text = head;
+            } else {
+                text = text[..start].trim_end().to_string();
+                break;
+            }
+        }
+    }
+    text
 }
 
 /// Verify the Antigravity conversation SQLite schema before reading or modifying rows.

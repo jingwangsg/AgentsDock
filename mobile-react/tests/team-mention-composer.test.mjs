@@ -51,7 +51,7 @@ const mocks = {
 const outfile = path.resolve('build/tmp', `team-composer-tests-${process.pid}.mjs`)
 await mkdir(path.dirname(outfile), { recursive: true })
 await build({
-  stdin: { contents: `export { Composer, ChatTargetPicker, QueueShelf, useCrossServerTargets } from './src/components/Composer'; export { TeamTargetPicker } from './src/components/TeamTargetPicker'; export { dark, light } from './src/theme';`, resolveDir: process.cwd(), loader: 'ts' },
+  stdin: { contents: `export { Composer, ChatTargetPicker, QueueShelf, useCrossServerTargets } from './src/components/Composer'; export { NewAgentSheet } from './src/components/NewAgentSheet'; export { TeamTargetPicker } from './src/components/TeamTargetPicker'; export { dark, light } from './src/theme';`, resolveDir: process.cwd(), loader: 'ts' },
   outfile, bundle: true, format: 'esm', platform: 'node', packages: 'external', jsx: 'automatic', logLevel: 'silent', loader: { '.png': 'dataurl' },
   plugins: [{ name: 'team-composer-native-hosts', setup(context) {
     context.onResolve({ filter: /.*/ }, args => args.path === 'react' ? { path: args.path, external: true }
@@ -60,7 +60,7 @@ await build({
   } }],
 })
 after(async () => { await unlink(outfile); delete globalThis.__teamComposerFixture })
-const { Composer, ChatTargetPicker: ChatTargetPickerView, QueueShelf, TeamTargetPicker, dark, light, useCrossServerTargets } = await import(pathToFileURL(outfile).href)
+const { Composer, ChatTargetPicker: ChatTargetPickerView, NewAgentSheet, QueueShelf, TeamTargetPicker, dark, light, useCrossServerTargets } = await import(pathToFileURL(outfile).href)
 // The picker as the composer mounts it: the composer reads the hub's list for it.
 const ChatTargetPicker = props => React.createElement(ChatTargetPickerView, { ...props, crossServer: useCrossServerTargets(props.visible, props.sourceSessionId) })
 
@@ -85,7 +85,7 @@ function reset(patch = {}) {
     // The picker calls rememberRemoteChatTitles on the hub chat list before showing it; without
     // the method the request rejects silently and no remote row appears.
     rememberRemoteChatTitles(){},
-    activeSessionIds:new Set(),sendingSessionIds:new Set(),stoppingSessionIds:new Set(),turnAdmissionTokens:{},
+    activeSessionIds:new Set(),sendingSessionIds:new Set(),stoppingSessionIds:new Set(),rewindingSessionIds:new Set(),turnAdmissionTokens:{},
     agentRoutesBySession:{},agentRouteErrorsBySession:{},agentRouteLoadingSessionIds:new Set(),revokingAgentRouteIds:new Set(),skippingQueuedDeliveryIds:new Set(),pendingQueuedRunIds:new Set(),
     refreshAgentRoutes:async(...args)=>{fixture.routeReads.push(args);return store.getState().agentRoutesBySession[args[0]]??null},
     revokeAgentRoute:async(...args)=>{fixture.revokes.push(args);return true},
@@ -1160,5 +1160,129 @@ test('QueueShelf clears Run now spinner even if actionScopeCurrent flickers fals
     })
     assert.equal(findRunNow().props.accessibilityState.busy,false,'Run now must not remain spinning after settling across a transient scope flicker')
     assert.equal(findRunNow().props.disabled,false,'Run now must be clickable again after settling')
+  }finally{await act(async()=>renderer.unmount())}
+})
+
+test('routeCapacityReached treats max_routes: null as unbounded and chooseTarget catches @-prefixed target title errors',async()=>{
+  resetRoutes({
+    sessions:[
+      {id:'chat',title:'Mobile',backend:'codex'},
+      targetSession(),
+      {id:'at-target',title:'@invalid',backend:'codex',folder:'Work'},
+    ],
+    agentRoutesBySession:{chat:{routes:[route()],max_routes:null}},
+  })
+  const renderer=await render()
+  try{
+    await type(renderer,'@')
+    await act(async()=>{await new Promise(resolve=>setTimeout(resolve,290))})
+    assert.equal(byID(renderer,'chat-route-capacity').length,0,'max_routes: null must not report capacity reached')
+    assert.equal(byID(renderer,'chat-target-at-target')[0].props.disabled,false)
+    await click(renderer,'chat-target-at-target')
+    assert.equal(fixture.alerts.length,1)
+    assert.equal(fixture.alerts[0][0],'Chat reference unavailable')
+  }finally{await act(async()=>renderer.unmount())}
+})
+
+test('chat picker searches local/remote cwd and Hub server name',async()=>{
+  resetCrossServer({
+    patch:{
+      sessions:[
+        {id:'chat',title:'Mobile',backend:'codex'},
+        {...targetSession(),cwd:'/Users/dev/local-repo'},
+      ],
+    },
+  })
+  fixture.crossServer.servers[1].chats=[remoteChat('hub-chat','Hub planning',{backend:'claude',cwd:'/srv/hub-code'})]
+  fixture.crossServer.servers[2].chats=[remoteChat('l40-chat','GPU trainer',{cwd:'/data/vision-train'})]
+  const {renderer,props}=await renderChatPicker()
+  try{
+    const listed=async query=>{await act(async()=>renderer.update(React.createElement(ChatTargetPicker,{...props,query})));return rowIDs(renderer)}
+    assert.deepEqual(await listed('/Users/dev/local-repo'),['chat-target-target'])
+    assert.deepEqual(await listed('/data/vision-train'),['chat-target-remote:l40-server:l40-chat'])
+    assert.deepEqual(await listed('Hub'),['chat-target-remote:hub-server:hub-chat'])
+  }finally{await act(async()=>renderer.unmount())}
+})
+
+test('persists @New agent replacement across session switch during creation, keeps target_label "New agent" on retry, and gates cross-server @New agent on crossServerAvailable',async()=>{
+  const pendingCreate=deferred()
+  resetCrossServer()
+  fixture.client.createCrossServerChat=()=>pendingCreate.promise
+  const chipText='@New agent · osmo_dev_l40'
+  const newAgentRef={
+    session_id:'new-agent',display_title_snapshot:'New agent · osmo_dev_l40',source_text_start:0,source_text_end:chipText.length,
+    action:'route',grant_intent:true,target_kind:'new_agent',
+    new_agent:{backend:'codex',model:null,effort:null,server_identity:'l40-server',folder:'Work',cwd:''},
+  }
+  store.setState({
+    drafts:{chat:`${chipText} run benchmark`},
+    chatReferencesBySession:{chat:[newAgentRef]},
+  })
+  const renderer=await render()
+  try{
+    let sendPromise
+    await act(async()=>{sendPromise=byID(renderer,'chat-send')[0].props.onPress()})
+    // Switch away to another session while createCrossServerChat is still in flight.
+    await act(async()=>{store.setState({selectedSessionId:'target'})})
+    await act(async()=>{pendingCreate.resolve({id:'remote-created-1',title:'run benchmark',backend:'codex'});await sendPromise})
+    assert.deepEqual(store.getState().chatReferencesBySession.chat,[{
+      session_id:'remote-created-1',display_title_snapshot:'New agent · osmo_dev_l40',source_text_start:0,source_text_end:chipText.length,
+      action:'route',target_kind:'cross_server',target_server_identity:'l40-server',
+    }],'created replacement reference must persist even after switching sessions')
+  }finally{await act(async()=>renderer.unmount())}
+
+  // Remount fresh composer (crossServerNamesRef is empty) and retry sending the restored cross-server New agent chip.
+  store.setState({selectedSessionId:'chat'})
+  const retryRenderer=await render()
+  try{
+    await act(async()=>{await byID(retryRenderer,'chat-send')[0].props.onPress()})
+    assert.deepEqual(fixture.pairs,[{
+      source_server_identity:'local-server',source_session_id:'chat',
+      target_server_identity:'l40-server',target_session_id:'remote-created-1',target_label:'New agent',
+    }])
+  }finally{await act(async()=>retryRenderer.unmount())}
+
+  // Cross-server @New agent must become unsupported when cross_server_mail_v1 is unavailable.
+  resetRoutes({
+    drafts:{chat:'@New agent · osmo_dev_l40 run benchmark'},
+    chatReferencesBySession:{chat:[newAgentRef]},
+  })
+  const gatedRenderer=await render()
+  try{
+    assert.equal(byID(gatedRenderer,'chat-send')[0].props.disabled,true,'cross-server @New agent requires crossServerAvailable')
+  }finally{await act(async()=>gatedRenderer.unmount())}
+})
+
+test('NewAgentSheet preserves user selections across background prop updates while open',async()=>{
+  resetCrossServer()
+  let renderer
+  const baseProps={
+    hosts:{servers:fixture.crossServer.servers.slice(1),localTag:'mac_mini'},
+    backends:['codex','claude'],
+    backend:'codex',
+    model:null,
+    effort:null,
+    folder:'Work',
+    currentCwd:'/srv/app',
+    defaultCwd:'/srv',
+    runtime:null,
+    onCancel(){},
+    onConfirm(){},
+    onDidDismiss(){},
+  }
+  await act(async()=>{renderer=TestRenderer.create(React.createElement(NewAgentSheet,baseProps))})
+  try{
+    await act(async()=>byID(renderer,'new-agent-folder')[0].props.onChangeText('CustomLab'))
+    await act(async()=>byID(renderer,'new-agent-cwd')[0].props.onChangeText('/data/custom'))
+    assert.equal(byID(renderer,'new-agent-folder')[0].props.value,'CustomLab')
+    // Background session folder/model update while sheet stays open must not reset drafts.
+    await act(async()=>renderer.update(React.createElement(NewAgentSheet,{...baseProps,folder:'ChangedInBackground',model:'gpt-5-codex'})))
+    assert.equal(byID(renderer,'new-agent-folder')[0].props.value,'CustomLab')
+    assert.equal(byID(renderer,'new-agent-cwd')[0].props.value,'/data/custom')
+    // Closing and reopening initializes fresh from current props.
+    await act(async()=>renderer.update(React.createElement(NewAgentSheet,{...baseProps,hosts:null,folder:'ChangedInBackground'})))
+    await act(async()=>renderer.update(React.createElement(NewAgentSheet,{...baseProps,folder:'ChangedInBackground'})))
+    assert.equal(byID(renderer,'new-agent-folder')[0].props.value,'ChangedInBackground')
+    assert.equal(byID(renderer,'new-agent-cwd')[0].props.value,'')
   }finally{await act(async()=>renderer.unmount())}
 })

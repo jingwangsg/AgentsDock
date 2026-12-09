@@ -303,7 +303,9 @@ export function Composer({ sessionId, keyboardVisible, onSent, onOpenMcp, onShel
     // Its chat is created at send, on the draft's backend or (a draft saved before the agent could be chosen) this chat's.
     if (reference.target_kind === 'new_agent') {
       const created = reference.new_agent?.backend ?? backend
-      return Boolean(newAgentSupported && created && newAgentBackends.includes(created))
+      const targetServer = reference.new_agent?.server_identity ?? null
+      const otherServer = targetServer !== null && targetServer !== health?.server_identity
+      return Boolean(newAgentSupported && created && newAgentBackends.includes(created) && (!otherServer || crossServerAvailable))
     }
     const target = useAppStore.getState().sessions.find(candidate => candidate.id === reference.session_id)
     return Boolean(
@@ -748,7 +750,14 @@ export function Composer({ sessionId, keyboardVisible, onSent, onOpenMcp, onShel
       return false
     }
     const currentDraft = draftRef.current
-    return applyChatReference(insertChatReference(currentDraft, currentTrigger, target, action))
+    let inserted: InsertChatReferenceResult
+    try {
+      inserted = insertChatReference(currentDraft, currentTrigger, target, action)
+    } catch (error) {
+      Alert.alert('Chat reference unavailable', errorText(error))
+      return false
+    }
+    return applyChatReference(inserted)
   }, [activeProfileId, applyChatReference, backend, crossChatSupported, health, profileGeneration, sessionId])
 
   const chooseCrossServerTarget = useCallback((server: CrossServerChats, chat: ChatSearchTarget): boolean => {
@@ -1062,9 +1071,13 @@ export function Composer({ sessionId, keyboardVisible, onSent, onOpenMcp, onShel
                 : {}),
             }
         outgoingReferences = outgoingReferences.map(reference => reference === newAgentReference ? newAgentReplacement! : reference)
-        // Recorded before the connection check: the chat exists now, so a retry pairs or
-        // grants it instead of creating a second one.
-        storeReferences(outgoingReferences)
+        // Recorded before the connection/session check: the chat exists now, so a retry pairs or
+        // grants it instead of creating a second one, even if the user switched chats while creation ran.
+        const currentAfterCreate = useAppStore.getState()
+        if (currentAfterCreate.activeProfileId === activeProfileId && currentAfterCreate.profileGeneration === profileGeneration) {
+          if (currentAfterCreate.selectedSessionId === sessionId) referencesRef.current = outgoingReferences
+          setChatReferencesForSession(sessionId, outgoingReferences, profileGeneration)
+        }
         if (!remoteComposerScopeIsCurrent(activeProfileId, profileGeneration, sessionId)) return
       }
       const crossServerReferences = outgoingReferences.filter(reference => reference.target_kind === 'cross_server')
@@ -1082,6 +1095,8 @@ export function Composer({ sessionId, keyboardVisible, onSent, onOpenMcp, onShel
             const name = crossServerNamesRef.current.get(reference.target_server_identity!)
             const tag = name ? ` · ${name}` : ''
             const label = reference === newAgentReplacement
+              || reference.display_title_snapshot === NEW_AGENT_DISPLAY_TITLE
+              || reference.display_title_snapshot.startsWith(`${NEW_AGENT_DISPLAY_TITLE} · `)
               ? NEW_AGENT_DISPLAY_TITLE
               : name !== undefined && reference.display_title_snapshot.endsWith(tag)
                 ? reference.display_title_snapshot.slice(0, reference.display_title_snapshot.length - tag.length)
@@ -2039,7 +2054,8 @@ function routeActionLabel(route: AgentCrossChatRoute): string {
   return send && ask ? 'Send + Ask' : send ? 'Send' : ask ? 'Ask' : 'No actions'
 }
 
-function routeCapacityReached(routes: readonly AgentCrossChatRoute[], maximum: number, references: readonly ChatReference[], targetId?: string): boolean {
+function routeCapacityReached(routes: readonly AgentCrossChatRoute[], maximum: number | null, references: readonly ChatReference[], targetId?: string): boolean {
+  if (typeof maximum !== 'number' || !Number.isSafeInteger(maximum) || maximum < 0) return false
   const granted = new Set(routes.map(route => route.target_session_id))
   const pending = new Set(references.filter(reference => reference.target_kind !== 'secure_peer' && reference.action === 'route' && reference.grant_intent === true && !granted.has(reference.session_id)).map(reference => reference.session_id))
   if (targetId && (granted.has(targetId) || pending.has(targetId))) return false
@@ -2100,8 +2116,8 @@ function chatTargetCandidates(sessions: readonly Session[], crossServer: CrossSe
     candidate => candidate.kind === 'new_agent'
       ? ['Create new agent']
       : candidate.kind === 'local'
-        ? [candidate.session.title, candidate.session.folder, candidate.tag]
-        : [candidate.chat.title, candidate.chat.folder, candidate.server.name],
+        ? [candidate.session.title, candidate.session.folder, candidate.tag, candidate.session.cwd]
+        : [candidate.chat.title, candidate.chat.folder, candidate.server.name || 'Hub', candidate.chat.cwd],
     // The chat id and the session id the chat header shows. The chat list carries no session id until a
     // chat is opened, so the picker also reads it from the hub's list, which holds at most 500 chats per
     // server. Both count: a chat opened earlier may hold the id it had before a rewind on another device.
@@ -2114,8 +2130,12 @@ function chatTargetCandidates(sessions: readonly Session[], crossServer: CrossSe
     // Every other field the picker has always matched by substring.
     candidate => {
       if (candidate.kind === 'new_agent') return false
-      const { title, folder, backend } = candidate.kind === 'local' ? candidate.session : candidate.chat
-      return [title, folder, backend].some(value => value?.toLocaleLowerCase().includes(needle))
+      if (candidate.kind === 'local') {
+        const { title, folder, backend, cwd } = candidate.session
+        return [title, folder, backend, cwd, candidate.tag].some(value => value?.toLocaleLowerCase().includes(needle))
+      }
+      const { title, folder, backend, cwd } = candidate.chat
+      return [title, folder, backend, cwd, candidate.server.name || 'Hub'].some(value => value?.toLocaleLowerCase().includes(needle))
     },
   )
 }

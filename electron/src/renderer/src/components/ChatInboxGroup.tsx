@@ -14,6 +14,8 @@ import { MarkdownContent } from './MarkdownContent'
 import { MediaGrid } from './MediaGrid'
 import { CrossChatPeerLink } from './CrossChatPeerLink'
 
+const MAX_CHAT_INBOX_PAGES = 40
+
 /** Human expansion is read-only. Only the provider's batch-read receipt changes unread state. */
 export function ChatInboxGroup({ item, sessionId, profileScope }: {
   item: SystemItem; sessionId: string; profileScope: WorkspaceProfileScope | null
@@ -67,9 +69,25 @@ export function ChatInboxGroup({ item, sessionId, profileScope }: {
     const request = generation.current
     setLoading(true); setError('')
     try {
-      const page = await window.agentsDock.chatInbox.list(profileScope, sessionId, null, 25)
-      if (request !== generation.current || !scopeCurrent()) return
-      setLoaded(current => ({ ...current, ...Object.fromEntries(page.messages.filter(message => children.some(child => inboxMessageMatchesEvent(message, child.event))).map(message => [message.message_id, message])) }))
+      const neededIds = new Set(children.map(child => chatInboxMessageId(child.event)).filter(Boolean))
+      const matched: Record<string, ChatInboxMessage> = {}
+      const seenCursors = new Set<string>()
+      let cursor: string | null = null
+      for (let pageIndex = 0; pageIndex < MAX_CHAT_INBOX_PAGES; pageIndex++) {
+        const page = await window.agentsDock.chatInbox.list(profileScope, sessionId, cursor, 25)
+        if (request !== generation.current || !scopeCurrent()) return
+        for (const message of page.messages) {
+          if (children.some(child => inboxMessageMatchesEvent(message, child.event))) {
+            matched[message.message_id] = message
+            neededIds.delete(message.message_id)
+          }
+        }
+        const nextCursor = page.has_more ? page.next_cursor : null
+        if (!neededIds.size || !nextCursor || nextCursor === cursor || seenCursors.has(nextCursor) || !page.messages.length) break
+        seenCursors.add(nextCursor)
+        cursor = nextCursor
+      }
+      setLoaded(current => ({ ...current, ...matched }))
       setLoadedOnce(true)
     } catch {
       if (request === generation.current && scopeCurrent()) setError(t('timeline.inbox.loadError'))

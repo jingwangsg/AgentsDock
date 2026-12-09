@@ -212,6 +212,11 @@ impl LocalSessionsState {
         let max_items = limit.unwrap_or(usize::MAX);
         for (ev_type, text, ts) in parsed {
             if imported >= max_items { break; }
+            let text = if ev_type == "turn_started" {
+                crate::gemini_history::strip_chat_route_blocks(&text)
+            } else {
+                text
+            };
             if !force && existing_keys.contains(&(ev_type.clone(), text.clone())) {
                 skipped += 1;
                 continue;

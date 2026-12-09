@@ -3006,11 +3006,9 @@ fn deserialize_legacy_session(sid: &str, val: &serde_json::Value) -> Session {
 }
 
 fn extract_searchable_text(ev: &Event) -> String {
-    // Internal/metadata-only records are excluded from user-facing history search.
-    if ev.metadata_only
-        || ev.server_internal
+    // Internal/metadata-only/wake records are excluded from user-facing history search.
+    if crate::timeline::is_internal_hidden_event(ev)
         || ev.event_type == EVENT_SEQUENCE_CHECKPOINT_TYPE
-        || ev.mailbox_wake_id.is_some()
     {
         return String::new();
     }
@@ -3027,6 +3025,24 @@ fn extract_searchable_text(ev: &Event) -> String {
     {
         if !s.trim().is_empty() {
             parts.push(s);
+        }
+    }
+    let handoff_preview = ev
+        .extra
+        .get("handoff_preview")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty());
+    let message_body = ev
+        .extra
+        .get("message_body")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty());
+    if let Some(p) = handoff_preview {
+        parts.push(p);
+    }
+    if let Some(b) = message_body {
+        if handoff_preview != Some(b) {
+            parts.push(b);
         }
     }
     if matches!(ev.event_type.as_str(), "file_uploaded" | "artifact_created") {
@@ -4143,5 +4159,77 @@ mod tests {
         assert_eq!(cp_type.as_deref(), Some("_event_sequence_checkpoint"));
         let visible = store.load_events_page("server", "s_rewound", None, 20).unwrap();
         assert_eq!(visible.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![74, 82]);
+    }
+
+    #[test]
+    fn fts_search_indexes_dm_preview_and_body_while_skipping_hidden_wake_turns() {
+        let store = LocalStore::open(":memory:").unwrap();
+        store
+            .upsert_session(
+                "p1",
+                &Session {
+                    id: "s_dm".into(),
+                    title: "DM Search".into(),
+                    backend: Backend::Claude,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let mut dm_ev = Event {
+            seq: 1,
+            id: "ev_dm_1".into(),
+            session_id: "s_dm".into(),
+            event_type: "chat_conversation_message_received".into(),
+            ts: "2026-12-09T02:00:00Z".into(),
+            message: Some("Agent mail stored in the chat inbox.".into()),
+            ..Default::default()
+        };
+        dm_ev
+            .extra
+            .insert("handoff_preview".into(), serde_json::json!("Quantum checkpoint alpha"));
+        dm_ev
+            .extra
+            .insert("message_body".into(), serde_json::json!("Detailed hyperdrive diagnostics"));
+
+        let wake_ev = Event {
+            seq: 2,
+            id: "ev_wake_2".into(),
+            session_id: "s_dm".into(),
+            event_type: "turn_started".into(),
+            ts: "2026-12-09T02:00:01Z".into(),
+            purpose: Some("chat_mailbox_wake".into()),
+            prompt: Some("SecretWakeToken999".into()),
+            ..Default::default()
+        };
+        let digest_ev = Event {
+            seq: 3,
+            id: "ev_digest_3".into(),
+            session_id: "s_dm".into(),
+            event_type: "turn_started".into(),
+            ts: "2026-12-09T02:00:02Z".into(),
+            purpose: Some("handoff_digest_delivery".into()),
+            prompt: Some("SecretDigestToken888".into()),
+            ..Default::default()
+        };
+
+        store.upsert_events("p1", &[dm_ev, wake_ev, digest_ev]).unwrap();
+
+        let preview_hits = store.search_fts("p1", "Quantum", None, 10).unwrap();
+        assert_eq!(preview_hits.len(), 1);
+        assert_eq!(preview_hits[0].event_seq, 1);
+
+        let body_hits = store.search_fts("p1", "hyperdrive", None, 10).unwrap();
+        assert_eq!(body_hits.len(), 1);
+        assert_eq!(body_hits[0].event_seq, 1);
+
+        assert!(store
+            .search_fts("p1", "SecretWakeToken999", None, 10)
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .search_fts("p1", "SecretDigestToken888", None, 10)
+            .unwrap()
+            .is_empty());
     }
 }

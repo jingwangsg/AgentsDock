@@ -843,9 +843,27 @@ async fn p0_3_mailbox_inbox_and_handoff_routes_contract() {
     assert!(msg.get("reply_to_message_id").is_some());
     assert_eq!(inbox["senders"][0]["source_title"], "Sender Chat");
 
+    // DELETE route requires expected_revision (revoke_requires_revision: true)
+    let del_missing = c
+        .delete(format!("{base}/api/sessions/{}/agent-handoff-routes/{route_id}", src.id))
+        .header("X-AgentsDock-Token", tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_missing.status(), reqwest::StatusCode::BAD_REQUEST);
+    let rev3_num = patched2
+        .json::<Value>()
+        .await
+        .unwrap()["route"]["revision"]
+        .as_str()
+        .unwrap()
+        .to_string();
     // DELETE route returns { ok: true, deleted: true, route_id }
     let del: Value = c
-        .delete(format!("{base}/api/sessions/{}/agent-handoff-routes/{route_id}", src.id))
+        .delete(format!(
+            "{base}/api/sessions/{}/agent-handoff-routes/{route_id}?expected_revision={rev3_num}",
+            src.id
+        ))
         .header("X-AgentsDock-Token", tok)
         .send()
         .await

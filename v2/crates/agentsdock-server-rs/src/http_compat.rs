@@ -81,6 +81,7 @@ impl ServerServices {
             crate::cross_server_mail::CrossServerMailService::from_store(store.clone())
                 .expect("open cross_server_mail.sqlite3");
         cross_server_mail.set_remote_manager(remote_mgr.clone());
+        remote_mgr.set_cross_server_mail(Arc::downgrade(&cross_server_mail));
         cross_server_mail.set_mailbox(mailbox.clone());
         mailbox.set_cross_server_mail(cross_server_mail.clone());
         queue_coord.set_cross_server_mail(cross_server_mail.clone());
@@ -1274,7 +1275,14 @@ pub(crate) struct RewindBody {
 fn rewind_is_internal_purpose(ev: &agentsdock_proto::Event) -> bool {
     matches!(
         ev.purpose.as_deref(),
-        Some("restart_resume" | "title_generation" | "cross_chat_handoff_delivery" | "side_chat")
+        Some(
+            "restart_resume"
+                | "title_generation"
+                | "cross_chat_handoff_delivery"
+                | "chat_mailbox_wake"
+                | "handoff_digest_delivery"
+                | "side_chat"
+        )
     )
 }
 
@@ -2214,11 +2222,30 @@ async fn execute_session_rewind_inner(
                                 };
                                 let envelope = format!("[Current user prompt]\n{prompt}");
                                 let suf = format!("\n\n{envelope}");
+                                let clean_cursor_stored = |raw: &str| -> String {
+                                    let without_routes = crate::gemini_history::strip_chat_route_blocks(raw);
+                                    let mut text = without_routes.as_str();
+                                    for (start_m, end_m) in [
+                                        ("[AgentsDock provider instructions]", "[End AgentsDock provider instructions]"),
+                                        ("[AgentsDock context]", "[End AgentsDock context]"),
+                                    ] {
+                                        if let Some(rest) = text.strip_prefix(start_m) {
+                                            if let Some(idx) = rest.find(end_m) {
+                                                text = rest[idx + end_m.len()..].trim_start();
+                                            }
+                                        }
+                                    }
+                                    text.trim().to_string()
+                                };
                                 let matches: Vec<usize> = stored
                                     .iter()
                                     .enumerate()
                                     .filter(|(_, (text, _))| {
-                                        text == &envelope || text.ends_with(&suf) || text == &prompt
+                                        if text == &envelope || text.ends_with(&suf) || text == &prompt {
+                                            return true;
+                                        }
+                                        let cleaned = clean_cursor_stored(text);
+                                        cleaned == envelope || cleaned.ends_with(&suf) || cleaned == prompt.trim()
                                     })
                                     .map(|(pos, _)| pos)
                                     .collect();

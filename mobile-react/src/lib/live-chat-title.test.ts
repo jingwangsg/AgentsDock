@@ -10,6 +10,9 @@ const source = {
 assert.equal(liveChatTitle(source, 'alpha', 'New agent'), 'Alpha plan')
 // A chat on another server resolves by its mailbox id from the hub chat list.
 assert.equal(liveChatTitle(source, 'c18f6435f5ee15b0483471f5/sess_remote', 'New agent'), 'Remote plan')
+// Defensive cross_server:<srv>:<sid> peer keys normalize to <srv>/<sid>.
+assert.equal(liveChatTitle(source, 'cross_server:c18f6435f5ee15b0483471f5:sess_remote', 'New agent'), 'Remote plan')
+assert.equal(liveChatTitle(source, 'cross_server:c18f6435f5ee15b0483471f5:sess_other', 'Recorded'), 'Recorded')
 // Unknown chat, blank current title, or no id: the recorded title.
 assert.equal(liveChatTitle(source, 'gone', 'Recorded'), 'Recorded')
 assert.equal(liveChatTitle(source, 'blank', 'Recorded'), 'Recorded')

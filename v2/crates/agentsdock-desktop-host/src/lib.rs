@@ -3436,8 +3436,12 @@ mod tests {
             &json!({ "name": "Box", "serverUrl": format!("http://{addr}/api/remote/rem-99"), "accessToken": "" }),
             false,
         ).unwrap();
+        // Calling cross-server:chats with an inactive profile scope must fail closed.
+        assert!(ipc::dispatch_ipc(&state, "cross-server:chats", &[json!({ "profileId": "remote-box" })]).await.is_err());
+        let _ = state.switch_profile("remote-box").unwrap();
         let _ = ipc::dispatch_ipc(&state, "cross-server:chats", &[json!({ "profileId": "remote-box" })]).await.unwrap();
         let _ = ipc::dispatch_ipc(&state, "group-chats:list", &[json!({ "profileId": "remote-box" })]).await.unwrap();
+        let _ = state.switch_profile(&pid).unwrap();
         assert!(captured.lock().iter().any(|r| r.1 == "/api/cross-server/chats"));
         assert!(captured.lock().iter().any(|r| r.1 == "/api/group-chats"));
 
@@ -4610,5 +4614,397 @@ mod tests {
         migrated.shutdown();
         local_task.abort();
         mac_a_task.abort();
+    }
+
+    #[tokio::test]
+    async fn agent_dm_ipc_scope_409_queue_update_inbox_contracts_and_no_proxy() {
+        use axum::extract::Query as AxumQuery;
+        use axum::routing::{delete, patch};
+
+        let captured_queue_bodies: Arc<parking_lot::Mutex<Vec<Value>>> =
+            Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let q_cap = captured_queue_bodies.clone();
+        let slow_gate = Arc::new(tokio::sync::Notify::new());
+        let slow_entered = Arc::new(tokio::sync::Notify::new());
+        let gate_ref = slow_gate.clone();
+        let entered_ref = slow_entered.clone();
+
+        let valid_sha = "a".repeat(64);
+        let valid_sha_for_inbox = valid_sha.clone();
+
+        let app = Router::new()
+            .route(
+                "/api/sessions/:sid",
+                patch(|AxumPath(sid): AxumPath<String>, Json(body): Json<Value>| async move {
+                    Json(json!({ "session": { "id": sid, "title": body["title"] } }))
+                }),
+            )
+            .route(
+                "/api/sessions/:sid/agent-handoff-routes",
+                get({
+                    let gate = gate_ref.clone();
+                    let entered = entered_ref.clone();
+                    move |AxumPath(sid): AxumPath<String>| {
+                        let gate = gate.clone();
+                        let entered = entered.clone();
+                        async move {
+                            if sid == "slow" {
+                                entered.notify_one();
+                                gate.notified().await;
+                            }
+                            Json(json!({ "routes": [] }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/sessions/:sid/agent-handoff-routes/:rid",
+                patch(|AxumPath((_sid, rid)): AxumPath<(String, String)>| async move {
+                    match rid.as_str() {
+                        "rev-str" => (
+                            StatusCode::CONFLICT,
+                            Json(json!({ "detail": "route revision conflict" })),
+                        )
+                            .into_response(),
+                        "rev-obj" => (
+                            StatusCode::CONFLICT,
+                            Json(json!({ "detail": { "code": "route_revision_conflict", "message": "stale" } })),
+                        )
+                            .into_response(),
+                        "other-409" => (
+                            StatusCode::CONFLICT,
+                            Json(json!({ "detail": "The target chat is archived." })),
+                        )
+                            .into_response(),
+                        _ => Json(json!({ "route": { "id": rid } })).into_response(),
+                    }
+                })
+                .delete(|AxumPath((_sid, rid)): AxumPath<(String, String)>| async move {
+                    if rid == "other-409" {
+                        (
+                            StatusCode::CONFLICT,
+                            Json(json!({ "detail": { "code": "chat_archived", "message": "archived" } })),
+                        )
+                            .into_response()
+                    } else if rid == "rev-str" {
+                        (
+                            StatusCode::CONFLICT,
+                            Json(json!({ "detail": "route revision conflict" })),
+                        )
+                            .into_response()
+                    } else {
+                        Json(json!({ "deleted": true, "route_id": rid })).into_response()
+                    }
+                }),
+            )
+            .route(
+                "/api/sessions/:sid/agent-team-mail-routes/:rid",
+                delete(|AxumPath((_sid, rid)): AxumPath<(String, String)>| async move {
+                    if rid == "other-409" {
+                        (
+                            StatusCode::CONFLICT,
+                            Json(json!({ "detail": "cannot revoke while locked" })),
+                        )
+                            .into_response()
+                    } else {
+                        (
+                            StatusCode::CONFLICT,
+                            Json(json!({ "detail": "route revision conflict" })),
+                        )
+                            .into_response()
+                    }
+                }),
+            )
+            .route(
+                "/api/sessions/:sid/queue/:qid",
+                patch(move |Json(body): Json<Value>| {
+                    let cap = q_cap.clone();
+                    async move {
+                        cap.lock().push(body);
+                        Json(json!({ "ok": true, "queued_turn": { "queued_id": "q1" } }))
+                    }
+                }),
+            )
+            .route(
+                "/api/sessions/:sid/inbox",
+                get(move |AxumPath(sid): AxumPath<String>, AxumQuery(_q): AxumQuery<HashMap<String, String>>| {
+                    let sha = valid_sha_for_inbox.clone();
+                    async move {
+                        match sid.as_str() {
+                            "s_ok" => Json(json!({
+                                "session_id": "s_ok",
+                                "messages": [{
+                                    "message_id": "m1",
+                                    "source_session_id": "s_src",
+                                    "source_title": "Source",
+                                    "target_session_id": "s_ok",
+                                    "conversation_id": "conv_1",
+                                    "conversation_mode": "async_route_v1",
+                                    "delivery_mode": "mailbox",
+                                    "state": "unread",
+                                    "body": "Hello",
+                                    "body_chars": 5,
+                                    "message_revision": 0,
+                                    "body_sha256": sha,
+                                    "created_at": "2026-12-09T00:00:00Z",
+                                    "received_at": "2026-12-09T00:00:01Z",
+                                    "read_at": null,
+                                    "reply_to_message_id": null
+                                }],
+                                "senders": [{
+                                    "source_session_id": "s_src",
+                                    "source_title": "Source",
+                                    "unread_count": 1
+                                }],
+                                "has_more": false,
+                                "next_cursor": null
+                            })),
+                            "s_bad_cursor" => Json(json!({
+                                "session_id": "s_bad_cursor",
+                                "messages": [],
+                                "senders": [],
+                                "has_more": true,
+                                "next_cursor": null
+                            })),
+                            _ => Json(json!({
+                                "session_id": "wrong_session",
+                                "messages": [],
+                                "senders": [],
+                                "has_more": false,
+                                "next_cursor": null
+                            })),
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/sessions/:sid/inbox/:mid",
+                delete(|AxumPath((sid, mid)): AxumPath<(String, String)>| async move {
+                    if mid == "m_bad" {
+                        Json(json!({ "ok": true, "session_id": sid, "message_id": mid, "state": "unread" }))
+                    } else {
+                        Json(json!({ "ok": true, "session_id": sid, "message_id": mid, "state": "deleted" }))
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = DesktopHostState::new(
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            "bridge-tok".into(),
+            Some(format!("http://{addr}")),
+            Some("tok".into()),
+        )
+        .unwrap();
+        let _ = state
+            .upsert_profile(
+                Some("local-dm"),
+                &json!({
+                    "name": "Local",
+                    "serverUrl": format!("http://{addr}"),
+                    "accessToken": "tok",
+                    "serverIdentity": "srv-ident-1"
+                }),
+                true,
+            )
+            .unwrap();
+        let pid = state.active_profile_id();
+        assert_eq!(pid, "local-dm");
+        let _ = state
+            .upsert_profile(
+                Some("other-prof"),
+                &json!({
+                    "name": "Other",
+                    "serverUrl": format!("http://{addr}"),
+                    "accessToken": "tok",
+                    "serverIdentity": "srv-ident-2"
+                }),
+                false,
+            )
+            .unwrap();
+        let gen = state.profile_generation();
+        let valid_scope = json!({
+            "profileId": pid,
+            "profileGeneration": gen,
+            "serverIdentity": "srv-ident-1"
+        });
+
+        // 1. Scope enforcement: wrong profileId / generation / serverIdentity rejected; valid scope accepted.
+        assert!(ipc::dispatch_ipc(
+            &state,
+            "sessions:update",
+            &[json!("s1"), json!({ "title": "New" }), json!({ "profileId": "other-prof", "profileGeneration": gen, "serverIdentity": "srv-ident-2" })]
+        )
+        .await
+        .is_err());
+        assert!(ipc::dispatch_ipc(
+            &state,
+            "agent-routes:list",
+            &[json!({ "profileId": pid, "profileGeneration": gen + 99, "serverIdentity": "srv-ident-1" }), json!("s1")]
+        )
+        .await
+        .is_err());
+        assert!(ipc::dispatch_ipc(
+            &state,
+            "agent-routes:list",
+            &[json!({ "profileId": pid, "profileGeneration": gen, "serverIdentity": "wrong-ident" }), json!("s1")]
+        )
+        .await
+        .is_err());
+        let updated_sess = ipc::dispatch_ipc(
+            &state,
+            "sessions:update",
+            &[json!("s1"), json!({ "title": "Renamed" }), valid_scope.clone()],
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated_sess["title"], "Renamed");
+
+        // 2. 409 classification: only route revision conflicts return {status: revision_conflict}.
+        assert_eq!(
+            ipc::dispatch_ipc(&state, "agent-routes:update", &[valid_scope.clone(), json!("s1"), json!("rev-str"), json!({})])
+                .await
+                .unwrap(),
+            json!({ "status": "revision_conflict" })
+        );
+        assert_eq!(
+            ipc::dispatch_ipc(&state, "agent-routes:update", &[valid_scope.clone(), json!("s1"), json!("rev-obj"), json!({})])
+                .await
+                .unwrap(),
+            json!({ "status": "revision_conflict" })
+        );
+        let non_rev_upd = ipc::dispatch_ipc(&state, "agent-routes:update", &[valid_scope.clone(), json!("s1"), json!("other-409"), json!({})])
+            .await
+            .unwrap_err();
+        assert!(non_rev_upd.to_string().contains("archived"));
+        let non_rev_del = ipc::dispatch_ipc(&state, "agent-routes:remove", &[valid_scope.clone(), json!("s1"), json!("other-409"), json!("1")])
+            .await
+            .unwrap_err();
+        assert!(non_rev_del.to_string().contains("archived"));
+        assert_eq!(
+            ipc::dispatch_ipc(&state, "agent-team-mail-routes:remove", &[valid_scope.clone(), json!("s1"), json!("rev-str"), json!("1")])
+                .await
+                .unwrap(),
+            json!({ "status": "revision_conflict" })
+        );
+        let non_rev_tm = ipc::dispatch_ipc(&state, "agent-team-mail-routes:remove", &[valid_scope.clone(), json!("s1"), json!("other-409"), json!("1")])
+            .await
+            .unwrap_err();
+        assert!(non_rev_tm.to_string().contains("locked"));
+
+        // 3. queue:update omits null optionals, rejects secure_peer, and returns Bool(true).
+        let sp_err = ipc::dispatch_ipc(
+            &state,
+            "queue:update",
+            &[
+                json!("s1"),
+                json!("q1"),
+                json!("Send remote"),
+                json!([{ "session_id": "s2", "target_kind": "secure_peer" }]),
+            ],
+        )
+        .await
+        .unwrap_err();
+        assert!(sp_err.to_string().contains("Remote agent routes cannot be used"));
+
+        let q_res = ipc::dispatch_ipc(
+            &state,
+            "queue:update",
+            &[
+                json!("s1"),
+                json!("q1"),
+                json!("Updated prompt"),
+                Value::Null,
+                json!(["chat_mailbox_v1"]),
+                Value::Null,
+                json!(2),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(q_res, Value::Bool(true));
+        let sent_body = captured_queue_bodies.lock().last().cloned().unwrap();
+        assert_eq!(sent_body["prompt"], "Updated prompt");
+        assert!(sent_body.get("chat_references").is_none());
+        assert_eq!(sent_body["client_capabilities"], json!(["chat_mailbox_v1"]));
+        assert!(sent_body.get("team_references").is_none());
+        assert_eq!(sent_body["expected_message_revision"], 2);
+
+        // 4. chat-inbox:list & chat-inbox:remove contract validation.
+        let inbox_ok = ipc::dispatch_ipc(
+            &state,
+            "chat-inbox:list",
+            &[valid_scope.clone(), json!("s_ok"), Value::Null, json!(10)],
+        )
+        .await
+        .unwrap();
+        assert_eq!(inbox_ok["session_id"], "s_ok");
+        assert_eq!(inbox_ok["messages"].as_array().unwrap().len(), 1);
+        assert!(ipc::dispatch_ipc(
+            &state,
+            "chat-inbox:list",
+            &[valid_scope.clone(), json!("s_ok"), json!("bad_cursor"), json!(10)],
+        )
+        .await
+        .is_err());
+        assert!(ipc::dispatch_ipc(
+            &state,
+            "chat-inbox:list",
+            &[valid_scope.clone(), json!("s_ok"), Value::Null, json!(99)],
+        )
+        .await
+        .is_err());
+        assert!(ipc::dispatch_ipc(
+            &state,
+            "chat-inbox:list",
+            &[valid_scope.clone(), json!("s_bad_cursor"), Value::Null, json!(10)],
+        )
+        .await
+        .is_err());
+        assert!(ipc::dispatch_ipc(
+            &state,
+            "chat-inbox:list",
+            &[valid_scope.clone(), json!("s_wrong_sid"), Value::Null, json!(10)],
+        )
+        .await
+        .is_err());
+
+        let rm_ok = ipc::dispatch_ipc(
+            &state,
+            "chat-inbox:remove",
+            &[valid_scope.clone(), json!("s_ok"), json!("m1")],
+        )
+        .await
+        .unwrap();
+        assert_eq!(rm_ok["state"], "deleted");
+        assert!(ipc::dispatch_ipc(
+            &state,
+            "chat-inbox:remove",
+            &[valid_scope.clone(), json!("s_ok"), json!("m_bad")],
+        )
+        .await
+        .is_err());
+
+        // 5. Post-request assert_current_scope rejects response if profile switched mid-flight.
+        let state_bg = state.clone();
+        let scope_bg = valid_scope.clone();
+        let inflight = tokio::spawn(async move {
+            ipc::dispatch_ipc(&state_bg, "agent-routes:list", &[scope_bg, json!("slow")]).await
+        });
+        slow_entered.notified().await;
+        let _ = state.switch_profile("other-prof").unwrap();
+        slow_gate.notify_one();
+        let inflight_err = inflight.await.unwrap().unwrap_err();
+        assert!(inflight_err.to_string().contains("Server profile switch superseded"));
+
+        state.shutdown();
+        srv_handle.abort();
     }
 }

@@ -424,6 +424,7 @@ mod tests {
                     prompt: "Test idempotent QUIC sync".into(),
                     mode: "start".into(),
                     client_request_id: Some("idem_quic_1".into()),
+                    chat_references: Vec::new(),
                 })
                 .ok);
 

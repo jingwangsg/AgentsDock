@@ -27,6 +27,7 @@ const mocks = {
   '../lib/timeline-inline-references': `export const timelineChatReferenceIsRemote = reference => reference.target_kind === 'secure_peer'; export const timelineChatReferenceKey = reference => reference.session_id; export const liveChatReferenceTitle = reference => reference.display_title_snapshot;`,
   './AppText': `export const Text = 'Text';`,
   './MarkdownContent': `import { createElement } from 'react'; export const MarkdownContent = ({ value, ...props }) => createElement('MarkdownContent', props, value);`,
+  './MediaGrid': `export const MediaGrid = 'MediaGrid';`,
 }
 const outfile = path.resolve('build/tmp', `cross-chat-card-tests-${process.pid}.mjs`)
 await mkdir(path.dirname(outfile), { recursive: true })

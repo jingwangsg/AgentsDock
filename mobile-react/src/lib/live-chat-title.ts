@@ -14,10 +14,20 @@ export interface LiveChatTitleSource {
  * `<server identity>/<session id>` for a chat on another server (the mailbox sender key).
  * Every display of a chat's name resolves through here, so a rename reaches all of them.
  */
+function normalizeRemoteChatId(raw: string): string {
+  if (!raw.startsWith('cross_server:')) return raw
+  const rest = raw.slice('cross_server:'.length)
+  const separator = rest.lastIndexOf(':')
+  if (separator <= 0 || separator >= rest.length - 1) return raw
+  const serverIdentity = rest.slice(0, separator).trim()
+  const sessionId = rest.slice(separator + 1).trim()
+  return serverIdentity && sessionId ? `${serverIdentity}/${sessionId}` : raw
+}
+
 export function liveChatTitle(source: LiveChatTitleSource, chatId: string | null | undefined, recorded?: string | null): string {
-  const id = chatId?.trim() ?? ''
+  const id = normalizeRemoteChatId(chatId?.trim() ?? '')
   const current = !id ? undefined
-    : id.includes('/') ? source.remoteChatTitles[id]
+    : id.includes('/') ? source.remoteChatTitles?.[id]
       : source.sessions.find(session => session.id === id)?.title
   return current?.trim() || recorded?.trim() || ''
 }

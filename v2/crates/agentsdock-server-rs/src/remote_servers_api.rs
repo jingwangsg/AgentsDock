@@ -380,6 +380,7 @@ pub struct RemoteServerManager {
     http: reqwest::Client,
     #[cfg(test)]
     test_restart_target: Mutex<Option<Result<HubRestartTarget, String>>>,
+    cross_server_mail: RwLock<Option<std::sync::Weak<crate::cross_server_mail::CrossServerMailService>>>,
 }
 
 impl RemoteServerManager {
@@ -387,14 +388,22 @@ impl RemoteServerManager {
         let servers = load_registry(&state_dir.join("remote-servers.json"));
         let delegated_hub = load_delegated_hub(&state_dir.join("delegated-hub.json"))
             .filter(|cfg| servers.iter().any(|s| s.id == cfg.remote_id));
-        let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).build().unwrap();
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
         Arc::new(Self {
             store, state_dir, servers: RwLock::new(servers), delegated_hub: RwLock::new(delegated_hub),
             jobs: Mutex::new(HashMap::new()), auth_mismatches: Mutex::new(HashMap::new()),
             drain: DrainFence::default(), http,
             #[cfg(test)]
             test_restart_target: Mutex::new(None),
+            cross_server_mail: RwLock::new(None),
         })
+    }
+    pub fn set_cross_server_mail(&self, cs: std::sync::Weak<crate::cross_server_mail::CrossServerMailService>) {
+        *self.cross_server_mail.write() = Some(cs);
     }
     pub fn from_store(store: Arc<ServerStore>) -> Arc<Self> {
         let dir = default_state_dir(&store);
@@ -487,6 +496,17 @@ impl RemoteServerManager {
             Some(_) => { map.remove(remote_id); false }
             None => false,
         }
+    }
+    /// Resolves the currently active delegated-hub remote record, checking both in-memory state
+    /// and any runtime `delegated-hub.json` update written by the SSH worker sidecar.
+    pub fn delegated_hub_record(&self) -> Option<RemoteServerRecord> {
+        let cfg = self.delegated_hub.read().clone().or_else(|| {
+            std::env::var_os("AGENTSDOCK_SSH_WORKER_DIR")
+                .map(PathBuf::from)
+                .and_then(|d| load_delegated_hub(&d.join("delegated-hub.json")))
+                .or_else(|| load_delegated_hub(&self.state_dir.join("delegated-hub.json")))
+        })?;
+        self.get(&cfg.remote_id)
     }
     pub fn delegated_hub_status(&self) -> Value {
         let cfg = self.delegated_hub.read().clone();
@@ -590,6 +610,9 @@ impl RemoteServerManager {
         let mut del = self.delegated_hub.write();
         if del.as_ref().is_some_and(|c| c.remote_id == remote_id) { *del = None; let _ = self.persist_delegated(&None); }
         self.clear_auth_mismatch(remote_id);
+        if let Some(cs) = self.cross_server_mail.read().as_ref().and_then(std::sync::Weak::upgrade) {
+            cs.on_remote_deleted(remote_id);
+        }
         Ok(())
     }
     pub fn reorder(&self, ids: &[String]) -> Result<(), ApiError> {

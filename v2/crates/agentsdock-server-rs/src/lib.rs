@@ -277,6 +277,20 @@ impl RunningServer {
                             cleaned_side_copies
                         );
                     }
+                    let imported_routes = em_services_bg.mailbox.import_legacy_routes_from_store();
+                    if imported_routes > 0 {
+                        tracing::info!(
+                            "Migrated {} legacy provider_cross_chat_routes grant(s) on startup",
+                            imported_routes
+                        );
+                    }
+                    let recovered_wakes = em_services_bg.mailbox.recover_wakes_on_startup();
+                    if recovered_wakes > 0 {
+                        tracing::info!(
+                            "Recovered {} stale admitted mailbox wake(s) on startup",
+                            recovered_wakes
+                        );
+                    }
                 })
                 .await;
 

@@ -161,19 +161,40 @@ try {
   client.sessions = async () => [sessionA, sessionB]
   await useAppStore.getState().refreshSessions()
 
-  // Editing an earlier turn seeds the composer with its text and attachments and restores both on cancel.
+  // Editing an earlier turn seeds the composer with its text, attachments, and references and restores all on cancel.
   const attachment = (id: string): AgentFile => ({ id, session_id: sessionA.id, kind: 'upload', filename: `${id}.png`, size: 1, content_type: 'image/png', created_at: timestamp } as unknown as AgentFile)
-  useAppStore.getState().setSessionDraft(sessionA.id, 'half typed')
-  useAppStore.setState({ uploads: { [sessionA.id]: [attachment('shelf-file')] } })
-  useAppStore.getState().beginEditingTurn(sessionA.id, 'run-1', 'First', undefined, [attachment('first-file')])
-  assert.deepEqual(useAppStore.getState().editingTurn[sessionA.id], { runId: 'run-1', seq: undefined, previousDraft: 'half typed', previousUploads: [attachment('shelf-file')] })
-  assert.equal(useAppStore.getState().drafts[sessionA.id], 'First')
+  const previousChatRef = { session_id: sessionB.id, display_title_snapshot: 'Second chat', source_text_start: 0, source_text_end: 12, action: 'route' as const, grant_intent: true as const }
+  const previousTeamRef = { kind: 'recipient' as const, recipient_kind: 'server' as const, team_id: 'team-1', target_id: 'node-1', display_name_snapshot: 'Studio', source_text_start: 13, source_text_end: 21, grant_intent: true as const }
+  const turnChatRef = { session_id: sessionB.id, display_title_snapshot: 'Second chat', source_text_start: 0, source_text_end: 12, action: 'route' as const, grant_intent: true as const }
+  const turnTeamRef = { kind: 'recipient' as const, recipient_kind: 'server' as const, team_id: 'team-1', target_id: 'node-2', display_name_snapshot: 'Mac', source_text_start: 13, source_text_end: 18, grant_intent: true as const }
+  useAppStore.getState().setSessionDraft(sessionA.id, '@Second chat @@Studio half typed')
+  useAppStore.setState({
+    uploads: { [sessionA.id]: [attachment('shelf-file')] },
+    chatReferencesBySession: { [sessionA.id]: [previousChatRef] },
+    teamReferencesBySession: { [sessionA.id]: [previousTeamRef] },
+  })
+  useAppStore.getState().beginEditingTurn(
+    sessionA.id, 'run-1', '@Second chat @@Mac First', undefined, [attachment('first-file')], [turnChatRef], [turnTeamRef],
+  )
+  assert.deepEqual(useAppStore.getState().editingTurn[sessionA.id], {
+    runId: 'run-1',
+    seq: undefined,
+    previousDraft: '@Second chat @@Studio half typed',
+    previousUploads: [attachment('shelf-file')],
+    previousChatReferences: [previousChatRef],
+    previousTeamReferences: [previousTeamRef],
+  })
+  assert.equal(useAppStore.getState().drafts[sessionA.id], '@Second chat @@Mac First')
   assert.deepEqual(useAppStore.getState().uploads[sessionA.id].map(value => value.id), ['first-file'], 'the edited message\'s attachments are back in the composer')
+  assert.deepEqual(useAppStore.getState().chatReferencesBySession[sessionA.id], [turnChatRef], 'edited turn @Chat references load into the composer')
+  assert.deepEqual(useAppStore.getState().teamReferencesBySession[sessionA.id], [turnTeamRef], 'edited turn @@Team references load into the composer')
   useAppStore.getState().cancelEditingTurn(sessionA.id)
   assert.equal(useAppStore.getState().editingTurn[sessionA.id], null)
-  assert.equal(useAppStore.getState().drafts[sessionA.id], 'half typed')
+  assert.equal(useAppStore.getState().drafts[sessionA.id], '@Second chat @@Studio half typed')
   assert.deepEqual(useAppStore.getState().uploads[sessionA.id].map(value => value.id), ['shelf-file'], 'cancel restores the previous attachments')
-  useAppStore.setState({ uploads: {} })
+  assert.deepEqual(useAppStore.getState().chatReferencesBySession[sessionA.id], [previousChatRef], 'cancel restores previous @Chat references')
+  assert.deepEqual(useAppStore.getState().teamReferencesBySession[sessionA.id], [previousTeamRef], 'cancel restores previous @@Team references')
+  useAppStore.setState({ uploads: {}, chatReferencesBySession: {}, teamReferencesBySession: {} })
 
   // Rewind is refused without the capability, and does not touch the server.
   let rewindCalls = 0

@@ -626,6 +626,48 @@ describe('liveChatReferenceTitle', () => {
     expect(liveChatReferenceTitle(reference, titleSource([{ id: 'source', title: 'Source' }, { id: 'alpha', title: '@ops' }]), 'source')).toBe('New agent')
     expect(liveChatReferenceTitle(reference, titleSource([{ id: 'source', title: 'Source' }, { id: 'alpha', title: 'a\u0000b' }]), 'source')).toBe('New agent')
   })
+
+  it('live-syncs cross-server references while preserving server tag suffixes', () => {
+    const source = {
+      sessions,
+      remoteChatTitles: {
+        'srv-l40/r1': 'Renamed remote',
+        'srv-hub/h1': 'Hub task',
+        'srv-hub/h2': 'API · v2',
+        'srv-l40/bad': '@ops'
+      }
+    }
+    expect(liveChatReferenceTitle({
+      session_id: 'r1',
+      display_title_snapshot: 'New agent · gpu-box',
+      target_kind: 'cross_server',
+      target_server_identity: 'srv-l40'
+    }, source, 'source')).toBe('Renamed remote · gpu-box')
+    expect(liveChatReferenceTitle({
+      session_id: 'h1',
+      display_title_snapshot: 'New agent',
+      target_kind: 'cross_server',
+      target_server_identity: 'srv-hub'
+    }, source, 'source')).toBe('Hub task')
+    expect(liveChatReferenceTitle({
+      session_id: 'h2',
+      display_title_snapshot: 'API · v2',
+      target_kind: 'cross_server',
+      target_server_identity: 'srv-hub'
+    }, source, 'source')).toBe('API · v2')
+    expect(liveChatReferenceTitle({
+      session_id: 'bad',
+      display_title_snapshot: 'Old · gpu-box',
+      target_kind: 'cross_server',
+      target_server_identity: 'srv-l40'
+    }, source, 'source')).toBe('Old · gpu-box')
+    expect(liveChatReferenceTitle({
+      session_id: 'missing',
+      display_title_snapshot: 'Old · gpu-box',
+      target_kind: 'cross_server',
+      target_server_identity: 'srv-l40'
+    }, source, 'source')).toBe('Old · gpu-box')
+  })
 })
 
 describe('id tokens for copy and paste', () => {

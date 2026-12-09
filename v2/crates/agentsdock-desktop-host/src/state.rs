@@ -229,6 +229,8 @@ impl DesktopHostState {
             // load-bearing: never follow redirects so X-AgentsDock-Token cannot leak cross-origin
             // and browser proxy HTTP requests cannot redirect onto local Mac / IMDS endpoints.
             .redirect(reqwest::redirect::Policy::none())
+            // load-bearing: ignore HTTP_PROXY/ALL_PROXY so loopback hub/server requests never fail through a system proxy.
+            .no_proxy()
             .timeout(Duration::from_secs(30))
             .pool_idle_timeout(Duration::from_secs(60))
             .build()?;

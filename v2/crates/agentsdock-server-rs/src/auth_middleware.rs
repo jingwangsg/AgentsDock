@@ -74,6 +74,18 @@ impl ApiError {
     pub fn workspace_file_conflict(msg: impl Into<String>, current_revision: Option<&str>) -> Self { Self::detail_value(StatusCode::CONFLICT, json!({ "code": "workspace_file_conflict", "message": msg.into(), "current_revision": current_revision })) }
     pub fn workspace_permission_denied(msg: impl Into<String>) -> Self { Self::detail_value(StatusCode::FORBIDDEN, json!({ "code": "workspace_permission_denied", "message": msg.into() })) }
     pub fn route_revision_conflict(expected: u64, current: u64) -> Self { Self::detail_value(StatusCode::CONFLICT, json!({ "code": "route_revision_conflict", "message": "Route revision conflict.", "expected_revision": expected, "current_revision": current })) }
+    pub fn route_revision_conflict_with_route(expected: u64, current: Option<u64>, current_route: Value) -> Self {
+        Self::detail_value(
+            StatusCode::CONFLICT,
+            json!({
+                "code": "route_revision_conflict",
+                "message": "Route revision conflict.",
+                "expected_revision": expected,
+                "current_revision": current,
+                "current_route": current_route,
+            }),
+        )
+    }
     pub fn force_send_delivery_uncertain(msg: impl Into<String>) -> Self { Self::detail_value(StatusCode::CONFLICT, json!({ "code": "force_send_delivery_uncertain", "message": msg.into(), "delivery_uncertain": true })) }
     pub fn claude_mcp_error(status: StatusCode, code: &str, msg: impl Into<String>) -> Self { Self::detail_value(status, json!({ "code": code, "message": msg.into() })) }
     pub fn remote_error(status: StatusCode, code: &str, msg: impl Into<String>, retryable: bool) -> Self { Self::detail_value(status, json!({ "code": code, "message": msg.into(), "retryable": retryable })) }

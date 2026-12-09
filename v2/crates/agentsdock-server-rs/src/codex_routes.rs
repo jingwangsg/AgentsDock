@@ -653,6 +653,17 @@ fn mcp_err(id: serde_json::Value, code: i64, msg: &str) -> Response {
 }
 
 async fn post_provider_tools_mcp(State(st): State<CodexRouteState>, headers: HeaderMap, Json(msg): Json<serde_json::Value>) -> Response {
+    // Reject forwarded proxy headers on the loopback-only provider MCP endpoint.
+    if headers.contains_key("x-forwarded-for")
+        || headers.contains_key("forwarded")
+        || headers.contains_key("x-real-ip")
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "detail": "Provider MCP endpoint is loopback-only." })),
+        )
+            .into_response();
+    }
     let mcp_header_ok = headers
         .get(crate::provider_mcp::CODEX_PROVIDER_MCP_HEADER_NAME)
         .and_then(|v| v.to_str().ok())
