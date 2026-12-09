@@ -1297,5 +1297,79 @@ describe('subagentsFromEvents', () => {
       expect(ended[0]).toMatchObject({ status: 'completed', updatedAt: '2026-12-06T23:05:00Z' })
       expect(subagentActiveElapsedMs(ended[0])).toBe(300_000)
     })
+
+    it('reconciles parallel Gemini subagents via subagent_tool_id and closes stale running state on turn end', () => {
+      const mid = subagentsFromEvents([
+        event(1, 'tool_started', {
+          run_id: 'run-par', backend: 'gemini', tool_id: 'call-1', ts: '2026-12-09T09:31:51Z',
+          tool: { id: 'call-1', name: 'invoke_subagent', input: { TypeName: 'research', Role: 'Auditor 1', Prompt: 'A1' } }
+        }),
+        event(2, 'tool_finished', {
+          run_id: 'run-par', backend: 'gemini', tool_id: 'call-1', ts: '2026-12-09T09:31:51Z', exit_code: 0,
+          tool: { id: 'call-1', name: 'invoke_subagent' }, output: ''
+        }),
+        event(3, 'tool_started', {
+          run_id: 'run-par', backend: 'gemini', tool_id: 'call-2', ts: '2026-12-09T09:31:52Z',
+          tool: { id: 'call-2', name: 'invoke_subagent', input: { TypeName: 'research', Role: 'Auditor 2', Prompt: 'A2' } }
+        }),
+        event(4, 'tool_finished', {
+          run_id: 'run-par', backend: 'gemini', tool_id: 'call-2', ts: '2026-12-09T09:31:52Z', exit_code: 0,
+          tool: { id: 'call-2', name: 'invoke_subagent' }, output: ''
+        }),
+        event(5, 'subagent_state', {
+          run_id: 'run-par', backend: 'gemini', ts: '2026-12-09T09:32:10Z',
+          subagent_id: 'conv-1', subagent_tool_id: 'call-1', subagent_name: 'Auditor 1',
+          subagent_kind: 'research', subagent_status: 'running', subagent_activity: 'read_file: store.rs',
+          subagent_started_at: '2026-12-09T09:31:51Z',
+        }),
+        event(6, 'subagent_state', {
+          run_id: 'run-par', backend: 'gemini', ts: '2026-12-09T09:32:12Z',
+          subagent_id: 'conv-2', subagent_tool_id: 'call-2', subagent_name: 'Auditor 2',
+          subagent_kind: 'research', subagent_status: 'running', subagent_activity: 'run_command: git log',
+          subagent_started_at: '2026-12-09T09:31:52Z',
+        }),
+        event(7, 'subagent_state', {
+          run_id: 'run-par', backend: 'gemini', ts: '2026-12-09T09:35:51Z',
+          subagent_id: 'conv-1', subagent_tool_id: 'call-1', subagent_name: 'Auditor 1',
+          subagent_kind: 'research', subagent_status: 'completed', subagent_summary: '23 findings sent',
+          subagent_started_at: '2026-12-09T09:31:51Z',
+        }),
+      ], 'gemini')
+
+      expect(mid).toHaveLength(2)
+      expect(mid.find(a => a.id === 'conv-1')).toMatchObject({
+        status: 'completed', name: 'Auditor 1', summary: '23 findings sent', updatedAt: '2026-12-09T09:35:51Z'
+      })
+      expect(subagentActiveElapsedMs(mid.find(a => a.id === 'conv-1')!)).toBe(240_000)
+      expect(mid.find(a => a.id === 'conv-2')).toMatchObject({
+        status: 'running', name: 'Auditor 2', latestActivity: 'run_command: git log'
+      })
+
+      // If turn stops while conv-2's last subagent_state was running, turn_stopped closes conv-2 without overwriting conv-1.
+      const stopped = subagentsFromEvents([
+        event(1, 'tool_started', {
+          run_id: 'run-par', backend: 'gemini', tool_id: 'call-1', ts: '2026-12-09T09:31:51Z',
+          tool: { id: 'call-1', name: 'invoke_subagent', input: { TypeName: 'research', Role: 'Auditor 1', Prompt: 'A1' } }
+        }),
+        event(2, 'tool_started', {
+          run_id: 'run-par', backend: 'gemini', tool_id: 'call-2', ts: '2026-12-09T09:31:52Z',
+          tool: { id: 'call-2', name: 'invoke_subagent', input: { TypeName: 'research', Role: 'Auditor 2', Prompt: 'A2' } }
+        }),
+        event(3, 'subagent_state', {
+          run_id: 'run-par', backend: 'gemini', ts: '2026-12-09T09:35:51Z',
+          subagent_id: 'conv-1', subagent_tool_id: 'call-1', subagent_status: 'completed', subagent_summary: '23 findings sent',
+        }),
+        event(4, 'subagent_state', {
+          run_id: 'run-par', backend: 'gemini', ts: '2026-12-09T09:35:52Z',
+          subagent_id: 'conv-2', subagent_tool_id: 'call-2', subagent_status: 'running', subagent_activity: 'Still scanning',
+        }),
+        event(5, 'turn_stopped', {
+          run_id: 'run-par', backend: 'gemini', ts: '2026-12-09T09:36:00Z',
+        }),
+      ], 'gemini')
+
+      expect(stopped.find(a => a.id === 'conv-1')?.status).toBe('completed')
+      expect(stopped.find(a => a.id === 'conv-2')?.status).toBe('stopped')
+    })
   })
 })

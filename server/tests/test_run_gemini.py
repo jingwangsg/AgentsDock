@@ -1737,6 +1737,102 @@ class GeminiProtocolTests(unittest.TestCase):
             )
             self.assertFalse((app_dir / "jetbox_summaries_proto.pb").exists())
 
+    def test_gemini_subagent_tracker_reconciles_live_completion_and_kills(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = Path(tmp)
+            (app_dir / "conversations").mkdir(parents=True)
+            parent_id = str(uuid4())
+            old_child = str(uuid4())
+            child_a = str(uuid4())
+            child_b = str(uuid4())
+
+            with closing(sqlite3.connect(app_dir / "conversations" / f"{parent_id}.db")) as con:
+                con.execute("CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer, status integer, metadata blob, step_payload blob)")
+                con.execute(
+                    "INSERT INTO steps VALUES (0, 132, 3, ?, ?)",
+                    (b"call_old", f'Created the following subagent: {{"conversationId": "{old_child}"}}'.encode()),
+                )
+                con.commit()
+
+            with closing(sqlite3.connect(app_dir / "conversation_summaries.db")) as con:
+                con.execute(
+                    "CREATE TABLE conversation_summaries ("
+                    "conversation_id text PRIMARY KEY, agent_name text, parent_conversation_id text, "
+                    "status text, step_count integer, not_fully_idle integer, killed integer, last_modified_time text)"
+                )
+                con.execute(
+                    "INSERT INTO conversation_summaries VALUES (?, 'research', ?, 'CASCADE_RUN_STATUS_IDLE', 5, 0, 0, '2026-12-09 09:00:00+00:00')",
+                    (old_child, parent_id),
+                )
+                con.commit()
+
+            tracker = gemini.GeminiSubagentTracker(app_dir, parent_id, secrets=("TOP_SECRET",))
+            tracker.record_tool_started("call_a", "invoke_subagent", {"Role": "Auditor A", "TypeName": "research", "Prompt": "Audit A"})
+            self.assertTrue(tracker.record_tool_finished("call_a", "invoke_subagent", 0, ""))
+            tracker.record_tool_started("call_b", "invoke_subagent", {"Role": "Auditor B", "TypeName": "research", "Prompt": "Audit B"})
+            self.assertTrue(tracker.record_tool_finished("call_b", "invoke_subagent", 0, ""))
+
+            with closing(sqlite3.connect(app_dir / "conversations" / f"{parent_id}.db")) as con:
+                con.execute("INSERT INTO steps VALUES (1, 132, 3, ?, ?)", (b"call_a", f'{{"conversationId": "{child_a}"}}'.encode()))
+                con.execute("INSERT INTO steps VALUES (2, 132, 3, ?, ?)", (b"call_b", f'{{"conversationId": "{child_b}"}}'.encode()))
+                con.commit()
+            with closing(sqlite3.connect(app_dir / "conversation_summaries.db")) as con:
+                con.execute("INSERT INTO conversation_summaries VALUES (?, 'research', ?, 'CASCADE_RUN_STATUS_RUNNING', 1, 1, 0, '2026-12-09 09:32:00+00:00')", (child_a, parent_id))
+                con.execute("INSERT INTO conversation_summaries VALUES (?, 'research', ?, 'CASCADE_RUN_STATUS_RUNNING', 1, 1, 0, '2026-12-09 09:32:00+00:00')", (child_b, parent_id))
+                con.commit()
+
+            logs_a = app_dir / "brain" / child_a / ".system_generated" / "logs"
+            logs_a.mkdir(parents=True)
+            (logs_a / "transcript.jsonl").write_text(json.dumps({
+                "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-09T09:32:05Z",
+                "tool_calls": [{"name": "run_command", "args": {"toolSummary": '"Check TOP_SECRET"'}}],
+            }) + "\n")
+
+            first = tracker.poll_events()
+            self.assertEqual({e["subagent_id"] for e in first}, {child_a, child_b})
+            ev_a = next(e for e in first if e["subagent_id"] == child_a)
+            self.assertEqual(ev_a["subagent_tool_id"], "call_a")
+            self.assertEqual(ev_a["subagent_status"], "running")
+            self.assertEqual(ev_a["subagent_activity"], "run_command: Check [redacted]")
+            self.assertEqual(tracker.poll_events(), [])
+
+            with open(logs_a / "transcript.jsonl", "a") as f:
+                f.write(json.dumps({
+                    "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-09T09:35:00Z",
+                    "content": "Audit A complete.",
+                }) + "\n")
+            with closing(sqlite3.connect(app_dir / "conversation_summaries.db")) as con:
+                con.execute("UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_IDLE', step_count=4, not_fully_idle=0, last_modified_time='2026-12-09 09:35:00+00:00' WHERE conversation_id=?", (child_a,))
+                con.execute("UPDATE conversation_summaries SET killed=1, not_fully_idle=0 WHERE conversation_id=?", (child_b,))
+                con.commit()
+
+            second = {e["subagent_id"]: e for e in tracker.poll_events()}
+            self.assertEqual(second[child_a]["subagent_status"], "completed")
+            self.assertEqual(second[child_a]["subagent_summary"], "Audit A complete.")
+            self.assertEqual(second[child_b]["subagent_status"], "killed")
+
+            # Parallel steps written to parent DB before the second tool_started arrives over ACP
+            # must still bind when the second tool_started is recorded later.
+            child_c = str(uuid4())
+            child_d = str(uuid4())
+            with closing(sqlite3.connect(app_dir / "conversations" / f"{parent_id}.db")) as con:
+                con.execute("INSERT INTO steps VALUES (3, 132, 3, ?, ?)", (b"call_c", f'{{"conversationId": "{child_c}"}}'.encode()))
+                con.execute("INSERT INTO steps VALUES (4, 132, 3, ?, ?)", (b"call_d", f'{{"conversationId": "{child_d}"}}'.encode()))
+                con.commit()
+            with closing(sqlite3.connect(app_dir / "conversation_summaries.db")) as con:
+                con.execute("INSERT INTO conversation_summaries VALUES (?, 'research', ?, 'CASCADE_RUN_STATUS_RUNNING', 1, 1, 0, '2026-12-09 09:40:00+00:00')", (child_c, parent_id))
+                con.execute("INSERT INTO conversation_summaries VALUES (?, 'research', ?, 'CASCADE_RUN_STATUS_RUNNING', 1, 1, 0, '2026-12-09 09:40:00+00:00')", (child_d, parent_id))
+                con.commit()
+            tracker.record_tool_started("call_c", "invoke_subagent", {"Role": "Worker C"})
+            self.assertTrue(tracker.record_tool_finished("call_c", "invoke_subagent", 0, ""))
+            third = tracker.poll_events()
+            self.assertEqual([e["subagent_id"] for e in third], [child_c])
+            tracker.record_tool_started("call_d", "invoke_subagent", {"Role": "Worker D"})
+            self.assertTrue(tracker.record_tool_finished("call_d", "invoke_subagent", 0, ""))
+            fourth = tracker.poll_events()
+            self.assertEqual([e["subagent_id"] for e in fourth], [child_d])
+            self.assertEqual(fourth[0]["subagent_tool_id"], "call_d")
+
 
 if __name__ == "__main__":
     unittest.main()

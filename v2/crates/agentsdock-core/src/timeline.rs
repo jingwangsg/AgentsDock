@@ -692,7 +692,7 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
             {
                 sub.status = match raw_status.to_ascii_lowercase().as_str() {
                     "completed" | "done" | "finished" | "succeeded" => "completed".into(),
-                    "interrupted" | "stopped" | "cancelled" | "canceled" => "interrupted".into(),
+                    "interrupted" | "stopped" | "cancelled" | "canceled" | "killed" => "interrupted".into(),
                     "failed" | "error" => "failed".into(),
                     "running" | "starting" | "pending" | "in_progress" => "running".into(),
                     other => other.to_string(),
@@ -703,6 +703,40 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
                 sub.status = "interrupted".into();
             } else if ev.event_type == "subagent_failed" {
                 sub.status = "failed".into();
+            }
+            if ev.event_type == "subagent_state" {
+                if let Some(tool_id) = ev
+                    .extra
+                    .get("subagent_tool_id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Some(&idx) = open_tools_by_id.get(tool_id) {
+                        if let Some(TimelineRow::ToolActivity {
+                            status,
+                            output_preview,
+                            ..
+                        }) = rows.get_mut(idx)
+                        {
+                            if sub.status == "running" {
+                                *status = "running".into();
+                                async_running_tool_indices.insert(idx);
+                            } else {
+                                *status = match sub.status.as_str() {
+                                    "completed" => "completed".into(),
+                                    "interrupted" => "stopped".into(),
+                                    _ => "error".into(),
+                                };
+                                if output_preview.as_deref().unwrap_or("").trim().is_empty()
+                                    && !sub.latest_text.is_empty()
+                                {
+                                    *output_preview = Some(sub.latest_text.clone());
+                                }
+                                async_running_tool_indices.remove(&idx);
+                            }
+                        }
+                    }
+                }
             }
             continue;
         }
@@ -1553,6 +1587,7 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
                     } else {
                         final_status
                     };
+                    let idx = rows.len();
                     rows.push(TimelineRow::ToolActivity {
                         seq: ev.seq,
                         ts: ev.ts.clone(),
@@ -1563,6 +1598,12 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
                         output_blob: ev.output_blob.clone(),
                         status: row_status.into(),
                     });
+                    if row_status == "running" {
+                        async_running_tool_indices.insert(idx);
+                        if let Some(tid) = event_tool_id(ev) {
+                            open_tools_by_id.insert(tid.to_string(), idx);
+                        }
+                    }
                 }
             }
 
@@ -1585,6 +1626,30 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
                     }
                 } else {
                     active_run_id = None;
+                }
+                let terminal_tool_status = if stopped { "stopped" } else { "completed" };
+                let mut closed_async_indices = Vec::new();
+                for &idx in &async_running_tool_indices {
+                    if let Some(TimelineRow::ToolActivity {
+                        run_id: tool_run_id,
+                        status,
+                        ..
+                    }) = rows.get_mut(idx)
+                    {
+                        let same_run = match (&ev.run_id, tool_run_id.as_ref()) {
+                            (Some(ev_rid), Some(t_rid)) => ev_rid == t_rid,
+                            (None, _) => true,
+                            _ => false,
+                        };
+                        if same_run && status == "running" {
+                            *status = terminal_tool_status.into();
+                            closed_async_indices.push(idx);
+                        }
+                    }
+                }
+                for idx in closed_async_indices {
+                    async_running_tool_indices.remove(&idx);
+                    open_tools_by_id.retain(|_, v| *v != idx);
                 }
                 let native_steer_transition = ev
                     .extra
@@ -3008,6 +3073,140 @@ mod tests {
                 (9, "read_file", "completed"),
             ]
         );
+    }
+
+    #[test]
+    fn closes_gemini_invoke_subagent_rows_on_subagent_state_and_turn_end() {
+        let mut sub_done = Event {
+            seq: 5,
+            event_type: "subagent_state".into(),
+            run_id: Some("r1".into()),
+            backend: Some(Backend::Gemini),
+            subagent_id: Some("conv-1".into()),
+            ..Default::default()
+        };
+        sub_done.extra.insert("subagent_tool_id".into(), serde_json::json!("call_1"));
+        sub_done.extra.insert("subagent_status".into(), serde_json::json!("completed"));
+        sub_done.extra.insert("subagent_summary".into(), serde_json::json!("Audit complete"));
+
+        let events = vec![
+            Event {
+                seq: 1,
+                event_type: "tool_started".into(),
+                run_id: Some("r1".into()),
+                tool_id: Some("call_1".into()),
+                tool_name: Some("invoke_subagent".into()),
+                ..Default::default()
+            },
+            Event {
+                seq: 2,
+                event_type: "tool_finished".into(),
+                run_id: Some("r1".into()),
+                tool_id: Some("call_1".into()),
+                output: Some("".into()),
+                ..Default::default()
+            },
+            Event {
+                seq: 3,
+                event_type: "tool_started".into(),
+                run_id: Some("r1".into()),
+                tool_id: Some("call_2".into()),
+                tool_name: Some("invoke_subagent".into()),
+                ..Default::default()
+            },
+            Event {
+                seq: 4,
+                event_type: "tool_finished".into(),
+                run_id: Some("r1".into()),
+                tool_id: Some("call_2".into()),
+                output: Some("".into()),
+                ..Default::default()
+            },
+            sub_done,
+        ];
+
+        // Mid-turn: call_1 is completed with summary, call_2 remains running.
+        let mid = project_semantic_timeline(&events, Backend::Gemini);
+        let mid_tools: Vec<(i64, &str, Option<&str>)> = mid
+            .rows
+            .iter()
+            .filter_map(|r| match r {
+                TimelineRow::ToolActivity { seq, status, output_preview, .. } => {
+                    Some((*seq, status.as_str(), output_preview.as_deref()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            mid_tools,
+            vec![
+                (1, "completed", Some("Audit complete")),
+                (3, "running", Some("")),
+            ]
+        );
+
+        // After turn_finished: remaining open async invoke_subagent row call_2 closes cleanly.
+        let mut with_finish = events;
+        with_finish.push(Event {
+            seq: 6,
+            event_type: "turn_finished".into(),
+            run_id: Some("r1".into()),
+            backend: Some(Backend::Gemini),
+            ..Default::default()
+        });
+        let ended = project_semantic_timeline(&with_finish, Backend::Gemini);
+        let end_statuses: Vec<(i64, &str)> = ended
+            .rows
+            .iter()
+            .filter_map(|r| match r {
+                TimelineRow::ToolActivity { seq, status, .. } => Some((*seq, status.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(end_statuses, vec![(1, "completed"), (3, "completed")]);
+
+        // Revival in the same turn flips call_1 back to running, and an orphan tool_finished
+        // (from a paginated tail without tool_started) is also closed by subagent_state/turn_end.
+        let mut sub_revived = Event {
+            seq: 6,
+            event_type: "subagent_state".into(),
+            run_id: Some("r1".into()),
+            backend: Some(Backend::Gemini),
+            subagent_id: Some("conv-1".into()),
+            ..Default::default()
+        };
+        sub_revived.extra.insert("subagent_tool_id".into(), serde_json::json!("call_1"));
+        sub_revived.extra.insert("subagent_status".into(), serde_json::json!("running"));
+        let orphan_tail = vec![
+            Event {
+                seq: 10,
+                event_type: "tool_finished".into(),
+                run_id: Some("r2".into()),
+                tool_id: Some("call_orphan".into()),
+                tool_name: Some("invoke_subagent".into()),
+                output: Some("".into()),
+                ..Default::default()
+            },
+            Event {
+                seq: 11,
+                event_type: "turn_finished".into(),
+                run_id: Some("r2".into()),
+                backend: Some(Backend::Gemini),
+                ..Default::default()
+            },
+        ];
+        let mut revived_events = with_finish[..5].to_vec();
+        revived_events.push(sub_revived);
+        let revived = project_semantic_timeline(&revived_events, Backend::Gemini);
+        assert!(matches!(
+            &revived.rows[0],
+            TimelineRow::ToolActivity { status, .. } if status == "running"
+        ));
+        let orphan_ended = project_semantic_timeline(&orphan_tail, Backend::Gemini);
+        assert!(matches!(
+            &orphan_ended.rows[0],
+            TimelineRow::ToolActivity { status, .. } if status == "completed"
+        ));
     }
 
     #[test]

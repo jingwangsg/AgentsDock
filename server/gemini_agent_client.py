@@ -7,10 +7,13 @@ usage reports from going to Google as well.
 """
 import asyncio
 from contextlib import suppress
+from datetime import datetime, timezone
 import json
 import logging
+import os
 from pathlib import Path
 import re
+import sqlite3
 import subprocess
 
 from gemini_gateway import GatewayError, HUB_MODEL_PREFIX
@@ -754,3 +757,421 @@ async def history(connection, native_id, cwd):
     connection.on_update = collect
     await connection.request("session/load", {"sessionId": native_id, "cwd": cwd, "mcpServers": []})
     return [(role, text) for role, text, _ in rows]
+
+
+SUBAGENT_LOG_LIMIT = 80
+SUBAGENT_TRANSCRIPT_READ_LIMIT = 2 * 1024 * 1024
+_CONVERSATION_ID_RE = re.compile(r'"conversationId"\s*:\s*"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"')
+
+
+def _is_gemini_subagent_tool(name: str) -> bool:
+    leaf = re.split(r"[:./]", str(name or ""))[-1].lower()
+    return leaf in ("invoke_subagent", "invoke_agent")
+
+
+def _is_async_subagent_launch(tool_name: str, output: str) -> bool:
+    leaf = re.split(r"[:./]", str(tool_name or ""))[-1].lower()
+    if leaf != "invoke_subagent":
+        return False
+    trimmed = str(output or "").strip()
+    if trimmed == "Antigravity CLI stopped before reporting the tool result.":
+        return False
+    if not trimmed:
+        return True
+    lower = trimmed.lower()
+    return (
+        lower.startswith("created the following subagent")
+        or '"conversationId"' in trimmed
+        or ("conversationid" in lower and ":" in trimmed)
+        or "the subagent will send you a message when it has completed" in lower
+    )
+
+
+def _compact_subagent_text(raw: str, max_chars: int) -> str:
+    clean = " ".join(str(raw or "").split())
+    if len(clean) <= max_chars:
+        return clean
+    return clean[: max(0, max_chars - 1)] + "…"
+
+
+def _unwrap_transcript_arg(value) -> str:
+    if not isinstance(value, str):
+        return ""
+    trimmed = value.strip()
+    if not trimmed:
+        return ""
+    if trimmed.startswith('"') and trimmed.endswith('"') and len(trimmed) >= 2:
+        try:
+            unquoted = json.loads(trimmed)
+            if isinstance(unquoted, str):
+                return unquoted.strip()
+        except ValueError:
+            pass
+    return trimmed
+
+
+def _format_child_tool_activity(tool_call: dict) -> str:
+    name = str(tool_call.get("name") or "").strip()
+    if not name:
+        return ""
+    if name == "send_message":
+        return "Sent message to parent"
+    args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
+    detail = ""
+    if name == "run_command":
+        detail = _unwrap_transcript_arg(args.get("toolSummary")) or _unwrap_transcript_arg(args.get("CommandLine"))
+    elif name in ("read_file", "edit_file", "write_file"):
+        raw_path = _unwrap_transcript_arg(args.get("Path"))
+        detail = os.path.basename(raw_path) if raw_path else ""
+    elif name == "search_web":
+        detail = _unwrap_transcript_arg(args.get("query"))
+    return _compact_subagent_text(f"{name}: {detail}" if detail else name, 160)
+
+
+def _normalize_sqlite_ts(raw: str, floor_iso: str) -> str:
+    text = str(raw or "").strip().replace(" ", "T", 1)
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return datetime.now(timezone.utc).isoformat()
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    try:
+        fl = datetime.fromisoformat(floor_iso.replace("Z", "+00:00"))
+        if fl.tzinfo is None:
+            fl = fl.replace(tzinfo=timezone.utc)
+        if dt < fl:
+            dt = fl
+    except ValueError:
+        pass
+    return dt.isoformat()
+
+
+def _map_gemini_subagent_status(
+    raw_status: str,
+    killed: int,
+    not_fully_idle: int,
+    step_count: int,
+    final_pass: bool,
+    ended_with_error: bool,
+) -> str:
+    if killed:
+        return "killed"
+    upper = str(raw_status or "").upper()
+    if "ERROR" in upper or "FAIL" in upper:
+        return "failed"
+    if any(tok in upper for tok in ("CANCEL", "STOP", "INTERRUPT", "ABORT")):
+        return "stopped"
+    if any(tok in upper for tok in ("RUNNING", "PENDING", "WAITING")) or not_fully_idle:
+        return "running"
+    if any(tok in upper for tok in ("IDLE", "DONE", "COMPLETE")):
+        if step_count <= 0 and not final_pass:
+            return "running"
+        return "failed" if ended_with_error else "completed"
+    return "running"
+
+
+def _open_ro_sqlite(path: Path):
+    if not path.is_file():
+        return None
+    try:
+        return sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=0.2)
+    except sqlite3.Error:
+        return None
+
+
+class GeminiSubagentTracker:
+    """Tracks Antigravity background subagents via live on-disk SQLite and child transcripts."""
+
+    def __init__(self, app_data_dir: Path, parent_native_id: str, secrets=()):
+        self.app_data_dir = Path(app_data_dir)
+        self.parent_native_id = parent_native_id
+        self.secrets = tuple(s for s in secrets if s)
+        self.turn_start_step_idx = -1
+        self.preexisting_children: set[str] = set()
+        self.entries: list[dict] = []
+
+        conn = _open_ro_sqlite(self.app_data_dir / "conversations" / f"{parent_native_id}.db")
+        if conn is not None:
+            try:
+                row = conn.execute("SELECT COALESCE(MAX(idx), -1) FROM steps").fetchone()
+                if row and isinstance(row[0], int):
+                    self.turn_start_step_idx = row[0]
+            except sqlite3.Error:
+                pass
+            finally:
+                conn.close()
+
+        conn = _open_ro_sqlite(self.app_data_dir / "conversation_summaries.db")
+        if conn is not None:
+            try:
+                for (cid,) in conn.execute(
+                    "SELECT conversation_id FROM conversation_summaries WHERE parent_conversation_id = ?",
+                    (parent_native_id,),
+                ):
+                    if isinstance(cid, str) and cid:
+                        self.preexisting_children.add(cid)
+            except sqlite3.Error:
+                pass
+            finally:
+                conn.close()
+
+    def _redact(self, text: str) -> str:
+        out = text
+        for secret in self.secrets:
+            out = out.replace(secret, "[redacted]")
+        return out
+
+    def record_tool_started(self, tool_id: str, tool_name: str, raw_input: dict) -> None:
+        if not _is_gemini_subagent_tool(tool_name):
+            return
+        if any(e["tool_id"] == tool_id for e in self.entries):
+            return
+        inp = raw_input if isinstance(raw_input, dict) else {}
+        def pick(*keys):
+            for k in keys:
+                val = inp.get(k)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+            return ""
+        self.entries.append({
+            "tool_id": tool_id,
+            "name": pick("Role", "role", "agent_name", "TypeName", "type_name") or "Antigravity subagent",
+            "kind": pick("TypeName", "type_name", "agent_name") or "agent",
+            "started_at": datetime.now(timezone.utc).isoformat(),
+            "prompt_snippet": pick("Prompt", "prompt")[:160],
+            "child_id": None,
+            "closed_by_tool_result": False,
+            "transcript_offset": 0,
+            "log": [],
+            "latest_activity": None,
+            "final_response": None,
+            "last_error": None,
+            "ended_with_error": False,
+            "last_emitted": None,
+        })
+
+    def record_tool_finished(self, tool_id: str, tool_name: str, exit_code, output: str) -> bool:
+        entry = next((e for e in self.entries if e["tool_id"] == tool_id), None)
+        if entry is None:
+            return False
+        failed = exit_code is not None and exit_code != 0
+        if failed or not _is_async_subagent_launch(tool_name, output):
+            entry["closed_by_tool_result"] = True
+            return False
+        if not entry["child_id"]:
+            m = _CONVERSATION_ID_RE.search(str(output or ""))
+            if m and session_id(m.group(1)):
+                entry["child_id"] = m.group(1)
+        return True
+
+    def has_tracked(self) -> bool:
+        return any(not e["closed_by_tool_result"] for e in self.entries)
+
+    def _resolve_unmapped(self, summary_ids: list[str]) -> None:
+        if not any(not e["closed_by_tool_result"] and not e["child_id"] for e in self.entries):
+            return
+        conn = _open_ro_sqlite(self.app_data_dir / "conversations" / f"{self.parent_native_id}.db")
+        if conn is not None:
+            try:
+                rows = conn.execute(
+                    "SELECT metadata, step_payload FROM steps "
+                    "WHERE idx > ? AND instr(CAST(step_payload AS BLOB), CAST('\"conversationId\"' AS BLOB)) > 0 "
+                    "ORDER BY idx ASC",
+                    (self.turn_start_step_idx,),
+                ).fetchall()
+                for meta, payload in rows:
+                    pstr = bytes(payload).decode("utf-8", errors="ignore") if payload else ""
+                    m = _CONVERSATION_ID_RE.search(pstr)
+                    if not m or not session_id(m.group(1)):
+                        continue
+                    cid = m.group(1)
+                    if any(e["child_id"] == cid for e in self.entries):
+                        continue
+                    mstr = bytes(meta).decode("utf-8", errors="ignore") if meta else ""
+                    for entry in self.entries:
+                        if not entry["closed_by_tool_result"] and not entry["child_id"]:
+                            if entry["tool_id"] in mstr or entry["tool_id"] in pstr:
+                                entry["child_id"] = cid
+                                break
+            except sqlite3.Error:
+                pass
+            finally:
+                conn.close()
+
+        mapped = {e["child_id"] for e in self.entries if e["child_id"]}
+        unmapped = [cid for cid in summary_ids if cid not in self.preexisting_children and cid not in mapped]
+        if not unmapped:
+            return
+        claimed: set[str] = set()
+        for entry in self.entries:
+            if entry["closed_by_tool_result"] or entry["child_id"] or not entry["prompt_snippet"]:
+                continue
+            for cid in unmapped:
+                if cid in claimed:
+                    continue
+                tpath = self.app_data_dir / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"
+                try:
+                    with open(tpath, "rb") as f:
+                        head = f.read(4096).decode("utf-8", errors="ignore")
+                except OSError:
+                    continue
+                if entry["prompt_snippet"] in head:
+                    entry["child_id"] = cid
+                    claimed.add(cid)
+                    break
+
+    def _read_child_transcript(self, entry: dict, child_id: str) -> None:
+        tpath = self.app_data_dir / "brain" / child_id / ".system_generated" / "logs" / "transcript.jsonl"
+        try:
+            size = tpath.stat().st_size
+            if size <= entry["transcript_offset"]:
+                return
+            with open(tpath, "rb") as f:
+                f.seek(entry["transcript_offset"])
+                chunk = f.read(min(size - entry["transcript_offset"], SUBAGENT_TRANSCRIPT_READ_LIMIT))
+        except OSError:
+            return
+        last_nl = chunk.rfind(b"\n")
+        if last_nl < 0:
+            return
+        entry["transcript_offset"] += last_nl + 1
+        for line in chunk[: last_nl + 1].decode("utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            stype = str(obj.get("type") or "")
+            sstatus = str(obj.get("status") or "")
+            ts = str(obj.get("created_at") or "") or datetime.now(timezone.utc).isoformat()
+            if stype == "PLANNER_RESPONSE":
+                calls = obj.get("tool_calls")
+                if isinstance(calls, list) and calls:
+                    entry["ended_with_error"] = False
+                    for tc in calls:
+                        if isinstance(tc, dict):
+                            label = _format_child_tool_activity(tc)
+                            if label:
+                                safe = self._redact(label)
+                                if not entry["log"] or entry["log"][-1]["text"] != safe:
+                                    entry["log"].append({"ts": ts, "text": safe})
+                                    del entry["log"][:-SUBAGENT_LOG_LIMIT]
+                                entry["latest_activity"] = safe
+                elif isinstance(obj.get("content"), str) and obj["content"].strip():
+                    safe = _compact_subagent_text(self._redact(obj["content"].strip()), 240)
+                    if safe:
+                        entry["ended_with_error"] = False
+                        entry["final_response"] = safe
+                        entry["latest_activity"] = safe
+                        if not entry["log"] or entry["log"][-1]["text"] != safe:
+                            entry["log"].append({"ts": ts, "text": safe})
+                            del entry["log"][:-SUBAGENT_LOG_LIMIT]
+            elif sstatus.upper() == "ERROR" or stype.upper() == "ERROR":
+                entry["ended_with_error"] = True
+                if isinstance(obj.get("content"), str) and obj["content"].strip():
+                    safe = _compact_subagent_text(self._redact(obj["content"].strip()), 240)
+                    if safe:
+                        entry["last_error"] = safe
+                        if not entry["log"] or entry["log"][-1]["text"] != safe:
+                            entry["log"].append({"ts": ts, "text": safe})
+                            del entry["log"][:-SUBAGENT_LOG_LIMIT]
+
+    def poll_events(self, *, final_pass: bool = False, fallback_status: str | None = None) -> list[dict]:
+        if not self.has_tracked():
+            return []
+        summaries: dict[str, tuple] = {}
+        summary_ids: list[str] = []
+        conn = _open_ro_sqlite(self.app_data_dir / "conversation_summaries.db")
+        if conn is not None:
+            try:
+                for row in conn.execute(
+                    "SELECT conversation_id, agent_name, status, step_count, not_fully_idle, killed, last_modified_time "
+                    "FROM conversation_summaries WHERE parent_conversation_id = ?",
+                    (self.parent_native_id,),
+                ):
+                    cid = str(row[0] or "")
+                    if cid:
+                        summary_ids.append(cid)
+                        summaries[cid] = row
+            except sqlite3.Error:
+                pass
+            finally:
+                conn.close()
+
+        self._resolve_unmapped(summary_ids)
+        out: list[dict] = []
+        for entry in self.entries:
+            if entry["closed_by_tool_result"]:
+                continue
+            cid = entry["child_id"]
+            if cid:
+                self._read_child_transcript(entry, cid)
+            row = summaries.get(cid) if cid else None
+            status = None
+            ts = datetime.now(timezone.utc).isoformat()
+            kind = entry["kind"]
+            if row is not None:
+                _, agent_name, raw_status, step_count, not_fully_idle, killed, last_mod = row
+                status = _map_gemini_subagent_status(
+                    raw_status or "",
+                    int(killed or 0),
+                    int(not_fully_idle or 0),
+                    int(step_count or 0),
+                    final_pass,
+                    bool(entry["ended_with_error"]),
+                )
+                if final_pass and status == "running" and fallback_status:
+                    status = fallback_status
+                if status != "running":
+                    ts = _normalize_sqlite_ts(last_mod or "", entry["started_at"])
+                if (not kind or kind == "agent") and isinstance(agent_name, str) and agent_name.strip():
+                    kind = agent_name.strip()
+            elif final_pass:
+                prev_st = entry["last_emitted"][0] if entry["last_emitted"] else None
+                if prev_st not in ("completed", "failed", "stopped", "killed"):
+                    status = fallback_status or "completed"
+            if status is None:
+                continue
+            is_terminal = status not in ("running", "starting")
+            summary_text = None
+            if is_terminal:
+                if status == "failed":
+                    summary_text = entry["last_error"] or entry["final_response"]
+                elif status == "stopped":
+                    summary_text = "Parent turn stopped"
+                elif status == "killed":
+                    summary_text = "Subagent killed"
+                else:
+                    summary_text = entry["final_response"]
+            if is_terminal:
+                activity = summary_text or {
+                    "failed": "Subagent failed",
+                    "stopped": "Parent turn stopped",
+                    "killed": "Subagent killed",
+                }.get(status, "Subagent completed")
+            else:
+                activity = entry["latest_activity"] or "Running in the background"
+            fp = (status, activity, summary_text, len(entry["log"]))
+            if entry["last_emitted"] == fp:
+                continue
+            entry["last_emitted"] = fp
+            payload = {
+                "ts": ts,
+                "subagent_id": cid or entry["tool_id"],
+                "subagent_tool_id": entry["tool_id"],
+                "subagent_name": entry["name"],
+                "subagent_kind": kind,
+                "subagent_status": status,
+                "subagent_activity": activity,
+                "subagent_summary": summary_text,
+                "subagent_started_at": entry["started_at"],
+                "subagent_provider_ref": cid,
+                "subagent_log": list(entry["log"]),
+            }
+            out.append(payload)
+        return out

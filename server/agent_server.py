@@ -34108,6 +34108,25 @@ def build_subagent_snapshot(session_id: str, limit: int = 64) -> dict[str, Any]:
     if str(session.get("backend") or "") == BACKEND_CURSOR:
         for state in build_cursor_subagent_snapshot(session_id, SUBAGENT_SNAPSHOT_STATE_LIMIT)["subagents"]:
             merged[f"{BACKEND_CURSOR}:{state['subagent_id']}"] = state
+    if str(session.get("backend") or "") == BACKEND_GEMINI:
+        try:
+            with events_path(session_id).open("rb") as source:
+                for raw_line in source:
+                    if b'"subagent_state"' not in raw_line:
+                        continue
+                    try:
+                        event = json.loads(raw_line)
+                    except ValueError:
+                        continue
+                    if (
+                        isinstance(event, dict)
+                        and event.get("type") == "subagent_state"
+                        and str(event.get("session_id") or "") == session_id
+                        and event.get("subagent_id")
+                    ):
+                        merged[f"{BACKEND_GEMINI}:{event['subagent_id']}"] = event
+        except OSError:
+            pass
     with CODEX_SUBAGENT_INDEX_LOCK:
         codex_states = [dict(state) for state in CODEX_SUBAGENT_STATE.values()]
     for state in codex_states:
@@ -77417,6 +77436,9 @@ async def run_gemini(
     ready = asyncio.Event()
     owner = secrets.token_urlsafe(48)
     proc = stderr_task = watcher = connection = prompting = None
+    subagent_tracker: gemini_agent_client.GeminiSubagentTracker | None = None
+    subagent_watch_task: asyncio.Task[None] | None = None
+    subagent_wake = asyncio.Event()
     steer_task: asyncio.Task[dict[str, Any]] | None = None
     superseded_prompts: list[asyncio.Future[Any]] = []
     last_usage: dict[str, Any] = {}
@@ -77515,8 +77537,19 @@ async def run_gemini(
                 tool = data["tool"]
                 tool["input"] = bounded_codex_interaction_value(tool["input"], remaining=CODEX_APP_SERVER_TOOL_OUTPUT_MAX_CHARS)
                 changed_paths.update(tool_changed_paths(tool))
+                if subagent_tracker is not None:
+                    subagent_tracker.record_tool_started(str(data.get("tool_id") or ""), str(tool.get("name") or ""), tool.get("input") or {})
             elif kind == "tool_finished":
                 attempt_tool_finished = True
+                if subagent_tracker is not None:
+                    tool = data.get("tool") if isinstance(data.get("tool"), dict) else {}
+                    if subagent_tracker.record_tool_finished(
+                        str(data.get("tool_id") or ""),
+                        str(tool.get("name") or ""),
+                        data.get("exit_code"),
+                        str(data.get("output") or ""),
+                    ):
+                        subagent_wake.set()
             await append_event(session_id, kind, {**metadata, **data})
 
     async def cancel():
@@ -77528,9 +77561,14 @@ async def run_gemini(
             # asyncio.wait: the turn's own teardown can cancel the prompt meanwhile, which must not end Stop.
             await asyncio.wait(in_flight, timeout=5)
 
-    async def teardown_attempt(*, final: bool) -> str:
+    async def teardown_attempt(*, final: bool, attempt_failed: bool = False) -> str:
         nonlocal proc, stderr_task, connection, prompting, superseded_prompts, last_exit_code, attempt_resources
+        nonlocal subagent_tracker, subagent_watch_task
         await detach_native_steer_admission()
+        if subagent_watch_task is not None:
+            subagent_watch_task.cancel()
+            await asyncio.gather(subagent_watch_task, return_exceptions=True)
+            subagent_watch_task = None
         in_flight = [task for task in (prompting, *superseded_prompts) if task is not None and not task.done()]
         if in_flight:
             await cancel()
@@ -77549,6 +77587,15 @@ async def run_gemini(
         if proc is not None and proc.returncode is not None:
             last_exit_code = proc.returncode
         proc = None
+        if subagent_tracker is not None:
+            tracker_to_close = subagent_tracker
+            subagent_tracker = None
+            fb = "stopped" if stopped else ("failed" if (failure or attempt_failed or (last_exit_code not in (None, 0))) else "completed")
+            final_states = await asyncio.to_thread(
+                tracker_to_close.poll_events, final_pass=True, fallback_status=fb,
+            )
+            for payload in final_states:
+                await append_event(session_id, "subagent_state", {**metadata, **payload})
         if attempt_resources is not None:
             attempt_resources.close()
             attempt_resources = None
@@ -77767,6 +77814,21 @@ async def run_gemini(
                     goal_replaced = True
                     goal_set_this_turn = True
                     await set_gemini_goal(session_id, {"objective": objective, "status": "active", "set_at": now_iso()})
+                tracker_dir = isolated_app_dir or gemini_history.store_dir(Path.home())
+                subagent_wake.clear()
+                subagent_tracker = await asyncio.to_thread(
+                    gemini_agent_client.GeminiSubagentTracker, tracker_dir, native_id, turn.secrets,
+                )
+
+                async def watch_gemini_subagents(tracker_obj: gemini_agent_client.GeminiSubagentTracker) -> None:
+                    await subagent_wake.wait()
+                    while True:
+                        updates = await asyncio.to_thread(tracker_obj.poll_events)
+                        for payload in updates:
+                            await append_event(session_id, "subagent_state", {**metadata, **payload})
+                        await asyncio.sleep(0.75)
+
+                subagent_watch_task = asyncio.create_task(watch_gemini_subagents(subagent_tracker))
                 initial_future = await connection.start_request(
                     "session/prompt", {"sessionId": native_id, "prompt": [{"type": "text", "text": attempt_prompt}]},
                 )
@@ -77974,7 +78036,7 @@ async def run_gemini(
                 goal_status = turn.goal_status
             stopped = stopped or run_id in STOPPED_RUNS or session_id in STOP_REQUESTS
 
-            stderr_text = await teardown_attempt(final=False)
+            stderr_text = await teardown_attempt(final=False, attempt_failed=bool(attempt_failure or retry_reason))
             if attempt_failure and stderr_text:
                 mapped = gemini_agent_client.failure_message(stderr_text)
                 if mapped:

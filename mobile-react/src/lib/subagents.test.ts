@@ -780,6 +780,64 @@ for (const [terminalType, patch] of [
     ], 'gemini')
     matches(ended[0], { status: 'completed', updatedAt: '2026-12-06T23:05:00Z' }, 'sibling completes at turn_finished')
     assert.equal(Date.parse(ended[0].updatedAt) - Date.parse(ended[0].startedAt), 300_000)
+
+    // Parallel Gemini subagents bind via subagent_tool_id without duplicating rows,
+    // and turn_stopped still closes a Gemini subagent whose last subagent_state was running.
+    const parallelMid = subagentsFromEvents([
+      event(1, 'tool_started', {
+        run_id: 'run-par', backend: 'gemini', tool_id: 'call-1', ts: '2026-12-09T09:31:51Z',
+        tool: { id: 'call-1', name: 'invoke_subagent', input: { TypeName: 'research', Role: 'Auditor 1', Prompt: 'A1' } },
+      }),
+      event(2, 'tool_finished', {
+        run_id: 'run-par', backend: 'gemini', tool_id: 'call-1', ts: '2026-12-09T09:31:51Z', exit_code: 0,
+        tool: { id: 'call-1', name: 'invoke_subagent' }, output: '',
+      }),
+      event(3, 'tool_started', {
+        run_id: 'run-par', backend: 'gemini', tool_id: 'call-2', ts: '2026-12-09T09:31:52Z',
+        tool: { id: 'call-2', name: 'invoke_subagent', input: { TypeName: 'research', Role: 'Auditor 2', Prompt: 'A2' } },
+      }),
+      event(4, 'tool_finished', {
+        run_id: 'run-par', backend: 'gemini', tool_id: 'call-2', ts: '2026-12-09T09:31:52Z', exit_code: 0,
+        tool: { id: 'call-2', name: 'invoke_subagent' }, output: '',
+      }),
+      event(5, 'subagent_state', {
+        run_id: 'run-par', backend: 'gemini', ts: '2026-12-09T09:35:51Z',
+        subagent_id: 'conv-1', subagent_tool_id: 'call-1', subagent_name: 'Auditor 1',
+        subagent_kind: 'research', subagent_status: 'completed', subagent_summary: '23 findings sent',
+        subagent_started_at: '2026-12-09T09:31:51Z',
+      }),
+      event(6, 'subagent_state', {
+        run_id: 'run-par', backend: 'gemini', ts: '2026-12-09T09:35:52Z',
+        subagent_id: 'conv-2', subagent_tool_id: 'call-2', subagent_name: 'Auditor 2',
+        subagent_kind: 'research', subagent_status: 'running', subagent_activity: 'run_command: git log',
+        subagent_started_at: '2026-12-09T09:31:52Z',
+      }),
+    ], 'gemini')
+    assert.equal(parallelMid.length, 2, 'parallel Gemini subagents merge via subagent_tool_id without duplicates')
+    matches(parallelMid.find(a => a.id === 'conv-1'), { status: 'completed', summary: '23 findings sent' }, 'conv-1 completed mid-turn')
+    matches(parallelMid.find(a => a.id === 'conv-2'), { status: 'running', latestActivity: 'run_command: git log' }, 'conv-2 still running')
+
+    const parallelStopped = subagentsFromEvents([
+      event(1, 'tool_started', {
+        run_id: 'run-par', backend: 'gemini', tool_id: 'call-1', ts: '2026-12-09T09:31:51Z',
+        tool: { id: 'call-1', name: 'invoke_subagent', input: { TypeName: 'research', Role: 'Auditor 1' } },
+      }),
+      event(2, 'tool_started', {
+        run_id: 'run-par', backend: 'gemini', tool_id: 'call-2', ts: '2026-12-09T09:31:52Z',
+        tool: { id: 'call-2', name: 'invoke_subagent', input: { TypeName: 'research', Role: 'Auditor 2' } },
+      }),
+      event(3, 'subagent_state', {
+        run_id: 'run-par', backend: 'gemini', ts: '2026-12-09T09:35:51Z',
+        subagent_id: 'conv-1', subagent_tool_id: 'call-1', subagent_status: 'completed',
+      }),
+      event(4, 'subagent_state', {
+        run_id: 'run-par', backend: 'gemini', ts: '2026-12-09T09:35:52Z',
+        subagent_id: 'conv-2', subagent_tool_id: 'call-2', subagent_status: 'running',
+      }),
+      event(5, 'turn_stopped', { run_id: 'run-par', backend: 'gemini', ts: '2026-12-09T09:36:00Z' }),
+    ], 'gemini')
+    assert.equal(parallelStopped.find(a => a.id === 'conv-1')?.status, 'completed')
+    assert.equal(parallelStopped.find(a => a.id === 'conv-2')?.status, 'stopped')
   }
 }
 

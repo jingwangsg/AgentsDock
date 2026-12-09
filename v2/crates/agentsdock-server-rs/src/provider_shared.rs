@@ -3,7 +3,7 @@ use crate::process_guard::{
 };
 use crate::providers::runtime_diagnostics_snapshot;
 use crate::store::ServerStore;
-use agentsdock_proto::Backend;
+use agentsdock_proto::{Backend, Event};
 use anyhow::Result;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -737,47 +737,117 @@ impl BackgroundActivityRegistry {
 }
 
 /// Project live and historical subagents from session events for `GET /api/sessions/:id/subagents`.
+///
+/// `subagents` returns canonical persisted `subagent_state` Event records (consumed directly by
+/// Desktop's local event cache and Mobile's `withSubagentStates`), ordered active-first then
+/// newest `seq`.
 pub fn project_session_subagents(store: &ServerStore, session_id: &str, limit: usize) -> Result<Value> {
-    let events = store.load_events_page(session_id, 0, None, 2000)?;
-    let latest_seq = events.iter().map(|e| e.seq).max().unwrap_or(0);
-    let mut by_id: BTreeMap<String, Value> = BTreeMap::new();
-    for ev in events {
-        if ev.event_type == "subagent_state" {
-            let sid = ev.subagent_id.clone().or_else(|| ev.extra.get("id").and_then(|v| v.as_str()).map(ToString::to_string))
-                .unwrap_or_else(|| format!("sub_{}", ev.seq));
-            let status = ev.extra.get("subagent_status").or_else(|| ev.extra.get("status")).and_then(|v| v.as_str()).unwrap_or("running");
-            let entry = by_id.entry(sid.clone()).or_insert_with(|| json!({ "id": sid, "status": status, "first_seq": ev.seq, "latest_seq": ev.seq, "updated_at": ev.ts }));
-            entry["status"] = json!(status);
-            entry["latest_seq"] = json!(ev.seq);
-            entry["updated_at"] = json!(ev.ts);
-            if let Some(sum) = ev.extra.get("subagent_summary").and_then(|v| v.as_str()).or(ev.text.as_deref()) {
-                entry["summary"] = json!(sum);
-            }
-        } else if ev.event_type == "tool_started" {
-            let tname = ev.tool_name.as_deref().or_else(|| ev.tool.as_ref().and_then(|t| t.get("name")).and_then(|n| n.as_str())).unwrap_or("");
-            if matches!(tname, "Agent" | "Task" | "dispatch_agent") {
-                let tid = ev.tool_id.clone().unwrap_or_else(|| format!("sub_{}", ev.seq));
-                let title = ev.tool_input.as_ref().and_then(|i| i.get("description")).and_then(|d| d.as_str()).unwrap_or(tname);
-                by_id.entry(tid.clone()).or_insert_with(|| json!({ "id": tid, "title": title, "status": "running", "first_seq": ev.seq, "latest_seq": ev.seq, "updated_at": ev.ts }));
-            }
-        } else if ev.event_type == "tool_finished" {
-            if let Some(tid) = ev.tool_id.as_deref() {
-                if let Some(entry) = by_id.get_mut(tid) {
-                    entry["status"] = json!(if ev.is_error == Some(true) { "failed" } else { "completed" });
-                    entry["latest_seq"] = json!(ev.seq);
-                    entry["updated_at"] = json!(ev.ts);
+    let state_events = store.load_session_events_by_types(session_id, &["subagent_state"])?;
+    let mut latest_seq = store.max_event_seq(session_id).unwrap_or(0);
+
+    let mut by_key: BTreeMap<String, (i64, Event)> = BTreeMap::new();
+    for mut ev in state_events {
+        if ev.seq <= 0 || ev.id.trim().is_empty() {
+            continue;
+        }
+        latest_seq = latest_seq.max(ev.seq);
+        if ev.session_id.is_empty() {
+            ev.session_id = session_id.to_string();
+        }
+        let sid = ev
+            .subagent_id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                ev.extra
+                    .get("subagent_id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(ToString::to_string)
+            })
+            .unwrap_or_else(|| format!("sub_{}", ev.seq));
+        ev.subagent_id = Some(sid.clone());
+        if !ev.extra.contains_key("subagent_status") {
+            let fallback_status = ev
+                .extra
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("running")
+                .to_string();
+            ev.extra
+                .insert("subagent_status".into(), json!(fallback_status));
+        }
+        let backend_key = ev.backend.map(|b| b.as_str()).unwrap_or("");
+        let key = format!("{backend_key}:{sid}");
+        match by_key.get_mut(&key) {
+            Some((first_seq, current)) => {
+                *first_seq = (*first_seq).min(ev.seq);
+                if ev.seq >= current.seq {
+                    *current = ev;
                 }
+            }
+            None => {
+                by_key.insert(key, (ev.seq, ev));
             }
         }
     }
-    let mut items: Vec<Value> = by_id.into_values().collect();
-    items.sort_by_key(|v| v.get("first_seq").and_then(|s| s.as_i64()).unwrap_or(0));
-    let total_count = items.len();
-    let active_count = items.iter().filter(|v| v.get("status").and_then(|s| s.as_str()) == Some("running")).count();
-    items.truncate(limit.clamp(1, MAX_SUBAGENT_LIMIT));
+
+    let is_active = |ev: &Event| -> bool {
+        matches!(
+            ev.extra
+                .get("subagent_status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("running")
+                .to_ascii_lowercase()
+                .as_str(),
+            "starting" | "pending" | "pendinginit" | "queued" | "running"
+        )
+    };
+
+    let mut retained: Vec<(i64, Event)> = by_key.into_values().collect();
+    retained.sort_by(|(_, a), (_, b)| {
+        let active_ord = is_active(b).cmp(&is_active(a));
+        active_ord.then_with(|| b.seq.cmp(&a.seq))
+    });
+    let total_count = retained.len();
+    let active_count = retained.iter().filter(|(_, ev)| is_active(ev)).count();
+    let cap = limit.clamp(1, MAX_SUBAGENT_LIMIT);
+    retained.truncate(cap);
+
+    let mut subagent_events = Vec::with_capacity(retained.len());
+    let mut items = Vec::with_capacity(retained.len());
+    for (first_seq, ev) in retained {
+        let status = ev
+            .extra
+            .get("subagent_status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("running")
+            .to_string();
+        let summary = ev
+            .extra
+            .get("subagent_summary")
+            .and_then(|v| v.as_str())
+            .or(ev.text.as_deref())
+            .map(ToString::to_string);
+        let mut item = json!({
+            "id": ev.subagent_id.clone().unwrap_or_else(|| ev.id.clone()),
+            "status": status,
+            "first_seq": first_seq,
+            "latest_seq": ev.seq,
+            "updated_at": ev.ts,
+        });
+        if let Some(sum) = summary {
+            item["summary"] = json!(sum);
+        }
+        items.push(item);
+        if let Ok(val) = serde_json::to_value(&ev) {
+            subagent_events.push(val);
+        }
+    }
+
     Ok(json!({
         "session_id": session_id,
-        "subagents": items,
+        "subagents": subagent_events,
         "items": items,
         "count": total_count,
         "active_count": active_count,
@@ -1228,5 +1298,66 @@ mod tests {
         symlink(&real_skills, oc_link_dir.join("skills")).unwrap();
         let (_oc_snap, oc_inv) = discover_provider_commands("sec", "sess_oc", Backend::OpenCode, cwd.to_str().unwrap(), Some(&home));
         assert!(oc_inv.records.is_empty(), "OpenCode must reject symlinked skill roots");
+    }
+
+    #[test]
+    fn project_session_subagents_returns_canonical_subagent_state_events_deduped_and_ordered() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ServerStore::open(
+            dir.path().join("s.sqlite3").to_str().unwrap(),
+            "hub".into(),
+            "tok".into(),
+        )
+        .unwrap();
+        let sess = store
+            .create_session(
+                None,
+                "Gemini Subagents".into(),
+                Backend::Gemini,
+                None,
+                Some(dir.path().to_string_lossy().into_owned()),
+                None,
+                None,
+            )
+            .unwrap();
+
+        let make_state = |sub_id: &str, tool_id: &str, status: &str, summary: Option<&str>| {
+            let mut ev = Event {
+                event_type: "subagent_state".into(),
+                run_id: Some("run_1".into()),
+                backend: Some(Backend::Gemini),
+                subagent_id: Some(sub_id.into()),
+                ..Default::default()
+            };
+            ev.extra.insert("subagent_tool_id".into(), json!(tool_id));
+            ev.extra.insert("subagent_name".into(), json!(sub_id));
+            ev.extra.insert("subagent_status".into(), json!(status));
+            if let Some(s) = summary {
+                ev.extra.insert("subagent_summary".into(), json!(s));
+            }
+            ev
+        };
+
+        store.append_event(&sess.id, make_state("child-1", "call-1", "running", None), 0).unwrap();
+        store.append_event(&sess.id, make_state("child-2", "call-2", "running", None), 0).unwrap();
+        store.append_event(&sess.id, make_state("child-1", "call-1", "completed", Some("Done 1")), 0).unwrap();
+
+        let snap = project_session_subagents(&store, &sess.id, 64).unwrap();
+        assert_eq!(snap["count"], 2);
+        assert_eq!(snap["active_count"], 1);
+        let subs = snap["subagents"].as_array().unwrap();
+        assert_eq!(subs.len(), 2);
+        // Active child-2 sorts before completed child-1, and each entry is a full subagent_state Event.
+        assert_eq!(subs[0]["type"], "subagent_state");
+        assert_eq!(subs[0]["session_id"], sess.id);
+        assert!(subs[0]["seq"].as_i64().unwrap() > 0);
+        assert_eq!(subs[0]["subagent_id"], "child-2");
+        assert_eq!(subs[0]["subagent_tool_id"], "call-2");
+        assert_eq!(subs[0]["subagent_status"], "running");
+
+        assert_eq!(subs[1]["type"], "subagent_state");
+        assert_eq!(subs[1]["subagent_id"], "child-1");
+        assert_eq!(subs[1]["subagent_status"], "completed");
+        assert_eq!(subs[1]["subagent_summary"], "Done 1");
     }
 }

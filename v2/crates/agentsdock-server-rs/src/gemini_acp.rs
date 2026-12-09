@@ -21,7 +21,7 @@ use axum::Router;
 use futures_util::StreamExt;
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,7 +29,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch, Notify};
 use uuid::Uuid;
 
 pub const DEFAULT_UPSTREAM_HUB: &str = "https://inference-api.nvidia.com";
@@ -1304,6 +1304,744 @@ fn redact_secrets(text: &str, secrets: &[String]) -> String {
     out
 }
 
+const SUBAGENT_POLL_INTERVAL: Duration = Duration::from_millis(750);
+const SUBAGENT_LOG_LIMIT: usize = 80;
+const SUBAGENT_TRANSCRIPT_READ_LIMIT: usize = 2 * 1024 * 1024;
+
+fn is_gemini_subagent_tool_name(name: &str) -> bool {
+    let leaf = name
+        .rsplit(|c| matches!(c, ':' | '.' | '/'))
+        .next()
+        .unwrap_or(name);
+    leaf.eq_ignore_ascii_case("invoke_subagent") || leaf.eq_ignore_ascii_case("invoke_agent")
+}
+
+fn is_async_subagent_launch_output(tool_name: &str, output: &str) -> bool {
+    let leaf = tool_name
+        .rsplit(|c| matches!(c, ':' | '.' | '/'))
+        .next()
+        .unwrap_or(tool_name);
+    if !leaf.eq_ignore_ascii_case("invoke_subagent") {
+        return false;
+    }
+    let trimmed = output.trim();
+    if trimmed == "Antigravity CLI stopped before reporting the tool result." {
+        return false;
+    }
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("created the following subagent")
+        || trimmed.contains("\"conversationId\"")
+        || (lower.contains("conversationid") && trimmed.contains(':'))
+        || lower.contains("the subagent will send you a message when it has completed")
+}
+
+fn extract_json_conversation_id(text: &str) -> Option<String> {
+    let mut search = text;
+    while let Some(pos) = search.find("\"conversationId\"") {
+        let rest = &search[pos + "\"conversationId\"".len()..];
+        let rest = rest.trim_start();
+        if let Some(after_colon) = rest.strip_prefix(':') {
+            let after_colon = after_colon.trim_start();
+            if let Some(after_quote) = after_colon.strip_prefix('"') {
+                if let Some(end_quote) = after_quote.find('"') {
+                    let candidate = &after_quote[..end_quote];
+                    if let Some(valid) = gemini_history::valid_session_id(candidate) {
+                        return Some(valid);
+                    }
+                }
+            }
+        }
+        search = &search[pos + "\"conversationId\"".len()..];
+    }
+    None
+}
+
+fn compact_subagent_text(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut prev_ws = true;
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            out.push(ch);
+            prev_ws = false;
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let mut clipped: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+    clipped.push('…');
+    clipped
+}
+
+fn unwrap_transcript_arg(val: &serde_json::Value) -> Option<String> {
+    let raw = val.as_str()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2 {
+        if let Ok(unquoted) = serde_json::from_str::<String>(trimmed) {
+            let clean = unquoted.trim();
+            return (!clean.is_empty()).then(|| clean.to_string());
+        }
+    }
+    Some(trimmed.to_string())
+}
+
+fn format_child_tool_activity(tc: &serde_json::Value) -> Option<String> {
+    let name = tc.get("name").and_then(|v| v.as_str())?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let args = tc.get("args").and_then(|v| v.as_object());
+    let detail = match name {
+        "send_message" => return Some("Sent message to parent".to_string()),
+        "run_command" => args
+            .and_then(|a| a.get("toolSummary").and_then(unwrap_transcript_arg))
+            .or_else(|| args.and_then(|a| a.get("CommandLine").and_then(unwrap_transcript_arg))),
+        "read_file" | "edit_file" | "write_file" => args
+            .and_then(|a| a.get("Path").and_then(unwrap_transcript_arg))
+            .map(|p| {
+                Path::new(&p)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(ToString::to_string)
+                    .unwrap_or(p)
+            }),
+        "search_web" => args.and_then(|a| a.get("query").and_then(unwrap_transcript_arg)),
+        _ => None,
+    };
+    match detail {
+        Some(d) => Some(compact_subagent_text(&format!("{name}: {d}"), 160)),
+        None => Some(compact_subagent_text(name, 80)),
+    }
+}
+
+fn normalize_sqlite_rfc3339(raw: &str, floor_rfc3339: &str) -> String {
+    let normalized = raw.trim().replacen(' ', "T", 1);
+    let parsed = chrono::DateTime::parse_from_rfc3339(&normalized).ok();
+    let floor = chrono::DateTime::parse_from_rfc3339(floor_rfc3339).ok();
+    match (parsed, floor) {
+        (Some(dt), Some(fl)) if dt < fl => fl.to_rfc3339(),
+        (Some(dt), _) => dt.to_rfc3339(),
+        (None, _) => chrono::Utc::now().to_rfc3339(),
+    }
+}
+
+fn map_gemini_subagent_status(
+    raw_status: &str,
+    killed: i64,
+    not_fully_idle: i64,
+    step_count: i64,
+    final_pass: bool,
+    ended_with_error: bool,
+) -> &'static str {
+    if killed != 0 {
+        return "killed";
+    }
+    let upper = raw_status.to_ascii_uppercase();
+    if upper.contains("ERROR") || upper.contains("FAIL") {
+        return "failed";
+    }
+    if upper.contains("CANCEL")
+        || upper.contains("STOP")
+        || upper.contains("INTERRUPT")
+        || upper.contains("ABORT")
+    {
+        return "stopped";
+    }
+    if upper.contains("RUNNING")
+        || upper.contains("PENDING")
+        || upper.contains("WAITING")
+        || not_fully_idle != 0
+    {
+        return "running";
+    }
+    if upper.contains("IDLE") || upper.contains("DONE") || upper.contains("COMPLETE") {
+        if step_count <= 0 && !final_pass {
+            return "running";
+        }
+        return if ended_with_error { "failed" } else { "completed" };
+    }
+    "running"
+}
+
+fn open_sqlite_readonly(path: &Path) -> Option<rusqlite::Connection> {
+    if !path.is_file() {
+        return None;
+    }
+    let conn = rusqlite::Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let _ = conn.busy_timeout(Duration::from_millis(200));
+    Some(conn)
+}
+
+#[derive(Debug, Clone)]
+struct TrackedGeminiSubagent {
+    tool_id: String,
+    name: String,
+    kind: String,
+    started_at: String,
+    prompt_snippet: String,
+    child_id: Option<String>,
+    closed_by_tool_result: bool,
+    transcript_offset: u64,
+    log: Vec<serde_json::Value>,
+    latest_activity: Option<String>,
+    final_response: Option<String>,
+    last_error: Option<String>,
+    ended_with_error: bool,
+    last_emitted: Option<(String, Option<String>, Option<String>, usize)>,
+}
+
+/// Live on-disk tracker for Antigravity (`agy acp`) background subagents.
+///
+/// `agy acp` emits `tool_call_update(status="completed")` for `invoke_subagent` with empty output
+/// and sends no ACP notifications when children progress or finish. It persists authoritative child
+/// lifecycle state in `<app_data_dir>/conversations/<parent>.db` (`steps`),
+/// `<app_data_dir>/conversation_summaries.db` (`conversation_summaries`), and
+/// `<app_data_dir>/brain/<child>/.system_generated/logs/transcript.jsonl`.
+struct GeminiSubagentTracker {
+    app_data_dir: PathBuf,
+    parent_native_id: String,
+    run_id: String,
+    secrets: Vec<String>,
+    turn_start_step_idx: i64,
+    preexisting_children: HashSet<String>,
+    entries: Vec<TrackedGeminiSubagent>,
+}
+
+impl GeminiSubagentTracker {
+    fn new(
+        app_data_dir: PathBuf,
+        parent_native_id: String,
+        run_id: String,
+        secrets: Vec<String>,
+    ) -> Self {
+        let turn_start_step_idx = open_sqlite_readonly(
+            &app_data_dir
+                .join("conversations")
+                .join(format!("{parent_native_id}.db")),
+        )
+        .and_then(|conn| {
+            conn.query_row("SELECT COALESCE(MAX(idx), -1) FROM steps", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .ok()
+        })
+        .unwrap_or(-1);
+        let mut preexisting_children = HashSet::new();
+        if let Some(conn) = open_sqlite_readonly(&app_data_dir.join("conversation_summaries.db")) {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT conversation_id FROM conversation_summaries WHERE parent_conversation_id = ?1",
+            ) {
+                if let Ok(rows) =
+                    stmt.query_map([parent_native_id.as_str()], |r| r.get::<_, String>(0))
+                {
+                    for cid in rows.flatten() {
+                        preexisting_children.insert(cid);
+                    }
+                }
+            }
+        }
+        Self {
+            app_data_dir,
+            parent_native_id,
+            run_id,
+            secrets,
+            turn_start_step_idx,
+            preexisting_children,
+            entries: Vec::new(),
+        }
+    }
+
+    fn record_tool_started(&mut self, tool_id: &str, tool_name: &str, raw_input: &serde_json::Value) {
+        if !is_gemini_subagent_tool_name(tool_name)
+            || self.entries.iter().any(|e| e.tool_id == tool_id)
+        {
+            return;
+        }
+        let get_str = |keys: &[&str]| -> Option<String> {
+            keys.iter().find_map(|k| {
+                raw_input
+                    .get(*k)
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+            })
+        };
+        let name = get_str(&["Role", "role", "agent_name", "TypeName", "type_name"])
+            .unwrap_or_else(|| "Antigravity subagent".to_string());
+        let kind = get_str(&["TypeName", "type_name", "agent_name"])
+            .unwrap_or_else(|| "agent".to_string());
+        let prompt_snippet = get_str(&["Prompt", "prompt"])
+            .map(|p| p.chars().take(160).collect::<String>())
+            .unwrap_or_default();
+        self.entries.push(TrackedGeminiSubagent {
+            tool_id: tool_id.to_string(),
+            name,
+            kind,
+            started_at: chrono::Utc::now().to_rfc3339(),
+            prompt_snippet,
+            child_id: None,
+            closed_by_tool_result: false,
+            transcript_offset: 0,
+            log: Vec::new(),
+            latest_activity: None,
+            final_response: None,
+            last_error: None,
+            ended_with_error: false,
+            last_emitted: None,
+        });
+    }
+
+    fn record_tool_finished(
+        &mut self,
+        tool_id: &str,
+        tool_name: &str,
+        status: &str,
+        exit_code: i64,
+        output: &str,
+    ) -> bool {
+        let Some(entry) = self.entries.iter_mut().find(|e| e.tool_id == tool_id) else {
+            return false;
+        };
+        let failed = status == "failed" || exit_code != 0;
+        if failed || !is_async_subagent_launch_output(tool_name, output) {
+            entry.closed_by_tool_result = true;
+            return false;
+        }
+        if entry.child_id.is_none() {
+            entry.child_id = extract_json_conversation_id(output);
+        }
+        true
+    }
+
+    fn has_tracked(&self) -> bool {
+        self.entries.iter().any(|e| !e.closed_by_tool_result)
+    }
+
+    fn read_child_transcript_updates(&self, entry: &mut TrackedGeminiSubagent, child_id: &str) {
+        let path = self
+            .app_data_dir
+            .join("brain")
+            .join(child_id)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        let Ok(mut file) = std::fs::File::open(&path) else {
+            return;
+        };
+        let Ok(meta) = file.metadata() else {
+            return;
+        };
+        let len = meta.len();
+        if len <= entry.transcript_offset {
+            return;
+        }
+        if file.seek(SeekFrom::Start(entry.transcript_offset)).is_err() {
+            return;
+        }
+        let to_read = (len - entry.transcript_offset).min(SUBAGENT_TRANSCRIPT_READ_LIMIT as u64) as usize;
+        let mut buf = vec![0u8; to_read];
+        let Ok(n) = file.read(&mut buf) else {
+            return;
+        };
+        buf.truncate(n);
+        let Some(last_nl) = buf.iter().rposition(|&b| b == b'\n') else {
+            return;
+        };
+        entry.transcript_offset = entry.transcript_offset.saturating_add((last_nl + 1) as u64);
+        let chunk = String::from_utf8_lossy(&buf[..=last_nl]);
+        for line in chunk.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(obj) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                continue;
+            };
+            let step_type = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            let step_status = obj.get("status").and_then(|v| v.as_str()).unwrap_or("");
+            let ts = obj
+                .get("created_at")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
+
+            if step_type == "PLANNER_RESPONSE" {
+                let tool_calls = obj.get("tool_calls").and_then(|v| v.as_array());
+                if let Some(calls) = tool_calls.filter(|c| !c.is_empty()) {
+                    entry.ended_with_error = false;
+                    for tc in calls {
+                        if let Some(label) = format_child_tool_activity(tc) {
+                            let safe = redact_secrets(&label, &self.secrets);
+                            Self::push_log(&mut entry.log, &ts, &safe);
+                            entry.latest_activity = Some(safe);
+                        }
+                    }
+                } else if let Some(content) = obj
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let safe = compact_subagent_text(&redact_secrets(content, &self.secrets), 240);
+                    if !safe.is_empty() {
+                        entry.ended_with_error = false;
+                        entry.final_response = Some(safe.clone());
+                        entry.latest_activity = Some(safe.clone());
+                        Self::push_log(&mut entry.log, &ts, &safe);
+                    }
+                }
+            } else if step_status.eq_ignore_ascii_case("ERROR")
+                || step_type.eq_ignore_ascii_case("ERROR")
+            {
+                entry.ended_with_error = true;
+                if let Some(content) = obj
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let safe = compact_subagent_text(&redact_secrets(content, &self.secrets), 240);
+                    if !safe.is_empty() {
+                        entry.last_error = Some(safe.clone());
+                        Self::push_log(&mut entry.log, &ts, &safe);
+                    }
+                }
+            }
+        }
+    }
+
+    fn push_log(log: &mut Vec<serde_json::Value>, ts: &str, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let dup = log
+            .last()
+            .and_then(|v| v.get("text"))
+            .and_then(|v| v.as_str())
+            == Some(text);
+        if dup {
+            return;
+        }
+        log.push(serde_json::json!({ "ts": ts, "text": text }));
+        if log.len() > SUBAGENT_LOG_LIMIT {
+            let overflow = log.len() - SUBAGENT_LOG_LIMIT;
+            log.drain(..overflow);
+        }
+    }
+
+    fn resolve_unmapped_tool_ids(&mut self, summary_child_ids: &[String]) {
+        if !self
+            .entries
+            .iter()
+            .any(|e| !e.closed_by_tool_result && e.child_id.is_none())
+        {
+            return;
+        }
+        let parent_db = self
+            .app_data_dir
+            .join("conversations")
+            .join(format!("{}.db", self.parent_native_id));
+        if let Some(conn) = open_sqlite_readonly(&parent_db) {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT metadata, step_payload FROM steps \
+                 WHERE idx > ?1 AND instr(CAST(step_payload AS BLOB), CAST('\"conversationId\"' AS BLOB)) > 0 \
+                 ORDER BY idx ASC",
+            ) {
+                if let Ok(rows) = stmt.query_map([self.turn_start_step_idx], |r| {
+                    Ok((
+                        r.get::<_, Option<Vec<u8>>>(0)?,
+                        r.get::<_, Option<Vec<u8>>>(1)?,
+                    ))
+                }) {
+                    for (meta, payload) in rows.flatten() {
+                        let payload_str = payload
+                            .as_deref()
+                            .map(|b| String::from_utf8_lossy(b))
+                            .unwrap_or_default();
+                        let Some(cid) = extract_json_conversation_id(&payload_str) else {
+                            continue;
+                        };
+                        if self.entries.iter().any(|e| e.child_id.as_deref() == Some(cid.as_str())) {
+                            continue;
+                        }
+                        let meta_str = meta
+                            .as_deref()
+                            .map(|b| String::from_utf8_lossy(b))
+                            .unwrap_or_default();
+                        if let Some(entry) = self.entries.iter_mut().find(|e| {
+                            !e.closed_by_tool_result
+                                && e.child_id.is_none()
+                                && (meta_str.contains(&e.tool_id)
+                                    || payload_str.contains(&e.tool_id))
+                        }) {
+                            entry.child_id = Some(cid);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Fallback: match any remaining unmapped tool call against new child transcripts' step 0 prompt.
+        let already_mapped: HashSet<String> = self
+            .entries
+            .iter()
+            .filter_map(|e| e.child_id.clone())
+            .collect();
+        let unmapped_children: Vec<String> = summary_child_ids
+            .iter()
+            .filter(|cid| !self.preexisting_children.contains(*cid) && !already_mapped.contains(*cid))
+            .cloned()
+            .collect();
+        if unmapped_children.is_empty() {
+            return;
+        }
+        let mut claimed: HashSet<String> = HashSet::new();
+        for entry in &mut self.entries {
+            if entry.closed_by_tool_result || entry.child_id.is_some() || entry.prompt_snippet.is_empty() {
+                continue;
+            }
+            for cid in &unmapped_children {
+                if claimed.contains(cid) {
+                    continue;
+                }
+                let path = self
+                    .app_data_dir
+                    .join("brain")
+                    .join(cid)
+                    .join(".system_generated")
+                    .join("logs")
+                    .join("transcript.jsonl");
+                let Ok(mut f) = std::fs::File::open(&path) else {
+                    continue;
+                };
+                let mut head = vec![0u8; 4096];
+                let Ok(n) = f.read(&mut head) else {
+                    continue;
+                };
+                head.truncate(n);
+                if String::from_utf8_lossy(&head).contains(&entry.prompt_snippet) {
+                    entry.child_id = Some(cid.clone());
+                    claimed.insert(cid.clone());
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Poll Antigravity's local SQLite & child transcripts and return new `subagent_state` events
+    /// for every subagent whose status, activity, summary, or log changed.
+    fn poll_events(&mut self, final_pass: bool, fallback_terminal_status: Option<&str>) -> Vec<Event> {
+        if !self.has_tracked() {
+            return Vec::new();
+        }
+        struct SummaryRow {
+            conversation_id: String,
+            agent_name: String,
+            status: String,
+            step_count: i64,
+            not_fully_idle: i64,
+            killed: i64,
+            last_modified_time: String,
+        }
+        let mut summaries: HashMap<String, SummaryRow> = HashMap::new();
+        let mut summary_ids: Vec<String> = Vec::new();
+        if let Some(conn) = open_sqlite_readonly(&self.app_data_dir.join("conversation_summaries.db"))
+        {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT conversation_id, agent_name, status, step_count, not_fully_idle, killed, last_modified_time \
+                 FROM conversation_summaries WHERE parent_conversation_id = ?1",
+            ) {
+                if let Ok(rows) = stmt.query_map([self.parent_native_id.as_str()], |r| {
+                    Ok(SummaryRow {
+                        conversation_id: r.get::<_, String>(0)?,
+                        agent_name: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                        status: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                        step_count: r.get::<_, Option<i64>>(3)?.unwrap_or(0),
+                        not_fully_idle: r.get::<_, Option<i64>>(4)?.unwrap_or(0),
+                        killed: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
+                        last_modified_time: r.get::<_, Option<String>>(6)?.unwrap_or_default(),
+                    })
+                }) {
+                    for row in rows.flatten() {
+                        summary_ids.push(row.conversation_id.clone());
+                        summaries.insert(row.conversation_id.clone(), row);
+                    }
+                }
+            }
+        }
+
+        self.resolve_unmapped_tool_ids(&summary_ids);
+
+        let mut events = Vec::new();
+        let app_dir_entries = std::mem::take(&mut self.entries);
+        let mut updated_entries = Vec::with_capacity(app_dir_entries.len());
+        for mut entry in app_dir_entries {
+            if entry.closed_by_tool_result {
+                updated_entries.push(entry);
+                continue;
+            }
+            let mapped_child = entry.child_id.clone();
+            let summary_opt = mapped_child.as_deref().and_then(|cid| summaries.get(cid));
+            if let Some(ref cid) = mapped_child {
+                self.read_child_transcript_updates(&mut entry, cid);
+            }
+
+            let (status_str, ev_ts, resolved_kind) = match summary_opt {
+                Some(row) => {
+                    let mut st = map_gemini_subagent_status(
+                        &row.status,
+                        row.killed,
+                        row.not_fully_idle,
+                        row.step_count,
+                        final_pass,
+                        entry.ended_with_error,
+                    );
+                    if final_pass && st == "running" {
+                        if let Some(fb) = fallback_terminal_status {
+                            st = match fb {
+                                "stopped" => "stopped",
+                                "failed" => "failed",
+                                "killed" => "killed",
+                                _ => "completed",
+                            };
+                        }
+                    }
+                    let ts = if st == "running" {
+                        chrono::Utc::now().to_rfc3339()
+                    } else {
+                        normalize_sqlite_rfc3339(&row.last_modified_time, &entry.started_at)
+                    };
+                    let kind = if !entry.kind.is_empty() && entry.kind != "agent" {
+                        entry.kind.clone()
+                    } else if !row.agent_name.trim().is_empty() {
+                        row.agent_name.trim().to_string()
+                    } else {
+                        "agent".to_string()
+                    };
+                    (Some(st), ts, kind)
+                }
+                None if final_pass => {
+                    let already_terminal = entry
+                        .last_emitted
+                        .as_ref()
+                        .is_some_and(|(st, _, _, _)| st != "running" && st != "starting");
+                    if already_terminal {
+                        (None, String::new(), entry.kind.clone())
+                    } else {
+                        let st = match fallback_terminal_status.unwrap_or("completed") {
+                            "stopped" => "stopped",
+                            "failed" => "failed",
+                            "killed" => "killed",
+                            _ => "completed",
+                        };
+                        (Some(st), chrono::Utc::now().to_rfc3339(), entry.kind.clone())
+                    }
+                }
+                None => (None, String::new(), entry.kind.clone()),
+            };
+
+            if let Some(status) = status_str {
+                let is_terminal = status != "running" && status != "starting";
+                let summary_text = if is_terminal {
+                    match status {
+                        "failed" => entry.last_error.clone().or_else(|| entry.final_response.clone()),
+                        "stopped" => Some("Parent turn stopped".to_string()),
+                        "killed" => Some("Subagent killed".to_string()),
+                        _ => entry.final_response.clone(),
+                    }
+                } else {
+                    None
+                };
+                let activity_text = if is_terminal {
+                    summary_text.clone().or_else(|| {
+                        Some(match status {
+                            "failed" => "Subagent failed".to_string(),
+                            "stopped" => "Parent turn stopped".to_string(),
+                            "killed" => "Subagent killed".to_string(),
+                            _ => "Subagent completed".to_string(),
+                        })
+                    })
+                } else {
+                    entry
+                        .latest_activity
+                        .clone()
+                        .or_else(|| Some("Running in the background".to_string()))
+                };
+                let fingerprint = (
+                    status.to_string(),
+                    activity_text.clone(),
+                    summary_text.clone(),
+                    entry.log.len(),
+                );
+                if entry.last_emitted.as_ref() != Some(&fingerprint) {
+                    let subagent_id = mapped_child
+                        .clone()
+                        .unwrap_or_else(|| entry.tool_id.clone());
+                    let mut ev = Event {
+                        event_type: "subagent_state".into(),
+                        ts: ev_ts,
+                        run_id: Some(self.run_id.clone()),
+                        backend: Some(Backend::Gemini),
+                        subagent_id: Some(subagent_id.clone()),
+                        ..Default::default()
+                    };
+                    ev.extra
+                        .insert("subagent_tool_id".into(), serde_json::json!(&entry.tool_id));
+                    ev.extra
+                        .insert("subagent_name".into(), serde_json::json!(&entry.name));
+                    ev.extra
+                        .insert("subagent_kind".into(), serde_json::json!(&resolved_kind));
+                    ev.extra
+                        .insert("subagent_status".into(), serde_json::json!(status));
+                    ev.extra.insert(
+                        "subagent_started_at".into(),
+                        serde_json::json!(&entry.started_at),
+                    );
+                    if let Some(ref cid) = mapped_child {
+                        ev.extra
+                            .insert("subagent_provider_ref".into(), serde_json::json!(cid));
+                    }
+                    if let Some(ref act) = activity_text {
+                        ev.extra
+                            .insert("subagent_activity".into(), serde_json::json!(act));
+                    }
+                    if let Some(ref sum) = summary_text {
+                        ev.extra
+                            .insert("subagent_summary".into(), serde_json::json!(sum));
+                    }
+                    if !entry.log.is_empty() {
+                        ev.extra
+                            .insert("subagent_log".into(), serde_json::Value::Array(entry.log.clone()));
+                    }
+                    entry.last_emitted = Some(fingerprint);
+                    events.push(ev);
+                }
+            }
+            updated_entries.push(entry);
+        }
+        self.entries = updated_entries;
+        events
+    }
+}
+
 struct AcpTurnProjector {
     run_id: String,
     secrets: Vec<String>,
@@ -1322,6 +2060,7 @@ struct AcpTurnProjector {
     parts: Vec<String>,
     attempt_text_acc: String,
     attempt_tool_finished: bool,
+    subagent_tracker: Option<(Arc<Mutex<GeminiSubagentTracker>>, Arc<Notify>)>,
 }
 
 impl AcpTurnProjector {
@@ -1344,6 +2083,7 @@ impl AcpTurnProjector {
             parts: Vec::new(),
             attempt_text_acc: String::new(),
             attempt_tool_finished: false,
+            subagent_tracker: None,
         }
     }
 
@@ -1621,6 +2361,9 @@ impl AcpTurnProjector {
                         self.tool_kinds.insert(call_id.to_string(), tk.to_string());
                     }
                     self.calls.insert(call_id.to_string(), tool.clone());
+                    if let Some((ref tracker, _)) = self.subagent_tracker {
+                        tracker.lock().record_tool_started(call_id, &name, &raw_input);
+                    }
                     let ev = Event {
                         event_type: "tool_started".into(),
                         run_id: Some(self.run_id.clone()),
@@ -1683,6 +2426,18 @@ impl AcpTurnProjector {
                             .and_then(|v| v.as_i64())
                             .unwrap_or(if status == "failed" { 1 } else { 0 });
                         let truncated: String = output_str.chars().take(12000).collect();
+                        let tname_ref = tool.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                        if let Some((ref tracker, ref notify)) = self.subagent_tracker {
+                            if tracker.lock().record_tool_finished(
+                                call_id,
+                                tname_ref,
+                                status,
+                                exit_code,
+                                &truncated,
+                            ) {
+                                notify.notify_one();
+                            }
+                        }
                         let ev = Event {
                             event_type: "tool_finished".into(),
                             run_id: Some(self.run_id.clone()),
@@ -2686,6 +3441,7 @@ pub async fn run_gemini_acp_turn(
         let mut attempt_error: Option<String> = None;
         let mut startup_phase = true;
         let mut startup_timed_out = false;
+        let mut subagent_tracker: Option<Arc<Mutex<GeminiSubagentTracker>>> = None;
 
         if let (Some(mut child_in), Some(child_out)) = (stdin.take(), stdout) {
             let mut lines = BufReader::new(child_out).lines();
@@ -3372,7 +4128,69 @@ pub async fn run_gemini_acp_turn(
                     }
                 }
 
-                // 5. session/prompt with per-attempt timeout & live mid-turn steering
+                // 5. session/prompt with per-attempt timeout, live mid-turn steering & subagent watcher
+                let tracker_app_dir = isolated_app_dir
+                    .clone()
+                    .or_else(|| home.as_deref().map(gemini_history::store_dir));
+                let mut subagent_watch_handle: Option<(watch::Sender<bool>, tokio::task::JoinHandle<()>)> = None;
+                if let Some(app_dir) = tracker_app_dir {
+                    let open_id_bg = open_id.clone();
+                    let run_id_bg = run_id.clone();
+                    let secrets_bg = turn_secrets.clone();
+                    if let Ok(built) = tokio::task::spawn_blocking(move || {
+                        GeminiSubagentTracker::new(app_dir, open_id_bg, run_id_bg, secrets_bg)
+                    })
+                    .await
+                    {
+                        let tracker = Arc::new(Mutex::new(built));
+                        let notify = Arc::new(Notify::new());
+                        projector.subagent_tracker = Some((Arc::clone(&tracker), Arc::clone(&notify)));
+                        subagent_tracker = Some(Arc::clone(&tracker));
+                        let (stop_tx, mut stop_rx) = watch::channel(false);
+                        let watch_store = Arc::clone(&store);
+                        let watch_sid = session_id.clone();
+                        let handle = tokio::spawn(async move {
+                            loop {
+                                tokio::select! {
+                                    biased;
+                                    _ = stop_rx.changed() => {
+                                        if *stop_rx.borrow() {
+                                            break;
+                                        }
+                                    }
+                                    _ = notify.notified() => {}
+                                }
+                                loop {
+                                    if *stop_rx.borrow() {
+                                        break;
+                                    }
+                                    let tracker_bg = Arc::clone(&tracker);
+                                    let emitted = tokio::task::spawn_blocking(move || {
+                                        tracker_bg.lock().poll_events(false, None)
+                                    })
+                                    .await
+                                    .unwrap_or_default();
+                                    for ev in emitted {
+                                        let _ = watch_store.emit_runner_event(&watch_sid, ev, 4096);
+                                    }
+                                    tokio::select! {
+                                        biased;
+                                        _ = stop_rx.changed() => {
+                                            if *stop_rx.borrow() {
+                                                break;
+                                            }
+                                        }
+                                        _ = tokio::time::sleep(SUBAGENT_POLL_INTERVAL) => {}
+                                    }
+                                }
+                                if *stop_rx.borrow() {
+                                    break;
+                                }
+                            }
+                        });
+                        subagent_watch_handle = Some((stop_tx, handle));
+                    }
+                }
                 let (steer_tx, mut steer_rx) = mpsc::channel::<GeminiSteerRequest>(1);
                 let mut attempt_steers: Vec<String> = Vec::new();
                 active_steer_queues()
@@ -3401,6 +4219,11 @@ pub async fn run_gemini_acp_turn(
                     full_access,
                 )
                 .await;
+                projector.subagent_tracker = None;
+                if let Some((stop_tx, handle)) = subagent_watch_handle.take() {
+                    let _ = stop_tx.send(true);
+                    let _ = handle.await;
+                }
                 let mut queues = active_steer_queues().lock();
                 if queues.get(&session_id).map(|(r, _)| r == &run_id).unwrap_or(false) {
                     queues.remove(&session_id);
@@ -3465,6 +4288,26 @@ pub async fn run_gemini_acp_turn(
             _ => String::new(),
         };
         gateway.revoke();
+
+        if let Some(tracker) = subagent_tracker.take() {
+            let fallback_status = if stopped {
+                "stopped"
+            } else if attempt_error.is_some()
+                || !exit_status.map(|s| s.success()).unwrap_or(false)
+            {
+                "failed"
+            } else {
+                "completed"
+            };
+            let final_events = tokio::task::spawn_blocking(move || {
+                tracker.lock().poll_events(true, Some(fallback_status))
+            })
+            .await
+            .unwrap_or_default();
+            for ev in final_events {
+                let _ = store.emit_runner_event(&session_id, ev, 4096);
+            }
+        }
 
         if !(stopped && startup_phase) {
             if let (Some(ref h), Some(ref app_dir), Some(ref nid)) = (&home, &isolated_app_dir, &native_id)
@@ -5311,5 +6154,267 @@ while True:
         assert!(evs.iter().any(|e| e.event_type == "gemini_interaction_resolved"));
         let fin = evs.iter().find(|e| e.event_type == "turn_finished").unwrap();
         assert_eq!(fin.result_text.as_deref(), Some("CHOSEN:2"));
+    }
+
+    #[test]
+    fn gemini_subagent_tracker_reconciles_live_completions_revivals_kills_and_redaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let app_dir = dir.path();
+        std::fs::create_dir_all(app_dir.join("conversations")).unwrap();
+
+        let parent_id = "5d20a17a-1cea-4eb6-b8f3-8221ae7ad1e7";
+        let old_child_id = "00000000-0000-4000-8000-000000000001";
+        let child_a = "c03f888e-dd38-48fe-ad1a-2fdeeb607afc";
+        let child_b = "f1f01ef9-841f-4d3e-8f53-e766bdd4ed1e";
+
+        let parent_db_path = app_dir.join("conversations").join(format!("{parent_id}.db"));
+        let pconn = rusqlite::Connection::open(&parent_db_path).unwrap();
+        pconn
+            .execute(
+                "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB, step_payload BLOB)",
+                [],
+            )
+            .unwrap();
+        pconn
+            .execute(
+                "INSERT INTO steps VALUES (0, 132, 3, ?1, ?2)",
+                rusqlite::params![
+                    b"call_old_turn".as_slice(),
+                    format!(r#"Created the following subagent: {{"conversationId": "{old_child_id}"}}"#).as_bytes(),
+                ],
+            )
+            .unwrap();
+
+        let sum_db_path = app_dir.join("conversation_summaries.db");
+        let sconn = rusqlite::Connection::open(&sum_db_path).unwrap();
+        sconn
+            .execute(
+                "CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    agent_name TEXT,
+                    parent_conversation_id TEXT,
+                    status TEXT,
+                    step_count INTEGER,
+                    not_fully_idle INTEGER,
+                    killed INTEGER,
+                    last_modified_time TEXT
+                )",
+                [],
+            )
+            .unwrap();
+        sconn
+            .execute(
+                "INSERT INTO conversation_summaries VALUES (?1, 'research', ?2, 'CASCADE_RUN_STATUS_IDLE', 12, 0, 0, '2026-12-09 09:00:00+00:00')",
+                rusqlite::params![old_child_id, parent_id],
+            )
+            .unwrap();
+
+        let mut tracker = GeminiSubagentTracker::new(
+            app_dir.to_path_buf(),
+            parent_id.into(),
+            "run_sub_1".into(),
+            vec!["SUPER_SECRET_TOKEN".into()],
+        );
+        tracker.record_tool_started(
+            "call_a",
+            "invoke_subagent",
+            &serde_json::json!({ "Role": "Auditor A", "TypeName": "research", "Prompt": "Audit A" }),
+        );
+        assert!(tracker.record_tool_finished("call_a", "invoke_subagent", "completed", 0, ""));
+        tracker.record_tool_started(
+            "call_b",
+            "invoke_subagent",
+            &serde_json::json!({ "Role": "Auditor B", "TypeName": "research", "Prompt": "Audit B" }),
+        );
+        assert!(tracker.record_tool_finished("call_b", "invoke_subagent", "completed", 0, ""));
+
+        // Parent DB maps call_a -> child_a and call_b -> child_b; both start running.
+        pconn
+            .execute(
+                "INSERT INTO steps VALUES (1, 132, 3, ?1, ?2)",
+                rusqlite::params![
+                    b"meta call_a".as_slice(),
+                    format!(r#"Created the following subagent: {{"conversationId": "{child_a}"}}"#).as_bytes(),
+                ],
+            )
+            .unwrap();
+        pconn
+            .execute(
+                "INSERT INTO steps VALUES (2, 132, 3, ?1, ?2)",
+                rusqlite::params![
+                    b"meta call_b".as_slice(),
+                    format!(r#"Created the following subagent: {{"conversationId": "{child_b}"}}"#).as_bytes(),
+                ],
+            )
+            .unwrap();
+        sconn
+            .execute(
+                "INSERT INTO conversation_summaries VALUES (?1, 'research', ?2, 'CASCADE_RUN_STATUS_RUNNING', 1, 1, 0, '2026-12-09 09:32:00+00:00')",
+                rusqlite::params![child_a, parent_id],
+            )
+            .unwrap();
+        sconn
+            .execute(
+                "INSERT INTO conversation_summaries VALUES (?1, 'research', ?2, 'CASCADE_RUN_STATUS_RUNNING', 1, 1, 0, '2026-12-09 09:32:00+00:00')",
+                rusqlite::params![child_b, parent_id],
+            )
+            .unwrap();
+
+        let logs_a = app_dir
+            .join("brain")
+            .join(child_a)
+            .join(".system_generated/logs");
+        std::fs::create_dir_all(&logs_a).unwrap();
+        std::fs::write(
+            logs_a.join("transcript.jsonl"),
+            serde_json::json!({
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-09T09:32:05Z",
+                "tool_calls": [{
+                    "name": "run_command",
+                    "args": { "toolSummary": "\"Inspect SUPER_SECRET_TOKEN\"" }
+                }]
+            })
+            .to_string()
+                + "\n",
+        )
+        .unwrap();
+
+        let evs1 = tracker.poll_events(false, None);
+        assert_eq!(evs1.len(), 2, "must ignore preexisting child from earlier turn");
+        let a1 = evs1
+            .iter()
+            .find(|e| e.subagent_id.as_deref() == Some(child_a))
+            .unwrap();
+        assert_eq!(a1.extra["subagent_tool_id"], "call_a");
+        assert_eq!(a1.extra["subagent_name"], "Auditor A");
+        assert_eq!(a1.extra["subagent_status"], "running");
+        assert_eq!(a1.extra["subagent_activity"], "run_command: Inspect [redacted]");
+
+        // No change -> deduplicated (no spam events).
+        assert!(tracker.poll_events(false, None).is_empty());
+
+        // Child A finishes while Child B is still running!
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(logs_a.join("transcript.jsonl"))
+            .unwrap();
+        use std::io::Write;
+        writeln!(
+            f,
+            "{}",
+            serde_json::json!({
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-09T09:35:00Z",
+                "content": "Audit A finished cleanly with 3 findings."
+            })
+        )
+        .unwrap();
+        sconn
+            .execute(
+                "UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_IDLE', step_count=4, not_fully_idle=0, last_modified_time='2026-12-09 09:35:00+00:00' WHERE conversation_id=?1",
+                rusqlite::params![child_a],
+            )
+            .unwrap();
+
+        let evs2 = tracker.poll_events(false, None);
+        assert_eq!(evs2.len(), 1);
+        assert_eq!(evs2[0].subagent_id.as_deref(), Some(child_a));
+        assert_eq!(evs2[0].extra["subagent_status"], "completed");
+        assert_eq!(
+            evs2[0].extra["subagent_summary"],
+            "Audit A finished cleanly with 3 findings."
+        );
+
+        // Child A is revived in the same turn, then finishes again; Child B is killed.
+        sconn
+            .execute(
+                "UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_RUNNING', step_count=5, not_fully_idle=1 WHERE conversation_id=?1",
+                rusqlite::params![child_a],
+            )
+            .unwrap();
+        sconn
+            .execute(
+                "UPDATE conversation_summaries SET killed=1, not_fully_idle=0 WHERE conversation_id=?1",
+                rusqlite::params![child_b],
+            )
+            .unwrap();
+        let evs3 = tracker.poll_events(false, None);
+        assert_eq!(evs3.len(), 2);
+        assert_eq!(
+            evs3.iter()
+                .find(|e| e.subagent_id.as_deref() == Some(child_a))
+                .unwrap()
+                .extra["subagent_status"],
+            "running"
+        );
+        assert_eq!(
+            evs3.iter()
+                .find(|e| e.subagent_id.as_deref() == Some(child_b))
+                .unwrap()
+                .extra["subagent_status"],
+            "killed"
+        );
+
+        // Final reconcile on user Stop closes revived Child A as stopped while keeping Child B killed.
+        let evs4 = tracker.poll_events(true, Some("stopped"));
+        assert_eq!(evs4.len(), 1);
+        assert_eq!(evs4[0].subagent_id.as_deref(), Some(child_a));
+        assert_eq!(evs4[0].extra["subagent_status"], "stopped");
+
+        // Regression: parallel steps written to parent DB before the second tool_started arrives
+        // over ACP stdout must still resolve when the second tool_started is recorded later.
+        let mut tracker2 = GeminiSubagentTracker::new(
+            app_dir.to_path_buf(),
+            parent_id.into(),
+            "run_sub_2".into(),
+            Vec::new(),
+        );
+        let child_c = "11111111-2222-4333-8444-555555555555";
+        let child_d = "22222222-3333-4444-8555-666666666666";
+        pconn
+            .execute(
+                "INSERT INTO steps VALUES (3, 132, 3, ?1, ?2)",
+                rusqlite::params![
+                    b"meta call_c".as_slice(),
+                    format!(r#"Created the following subagent: {{"conversationId": "{child_c}"}}"#).as_bytes(),
+                ],
+            )
+            .unwrap();
+        pconn
+            .execute(
+                "INSERT INTO steps VALUES (4, 132, 3, ?1, ?2)",
+                rusqlite::params![
+                    b"meta call_d".as_slice(),
+                    format!(r#"Created the following subagent: {{"conversationId": "{child_d}"}}"#).as_bytes(),
+                ],
+            )
+            .unwrap();
+        sconn
+            .execute(
+                "INSERT INTO conversation_summaries VALUES (?1, 'research', ?2, 'CASCADE_RUN_STATUS_RUNNING', 1, 1, 0, '2026-12-09 09:40:00+00:00')",
+                rusqlite::params![child_c, parent_id],
+            )
+            .unwrap();
+        sconn
+            .execute(
+                "INSERT INTO conversation_summaries VALUES (?1, 'research', ?2, 'CASCADE_RUN_STATUS_RUNNING', 1, 1, 0, '2026-12-09 09:40:00+00:00')",
+                rusqlite::params![child_d, parent_id],
+            )
+            .unwrap();
+        tracker2.record_tool_started("call_c", "invoke_subagent", &serde_json::json!({ "Role": "Worker C" }));
+        assert!(tracker2.record_tool_finished("call_c", "invoke_subagent", "completed", 0, ""));
+        let evs5 = tracker2.poll_events(false, None);
+        assert_eq!(evs5.len(), 1);
+        assert_eq!(evs5[0].subagent_id.as_deref(), Some(child_c));
+
+        tracker2.record_tool_started("call_d", "invoke_subagent", &serde_json::json!({ "Role": "Worker D" }));
+        assert!(tracker2.record_tool_finished("call_d", "invoke_subagent", "completed", 0, ""));
+        let evs6 = tracker2.poll_events(false, None);
+        assert_eq!(evs6.len(), 1);
+        assert_eq!(evs6[0].subagent_id.as_deref(), Some(child_d));
+        assert_eq!(evs6[0].extra["subagent_tool_id"], "call_d");
     }
 }

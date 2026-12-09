@@ -97,6 +97,7 @@ export function subagentsFromEvents(events: Event[], ownerBackend?: SubagentBack
   // A Cursor sub-agent's server state is folded from the chat's own tool and turn events, and it arrives with the
   // 5 s snapshot poll. So a chat event newer than the latest state received (its seq, by agent key) is applied.
   const cursorStateSeqs = new Map<string, number>()
+  const geminiStateSeqs = new Map<string, number>()
   const agentStartSeqs = new Map<string, number>()
   const confirmedProviderRefs = new Set<string>()
   const requestedResumeRefs = new Map<string, string>()
@@ -191,7 +192,7 @@ export function subagentsFromEvents(events: Event[], ownerBackend?: SubagentBack
         || (projectedToolId ? toolKeys.get(toolAlias(backend, runId, projectedToolId)) : undefined)
         || (backend === 'cursor' ? toolKeys.get(toolAlias(backend, runId, childId)) : undefined)
       )
-      const allowFuzzyFallback = backend !== 'cursor' && !(backend === 'claude' && projectedToolId)
+      const allowFuzzyFallback = backend !== 'cursor' && !((backend === 'claude' || backend === 'gemini') && projectedToolId)
       const fallback = allowFuzzyFallback ? [...agents.values()]
         .filter(candidate => (
           candidate.backend === backend
@@ -238,6 +239,7 @@ export function subagentsFromEvents(events: Event[], ownerBackend?: SubagentBack
       if (event.subagent_log?.length) agent.log = event.subagent_log.slice(-LOG_LIMIT)
       authoritativeKeys.add(key)
       if (backend === 'cursor') cursorStateSeqs.set(key, event.seq)
+      if (backend === 'gemini') geminiStateSeqs.set(key, event.seq)
       agentStartSeqs.set(key, Math.min(agentStartSeqs.get(key) ?? event.seq, event.seq))
       taskKeys.set(taskAlias(backend, childId, runId), key)
       if (projectedToolId) toolKeys.set(toolAlias(backend, runId, projectedToolId), key)
@@ -458,7 +460,11 @@ export function subagentsFromEvents(events: Event[], ownerBackend?: SubagentBack
       for (const agent of agents.values()) {
         if (
           agent.backend === 'codex'
-          || (agent.backend === 'cursor' ? event.seq <= (cursorStateSeqs.get(agent.key) ?? -1) : authoritativeKeys.has(agent.key))
+          || (agent.backend === 'cursor'
+            ? event.seq <= (cursorStateSeqs.get(agent.key) ?? -1)
+            : agent.backend === 'gemini'
+              ? event.seq <= (geminiStateSeqs.get(agent.key) ?? -1)
+              : authoritativeKeys.has(agent.key))
           || agent.runId !== runId
           || !ACTIVE_STATUSES.has(agent.status)
         ) continue
