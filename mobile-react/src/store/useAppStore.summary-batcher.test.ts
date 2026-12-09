@@ -87,6 +87,33 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     serverSessions = serverSessions.filter(s => s.id !== deletedId)
     return new Response(JSON.stringify({ deleted: true }), { status: 200, headers: { 'Content-Type': 'application/json' } })
   }
+  if (init?.method === 'POST' && url.endsWith('/api/sessions')) {
+    const body = JSON.parse(String(init.body ?? '{}')) as { title?: string; folder?: string; cwd?: string; backend?: Session['backend'] }
+    const created = makeSession('created-via-stream-race', {
+      title: body.title || 'New chat',
+      folder: body.folder || 'General',
+      cwd: body.cwd || '/work',
+      backend: body.backend || 'gemini',
+      gemini_permission_mode: 'full_access',
+    })
+    serverSessions = [...serverSessions, created]
+    // Simulate Rust v2 store.create_session broadcasting session_summary before the HTTP response completes.
+    const { gemini_permission_mode: _stripped, ...summary } = created
+    streamHandlers?.onSession(summary)
+    return new Response(JSON.stringify({ session: created, id: created.id }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+  }
+  if (init?.method === 'POST' && url.includes('/api/sessions/') && url.endsWith('/fork')) {
+    const forked = makeSession('forked-via-stream-race', {
+      title: 'Forked chat',
+      folder: 'HeroRun',
+      backend: 'gemini',
+      gemini_permission_mode: 'full_access',
+    })
+    serverSessions = [...serverSessions, forked]
+    const { gemini_permission_mode: _stripped, ...summary } = forked
+    streamHandlers?.onSession(summary)
+    return new Response(JSON.stringify({ session: forked }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+  }
   if (url.endsWith('/api/surfaces')) {
     return new Response(JSON.stringify({ surfaces: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } })
   }
@@ -216,6 +243,50 @@ try {
     await new Promise(resolve => setTimeout(resolve, 70))
     assert.equal(useAppStore.getState().sessions.some(s => s.id === 'chat-0'), false, 'deleted session must not resurrect')
     assert.equal(useAppStore.getState().sessions.find(s => s.id === 'chat-1')?.title, 'Sibling Updated')
+  })
+
+  await test('session_summary pushed before POST /api/sessions or /fork returns does not create duplicate chat rows', async () => {
+    assert.ok(streamHandlers)
+    // Small workspace (<32 chats): applyPushedSessionSummary flushes synchronously before fetch resolves.
+    const parent = makeSession('existing-chat', { folder: 'HeroRun', backend: 'gemini' })
+    const sibling = makeSession('sibling-chat', { folder: 'HeroRun', backend: 'cursor' })
+    serverSessions = [parent, sibling]
+    const originalSelectSession = useAppStore.getState().selectSession
+    useAppStore.setState({
+      sessions: [parent, sibling],
+      selectedSessionId: parent.id,
+      health: {
+        ...health,
+        capabilities: {
+          ...health.capabilities,
+          gemini_backend: { available: true, version: 1 },
+        },
+      },
+      runtime: {
+        backends: {
+          gemini: { available: true, models: [{ value: 'gemini-4', label: 'Gemini 4' }], efforts: [] },
+        },
+      },
+      selectSession: async sessionId => {
+        useAppStore.setState({ selectedSessionId: sessionId })
+      },
+    })
+    try {
+      const generation = useAppStore.getState().profileGeneration
+      assert.equal(await useAppStore.getState().quickCreateSession(generation, { folder: 'HeroRun', backend: 'gemini' }), true)
+      const createdMatches = useAppStore.getState().sessions.filter(s => s.id === 'created-via-stream-race')
+      assert.equal(createdMatches.length, 1, 'exactly one row exists for the created AGY chat')
+      assert.equal(createdMatches[0]?.gemini_permission_mode, 'full_access')
+      assert.equal(useAppStore.getState().selectedSessionId, 'created-via-stream-race')
+
+      await useAppStore.getState().forkSession(parent.id, generation)
+      const forkedMatches = useAppStore.getState().sessions.filter(s => s.id === 'forked-via-stream-race')
+      assert.equal(forkedMatches.length, 1, 'exactly one row exists for the forked chat')
+      assert.equal(forkedMatches[0]?.gemini_permission_mode, 'full_access')
+      assert.equal(useAppStore.getState().selectedSessionId, 'forked-via-stream-race')
+    } finally {
+      useAppStore.setState({ selectSession: originalSelectSession })
+    }
   })
   } finally {
     AgentServerClient.prototype.sessionSummaryStream = originalSessionSummaryStream

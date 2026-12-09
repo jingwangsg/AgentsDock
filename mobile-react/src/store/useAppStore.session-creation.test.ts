@@ -277,6 +277,78 @@ try {
   nextForkGate.resolve({ session: { ...selected, id: 'next-profile-fork' } })
   await nextFork
   assert.equal(useAppStore.getState().selectedSessionId, 'next-profile-fork')
+
+  // Rust v2 servers broadcast session_summary before POST /api/sessions resolves
+  // (and a concurrent sessions refresh can also list the new chat early). The
+  // create response must upsert by session ID instead of appending a duplicate row.
+  resetCreation({
+    health: { ok: true, default_cwd: '/server/default', capabilities: { gemini_backend: { available: true, version: 1 } } },
+    runtime: { backends: { gemini: { available: true, models: [{ value: 'gemini-4', label: 'Gemini 4' }], efforts: [] } } },
+  })
+  const summaryRaceGeneration = useAppStore.getState().profileGeneration
+  const summaryRaceGate = deferred<Session>()
+  client.createSession = input => { requests.push({ ...input }); return summaryRaceGate.promise }
+  const summaryRaceCreate = useAppStore.getState().quickCreateSession(summaryRaceGeneration, { folder: 'HeroRun', backend: 'gemini' })
+  const pushedAgySummary: Session = {
+    id: 'agy-summary-first',
+    title: 'New chat',
+    folder: 'HeroRun',
+    cwd: '/work/research',
+    backend: 'gemini',
+    model: '',
+    effort: '',
+    latest_event_seq: 2,
+    latest_event_type: 'turn_started',
+  }
+  useAppStore.setState(state => ({ sessions: [...state.sessions, pushedAgySummary] }))
+  summaryRaceGate.resolve({
+    ...pushedAgySummary,
+    gemini_permission_mode: 'full_access',
+    latest_event_seq: 0,
+    latest_event_type: undefined,
+  })
+  assert.equal(await summaryRaceCreate, true)
+  const agyMatches = useAppStore.getState().sessions.filter(session => session.id === 'agy-summary-first')
+  assert.equal(agyMatches.length, 1, 'createSession must not duplicate a chat already added by session_summary or refresh')
+  assert.equal(agyMatches[0]?.gemini_permission_mode, 'full_access', 'createSession keeps authoritative fields from the create response')
+  assert.equal(agyMatches[0]?.latest_event_seq, 2, 'createSession preserves newer event progress already pushed by session_summary')
+  assert.equal(useAppStore.getState().selectedSessionId, 'agy-summary-first')
+
+  // Forking against a Rust v2 server also pushes session_summary before returning
+  // `{ session }` (without a full `sessions` list). The fork response must not
+  // splice a duplicate row, and must place the single forked chat after its parent.
+  const trailingSibling: Session = { ...selected, id: 'trailing-sibling', title: 'Trailing' }
+  resetCreation({ sessions: [selected, trailingSibling] })
+  const forkSummaryRaceGeneration = useAppStore.getState().profileGeneration
+  const forkSummaryRaceGate = deferred<{ session: Session }>()
+  client.forkSession = async () => forkSummaryRaceGate.promise
+  const forkSummaryRace = useAppStore.getState().forkSession(selected.id, forkSummaryRaceGeneration)
+  const pushedForkSummary: Session = {
+    ...selected,
+    id: 'fork-summary-first',
+    title: 'Forked summary',
+    latest_event_seq: 4,
+    latest_event_type: 'session_created',
+  }
+  useAppStore.setState(state => ({ sessions: [...state.sessions, pushedForkSummary] }))
+  forkSummaryRaceGate.resolve({
+    session: {
+      ...pushedForkSummary,
+      gemini_permission_mode: 'full_access',
+      latest_event_seq: 1,
+    },
+  })
+  await forkSummaryRace
+  const forkMatches = useAppStore.getState().sessions.filter(session => session.id === 'fork-summary-first')
+  assert.equal(forkMatches.length, 1, 'forkSession must not duplicate a forked chat already added by session_summary')
+  assert.deepEqual(
+    useAppStore.getState().sessions.map(session => session.id),
+    [selected.id, 'fork-summary-first', trailingSibling.id],
+    'forkSession keeps a single forked chat directly after its parent',
+  )
+  assert.equal(forkMatches[0]?.gemini_permission_mode, 'full_access')
+  assert.equal(forkMatches[0]?.latest_event_seq, 4)
+  assert.equal(useAppStore.getState().selectedSessionId, 'fork-summary-first')
 } finally {
   globalThis.fetch = originalFetch
   useAppStore.setState(originalState)

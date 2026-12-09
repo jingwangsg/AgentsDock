@@ -4288,7 +4288,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       const session = await scope.client.createSession(input)
       if (!connectionIsCurrent(scope)) return false
       set(state => ({
-        sessions: [...state.sessions, session],
+        // load-bearing: Rust v2 servers broadcast session_summary before POST /api/sessions
+        // finishes (and a concurrent list refresh can land first), so upsert by ID instead
+        // of appending a duplicate row.
+        sessions: upsertSession(state.sessions, session),
         chatDefaults: {
           backend: input.backend,
           model: input.model ?? '',
@@ -4367,12 +4370,11 @@ export const useAppStore = create<AppState>((set, get) => ({
     try {
       const response = await scope.client.forkSession(sessionId)
       if (!connectionIsCurrent(scope)) return
-      const originalIndex = get().sessions.findIndex(value => value.id === sessionId)
       set(state => {
-        const sessions = response.sessions ?? [...state.sessions]
-        if (response.sessions) return { sessions }
-        sessions.splice(Math.max(0, originalIndex + 1), 0, response.session)
-        return { sessions }
+        if (response.sessions) return { sessions: response.sessions }
+        // load-bearing: Rust v2 /fork returns `{ session }` after broadcasting session_summary,
+        // so deduplicate by ID before placing the forked chat after its parent.
+        return { sessions: upsertSession(state.sessions, response.session, sessionId) }
       })
       await get().selectSession(response.session.id, scope.generation)
     } catch (error) { if (!isStaleConnectionError(error, scope)) set({ error: errorMessage(error) }) }
@@ -7839,6 +7841,29 @@ async function repairSelectedSnapshotFromCache(
 
 function filesFromEvents(events: Event[]): AgentFile[] {
   return events.flatMap(event => [event.file, event.artifact].filter((value): value is AgentFile => Boolean(value)))
+}
+
+function upsertSession(sessions: Session[], session: Session, insertAfterId?: string): Session[] {
+  const existing = sessions.find(candidate => candidate.id === session.id)
+  const merged = existing ? mergeTurnResponseSession(session, existing) : session
+  if (insertAfterId !== undefined) {
+    const remaining = sessions.filter(candidate => candidate.id !== session.id)
+    const parentIndex = remaining.findIndex(candidate => candidate.id === insertAfterId)
+    if (parentIndex < 0) return [...remaining, merged]
+    return [...remaining.slice(0, parentIndex + 1), merged, ...remaining.slice(parentIndex + 1)]
+  }
+  if (!existing) return [...sessions, merged]
+  let replaced = false
+  const next: Session[] = []
+  for (const candidate of sessions) {
+    if (candidate.id !== session.id) {
+      next.push(candidate)
+    } else if (!replaced) {
+      next.push(merged)
+      replaced = true
+    }
+  }
+  return next
 }
 
 function mergeSessionState(
