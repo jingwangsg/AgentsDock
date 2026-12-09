@@ -594,6 +594,7 @@ impl UnsafeMutationGate {
         matches!(
             path,
             "/api/admin/restart"
+                | "/api/admin/remote-servers/hub/restart"
                 | "/api/admin/remote-servers/update-all"
                 | "/api/admin/update/cancel"
                 | "/api/admin/update/check"

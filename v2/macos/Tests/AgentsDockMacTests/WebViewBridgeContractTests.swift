@@ -112,7 +112,9 @@ final class WebViewBridgeContractTests: XCTestCase {
         };
         var document = {
           readyState: 'loading',
+          visibilityState: 'visible',
           documentElement: {},
+          addEventListener: function() {},
           querySelectorAll: function() { return []; },
           createElement: makeMockElement
         };
@@ -771,6 +773,36 @@ final class WebViewBridgeContractTests: XCTestCase {
         XCTAssertEqual(out["nativeCalls"] as? Int, 0)
     }
 
+    func testHubMirrorStartValidatesBeforeNativeRelaunchAndStopUsesNativeRelaunch() throws {
+        let ctx = try makePreloadContext()
+        let out = try runAsyncJS(ctx, body: """
+          window.__mockIpc = function(channel, args) {
+            if (channel === 'hub:check-mirror' && args[0].accessToken === 'bad') {
+              return { ok: false, error: 'mac-a:7850 did not accept that access token.' };
+            }
+            return { ok: true, result: { hubUrl: 'http://mac-a:7850' } };
+          };
+          let badErr = null;
+          try {
+            await window.agentsDock.hub.startMirror({ hubUrl: 'http://mac-a:7850', accessToken: 'bad' });
+          } catch (e) {
+            badErr = String(e.message || e);
+          }
+          await window.agentsDock.hub.startMirror({ hubUrl: 'http://mac-a:7850', accessToken: 'good' });
+          await window.agentsDock.hub.stopMirror();
+          return {
+            badErr,
+            ipcChannels: window.__ipcCalls.map(c => c.channel),
+            nativeChannels: window.__nativeCalls.map(c => c.channel),
+            nativeActions: window.__nativeCalls.map(c => c.args[0].action)
+          };
+        """)
+        XCTAssertEqual(out["badErr"] as? String, "mac-a:7850 did not accept that access token.")
+        XCTAssertEqual(out["ipcChannels"] as? [String], ["hub:check-mirror", "hub:check-mirror"])
+        XCTAssertEqual(out["nativeChannels"] as? [String], ["native:change-mirror-mode", "native:change-mirror-mode"])
+        XCTAssertEqual(out["nativeActions"] as? [String], ["start", "stop"])
+    }
+
     func testSchemeHandlerAndShellContractsInSource() throws {
         let schemeSrc = try String(contentsOf: Self.webViewAppDir.appendingPathComponent("SchemeHandlers.swift"), encoding: .utf8)
         XCTAssertTrue(schemeSrc.contains("percentEncodedPath"), "Media scheme handler must preserve percentEncodedPath")
@@ -842,6 +874,13 @@ final class WebViewBridgeContractTests: XCTestCase {
         XCTAssertTrue(mainSrc.contains("ensureSshConfigInclude("))
         XCTAssertTrue(mainSrc.contains("HostName 127.0.0.1"))
         XCTAssertTrue(mainSrc.contains("Include \\(displayDir)/*"))
+
+        // Mirror mode close-flush + apply + relaunch contract
+        XCTAssertTrue(mainSrc.contains("case \"native:change-mirror-mode\":"))
+        XCTAssertTrue(mainSrc.contains("applyMirrorModeChangeAndRelaunch("))
+        XCTAssertTrue(mainSrc.contains("spawnSelfRelaunch()"))
+        XCTAssertTrue(mainSrc.contains("hub:start-mirror"))
+        XCTAssertTrue(mainSrc.contains("hub:stop-mirror"))
 
         // Bug 7: Menu shortcuts
         for expected in [

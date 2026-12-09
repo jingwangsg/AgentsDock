@@ -1135,6 +1135,11 @@ async fn dispatch_servers_and_hub(state: &Arc<DesktopHostState>, channel: &str, 
             "tail": [],
         })),
         "server-setup:run" => {
+            if state.mirror_hub_url().is_some() {
+                return Err(anyhow!(
+                    "This Mac is mirroring another Mac and does not install a server of its own."
+                ));
+            }
             let health = state
                 .hub_json(None, Method::GET, "/api/health", None, HubAuthMode::Bearer)
                 .await?;
@@ -1178,6 +1183,9 @@ async fn dispatch_servers_and_hub(state: &Arc<DesktopHostState>, channel: &str, 
                 .filter(|s| !s.is_empty());
             let candidates: Vec<String> = if let Some(tok) = pasted {
                 vec![tok.to_string()]
+            } else if state.mirror_hub_url().is_some() {
+                // load-bearing: never read or offer this Mac's local token files to a mirrored Mac's hub.
+                Vec::new()
             } else {
                 let mut paths: Vec<PathBuf> = state
                     .hub_local_token_files()
@@ -1220,6 +1228,11 @@ async fn dispatch_servers_and_hub(state: &Arc<DesktopHostState>, channel: &str, 
             Ok(Value::Bool(false))
         }
         "hub:start-local-server" => {
+            if state.mirror_hub_url().is_some() {
+                return Err(anyhow!(
+                    "This Mac is mirroring another Mac; start the hub on that Mac instead."
+                ));
+            }
             let hub_pid = state.hub_profile_id().ok();
             if let Some(ref pid) = hub_pid {
                 if state
@@ -1266,15 +1279,39 @@ async fn dispatch_servers_and_hub(state: &Arc<DesktopHostState>, channel: &str, 
                 .and_then(|v| v.as_bool())
                 == Some(true);
             if !force {
-                if let Some(ref h) = health {
-                    let running = h
-                        .get("active")
-                        .or_else(|| h.get("active_sessions"))
-                        .and_then(|v| v.as_array())
-                        .map(|a| a.len())
-                        .unwrap_or(0);
-                    if running > 0 {
-                        return Ok(json!({ "restarted": false, "running": running }));
+                let Some(ref h) = health else {
+                    return Ok(json!({ "restarted": false, "running": Value::Null }));
+                };
+                let running = h
+                    .get("active")
+                    .or_else(|| h.get("active_sessions"))
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                if running > 0 {
+                    return Ok(json!({ "restarted": false, "running": running }));
+                }
+            }
+            if state.mirror_hub_url().is_none() && !supports_hub_restart_api {
+                if let Ok(listing) = state
+                    .hub_json_with_timeout(
+                        Some(&hub_pid),
+                        Method::GET,
+                        "/api/admin/remote-servers",
+                        None,
+                        HubAuthMode::NativeAdmin,
+                        Duration::from_secs(5),
+                    )
+                    .await
+                {
+                    if listing
+                        .get("running_job_id")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| !s.trim().is_empty())
+                    {
+                        return Err(anyhow!(
+                            "A remote deployment is running; restart the hub after it finishes."
+                        ));
                     }
                 }
             }
@@ -1435,14 +1472,26 @@ async fn dispatch_servers_and_hub(state: &Arc<DesktopHostState>, channel: &str, 
             }
             Ok(Value::Bool(false))
         }
+        "hub:check-mirror" => {
+            let checked = state.check_mirror_hub(&arg_val(args, 0)).await?;
+            Ok(json!({
+                "hubUrl": checked.hub_url,
+                "serverIdentity": checked.server_identity,
+                "sshHost": checked.ssh_host,
+            }))
+        }
         "hub:start-mirror" => {
             let res = state.start_mirror(&arg_val(args, 0)).await?;
-            let _ = state.bootstrap_active().await;
+            if !arg_bool(args, 1) {
+                let _ = state.bootstrap_active().await;
+            }
             Ok(res)
         }
         "hub:stop-mirror" => {
             let res = state.stop_mirror()?;
-            let _ = state.bootstrap_active().await;
+            if !arg_bool(args, 0) {
+                let _ = state.bootstrap_active().await;
+            }
             Ok(res)
         }
         "files:download-to-path" => {

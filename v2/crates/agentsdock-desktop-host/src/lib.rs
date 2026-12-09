@@ -4382,4 +4382,233 @@ mod tests {
         let _ = tx.send(());
         server.shutdown();
     }
+
+    #[tokio::test]
+    async fn mirror_mode_isolates_profiles_reconciles_remotes_guards_local_actions_and_cleans_up_on_stop() {
+        use axum::http::HeaderMap;
+        use std::sync::atomic::AtomicUsize;
+
+        let local_app = Router::new()
+            .route("/api/health", get(|| async {
+                Json(json!({ "ok": true, "server_identity": "ident-mac-b", "server_version": "2.0.0" }))
+            }))
+            .route("/api/admin/remote-servers", get(|| async {
+                Json(json!({
+                    "servers": [{
+                        "id": "mac-b-rem",
+                        "name": "MacB GPU",
+                        "ssh_host": "macb@gpu",
+                        "proxy_path": "/api/remote/mac-b-rem",
+                        "hidden": false
+                    }]
+                }))
+            }))
+            .route("/api/sessions", get(|| async { Json(json!({ "sessions": [] })) }))
+            .route("/api/jobs", get(|| async { Json(json!({ "jobs": [] })) }))
+            .route("/api/folders/order", get(|| async { Json(json!({ "order": [], "shared": false })) }))
+            .route("/api/runtime/catalog", get(|| async { Json(json!({ "backends": {} })) }));
+        let local_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = local_l.local_addr().unwrap();
+        let local_task = tokio::spawn(async move { let _ = axum::serve(local_l, local_app).await; });
+
+        let mac_a_health_tokens = Arc::new(Mutex::new(Vec::<String>::new()));
+        let mac_a_health_tokens_c = Arc::clone(&mac_a_health_tokens);
+        let mac_a_remotes_hits = Arc::new(AtomicUsize::new(0));
+        let mac_a_remotes_hits_c = Arc::clone(&mac_a_remotes_hits);
+        let mac_a_app = Router::new()
+            .route("/api/health", get(move |headers: HeaderMap| {
+                let toks = Arc::clone(&mac_a_health_tokens_c);
+                async move {
+                    let x_tok = headers.get("x-agentsdock-token").and_then(|v| v.to_str().ok()).unwrap_or("");
+                    let bearer = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.strip_prefix("Bearer "))
+                        .unwrap_or("");
+                    let tok = if !x_tok.is_empty() { x_tok } else { bearer }.to_string();
+                    toks.lock().push(tok.clone());
+                    if tok != "mac-a-secret-tok" {
+                        return (StatusCode::UNAUTHORIZED, Json(json!({ "detail": "bad token" }))).into_response();
+                    }
+                    (StatusCode::OK, Json(json!({ "ok": true, "server_identity": "ident-mac-a", "server_version": "2.0.0" }))).into_response()
+                }
+            }))
+            .route("/api/admin/remote-servers", get(move |headers: HeaderMap| {
+                let hits = Arc::clone(&mac_a_remotes_hits_c);
+                async move {
+                    let tok = headers.get("x-agentsdock-token").and_then(|v| v.to_str().ok()).unwrap_or("");
+                    if tok != "mac-a-secret-tok" {
+                        return (StatusCode::UNAUTHORIZED, Json(json!({ "detail": "unauthorized" }))).into_response();
+                    }
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::OK, Json(json!({
+                        "servers": [
+                            { "id": "rem-a2", "name": "OCI Second", "ssh_host": "oci@pod2", "proxy_path": "/api/remote/rem-a2", "hidden": false },
+                            { "id": "rem-a1", "name": "OCI First", "ssh_host": "oci@pod1", "proxy_path": "/api/remote/rem-a1", "hidden": true }
+                        ]
+                    }))).into_response()
+                }
+            }))
+            .route("/api/sessions", get(|| async { Json(json!({ "sessions": [] })) }))
+            .route("/api/jobs", get(|| async { Json(json!({ "jobs": [] })) }))
+            .route("/api/folders/order", get(|| async { Json(json!({ "order": [], "shared": false })) }))
+            .route("/api/runtime/catalog", get(|| async { Json(json!({ "backends": {} })) }));
+        let mac_a_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mac_a_addr = mac_a_l.local_addr().unwrap();
+        let mac_a_task = tokio::spawn(async move { let _ = axum::serve(mac_a_l, mac_a_app).await; });
+
+        let dir = tempfile::tempdir().unwrap();
+        let user_dir = dir.path().join("user");
+        let ren_dir = dir.path().join("ren");
+        std::fs::create_dir_all(&ren_dir).unwrap();
+        std::fs::write(ren_dir.join("index.html"), "<html></html>").unwrap();
+
+        let make_http = || {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .resolve("mac-a.tailnet.ts.net", mac_a_addr)
+                .build()
+                .unwrap()
+        };
+
+        let local_url = format!("http://127.0.0.1:{}", local_addr.port());
+        let mac_a_url = format!("http://mac-a.tailnet.ts.net:{}", mac_a_addr.port());
+
+        let state = DesktopHostState::new_with_http(
+            user_dir.clone(),
+            ren_dir.clone(),
+            "btok-iso".into(),
+            Some(local_url.clone()),
+            Some("mac-b-own-tok".into()),
+            make_http(),
+        )
+        .unwrap();
+
+        // Bootstrap Mac B on its own server -> discovers Mac B's own remote server.
+        let boot_b = ipc::dispatch_ipc(&state, "app:bootstrap", &[]).await.unwrap();
+        let own_profiles = boot_b["profiles"].as_array().unwrap();
+        assert_eq!(own_profiles.len(), 2);
+        assert_eq!(own_profiles[0]["serverUrl"], local_url);
+        assert_eq!(own_profiles[1]["name"], "MacB GPU");
+        let own_active_id = state.active_profile_id();
+
+        // 1. hub:check-mirror validates without mutating state.
+        let checked = ipc::dispatch_ipc(
+            &state,
+            "hub:check-mirror",
+            &[json!({ "hubUrl": mac_a_url, "accessToken": "mac-a-secret-tok" })],
+        )
+        .await
+        .unwrap();
+        assert_eq!(checked["hubUrl"], mac_a_url);
+        assert_eq!(checked["serverIdentity"], "ident-mac-a");
+        assert_eq!(checked["sshHost"], "mac-a.tailnet.ts.net");
+        assert!(state.mirror_hub_url().is_none(), "hub:check-mirror must not persist mirror state");
+
+        // 2. hub:start-mirror switches to isolated mirror set with Mac A (`local`) + Mac A's remotes ONLY.
+        let _ = ipc::dispatch_ipc(
+            &state,
+            "hub:start-mirror",
+            &[json!({ "hubUrl": mac_a_url, "accessToken": "mac-a-secret-tok" }), json!(true)],
+        )
+        .await
+        .unwrap();
+        let mirrored_profiles = state.public_profiles();
+        assert_eq!(mirrored_profiles.len(), 3, "expected Mac A local + 2 Mac A remotes, not Mac B servers");
+        assert_eq!(mirrored_profiles[0]["name"], "local");
+        assert_eq!(mirrored_profiles[0]["serverUrl"], mac_a_url);
+        assert_eq!(mirrored_profiles[0]["sshHost"], "mac-a.tailnet.ts.net");
+        assert_eq!(mirrored_profiles[1]["name"], "OCI Second");
+        assert_eq!(mirrored_profiles[2]["name"], "OCI First");
+        assert_eq!(mirrored_profiles[2]["hidden"], true);
+        assert!(
+            mirrored_profiles.iter().all(|p| p["serverUrl"].as_str().unwrap().starts_with(&mac_a_url)),
+            "Mac B's own profiles must NOT appear while mirroring: {mirrored_profiles:?}"
+        );
+
+        // 3. Reopening a fresh DesktopHostState (simulated relaunch) keeps strict isolation and reconciles remotes.
+        state.shutdown();
+        let reopened = DesktopHostState::new_with_http(
+            user_dir.clone(),
+            ren_dir.clone(),
+            "btok-iso-2".into(),
+            None,
+            None,
+            make_http(),
+        )
+        .unwrap();
+        assert_eq!(reopened.mirror_hub_url().as_deref(), Some(mac_a_url.as_str()));
+        let boot_a = ipc::dispatch_ipc(&reopened, "app:bootstrap", &[]).await.unwrap();
+        assert_eq!(boot_a["health"]["ok"], true);
+        assert_eq!(boot_a["settings"]["mirrorHubUrl"], mac_a_url);
+        assert_eq!(boot_a["profiles"].as_array().unwrap().len(), 3);
+        assert_eq!(ipc::dispatch_ipc(&reopened, "hub:pairing-url", &[]).await.unwrap(), json!(mac_a_url));
+
+        // 4. Mirror-mode security & isolation guards.
+        assert_eq!(ipc::dispatch_ipc(&reopened, "hub:local-token-files", &[]).await.unwrap(), json!([]));
+        mac_a_health_tokens.lock().clear();
+        assert_eq!(ipc::dispatch_ipc(&reopened, "hub:adopt-local-token", &[]).await.unwrap(), json!(false));
+        assert!(
+            mac_a_health_tokens.lock().is_empty(),
+            "must never probe mirrored hub with Mac B's local token files"
+        );
+        assert!(ipc::dispatch_ipc(&reopened, "hub:start-local-server", &[]).await.is_err());
+        assert!(ipc::dispatch_ipc(&reopened, "server-setup:run", &[]).await.is_err());
+        assert!(
+            ipc::dispatch_ipc(
+                &reopened,
+                "hub:check-mirror",
+                &[json!({ "hubUrl": mac_a_url, "accessToken": "mac-a-secret-tok" })],
+            )
+            .await
+            .is_err(),
+            "starting a second mirror while already mirroring must be rejected"
+        );
+
+        // 5. hub:stop-mirror wipes Mac A + all of Mac A's remote profiles & tokens from disk and restores Mac B.
+        let _ = ipc::dispatch_ipc(&reopened, "hub:stop-mirror", &[json!(true)]).await.unwrap();
+        assert!(reopened.mirror_hub_url().is_none());
+        assert_eq!(reopened.active_profile_id(), own_active_id);
+        let restored = reopened.public_profiles();
+        assert_eq!(restored.len(), 2);
+        assert_eq!(restored[0]["serverUrl"], local_url);
+        assert_eq!(restored[1]["name"], "MacB GPU");
+        let raw_on_disk = std::fs::read_to_string(user_dir.join("profiles.json")).unwrap();
+        assert!(!raw_on_disk.contains("mac-a-secret-tok"), "mirrored hub token must be deleted on stopMirror");
+        assert!(!raw_on_disk.contains("mac-a.tailnet.ts.net"), "mirrored hub and its remotes must be deleted on stopMirror");
+        assert!(mac_a_remotes_hits.load(Ordering::SeqCst) >= 2);
+
+        // 6. Legacy flat profiles.json migration splits mirror profiles out from own profiles on load.
+        reopened.shutdown();
+        let legacy_json = json!({
+            "active_profile_id": "mirror-hub",
+            "mirror_hub_url": mac_a_url,
+            "mirror_origin_profile_id": own_active_id,
+            "profiles": [
+                { "id": own_active_id, "name": "Local Hub", "serverUrl": local_url, "accessToken": "mac-b-own-tok", "serverSetupComplete": true },
+                { "id": "mirror-hub", "name": "Mirrored Hub", "serverUrl": mac_a_url, "accessToken": "mac-a-secret-tok", "serverSetupComplete": true },
+                { "id": "remote-rem-a2", "name": "OCI Second", "serverUrl": format!("{mac_a_url}/api/remote/rem-a2"), "accessToken": "mac-a-secret-tok", "serverSetupComplete": true }
+            ]
+        });
+        std::fs::write(user_dir.join("profiles.json"), serde_json::to_vec_pretty(&legacy_json).unwrap()).unwrap();
+        let migrated = DesktopHostState::new_with_http(
+            user_dir.clone(),
+            ren_dir.clone(),
+            "btok-mig".into(),
+            None,
+            None,
+            make_http(),
+        )
+        .unwrap();
+        assert_eq!(migrated.mirror_hub_url().as_deref(), Some(mac_a_url.as_str()));
+        assert_eq!(migrated.all_profiles().len(), 2, "legacy flat mirror must hide Mac B's local profile");
+        assert_eq!(migrated.all_profiles()[0].name, "local");
+        let _ = ipc::dispatch_ipc(&migrated, "hub:stop-mirror", &[json!(true)]).await.unwrap();
+        assert_eq!(migrated.all_profiles().len(), 1);
+        assert_eq!(migrated.all_profiles()[0].server_url, local_url);
+
+        migrated.shutdown();
+        local_task.abort();
+        mac_a_task.abort();
+    }
 }

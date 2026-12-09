@@ -33,6 +33,14 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
         var pendingByWindow: [ObjectIdentifier: String]
         let timeoutWorkItem: DispatchWorkItem
     }
+    private struct PendingMirrorModeChange {
+        let action: String
+        let input: [String: Any]?
+        let callerWebView: WKWebView
+        let callerId: Int
+        var pendingByWindow: [ObjectIdentifier: String]
+        let timeoutWorkItem: DispatchWorkItem
+    }
 
     private static let closeFlushTimeoutSeconds: TimeInterval = 5.0
     private static let launchingFileExtensions: Set<String> = [
@@ -42,6 +50,7 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
     private var pendingCloses: [ObjectIdentifier: PendingWindowClose] = [:]
     private var allowedCloseWindows: Set<ObjectIdentifier> = []
     private var pendingTermination: PendingAppTermination?
+    private var pendingMirrorChange: PendingMirrorModeChange?
     private var terminationApproved: Bool = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -149,6 +158,10 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
         if let pending = pendingTermination {
             pending.timeoutWorkItem.cancel()
             pendingTermination = nil
+        }
+        if let pending = pendingMirrorChange {
+            pending.timeoutWorkItem.cancel()
+            pendingMirrorChange = nil
         }
         hotkeyManager?.unregisterAll()
         if hostHandle != 0 {
@@ -261,6 +274,15 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
                 NSApp.reply(toApplicationShouldTerminate: true)
             } else {
                 pendingTermination = pending
+            }
+        }
+        if var pendingMirror = pendingMirrorChange, pendingMirror.pendingByWindow.removeValue(forKey: winId) != nil {
+            if pendingMirror.pendingByWindow.isEmpty {
+                pendingMirror.timeoutWorkItem.cancel()
+                pendingMirrorChange = nil
+                applyMirrorModeChangeAndRelaunch(pendingMirror)
+            } else {
+                pendingMirrorChange = pendingMirror
             }
         }
     }
@@ -823,6 +845,69 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
                 targetWindow?.close()
             }
 
+        case "native:change-mirror-mode":
+            guard let payload = args.first as? [String: Any],
+                  let action = payload["action"] as? String,
+                  action == "start" || action == "stop" else {
+                resolveNative(on: targetWebView, id: id, ok: false, error: "Invalid mirror mode request.")
+                return
+            }
+            let input = payload["input"] as? [String: Any]
+            if action == "start" && input == nil {
+                resolveNative(on: targetWebView, id: id, ok: false, error: "Mirror hub settings are required.")
+                return
+            }
+            if let existing = pendingMirrorChange {
+                existing.timeoutWorkItem.cancel()
+                pendingMirrorChange = nil
+                resolveNative(
+                    on: existing.callerWebView,
+                    id: existing.callerId,
+                    ok: false,
+                    error: "AgentsDock could not close cleanly to change mirror mode. Save your open edits and try again."
+                )
+            }
+            let openTargets: [(ObjectIdentifier, WKWebView)] = windowWebViews.compactMap { winId, wv in
+                allowedCloseWindows.contains(winId) ? nil : (winId, wv)
+            }
+            if openTargets.isEmpty {
+                let immediate = PendingMirrorModeChange(
+                    action: action,
+                    input: input,
+                    callerWebView: targetWebView,
+                    callerId: id,
+                    pendingByWindow: [:],
+                    timeoutWorkItem: DispatchWorkItem {}
+                )
+                applyMirrorModeChangeAndRelaunch(immediate)
+                return
+            }
+            var pendingByWindow: [ObjectIdentifier: String] = [:]
+            var requestsToEmit: [(WKWebView, String)] = []
+            for (winId, wv) in openTargets {
+                clearPendingClose(for: winId)
+                let reqId = "mirror-\(UUID().uuidString)"
+                pendingByWindow[winId] = reqId
+                requestsToEmit.append((wv, reqId))
+            }
+            let timeoutWorkItem = DispatchWorkItem { [weak self] in
+                guard let self, let pending = self.pendingMirrorChange else { return }
+                self.pendingMirrorChange = nil
+                self.applyMirrorModeChangeAndRelaunch(pending)
+            }
+            pendingMirrorChange = PendingMirrorModeChange(
+                action: action,
+                input: input,
+                callerWebView: targetWebView,
+                callerId: id,
+                pendingByWindow: pendingByWindow,
+                timeoutWorkItem: timeoutWorkItem
+            )
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.closeFlushTimeoutSeconds, execute: timeoutWorkItem)
+            for (wv, reqId) in requestsToEmit {
+                emitLocalEvent(on: wv, name: "native:close-request", payload: ["requestId": reqId])
+            }
+
         case "native:close-flush-complete":
             guard let targetWindow, let requestId = args.first as? String else {
                 resolveNative(on: targetWebView, id: id, ok: true, result: false)
@@ -830,6 +915,30 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
             }
             let winId = ObjectIdentifier(targetWindow)
             let saved = (args.count > 1 ? args[1] as? Bool : nil) ?? true
+            if var pendingMirror = pendingMirrorChange, pendingMirror.pendingByWindow[winId] == requestId {
+                pendingMirror.pendingByWindow.removeValue(forKey: winId)
+                if !saved {
+                    pendingMirror.timeoutWorkItem.cancel()
+                    pendingMirrorChange = nil
+                    resolveNative(on: targetWebView, id: id, ok: true, result: false)
+                    resolveNative(
+                        on: pendingMirror.callerWebView,
+                        id: pendingMirror.callerId,
+                        ok: false,
+                        error: "AgentsDock could not close cleanly to change mirror mode. Save your open edits and try again."
+                    )
+                    return
+                }
+                resolveNative(on: targetWebView, id: id, ok: true, result: true)
+                if pendingMirror.pendingByWindow.isEmpty {
+                    pendingMirror.timeoutWorkItem.cancel()
+                    pendingMirrorChange = nil
+                    applyMirrorModeChangeAndRelaunch(pendingMirror)
+                } else {
+                    pendingMirrorChange = pendingMirror
+                }
+                return
+            }
             if var pendingTerm = pendingTermination, pendingTerm.pendingByWindow[winId] == requestId {
                 pendingTerm.pendingByWindow.removeValue(forKey: winId)
                 if !saved {
@@ -1340,6 +1449,102 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
             .map { seg in String(seg).addingPercentEncoding(withAllowedCharacters: segmentAllowed) ?? String(seg) }
             .joined(separator: "/")
         return "ssh://\(destination)\(encodedPath)\(location)"
+    }
+
+    private func applyMirrorModeChangeAndRelaunch(_ change: PendingMirrorModeChange) {
+        guard bridgePort != 0,
+              let url = URL(string: "http://127.0.0.1:\(bridgePort)/__bridge/ipc") else {
+            resolveNative(on: change.callerWebView, id: change.callerId, ok: false, error: "Desktop host bridge is not running.")
+            return
+        }
+        let bodyObj: [String: Any]
+        if change.action == "start" {
+            bodyObj = ["channel": "hub:start-mirror", "args": [change.input ?? [:], true]]
+        } else {
+            bodyObj = ["channel": "hub:stop-mirror", "args": [true]]
+        }
+        guard let bodyData = try? JSONSerialization.data(withJSONObject: bodyObj, options: []) else {
+            resolveNative(on: change.callerWebView, id: change.callerId, ok: false, error: "Could not encode mirror mode request.")
+            return
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 15
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(bridgeToken, forHTTPHeaderField: "X-AgentsDock-Bridge-Token")
+        req.httpBody = bodyData
+
+        let callerWebView = change.callerWebView
+        let callerId = change.callerId
+        URLSession.shared.dataTask(with: req) { [weak self, weak callerWebView] data, response, err in
+            var errorMessage: String? = nil
+            if let err {
+                errorMessage = err.localizedDescription
+            } else if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                errorMessage = "Bridge IPC returned HTTP \(http.statusCode)."
+            } else if let data,
+                      let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                if parsed["ok"] as? Bool != true {
+                    errorMessage = (parsed["error"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if errorMessage?.isEmpty != false {
+                        errorMessage = "Could not change mirror mode."
+                    }
+                }
+            } else {
+                errorMessage = "Invalid response from desktop host bridge."
+            }
+
+            let finalError = errorMessage
+            DispatchQueue.main.async { [weak self, weak callerWebView] in
+                guard let self else { return }
+                if let finalError {
+                    if let callerWebView {
+                        self.resolveNative(on: callerWebView, id: callerId, ok: false, error: finalError)
+                    }
+                    return
+                }
+                self.terminationApproved = true
+                for openId in self.windowWebViews.keys {
+                    self.allowedCloseWindows.insert(openId)
+                }
+                if self.hostHandle != 0 {
+                    agentsdock_desktop_host_stop(self.hostHandle)
+                    self.hostHandle = 0
+                }
+                Self.spawnSelfRelaunch()
+                NSApp.terminate(nil)
+            }
+        }.resume()
+    }
+
+    private nonisolated static func spawnSelfRelaunch() {
+        let pid = String(getpid())
+        let bundleURL = Bundle.main.bundleURL
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/sh")
+        if bundleURL.pathExtension.lowercased() == "app" {
+            proc.arguments = [
+                "-c",
+                "while kill -0 \"$1\" 2>/dev/null; do sleep 0.1; done; exec /usr/bin/open -n \"$2\"",
+                "_",
+                pid,
+                bundleURL.path,
+            ]
+        } else if let execPath = CommandLine.arguments.first, !execPath.isEmpty {
+            proc.arguments = [
+                "-c",
+                "while kill -0 \"$1\" 2>/dev/null; do sleep 0.1; done; exec \"$2\"",
+                "_",
+                pid,
+                execPath,
+            ]
+        } else {
+            return
+        }
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        try? proc.run()
     }
 
     private func resolveNative(on wv: WKWebView, id: Int, ok: Bool, result: Any = NSNull(), error: String? = nil) {

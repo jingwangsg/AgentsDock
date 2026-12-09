@@ -610,8 +610,11 @@ enum PreloadBridgeScript {
               startLocalServer: () => invoke('hub:start-local-server'),
               restartLocalServer: force => invoke('hub:restart-local-server', force),
               copyToken: () => invoke('hub:copy-token').then(Boolean),
-              startMirror: input => invoke('hub:start-mirror', input),
-              stopMirror: () => invoke('hub:stop-mirror'),
+              startMirror: async input => {
+                await invoke('hub:check-mirror', input);
+                return invokeNative('native:change-mirror-mode', { action: 'start', input });
+              },
+              stopMirror: () => invokeNative('native:change-mirror-mode', { action: 'stop' }),
             },
             sessions: {
               list: () => invoke('sessions:list'),

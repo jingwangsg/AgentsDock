@@ -54,13 +54,70 @@ fn default_true() -> bool {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedMirrorSet {
+    hub_url: String,
+    active_profile_id: String,
+    profiles: Vec<StoredProfile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedProfilesFile {
     active_profile_id: String,
     profiles: Vec<StoredProfile>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mirror: Option<PersistedMirrorSet>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     mirror_hub_url: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     mirror_origin_profile_id: Option<String>,
+}
+
+/// Holds this Mac's own server profiles separately from the mirrored Mac's profile set so
+/// mirror mode never mixes, exposes, or mutates this Mac's own profiles and Stop mirroring
+/// discards every mirrored profile (hub + its remotes) cleanly.
+#[derive(Debug, Clone)]
+struct ProfileStore {
+    own_profiles: Vec<StoredProfile>,
+    own_active_profile_id: String,
+    mirror: Option<PersistedMirrorSet>,
+}
+
+impl ProfileStore {
+    fn active_profiles(&self) -> &[StoredProfile] {
+        match &self.mirror {
+            Some(m) => &m.profiles,
+            None => &self.own_profiles,
+        }
+    }
+
+    fn active_profiles_mut(&mut self) -> &mut Vec<StoredProfile> {
+        match &mut self.mirror {
+            Some(m) => &mut m.profiles,
+            None => &mut self.own_profiles,
+        }
+    }
+
+    fn active_id(&self) -> &str {
+        match &self.mirror {
+            Some(m) => &m.active_profile_id,
+            None => &self.own_active_profile_id,
+        }
+    }
+
+    fn set_active_id(&mut self, id: String) {
+        match &mut self.mirror {
+            Some(m) => m.active_profile_id = id,
+            None => self.own_active_profile_id = id,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckedMirrorHub {
+    pub hub_url: String,
+    pub server_identity: Option<String>,
+    pub access_token: String,
+    pub ssh_host: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -135,10 +192,7 @@ pub struct DesktopHostState {
     pub browser_proxy: Arc<crate::browser_proxy::BrowserProxyManager>,
     pub team_hub: Arc<crate::team_hub::TeamHubManager>,
 
-    profiles: RwLock<Vec<StoredProfile>>,
-    active_profile_id: RwLock<String>,
-    mirror_hub_url: RwLock<Option<String>>,
-    mirror_origin_profile_id: RwLock<Option<String>>,
+    profile_store: RwLock<ProfileStore>,
     profile_generation: AtomicU64,
     runtimes: RwLock<HashMap<String, ProfileRuntime>>,
     preferences: RwLock<HashMap<String, Value>>,
@@ -226,7 +280,7 @@ impl DesktopHostState {
         let db_path = user_data_dir.join("desktop_cache.sqlite3");
         let local_store = LocalStore::open(db_path.to_str().ok_or_else(|| anyhow!("Invalid UTF-8 db path"))?)?;
 
-        let (profiles, active_id, mirror_hub_url, mirror_origin_profile_id) = load_or_discover_profiles(
+        let profile_store = load_or_discover_profiles(
             &user_data_dir,
             initial_hub_url.as_deref(),
             initial_token.as_deref(),
@@ -242,7 +296,7 @@ impl DesktopHostState {
         let (event_tx, _) = broadcast::channel(512);
         let (power_suspended_tx, _) = watch::channel(false);
         let mut runtimes = HashMap::new();
-        for p in &profiles {
+        for p in profile_store.active_profiles() {
             runtimes.insert(
                 p.id.clone(),
                 ProfileRuntime {
@@ -267,10 +321,7 @@ impl DesktopHostState {
             updater,
             browser_proxy,
             team_hub,
-            profiles: RwLock::new(profiles),
-            active_profile_id: RwLock::new(active_id),
-            mirror_hub_url: RwLock::new(mirror_hub_url),
-            mirror_origin_profile_id: RwLock::new(mirror_origin_profile_id),
+            profile_store: RwLock::new(profile_store),
             profile_generation: AtomicU64::new(1),
             runtimes: RwLock::new(runtimes),
             preferences: RwLock::new(preferences),
@@ -321,7 +372,7 @@ impl DesktopHostState {
     }
 
     pub fn active_profile_id(&self) -> String {
-        self.active_profile_id.read().clone()
+        self.profile_store.read().active_id().to_string()
     }
 
     pub fn profile_generation(&self) -> u64 {
@@ -329,8 +380,9 @@ impl DesktopHostState {
     }
 
     pub fn active_profile(&self) -> Result<StoredProfile> {
-        let active = self.active_profile_id();
-        let list = self.profiles.read();
+        let store = self.profile_store.read();
+        let active = store.active_id();
+        let list = store.active_profiles();
         list.iter()
             .find(|p| p.id == active)
             .or_else(|| list.first())
@@ -339,22 +391,32 @@ impl DesktopHostState {
     }
 
     pub fn profile_by_id(&self, id: &str) -> Option<StoredProfile> {
-        self.profiles.read().iter().find(|p| p.id == id).cloned()
+        self.profile_store
+            .read()
+            .active_profiles()
+            .iter()
+            .find(|p| p.id == id)
+            .cloned()
     }
 
     pub fn all_profiles(&self) -> Vec<StoredProfile> {
-        self.profiles.read().clone()
+        self.profile_store.read().active_profiles().to_vec()
     }
 
     pub fn mirror_hub_url(&self) -> Option<String> {
-        self.mirror_hub_url.read().clone()
+        self.profile_store
+            .read()
+            .mirror
+            .as_ref()
+            .map(|m| m.hub_url.clone())
     }
 
     /// Returns the hub server profile (matching `mirror_hub_url` or local `:7850`, falling back to active).
     pub fn hub_profile(&self) -> Option<StoredProfile> {
-        let list = self.profiles.read();
-        if let Some(mirror_url) = self.mirror_hub_url.read().as_deref() {
-            let norm = normalize_url(mirror_url);
+        let store = self.profile_store.read();
+        let list = store.active_profiles();
+        if let Some(mirror) = store.mirror.as_ref() {
+            let norm = normalize_url(&mirror.hub_url);
             if let Some(p) = list.iter().find(|p| normalize_url(&p.server_url) == norm) {
                 return Some(p.clone());
             }
@@ -365,8 +427,11 @@ impl DesktopHostState {
         }) {
             return Some(p.clone());
         }
-        drop(list);
-        self.active_profile().ok()
+        let active = store.active_id();
+        list.iter()
+            .find(|p| p.id == active)
+            .or_else(|| list.first())
+            .cloned()
     }
 
     pub fn hub_profile_id(&self) -> Result<String> {
@@ -443,8 +508,11 @@ impl DesktopHostState {
             }
         }
 
+        let mut removed_ids: Vec<String> = Vec::new();
+        let mut added_ids: Vec<String> = Vec::new();
         {
-            let mut profiles = self.profiles.write();
+            let mut store = self.profile_store.write();
+            let profiles = store.active_profiles_mut();
             let mut kept_urls = std::collections::HashSet::new();
             profiles.retain_mut(|p| {
                 let u = normalize_url(&p.server_url);
@@ -461,10 +529,16 @@ impl DesktopHostState {
                     if let Some(hidden) = remote.get("hidden").and_then(|v| v.as_bool()) {
                         p.hidden = hidden;
                     }
+                    if !hub.access_token.trim().is_empty() && p.access_token != hub.access_token {
+                        p.access_token = hub.access_token.clone();
+                    }
                     kept_urls.insert(u);
                     true
+                } else if p.id == active_id {
+                    true
                 } else {
-                    p.id == active_id
+                    removed_ids.push(p.id.clone());
+                    false
                 }
             });
 
@@ -492,6 +566,7 @@ impl DesktopHostState {
                     .filter(|s| !s.is_empty())
                     .map(String::from);
                 let hidden = remote.get("hidden").and_then(|v| v.as_bool()).unwrap_or(false);
+                added_ids.push(remote_id.clone());
                 profiles.push(StoredProfile {
                     id: remote_id,
                     name,
@@ -504,6 +579,31 @@ impl DesktopHostState {
                     hidden,
                 });
             }
+
+            // Preserve hub-first ordering followed by the hub's registry order for its remotes.
+            let mut ordered = Vec::with_capacity(profiles.len());
+            if let Some(pos) = profiles.iter().position(|p| p.id == hub.id) {
+                ordered.push(profiles.remove(pos));
+            }
+            for url in &order_urls {
+                if let Some(pos) = profiles.iter().position(|p| normalize_url(&p.server_url) == *url) {
+                    ordered.push(profiles.remove(pos));
+                }
+            }
+            ordered.append(profiles);
+            *profiles = ordered;
+        }
+        if !removed_ids.is_empty() || !added_ids.is_empty() {
+            let mut rts = self.runtimes.write();
+            for id in removed_ids {
+                rts.remove(&id);
+            }
+            for id in added_ids {
+                rts.entry(id).or_insert_with(|| ProfileRuntime {
+                    connection_state: "connecting".to_string(),
+                    ..Default::default()
+                });
+            }
         }
         self.persist_profiles();
         self.emit_profiles_snapshot();
@@ -514,8 +614,8 @@ impl DesktopHostState {
         let prefix = format!("{}/api/remote/", normalize_url(hub_url));
         let mut changed = false;
         {
-            let mut profiles = self.profiles.write();
-            for p in profiles.iter_mut() {
+            let mut store = self.profile_store.write();
+            for p in store.active_profiles_mut().iter_mut() {
                 if normalize_url(&p.server_url).starts_with(&prefix) && p.access_token != token {
                     p.access_token = token.to_string();
                     changed = true;
@@ -548,12 +648,12 @@ impl DesktopHostState {
     }
 
     pub fn public_profiles(&self) -> Vec<Value> {
-        let list = self.profiles.read().clone();
+        let list = self.all_profiles();
         list.iter().map(|p| self.public_profile(p)).collect()
     }
 
     pub fn public_settings(&self) -> Value {
-        let mirror_hub_url = self.mirror_hub_url.read().clone();
+        let mirror_hub_url = self.mirror_hub_url();
         if let Ok(p) = self.active_profile() {
             json!({
                 "serverUrl": p.server_url,
@@ -585,12 +685,39 @@ impl DesktopHostState {
     }
 
     pub fn upsert_profile(&self, profile_id: Option<&str>, patch: &Value, switch_to: bool) -> Result<Value> {
-        let mut profiles = self.profiles.write();
-        let target_id = if let Some(id) = profile_id.filter(|s| !s.is_empty()) {
-            if let Some(existing) = profiles.iter_mut().find(|p| p.id == id) {
-                apply_profile_patch(existing, patch);
-                existing.id.clone()
+        let target_id = {
+            let mut store = self.profile_store.write();
+            let profiles = store.active_profiles_mut();
+            let target_id = if let Some(id) = profile_id.filter(|s| !s.is_empty()) {
+                if let Some(existing) = profiles.iter_mut().find(|p| p.id == id) {
+                    apply_profile_patch(existing, patch);
+                    existing.id.clone()
+                } else {
+                    let initial_tok = patch
+                        .get("accessToken")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| s.trim() != "__KEEP__")
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let mut created = StoredProfile {
+                        id: id.to_string(),
+                        name: patch.get("name").and_then(|v| v.as_str()).unwrap_or("AgentsDock Server").to_string(),
+                        server_url: normalize_url(patch.get("serverUrl").and_then(|v| v.as_str()).unwrap_or("http://127.0.0.1:7850")),
+                        access_token: initial_tok,
+                        server_identity: patch.get("serverIdentity").and_then(|v| v.as_str()).map(String::from),
+                        server_setup_complete: patch.get("serverSetupComplete").and_then(|v| v.as_bool()).unwrap_or(true),
+                        ssh_host: patch.get("sshHost").and_then(|v| v.as_str()).map(String::from),
+                        ssh_forward: patch.get("sshForward").and_then(|v| v.as_bool()).unwrap_or(false),
+                        hidden: patch.get("hidden").and_then(|v| v.as_bool()).unwrap_or(false),
+                    };
+                    apply_profile_patch(&mut created, patch);
+                    let cid = created.id.clone();
+                    profiles.push(created);
+                    cid
+                }
             } else {
+                let cid = format!("profile-{}", uuid::Uuid::new_v4().simple());
                 let initial_tok = patch
                     .get("accessToken")
                     .and_then(|v| v.as_str())
@@ -599,7 +726,7 @@ impl DesktopHostState {
                     .trim()
                     .to_string();
                 let mut created = StoredProfile {
-                    id: id.to_string(),
+                    id: cid.clone(),
                     name: patch.get("name").and_then(|v| v.as_str()).unwrap_or("AgentsDock Server").to_string(),
                     server_url: normalize_url(patch.get("serverUrl").and_then(|v| v.as_str()).unwrap_or("http://127.0.0.1:7850")),
                     access_token: initial_tok,
@@ -610,35 +737,14 @@ impl DesktopHostState {
                     hidden: patch.get("hidden").and_then(|v| v.as_bool()).unwrap_or(false),
                 };
                 apply_profile_patch(&mut created, patch);
-                let cid = created.id.clone();
                 profiles.push(created);
                 cid
-            }
-        } else {
-            let cid = format!("profile-{}", uuid::Uuid::new_v4().simple());
-            let initial_tok = patch
-                .get("accessToken")
-                .and_then(|v| v.as_str())
-                .filter(|s| s.trim() != "__KEEP__")
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            let mut created = StoredProfile {
-                id: cid.clone(),
-                name: patch.get("name").and_then(|v| v.as_str()).unwrap_or("AgentsDock Server").to_string(),
-                server_url: normalize_url(patch.get("serverUrl").and_then(|v| v.as_str()).unwrap_or("http://127.0.0.1:7850")),
-                access_token: initial_tok,
-                server_identity: patch.get("serverIdentity").and_then(|v| v.as_str()).map(String::from),
-                server_setup_complete: patch.get("serverSetupComplete").and_then(|v| v.as_bool()).unwrap_or(true),
-                ssh_host: patch.get("sshHost").and_then(|v| v.as_str()).map(String::from),
-                ssh_forward: patch.get("sshForward").and_then(|v| v.as_bool()).unwrap_or(false),
-                hidden: patch.get("hidden").and_then(|v| v.as_bool()).unwrap_or(false),
             };
-            apply_profile_patch(&mut created, patch);
-            profiles.push(created);
-            cid
+            if switch_to {
+                store.set_active_id(target_id.clone());
+            }
+            target_id
         };
-        drop(profiles);
 
         let token_changed = match patch.get("accessToken") {
             Some(Value::String(s)) => s.trim() != "__KEEP__",
@@ -660,7 +766,6 @@ impl DesktopHostState {
             }
         }
         if switch_to {
-            *self.active_profile_id.write() = target_id.clone();
             self.profile_generation.fetch_add(1, Ordering::SeqCst);
             self.abort_profile_scoped_streams();
             self.team_hub.reset_runtime_for_profile_switch();
@@ -687,10 +792,13 @@ impl DesktopHostState {
     }
 
     pub fn switch_profile(self: &Arc<Self>, profile_id: &str) -> Result<Value> {
-        if self.profile_by_id(profile_id).is_none() {
-            return Err(anyhow!("Unknown server profile: {profile_id}"));
+        {
+            let mut store = self.profile_store.write();
+            if !store.active_profiles().iter().any(|p| p.id == profile_id) {
+                return Err(anyhow!("Unknown server profile: {profile_id}"));
+            }
+            store.set_active_id(profile_id.to_string());
         }
-        *self.active_profile_id.write() = profile_id.to_string();
         self.profile_generation.fetch_add(1, Ordering::SeqCst);
         self.abort_profile_scoped_streams();
         self.team_hub.reset_runtime_for_profile_switch();
@@ -705,20 +813,21 @@ impl DesktopHostState {
     }
 
     pub fn remove_profile(&self, profile_id: &str) -> Result<bool> {
-        let active_id = self.active_profile_id();
-        if profile_id == active_id {
-            return Err(anyhow!(
-                "Cannot remove the active server profile. Switch to another server first."
-            ));
-        }
-        let mut profiles = self.profiles.write();
-        if profiles.len() <= 1 {
-            return Err(anyhow!("Cannot remove the last remaining server profile."));
-        }
-        let before = profiles.len();
-        profiles.retain(|p| p.id != profile_id);
-        let removed = profiles.len() != before;
-        drop(profiles);
+        let removed = {
+            let mut store = self.profile_store.write();
+            if profile_id == store.active_id() {
+                return Err(anyhow!(
+                    "Cannot remove the active server profile. Switch to another server first."
+                ));
+            }
+            let profiles = store.active_profiles_mut();
+            if profiles.len() <= 1 {
+                return Err(anyhow!("Cannot remove the last remaining server profile."));
+            }
+            let before = profiles.len();
+            profiles.retain(|p| p.id != profile_id);
+            profiles.len() != before
+        };
         if removed {
             self.runtimes.write().remove(profile_id);
             self.persist_profiles();
@@ -728,35 +837,46 @@ impl DesktopHostState {
     }
 
     pub fn reorder_profiles(&self, ids: &[String]) -> Vec<Value> {
-        let mut profiles = self.profiles.write();
-        let mut ordered = Vec::with_capacity(profiles.len());
-        for id in ids {
-            if let Some(pos) = profiles.iter().position(|p| &p.id == id) {
-                ordered.push(profiles.remove(pos));
+        {
+            let mut store = self.profile_store.write();
+            let profiles = store.active_profiles_mut();
+            let mut ordered = Vec::with_capacity(profiles.len());
+            for id in ids {
+                if let Some(pos) = profiles.iter().position(|p| &p.id == id) {
+                    ordered.push(profiles.remove(pos));
+                }
             }
+            ordered.append(profiles);
+            *profiles = ordered;
         }
-        ordered.append(&mut *profiles);
-        *profiles = ordered;
-        drop(profiles);
         self.persist_profiles();
         self.emit_profiles_snapshot();
         self.public_profiles()
     }
 
     fn persist_profiles(&self) {
-        let file = PersistedProfilesFile {
-            active_profile_id: self.active_profile_id(),
-            profiles: self.profiles.read().clone(),
-            mirror_hub_url: self.mirror_hub_url.read().clone(),
-            mirror_origin_profile_id: self.mirror_origin_profile_id.read().clone(),
+        let file = {
+            let store = self.profile_store.read();
+            PersistedProfilesFile {
+                active_profile_id: store.own_active_profile_id.clone(),
+                profiles: store.own_profiles.clone(),
+                mirror_hub_url: store.mirror.as_ref().map(|m| m.hub_url.clone()),
+                mirror_origin_profile_id: None,
+                mirror: store.mirror.clone(),
+            }
         };
         let path = self.user_data_dir.join("profiles.json");
+        let tmp = self
+            .user_data_dir
+            .join(format!("profiles.{}.tmp", uuid::Uuid::new_v4().simple()));
         if let Ok(bytes) = serde_json::to_vec_pretty(&file) {
-            let _ = std::fs::write(&path, bytes);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            if std::fs::write(&tmp, bytes).is_ok() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+                }
+                let _ = std::fs::rename(&tmp, &path);
             }
         }
     }
@@ -1139,8 +1259,9 @@ impl DesktopHostState {
         let stripped = strip_remote_proxy_suffix(&norm);
         if stripped != norm {
             let hub_token = self
-                .profiles
+                .profile_store
                 .read()
+                .active_profiles()
                 .iter()
                 .find(|p| normalize_url(&p.server_url) == stripped && !p.access_token.trim().is_empty())
                 .map(|p| p.access_token.clone())
@@ -1588,8 +1709,8 @@ impl DesktopHostState {
                 .map(String::from);
             if let Some(id) = h.get("server_identity").and_then(|v| v.as_str()) {
                 server_identity = Some(id.to_string());
-                let mut list = self.profiles.write();
-                if let Some(p) = list.iter_mut().find(|p| p.id == pid) {
+                let mut store = self.profile_store.write();
+                if let Some(p) = store.active_profiles_mut().iter_mut().find(|p| p.id == pid) {
                     p.server_identity = Some(id.to_string());
                 }
             }
@@ -1715,6 +1836,11 @@ impl DesktopHostState {
             rt.shared_folder_order = shared_folder_order;
         }
         self.persist_profiles();
+        if health.is_some() {
+            // Reconcile the active hub's remote server registry (essential on startup and in
+            // mirror mode so the mirrored Mac's remotes appear automatically in the server list).
+            let _ = self.reconcile_hub_remotes().await;
+        }
 
         // Emit connection & profiles events so the renderer flips straight to live online state.
         let mut conn_payload = json!({
@@ -3324,6 +3450,11 @@ impl DesktopHostState {
     }
 
     pub fn hub_local_token_files(&self) -> Vec<String> {
+        // load-bearing: this Mac's token files are for this Mac's own local server;
+        // a mirrored hub on another Mac must never receive them.
+        if self.mirror_hub_url().is_some() {
+            return Vec::new();
+        }
         let mut candidates: Vec<PathBuf> = Vec::new();
         if let Ok(cfg_dir) = std::env::var("AGENTS_SERVER_CONFIG_DIR") {
             if !cfg_dir.trim().is_empty() {
@@ -3477,7 +3608,14 @@ impl DesktopHostState {
         }
     }
 
-    pub async fn start_mirror(&self, input: &Value) -> Result<Value> {
+    /// Validates a mirror hub address + token against `/api/health` without mutating any state.
+    pub async fn check_mirror_hub(&self, input: &Value) -> Result<CheckedMirrorHub> {
+        // load-bearing: replacing an existing mirror set directly would orphan its remotes/tokens.
+        if self.mirror_hub_url().is_some() {
+            return Err(anyhow!(
+                "This Mac already mirrors another Mac. Stop mirroring first."
+            ));
+        }
         let raw_url = input
             .get("hubUrl")
             .or_else(|| input.get("serverUrl"))
@@ -3559,62 +3697,115 @@ impl DesktopHostState {
             }
         }
 
-        let name = input
-            .get("name")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Mirrored Hub");
-        let prev = self.active_profile_id();
+        Ok(CheckedMirrorHub {
+            hub_url: norm_url,
+            server_identity: remote_identity,
+            access_token: token.to_string(),
+            ssh_host: host,
+        })
+    }
+
+    pub async fn start_mirror(&self, input: &Value) -> Result<Value> {
+        let checked = self.check_mirror_hub(input).await?;
+        let mirror_profile = StoredProfile {
+            id: "mirror-hub".to_string(),
+            // Named `local` just as on the mirrored Mac (matching Electron `settings.ts::startMirror`).
+            name: "local".to_string(),
+            server_url: checked.hub_url.clone(),
+            access_token: checked.access_token,
+            server_identity: checked.server_identity,
+            server_setup_complete: true,
+            ssh_host: Some(checked.ssh_host),
+            ssh_forward: false,
+            hidden: false,
+        };
         {
-            let mut origin = self.mirror_origin_profile_id.write();
-            if origin.is_none() && prev != "mirror-hub" {
-                *origin = Some(prev);
-            }
+            let mut store = self.profile_store.write();
+            store.mirror = Some(PersistedMirrorSet {
+                hub_url: checked.hub_url.clone(),
+                active_profile_id: mirror_profile.id.clone(),
+                profiles: vec![mirror_profile.clone()],
+            });
         }
-        *self.mirror_hub_url.write() = Some(norm_url.clone());
-        let profile = self.upsert_profile(
-            Some("mirror-hub"),
-            &json!({
-                "name": name,
-                "serverUrl": norm_url,
-                "accessToken": token,
-                "serverIdentity": remote_identity,
-                "sshHost": host,
-            }),
-            true,
-        )?;
+        {
+            let mut rts = self.runtimes.write();
+            rts.clear();
+            rts.insert(
+                mirror_profile.id.clone(),
+                ProfileRuntime {
+                    connection_state: "connecting".to_string(),
+                    ..Default::default()
+                },
+            );
+        }
+        self.profile_generation.fetch_add(1, Ordering::SeqCst);
+        self.abort_profile_scoped_streams();
+        self.team_hub.reset_runtime_for_profile_switch();
+        self.persist_profiles();
+        let _ = self.reconcile_hub_remotes().await;
+        self.emit_profiles_snapshot();
         self.emit(
             "app:relaunch-requested",
-            json!({ "reason": "mirror-start", "mirrorHubUrl": norm_url }),
+            json!({ "reason": "mirror-start", "mirrorHubUrl": checked.hub_url }),
         );
-        Ok(profile)
+        Ok(self.public_profile(&mirror_profile))
     }
 
     pub fn stop_mirror(self: &Arc<Self>) -> Result<Value> {
-        *self.mirror_hub_url.write() = None;
-        let origin = self.mirror_origin_profile_id.write().take();
-        let target = origin
-            .filter(|id| id != "mirror-hub" && self.profile_by_id(id).is_some())
-            .or_else(|| {
-                self.profiles
-                    .read()
-                    .iter()
-                    .find(|p| p.id != "mirror-hub")
-                    .map(|p| p.id.clone())
-            });
-        let switched = if let Some(ref target_id) = target {
-            Some(self.switch_profile(target_id)?)
-        } else {
-            None
+        let (removed_profiles, kept_aliases, restored_active_id) = {
+            let mut store = self.profile_store.write();
+            let removed = store
+                .mirror
+                .take()
+                .map(|m| m.profiles)
+                .unwrap_or_default();
+            if !store
+                .own_profiles
+                .iter()
+                .any(|p| p.id == store.own_active_profile_id)
+            {
+                if let Some(first) = store.own_profiles.first() {
+                    store.own_active_profile_id = first.id.clone();
+                }
+            }
+            let kept: HashSet<String> = store
+                .own_profiles
+                .iter()
+                .filter_map(|p| managed_ssh_alias(p))
+                .collect();
+            (removed, kept, store.own_active_profile_id.clone())
         };
-        if self.profile_by_id("mirror-hub").is_some() && self.active_profile_id() != "mirror-hub" {
-            let _ = self.remove_profile("mirror-hub");
+        {
+            let mut rts = self.runtimes.write();
+            for p in &removed_profiles {
+                rts.remove(&p.id);
+            }
+            for p in self.all_profiles() {
+                rts.entry(p.id).or_insert_with(|| ProfileRuntime {
+                    connection_state: "connecting".to_string(),
+                    ..Default::default()
+                });
+            }
         }
+        for p in &removed_profiles {
+            if let Some(alias) = managed_ssh_alias(p) {
+                if !kept_aliases.contains(&alias) {
+                    remove_managed_ssh_host_file(&alias);
+                }
+            }
+        }
+        self.profile_generation.fetch_add(1, Ordering::SeqCst);
+        self.abort_profile_scoped_streams();
+        self.team_hub.reset_runtime_for_profile_switch();
         self.persist_profiles();
         self.emit_profiles_snapshot();
+        self.spawn_hub_event_stream();
         self.emit("app:relaunch-requested", json!({ "reason": "mirror-stop" }));
-        Ok(switched.unwrap_or_else(|| json!({ "ok": true })))
+        Ok(json!({
+            "activeProfileId": restored_active_id,
+            "profiles": self.public_profiles(),
+            "profileGeneration": self.profile_generation(),
+        }))
     }
 
     /// Downloads a session attachment or workspace file from the active Hub into a host-managed
@@ -3792,29 +3983,132 @@ fn apply_profile_patch(target: &mut StoredProfile, patch: &Value) {
     }
 }
 
+fn managed_ssh_alias(profile: &StoredProfile) -> Option<String> {
+    if !profile.ssh_forward {
+        return None;
+    }
+    let name = profile.name.trim();
+    if name.is_empty()
+        || name.len() > 64
+        || name == "."
+        || name == ".."
+        || !name
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric())
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    {
+        return None;
+    }
+    Some(name.to_string())
+}
+
+fn remove_managed_ssh_host_file(alias: &str) {
+    let Ok(home) = std::env::var("HOME") else {
+        return;
+    };
+    let path = PathBuf::from(home).join(".agentsdock").join("ssh").join(alias);
+    let Ok(content) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    // load-bearing: remove only files written by AgentsDock Forward SSH, never user or hub files.
+    if content.starts_with("# Added by AgentsDock for the server ") {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 fn load_or_discover_profiles(
     user_data_dir: &Path,
     initial_hub_url: Option<&str>,
     initial_token: Option<&str>,
-) -> (Vec<StoredProfile>, String, Option<String>, Option<String>) {
+) -> ProfileStore {
     let profiles_path = user_data_dir.join("profiles.json");
     if let Ok(raw) = std::fs::read_to_string(&profiles_path) {
         if let Ok(file) = serde_json::from_str::<PersistedProfilesFile>(&raw) {
-            if !file.profiles.is_empty() {
-                let mut profiles = file.profiles;
-                let mut active = file.active_profile_id;
-                let mirror_hub_url = file.mirror_hub_url;
-                let mirror_origin_profile_id = file.mirror_origin_profile_id;
+            if !file.profiles.is_empty() || file.mirror.as_ref().is_some_and(|m| !m.profiles.is_empty()) {
+                let mut own_profiles = file.profiles;
+                let mut own_active = file.active_profile_id;
+                let mut mirror = file.mirror;
+                // Migrate legacy flat mirror files (`mirror_hub_url` without isolated `mirror` set).
+                if mirror.is_none() {
+                    if let Some(murl) = file.mirror_hub_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        let norm = normalize_url(murl);
+                        let remote_prefix = format!("{norm}/api/remote/");
+                        let mut mirrored_profiles = Vec::new();
+                        let mut remaining_own = Vec::new();
+                        for mut p in own_profiles {
+                            let u = normalize_url(&p.server_url);
+                            if p.id == "mirror-hub" || u == norm || u.starts_with(&remote_prefix) {
+                                if u == norm && p.name == "Mirrored Hub" {
+                                    p.name = "local".to_string();
+                                }
+                                mirrored_profiles.push(p);
+                            } else {
+                                remaining_own.push(p);
+                            }
+                        }
+                        own_profiles = remaining_own;
+                        if !mirrored_profiles.is_empty() {
+                            let mirror_active = if mirrored_profiles.iter().any(|p| p.id == own_active) {
+                                own_active.clone()
+                            } else {
+                                mirrored_profiles[0].id.clone()
+                            };
+                            mirror = Some(PersistedMirrorSet {
+                                hub_url: norm,
+                                active_profile_id: mirror_active,
+                                profiles: mirrored_profiles,
+                            });
+                            if let Some(origin) = file
+                                .mirror_origin_profile_id
+                                .filter(|id| own_profiles.iter().any(|p| &p.id == id))
+                            {
+                                own_active = origin;
+                            } else if !own_profiles.iter().any(|p| p.id == own_active) {
+                                if let Some(first) = own_profiles.first() {
+                                    own_active = first.id.clone();
+                                }
+                            }
+                        }
+                    }
+                }
+                if own_profiles.is_empty() {
+                    own_profiles.push(StoredProfile {
+                        id: "local-default".to_string(),
+                        name: "Local Server".to_string(),
+                        server_url: "http://127.0.0.1:7850".to_string(),
+                        access_token: String::new(),
+                        server_identity: None,
+                        server_setup_complete: false,
+                        ssh_host: None,
+                        ssh_forward: false,
+                        hidden: false,
+                    });
+                    own_active = "local-default".to_string();
+                } else if !own_profiles.iter().any(|p| p.id == own_active) {
+                    own_active = own_profiles[0].id.clone();
+                }
+                let mut store = ProfileStore {
+                    own_profiles,
+                    own_active_profile_id: own_active,
+                    mirror,
+                };
                 if let Some(url) = initial_hub_url.filter(|s| !s.trim().is_empty()) {
                     let norm = normalize_url(url);
-                    if let Some(p) = profiles.iter_mut().find(|p| p.server_url == norm) {
+                    let active_id = if let Some(p) = store
+                        .active_profiles_mut()
+                        .iter_mut()
+                        .find(|p| normalize_url(&p.server_url) == norm)
+                    {
                         if let Some(tok) = initial_token.filter(|t| !t.trim().is_empty()) {
                             p.access_token = tok.trim().to_string();
                         }
-                        active = p.id.clone();
+                        p.id.clone()
                     } else {
                         let id = "local-override".to_string();
-                        profiles.insert(
+                        store.active_profiles_mut().insert(
                             0,
                             StoredProfile {
                                 id: id.clone(),
@@ -3828,10 +4122,11 @@ fn load_or_discover_profiles(
                                 hidden: false,
                             },
                         );
-                        active = id;
-                    }
+                        id
+                    };
+                    store.set_active_id(active_id);
                 }
-                return (profiles, active, mirror_hub_url, mirror_origin_profile_id);
+                return store;
             }
         }
     }
@@ -3850,7 +4145,11 @@ fn load_or_discover_profiles(
             hidden: false,
         });
         let active = discovered[0].id.clone();
-        return (discovered, active, None, None);
+        return ProfileStore {
+            own_profiles: discovered,
+            own_active_profile_id: active,
+            mirror: None,
+        };
     }
 
     if let Ok(home) = std::env::var("HOME") {
@@ -3906,7 +4205,11 @@ fn load_or_discover_profiles(
         });
     }
     let active = discovered[0].id.clone();
-    (discovered, active, None, None)
+    ProfileStore {
+        own_profiles: discovered,
+        own_active_profile_id: active,
+        mirror: None,
+    }
 }
 
 pub fn read_token_file(path: &Path) -> Option<String> {

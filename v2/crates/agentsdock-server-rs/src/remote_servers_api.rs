@@ -378,6 +378,8 @@ pub struct RemoteServerManager {
     auth_mismatches: Mutex<HashMap<String, Instant>>,
     pub drain: DrainFence,
     http: reqwest::Client,
+    #[cfg(test)]
+    test_restart_target: Mutex<Option<Result<HubRestartTarget, String>>>,
 }
 
 impl RemoteServerManager {
@@ -390,6 +392,8 @@ impl RemoteServerManager {
             store, state_dir, servers: RwLock::new(servers), delegated_hub: RwLock::new(delegated_hub),
             jobs: Mutex::new(HashMap::new()), auth_mismatches: Mutex::new(HashMap::new()),
             drain: DrainFence::default(), http,
+            #[cfg(test)]
+            test_restart_target: Mutex::new(None),
         })
     }
     pub fn from_store(store: Arc<ServerStore>) -> Arc<Self> {
@@ -848,19 +852,80 @@ async fn h_update_all(State(m): State<Arc<RemoteServerManager>>, h: HeaderMap, R
     }
     Ok((StatusCode::ACCEPTED, Json(json!({ "job_id": m.start_update_all(req.force, req.hub_first)?.job_id }))).into_response())
 }
+const HUB_RESTART_DEPLOY_RUNNING_MSG: &str =
+    "A remote deployment is running; restart the hub after it finishes.";
+
+#[derive(Debug, Clone)]
+enum HubRestartTarget {
+    #[cfg(target_os = "macos")]
+    Launchd(String),
+    #[cfg(target_os = "linux")]
+    Systemd(String),
+    #[cfg(test)]
+    TestStub,
+}
+
 async fn h_hub_restart(State(m): State<Arc<RemoteServerManager>>, h: HeaderMap, RawQuery(q): RawQuery) -> Result<Response, ApiError> {
     auth(&m, &Method::POST, &h, q.as_deref())?;
-    if m.drain.hub_restart_pending.swap(true, Ordering::AcqRel) { return Err(ApiError::detail(StatusCode::CONFLICT, HUB_RESTART_PENDING_MSG)); }
-    schedule_rust_hub_self_restart();
+    // Two Macs can manage one hub: refuse restarting while any remote deployment is running.
+    if m.running_job_id().is_some() {
+        return Err(ApiError::detail(StatusCode::CONFLICT, HUB_RESTART_DEPLOY_RUNNING_MSG));
+    }
+    #[cfg(unix)]
+    if let Some(worker) = m.store.ssh_worker.as_ref() {
+        let mut req = worker
+            .client
+            .get(format!("http://localhost{ADMIN_PATH}"))
+            .timeout(Duration::from_secs(3));
+        for key in ["x-agentsdock-token", "x-zenithdock-token"] {
+            if let Some(value) = h.get(key) {
+                req = req.header(key, value);
+            }
+        }
+        if let Ok(resp) = req.send().await {
+            if let Ok(body) = resp.json::<Value>().await {
+                if body
+                    .get("running_job_id")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.trim().is_empty())
+                {
+                    return Err(ApiError::detail(StatusCode::CONFLICT, HUB_RESTART_DEPLOY_RUNNING_MSG));
+                }
+            }
+        }
+    }
+    if m.drain.hub_restart_pending.load(Ordering::Acquire) {
+        return Err(ApiError::detail(StatusCode::CONFLICT, HUB_RESTART_PENDING_MSG));
+    }
+    let target = {
+        #[cfg(test)]
+        let override_res = m.test_restart_target.lock().clone();
+        #[cfg(not(test))]
+        let override_res: Option<Result<HubRestartTarget, String>> = None;
+        match override_res {
+            Some(res) => res,
+            None => tokio::task::spawn_blocking(detect_hub_service_target)
+                .await
+                .unwrap_or_else(|_| Err("Could not check whether a service manager runs this server.".into())),
+        }
+    }
+    .map_err(|reason| ApiError::detail(StatusCode::CONFLICT, reason))?;
+
+    if m.drain.hub_restart_pending.swap(true, Ordering::AcqRel) {
+        return Err(ApiError::detail(StatusCode::CONFLICT, HUB_RESTART_PENDING_MSG));
+    }
+    schedule_rust_hub_self_restart(target);
     Ok((StatusCode::ACCEPTED, Json(json!({ "restarting": true }))).into_response())
 }
 
-fn schedule_rust_hub_self_restart() {
+fn detect_hub_service_target() -> Result<HubRestartTarget, String> {
     #[cfg(target_os = "macos")]
     {
+        const NOT_LAUNCHD: &str =
+            "This server is not run by launchd, so it cannot restart itself; restart it by hand.";
         let label = std::env::var("XPC_SERVICE_NAME").unwrap_or_default().trim().to_string();
         if label.is_empty() || label == "0" {
-            return;
+            return Err(NOT_LAUNCHD.into());
         }
         let pid = std::process::id().to_string();
         extern "C" {
@@ -883,20 +948,14 @@ fn schedule_rust_hub_self_restart() {
                 })
             });
         if !owned {
-            return;
+            return Err(NOT_LAUNCHD.into());
         }
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(1500)).await;
-            let _ = std::process::Command::new("/bin/launchctl")
-                .args(["kickstart", "-k", &target])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn();
-        });
+        Ok(HubRestartTarget::Launchd(target))
     }
     #[cfg(target_os = "linux")]
     {
+        const NOT_SYSTEMD: &str =
+            "This server is not run by systemd --user, so it cannot restart itself; restart it by hand.";
         let cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
         let unit = cgroup.lines().find_map(|line| {
             let path = line.rsplit(':').next()?;
@@ -907,17 +966,44 @@ fn schedule_rust_hub_self_restart() {
             parts.into_iter().rev().find(|p| p.ends_with(".service") && !p.starts_with("user@")).map(ToString::to_string)
         });
         let Some(unit) = unit else {
-            return;
+            return Err(NOT_SYSTEMD.into());
         };
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(1500)).await;
-            let _ = std::process::Command::new("systemctl")
-                .args(["--user", "restart", "--no-block", &unit])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn();
-        });
+        Ok(HubRestartTarget::Systemd(unit))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        Err("This server is not managed by a supported service manager; restart it by hand.".into())
+    }
+}
+
+fn schedule_rust_hub_self_restart(target: HubRestartTarget) {
+    match target {
+        #[cfg(target_os = "macos")]
+        HubRestartTarget::Launchd(service_target) => {
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                let _ = std::process::Command::new("/bin/launchctl")
+                    .args(["kickstart", "-k", &service_target])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn();
+            });
+        }
+        #[cfg(target_os = "linux")]
+        HubRestartTarget::Systemd(unit) => {
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                let _ = std::process::Command::new("systemctl")
+                    .args(["--user", "restart", "--no-block", &unit])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn();
+            });
+        }
+        #[cfg(test)]
+        HubRestartTarget::TestStub => {}
     }
 }
 async fn h_del_get(State(m): State<Arc<RemoteServerManager>>, h: HeaderMap, RawQuery(q): RawQuery) -> Result<Json<Value>, ApiError> {
@@ -971,6 +1057,7 @@ mod tests {
     async fn crud_204_410_deploy_redeploy_update_all_delegated_hub_and_redaction() {
         let tok = "admin-secret-token-0123456789abcdef";
         let (mgr, _dir) = make_mgr(tok);
+        let mgr_ref = Arc::clone(&mgr);
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         let srv = tokio::spawn(async move { let _ = axum::serve(l, router_with_manager(mgr)).await; });
@@ -1003,9 +1090,26 @@ mod tests {
         assert_eq!(dep.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(dep.json::<Value>().await.unwrap()["detail"].as_str().unwrap().contains("SSH deployment worker"));
         assert_eq!(c.post(format!("http://{addr}{ADMIN_PATH}/{rid}/redeploy")).header("X-AgentsDock-Token", tok).json(&json!({"force": false})).send().await.unwrap().status(), 202);
-        assert_eq!(c.post(format!("http://{addr}{ADMIN_PATH}/update-all")).header("X-AgentsDock-Token", tok).json(&json!({"force": true})).send().await.unwrap().status(), 202);
+        let upd: Value = c.post(format!("http://{addr}{ADMIN_PATH}/update-all")).header("X-AgentsDock-Token", tok).json(&json!({"force": true})).send().await.unwrap().json().await.unwrap();
+        let upd_jid = upd["job_id"].as_str().unwrap().to_string();
+
+        // Running update-all job refuses hub/restart with 409 even before service manager probe.
+        let during_deploy = c.post(format!("http://{addr}{ADMIN_PATH}/hub/restart")).header("X-AgentsDock-Token", tok).send().await.unwrap();
+        assert_eq!(during_deploy.status(), 409);
+        assert_eq!(during_deploy.json::<Value>().await.unwrap()["detail"], HUB_RESTART_DEPLOY_RUNNING_MSG);
+
+        // Cancel the running update-all job, then verify unmanaged process refuses with 409 without poisoning hub_restart_pending.
+        assert_eq!(c.post(format!("http://{addr}{ADMIN_PATH}/deploy/{upd_jid}/cancel")).header("X-AgentsDock-Token", tok).send().await.unwrap().status(), 200);
+        let unmanaged = c.post(format!("http://{addr}{ADMIN_PATH}/hub/restart")).header("X-AgentsDock-Token", tok).send().await.unwrap();
+        assert_eq!(unmanaged.status(), 409);
+        assert!(unmanaged.json::<Value>().await.unwrap()["detail"].as_str().unwrap().contains("cannot restart itself"));
+
+        // Managed service accepts first hub/restart (202) and rejects duplicate concurrent restart (409).
+        *mgr_ref.test_restart_target.lock() = Some(Ok(HubRestartTarget::TestStub));
         assert_eq!(c.post(format!("http://{addr}{ADMIN_PATH}/hub/restart")).header("X-AgentsDock-Token", tok).send().await.unwrap().status(), 202);
-        assert_eq!(c.post(format!("http://{addr}{ADMIN_PATH}/hub/restart")).header("X-AgentsDock-Token", tok).send().await.unwrap().status(), 409);
+        let dup = c.post(format!("http://{addr}{ADMIN_PATH}/hub/restart")).header("X-AgentsDock-Token", tok).send().await.unwrap();
+        assert_eq!(dup.status(), 409);
+        assert_eq!(dup.json::<Value>().await.unwrap()["detail"], HUB_RESTART_PENDING_MSG);
 
         let del = c.delete(format!("http://{addr}{ADMIN_PATH}/{rid}")).header("X-AgentsDock-Token", tok).send().await.unwrap();
         assert_eq!(del.status(), 204);
