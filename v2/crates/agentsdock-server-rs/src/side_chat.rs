@@ -48,7 +48,7 @@ pub const MAX_QUESTION_CHARS: usize = 8_000;
 pub const MAX_ATTACHMENT_FILES: usize = 20;
 pub const MAX_SIDE_STEPS: usize = 50;
 const MAX_HISTORY_ANSWER_CHARS: usize = 20_000;
-const SIDE_CHAT_TIMEOUT_SECS: u64 = 1800;
+pub(crate) const SIDE_CHAT_TIMEOUT_SECS: u64 = 3600;
 
 /// Read-only side-chat instruction prepended for providers whose CLI resumes a copy of the chat
 /// without native side-chat awareness (Antigravity, Cursor, Claude `--fork-session`).
@@ -633,12 +633,13 @@ impl SideChatService {
         let mut final_parts: Vec<String> = Vec::new();
         let mut streamed_text = String::new();
         let mut failed_err: Option<String> = None;
+        let mut timed_out = false;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(SIDE_CHAT_TIMEOUT_SECS);
         loop {
             let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
             if rem.is_zero() {
                 let _ = sup.interrupt_turn(&fork_tid, &handle.turn_id).await;
-                failed_err = Some("Codex side chat timed out.".into());
+                timed_out = true;
                 break;
             }
             match tokio::time::timeout(rem, notif_rx.recv()).await {
@@ -695,7 +696,12 @@ impl SideChatService {
                     }
                 }
                 Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
-                _ => {
+                Err(_) => {
+                    let _ = sup.interrupt_turn(&fork_tid, &handle.turn_id).await;
+                    timed_out = true;
+                    break;
+                }
+                Ok(Err(broadcast::error::RecvError::Closed)) => {
                     failed_err = Some("Codex side chat disconnected before completing.".into());
                     break;
                 }
@@ -704,6 +710,9 @@ impl SideChatService {
         sup.release_turn(&fork_tid);
         sup.close().await;
 
+        if timed_out {
+            return Err((StatusCode::GATEWAY_TIMEOUT, "Codex side chat timed out.".into()));
+        }
         if let Some(err) = failed_err {
             return Err((StatusCode::SERVICE_UNAVAILABLE, err));
         }
@@ -829,13 +838,22 @@ impl SideChatService {
         let mut reader = BufReader::with_capacity(64 * 1024, stdout).lines();
         let mut norm = ClaudeStreamNormalizer::default();
         let mut text_step_idx = 0usize;
+        let mut timed_out = false;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(SIDE_CHAT_TIMEOUT_SECS);
-        while let Ok(Ok(Some(line))) = tokio::time::timeout(
-            deadline.saturating_duration_since(tokio::time::Instant::now()),
-            reader.next_line(),
-        )
-        .await
-        {
+        loop {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                timed_out = true;
+                break;
+            }
+            let line = match tokio::time::timeout(rem, reader.next_line()).await {
+                Ok(Ok(Some(line))) => line,
+                Ok(Ok(None)) | Ok(Err(_)) => break,
+                Err(_) => {
+                    timed_out = true;
+                    break;
+                }
+            };
             let evs = norm.normalize_line(&req.session_id, &req.request_id, &line);
             for ev in evs {
                 match ev.event_type.as_str() {
@@ -893,6 +911,9 @@ impl SideChatService {
         }
         cleaned.store(true, Ordering::Release);
 
+        if timed_out {
+            return Err((StatusCode::GATEWAY_TIMEOUT, "Claude side chat timed out.".into()));
+        }
         if let Some(err) = norm.result_error {
             return Err((StatusCode::SERVICE_UNAVAILABLE, err));
         }

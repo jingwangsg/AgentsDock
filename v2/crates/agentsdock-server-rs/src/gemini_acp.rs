@@ -4671,7 +4671,14 @@ pub async fn run_gemini_side_chat(
     let upstream_base = ov
         .upstream_base
         .unwrap_or_else(|| DEFAULT_UPSTREAM_HUB.to_string());
-    let timeout_secs = effective_gemini_turn_timeout_seconds(ov.turn_timeout_secs).max(60);
+    // load-bearing: `effective_gemini_turn_timeout_seconds` returns 0 when unset (unlimited
+    // main turns); clamping `0` with `.max(60)` previously killed Antigravity side chats at 60s.
+    let configured_timeout = effective_gemini_turn_timeout_seconds(ov.turn_timeout_secs);
+    let timeout_secs = if configured_timeout > 0 {
+        configured_timeout
+    } else {
+        crate::side_chat::SIDE_CHAT_TIMEOUT_SECS
+    };
 
     let gateway = if let Some(k) = ov.hub_key {
         GeminiGateway::start(k, upstream_base)
@@ -4830,6 +4837,11 @@ pub async fn run_gemini_side_chat(
     let mut projector = AcpTurnProjector::new(format!("side-{copy_id}"), secrets, 0);
     let mut reported_parts = 0usize;
 
+    enum SideRpcError {
+        Timeout(String),
+        Other(String),
+    }
+
     async fn side_rpc(
         child_in: &mut tokio::process::ChildStdin,
         lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
@@ -4843,7 +4855,7 @@ pub async fn run_gemini_side_chat(
         projector: &mut AcpTurnProjector,
         reported_parts: &mut usize,
         on_step: &Arc<dyn Fn(serde_json::Value) + Send + Sync>,
-    ) -> Result<serde_json::Value, String> {
+    ) -> Result<serde_json::Value, SideRpcError> {
         *next_rpc_id += 1;
         let req_id = *next_rpc_id;
         let msg = serde_json::json!({
@@ -4855,23 +4867,29 @@ pub async fn run_gemini_side_chat(
         child_in
             .write_all(format!("{msg}\n").as_bytes())
             .await
-            .map_err(|e| format!("Failed to write ACP {method}: {e}"))?;
+            .map_err(|e| SideRpcError::Other(format!("Failed to write ACP {method}: {e}")))?;
         child_in
             .flush()
             .await
-            .map_err(|e| format!("Failed to flush ACP {method}: {e}"))?;
+            .map_err(|e| SideRpcError::Other(format!("Failed to flush ACP {method}: {e}")))?;
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
             if rem.is_zero() {
-                return Err(format!("Antigravity side chat timed out during {method}."));
+                return Err(SideRpcError::Timeout(format!(
+                    "Antigravity side chat timed out during {method}."
+                )));
             }
             let line = tokio::time::timeout(rem, lines.next_line())
                 .await
-                .map_err(|_| format!("Antigravity side chat timed out during {method}."))?
-                .map_err(|e| format!("Antigravity side chat read error: {e}"))?;
+                .map_err(|_| {
+                    SideRpcError::Timeout(format!(
+                        "Antigravity side chat timed out during {method}."
+                    ))
+                })?
+                .map_err(|e| SideRpcError::Other(format!("Antigravity side chat read error: {e}")))?;
             let Some(line) = line else {
-                return Err("Antigravity CLI closed its connection.".into());
+                return Err(SideRpcError::Other("Antigravity CLI closed its connection.".into()));
             };
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -4887,7 +4905,7 @@ pub async fn run_gemini_side_chat(
                             .get("message")
                             .and_then(|v| v.as_str())
                             .unwrap_or("Antigravity CLI rejected the side chat request.");
-                        return Err(m.to_string());
+                        return Err(SideRpcError::Other(m.to_string()));
                     }
                     return Ok(val.get("result").cloned().unwrap_or_else(|| serde_json::json!({})));
                 }
@@ -4921,7 +4939,9 @@ pub async fn run_gemini_side_chat(
                 };
                 if sid_ok {
                     if let Some(upd) = p.get("update") {
-                        let events = projector.handle_update(upd, 0)?;
+                        let events = projector
+                            .handle_update(upd, 0)
+                            .map_err(SideRpcError::Other)?;
                         if collect_steps {
                             for ev in events {
                                 if ev.event_type == "tool_started" {
@@ -5009,7 +5029,7 @@ pub async fn run_gemini_side_chat(
         }
     }
 
-    let run_res: Result<String, String> = async {
+    let run_res: Result<String, SideRpcError> = async {
         side_rpc(
             &mut child_in,
             &mut lines,
@@ -5172,7 +5192,7 @@ pub async fn run_gemini_side_chat(
             .await?;
             let _ = clear_proj.flush(false);
             if clear_proj.goal_status != Some("cleared") {
-                return Err("The copy's inherited goal did not end.".into());
+                return Err(SideRpcError::Other("The copy's inherited goal did not end.".into()));
             }
         }
 
@@ -5200,11 +5220,11 @@ pub async fn run_gemini_side_chat(
             .and_then(|v| v.as_str())
             .unwrap_or("");
         if matches!(stop_reason, "cancelled" | "refusal") {
-            return Err(if stop_reason == "refusal" {
+            return Err(SideRpcError::Other(if stop_reason == "refusal" {
                 "The model declined to answer.".into()
             } else {
                 "Side question was cancelled.".into()
-            });
+            }));
         }
         let answer = projector
             .parts
@@ -5214,7 +5234,9 @@ pub async fn run_gemini_side_chat(
             .collect::<Vec<_>>()
             .join("\n\n");
         if answer.trim().is_empty() {
-            return Err("The provider did not answer in a copy of this chat.".into());
+            return Err(SideRpcError::Other(
+                "The provider did not answer in a copy of this chat.".into(),
+            ));
         }
         Ok(answer)
     }
@@ -5255,7 +5277,14 @@ pub async fn run_gemini_side_chat(
             context_note: "The chat's Antigravity conversation from when the message was sent."
                 .into(),
         }),
-        Err(msg) => {
+        Err(SideRpcError::Timeout(msg)) => {
+            tracing::warn!("Antigravity side chat failed: {msg}");
+            Err((
+                StatusCode::GATEWAY_TIMEOUT,
+                "Antigravity side chat timed out.".into(),
+            ))
+        }
+        Err(SideRpcError::Other(msg)) => {
             tracing::warn!("Antigravity side chat failed: {msg}");
             Err((
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -6416,5 +6445,188 @@ while True:
         assert_eq!(evs6.len(), 1);
         assert_eq!(evs6[0].subagent_id.as_deref(), Some(child_d));
         assert_eq!(evs6[0].extra["subagent_tool_id"], "call_d");
+    }
+
+    #[tokio::test]
+    async fn gemini_side_chat_uses_long_default_timeout_and_returns_504_on_prompt_timeout() {
+        assert_eq!(crate::side_chat::SIDE_CHAT_TIMEOUT_SECS, 3600);
+        let dir = tempfile::tempdir().unwrap();
+        let fake_home = dir.path().join("home");
+        let work_dir = dir.path().join("work");
+        let state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let parent_id = "12345678-1234-4123-8123-123456789abc";
+        let conv_dir = fake_home.join(".gemini/antigravity-cli/conversations");
+        std::fs::create_dir_all(&conv_dir).unwrap();
+        let parent_db = conv_dir.join(format!("{parent_id}.db"));
+        {
+            let conn = rusqlite::Connection::open(&parent_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE trajectory_meta (trajectory_id TEXT, cascade_id TEXT);
+                 CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER);
+                 CREATE TABLE executor_metadata (idx INTEGER PRIMARY KEY);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO trajectory_meta VALUES ('traj-1', ?1)",
+                rusqlite::params![parent_id],
+            )
+            .unwrap();
+        }
+
+        let fake_agy = dir.path().join("fake_agy_side.py");
+        let script = r#"#!/usr/bin/env python3
+import json, os, sys, time
+hang = os.environ.get("FAKE_SIDE_HANG") == "1"
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method in ("initialize", "authenticate", "session/resume", "session/set_config_option", "session/set_mode"):
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {}}), flush=True)
+    elif method == "session/prompt":
+        sid = msg["params"]["sessionId"]
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call_read_1",
+                    "title": "Read README",
+                    "kind": "read",
+                    "status": "in_progress",
+                    "rawInput": {"Path": "README.md"},
+                }
+            }
+        }), flush=True)
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call_read_1",
+                    "status": "completed",
+                    "rawOutput": {"output": "ok", "exit_code": 0},
+                }
+            }
+        }), flush=True)
+        if hang:
+            time.sleep(30)
+            sys.exit(0)
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Side answer ok."}}
+            }
+        }), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}), flush=True)
+"#;
+        std::fs::write(&fake_agy, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&fake_agy).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&fake_agy, perms).unwrap();
+        }
+
+        let mut sess = Session {
+            id: "sess_side_timeout".into(),
+            title: "Side Timeout Test".into(),
+            backend: Backend::Gemini,
+            cwd: Some(work_dir.to_string_lossy().to_string()),
+            ..Default::default()
+        };
+        sess.extra
+            .insert("gemini_session_id".into(), serde_json::json!(parent_id));
+
+        let steps = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let steps_cb = Arc::clone(&steps);
+        let on_step: Arc<dyn Fn(serde_json::Value) + Send + Sync> = Arc::new(move |s| {
+            steps_cb.lock().push(s);
+        });
+        let noop_rec: Arc<dyn Fn(&str, &str) + Send + Sync> = Arc::new(|_, _| {});
+        let noop_fgt: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(|_| {});
+
+        // 1) Normal answer with default timeout (None -> 0 -> 3600s, not 60s).
+        let ok = run_gemini_side_chat(
+            &sess,
+            &state_dir,
+            "Explain baseline",
+            None,
+            None,
+            true,
+            Arc::clone(&on_step),
+            Arc::clone(&noop_rec),
+            Arc::clone(&noop_fgt),
+            Some(GeminiRunOverrides {
+                program: Some(fake_agy.to_string_lossy().to_string()),
+                hub_key: Some("nvapi-test".into()),
+                upstream_base: Some("http://127.0.0.1:9".into()),
+                isolate_app_data: Some(false),
+                home_dir: Some(fake_home.clone()),
+                turn_timeout_secs: None,
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("default side chat should succeed");
+        assert_eq!(ok.answer, "Side answer ok.");
+        assert!(steps.lock().len() >= 2);
+
+        // 2) Explicit 1s timeout triggers promptly (never clamped to 60s) and returns HTTP 504.
+        let fake_agy_hang = dir.path().join("fake_agy_hang.sh");
+        std::fs::write(
+            &fake_agy_hang,
+            format!("#!/bin/sh\nFAKE_SIDE_HANG=1 exec {}\n", fake_agy.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&fake_agy_hang).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&fake_agy_hang, perms).unwrap();
+        }
+        let started = Instant::now();
+        let err = run_gemini_side_chat(
+            &sess,
+            &state_dir,
+            "Hang please",
+            None,
+            None,
+            true,
+            on_step,
+            noop_rec,
+            noop_fgt,
+            Some(GeminiRunOverrides {
+                program: Some(fake_agy_hang.to_string_lossy().to_string()),
+                hub_key: Some("nvapi-test".into()),
+                upstream_base: Some("http://127.0.0.1:9".into()),
+                isolate_app_data: Some(false),
+                home_dir: Some(fake_home),
+                turn_timeout_secs: Some(1),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect_err("hanging side chat must time out");
+        assert_eq!(err.0, StatusCode::GATEWAY_TIMEOUT, "timeout must return 504, not 503");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "explicit 1s timeout must not be clamped to 60s (elapsed={:?})",
+            started.elapsed()
+        );
     }
 }
