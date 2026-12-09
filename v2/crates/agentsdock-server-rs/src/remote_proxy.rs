@@ -2,16 +2,17 @@
 //! Credential Swap, Pre-Turn Skills Sync Hook, and Structured Proxy Errors (`G-01`).
 
 use crate::auth_middleware::{check_plain_http_auth, extract_ws_subprotocol_token, ApiError};
-use crate::federation_quic::{FedHttpRequest, FedTunnelReqMeta, FederationQuicPool};
+use crate::federation_quic::{FedHttpRequest, FedTunnelReqMeta, FederationQuicPool, QuicBiStream};
+use crate::port_tunnel::{port_tunnel_authorized, PORT_TUNNEL_FLOW_CONTROL, PORT_TUNNEL_PROTOCOL};
 use crate::remote_servers_api::{RemoteServerManager, RemoteServerRecord, PROXY_PREFIX};
 use crate::store::ServerStore;
 use crate::ws_close::{
-    close_ws_with_handshake, reject_ws_after_upgrade_owned, WS_CLOSE_POLICY_VIOLATION,
-    WS_CLOSE_UNAUTHORIZED,
+    close_ws_with_handshake_timeout, reject_ws_after_upgrade_owned, truncate_ws_close_reason,
+    WS_CLOSE_MISSING_PROTOCOL, WS_CLOSE_POLICY_VIOLATION, WS_CLOSE_UNAUTHORIZED,
 };
 use agentsdock_proto::Priority;
 use axum::body::{to_bytes, Body};
-use axum::extract::ws::{CloseFrame, Message as AxumWsMsg, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{Message as AxumWsMsg, WebSocket, WebSocketUpgrade};
 use axum::extract::{FromRequestParts, Path, Request, State};
 use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
@@ -596,55 +597,116 @@ async fn handle_http_proxy(state: Arc<RemoteProxyState>, remote_id: String, path
     (status, resp_headers, Body::from_stream(upstream.bytes_stream())).into_response()
 }
 
+enum UpstreamWs {
+    Quic(tokio_tungstenite::WebSocketStream<QuicBiStream>),
+    Tcp(tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>),
+}
+
+fn valid_ws_close_code(code: u16) -> u16 {
+    if code == 1000
+        || (1001..=1003).contains(&code)
+        || (1007..=1014).contains(&code)
+        || (3000..=4999).contains(&code)
+    {
+        code
+    } else {
+        1000
+    }
+}
+
 async fn handle_ws_proxy(state: Arc<RemoteProxyState>, remote_id: String, path: String, parts: Parts, ws: WebSocketUpgrade) -> Response {
     let raw_query = parts.uri.query().unwrap_or("");
     let clean_path = path.trim_start_matches('/');
     let lane = classify_ws_lane(clean_path);
-    if !check_hub_ws_auth(&state.manager.store, &parts.headers, (!raw_query.is_empty()).then_some(raw_query)) {
-        let code = if lane == TunnelLane::Surface { WS_CLOSE_UNAUTHORIZED } else { WS_CLOSE_POLICY_VIOLATION };
-        return reject_ws_after_upgrade_owned(ws, code, "unauthorized".into(), None);
-    }
-    let Some(server) = state.manager.get(&remote_id) else {
-        return reject_ws_after_upgrade_owned(ws, WS_CLOSE_POLICY_VIOLATION, "unknown remote server".into(), None);
-    };
+    let is_port_tunnel = lane == TunnelLane::Surface;
     let offered: Vec<String> = parts.headers.get_all("sec-websocket-protocol").iter()
         .filter_map(|v| v.to_str().ok()).flat_map(|s| s.split(',').map(str::trim).filter(|p| !p.is_empty()).map(ToString::to_string)).collect();
+    let reject_proto = if is_port_tunnel {
+        (offered.iter().filter(|p| p.as_str() == PORT_TUNNEL_PROTOCOL).count() == 1)
+            .then(|| PORT_TUNNEL_PROTOCOL.to_string())
+    } else {
+        offered
+            .iter()
+            .find(|p| !p.starts_with(TOKEN_SUBPROTOCOL_PREFIX))
+            .cloned()
+    };
+    let authorized = if is_port_tunnel {
+        port_tunnel_authorized(&state.manager.store, &parts.headers, (!raw_query.is_empty()).then_some(raw_query), &offered)
+    } else {
+        check_hub_ws_auth(&state.manager.store, &parts.headers, (!raw_query.is_empty()).then_some(raw_query))
+    };
+    if !authorized {
+        let code = if is_port_tunnel { WS_CLOSE_UNAUTHORIZED } else { WS_CLOSE_POLICY_VIOLATION };
+        return reject_ws_after_upgrade_owned(ws, code, "unauthorized".into(), reject_proto);
+    }
+    let Some(server) = state.manager.get(&remote_id) else {
+        return reject_ws_after_upgrade_owned(ws, WS_CLOSE_POLICY_VIOLATION, "unknown remote server".into(), reject_proto);
+    };
     let (up_protos, echo_proto) = rewrite_ws_protocols(&offered, &server.token);
+    let reject_proto = reject_proto.or_else(|| (!is_port_tunnel).then(|| echo_proto.clone()).flatten());
     let up_headers = build_upstream_headers(&parts.headers, &server.token, true);
     let mut up_query = swap_token_query(raw_query, &server.token);
-    if lane == TunnelLane::Surface { up_query = if up_query.is_empty() { "flow_control=1".into() } else { format!("{up_query}&flow_control=1") }; }
+    if is_port_tunnel {
+        // Use `flow_control=true` (not `1`) so both Python FastAPI remotes and already-deployed Rust remotes
+        // whose `Query` struct uses `bool` accept it without HTTP 400; strip any incoming `flow_control` first
+        // so `serde_urlencoded` never sees a duplicate field.
+        let mut kept: Vec<&str> = up_query
+            .split('&')
+            .filter(|part| {
+                !part.is_empty()
+                    && !part
+                        .split_once('=')
+                        .map(|(k, _)| k)
+                        .unwrap_or(part)
+                        .eq_ignore_ascii_case("flow_control")
+            })
+            .collect();
+        kept.push("flow_control=true");
+        up_query = kept.join("&");
+    }
     let sent_cred = has_upstream_credential(&up_headers, &up_query) || echo_proto.is_some();
     if sent_cred && state.manager.is_auth_mismatched(&server.id) {
-        return reject_ws_after_upgrade_owned(ws, 1011, REMOTE_AUTH_MISMATCH_WS_REASON.into(), echo_proto);
+        return reject_ws_after_upgrade_owned(ws, 1011, REMOTE_AUTH_MISMATCH_WS_REASON.into(), reject_proto);
     }
     let quic_target = server.quic_federation_target();
-    if quic_target.is_none() && state.tunnels.lane_down_error(&server.id, lane).is_some() {
-        return reject_ws_after_upgrade_owned(ws, 1011, "remote server unreachable".into(), echo_proto);
-    }
-    let tcp_addr = state.target_tcp_addr(&server, lane);
     let full_path = if up_query.is_empty() { format!("/{clean_path}") } else { format!("/{clean_path}?{up_query}") };
-    let remote_token = server.token.clone();
     let priority = match lane {
         TunnelLane::Bulk => Priority::P3InteractiveBulk as u8,
         TunnelLane::Surface => Priority::P2Metadata as u8,
         TunnelLane::Main | TunnelLane::Stream => Priority::P1ActiveStream as u8,
     };
-    let client_echo = echo_proto
-        .clone()
-        .or_else(|| offered.iter().find(|p| !p.starts_with(TOKEN_SUBPROTOCOL_PREFIX)).cloned());
-    let ws = match client_echo { Some(p) => ws.protocols([p]), None => ws };
+    // Connect upstream before upgrading the client so we can echo the exact subprotocol the remote
+    // selected (mapping the remote token subprotocol back to the client's token subprotocol, never
+    // echoing `agentsdock-token.*` when upstream chose an app protocol like `agentsdock-port-tunnel-v1`).
+    let (up_ws, selected_proto) = match connect_upstream_ws(
+        &state,
+        &server,
+        lane,
+        quic_target,
+        priority,
+        &full_path,
+        &up_headers,
+        &up_protos,
+    )
+    .await
+    {
+        Ok(ok) => ok,
+        Err((code, reason)) => return reject_ws_after_upgrade_owned(ws, code, reason, reject_proto),
+    };
+    let client_subprotocol = match selected_proto {
+        Some(sel) if sel.starts_with(TOKEN_SUBPROTOCOL_PREFIX) => echo_proto,
+        Some(sel) => Some(sel),
+        None => None,
+    };
+    let ws = match client_subprotocol {
+        Some(p) => ws.protocols([p]),
+        None => ws,
+    };
     ws.on_upgrade(move |client_ws| async move {
-        relay_ws_upstream(
-            client_ws,
-            quic_target,
-            &remote_token,
-            priority,
-            &tcp_addr,
-            &full_path,
-            &up_headers,
-            &up_protos,
-        )
-        .await;
+        match up_ws {
+            UpstreamWs::Quic(up) => bridge_axum_and_tungstenite_ws(client_ws, up, is_port_tunnel).await,
+            UpstreamWs::Tcp(up) => bridge_axum_and_tungstenite_ws(client_ws, up, is_port_tunnel).await,
+        }
     })
 }
 
@@ -676,81 +738,144 @@ fn build_ws_client_request(
 async fn bridge_axum_and_tungstenite_ws<S>(
     mut client: WebSocket,
     upstream: tokio_tungstenite::WebSocketStream<S>,
+    is_port_tunnel: bool,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let (mut up_tx, mut up_rx) = upstream.split();
+    let mut flow_control = false;
+    let mut upstream_tx_open = true;
     loop {
         tokio::select! {
             msg = client.recv() => match msg {
                 Some(Ok(AxumWsMsg::Text(t))) => {
-                    if up_tx.send(TungWsMsg::Text(t)).await.is_err() { break; }
+                    if is_port_tunnel {
+                        if upstream_tx_open {
+                            let _ = up_tx.send(TungWsMsg::Close(Some(TungCloseFrame {
+                                code: TungCloseCode::Normal,
+                                reason: Cow::Borrowed(""),
+                            }))).await;
+                        }
+                        close_ws_with_handshake_timeout(
+                            client,
+                            WS_CLOSE_MISSING_PROTOCOL,
+                            "Port tunnels accept binary WebSocket frames only",
+                            Duration::from_secs(2),
+                        )
+                        .await;
+                        return;
+                    }
+                    if upstream_tx_open && up_tx.send(TungWsMsg::Text(t)).await.is_err() {
+                        upstream_tx_open = false;
+                    }
                 }
                 Some(Ok(AxumWsMsg::Binary(d))) => {
-                    if up_tx.send(TungWsMsg::Binary(d)).await.is_err() { break; }
+                    if upstream_tx_open && up_tx.send(TungWsMsg::Binary(d)).await.is_err() {
+                        upstream_tx_open = false;
+                    }
                 }
                 Some(Ok(AxumWsMsg::Ping(d))) => {
-                    if up_tx.send(TungWsMsg::Ping(d)).await.is_err() { break; }
+                    if upstream_tx_open && up_tx.send(TungWsMsg::Ping(d)).await.is_err() {
+                        upstream_tx_open = false;
+                    }
                 }
                 Some(Ok(AxumWsMsg::Pong(d))) => {
-                    if up_tx.send(TungWsMsg::Pong(d)).await.is_err() { break; }
+                    if upstream_tx_open && up_tx.send(TungWsMsg::Pong(d)).await.is_err() {
+                        upstream_tx_open = false;
+                    }
                 }
                 Some(Ok(AxumWsMsg::Close(cf))) => {
-                    let close = cf.map(|c| TungCloseFrame {
-                        code: TungCloseCode::from(c.code),
-                        reason: c.reason,
-                    });
-                    let _ = up_tx.send(TungWsMsg::Close(close)).await;
-                    break;
+                    if upstream_tx_open {
+                        let close = cf.map(|c| TungCloseFrame {
+                            code: TungCloseCode::from(valid_ws_close_code(c.code)),
+                            reason: Cow::Owned(truncate_ws_close_reason(&c.reason)),
+                        });
+                        let _ = up_tx.send(TungWsMsg::Close(close)).await;
+                    }
+                    return;
                 }
                 _ => {
-                    let _ = up_tx.send(TungWsMsg::Close(None)).await;
-                    break;
+                    if upstream_tx_open {
+                        let _ = up_tx.send(TungWsMsg::Close(None)).await;
+                    }
+                    return;
                 }
             },
             up_msg = up_rx.next() => match up_msg {
                 Some(Ok(TungWsMsg::Text(t))) => {
-                    if client.send(AxumWsMsg::Text(t)).await.is_err() { break; }
+                    if is_port_tunnel && !flow_control && t == PORT_TUNNEL_FLOW_CONTROL {
+                        flow_control = true;
+                        continue;
+                    }
+                    if client.send(AxumWsMsg::Text(t)).await.is_err() {
+                        if upstream_tx_open {
+                            let _ = up_tx.send(TungWsMsg::Close(None)).await;
+                        }
+                        return;
+                    }
                 }
                 Some(Ok(TungWsMsg::Binary(d))) => {
-                    if client.send(AxumWsMsg::Binary(d)).await.is_err() { break; }
+                    let byte_len = d.len();
+                    if client.send(AxumWsMsg::Binary(d)).await.is_err() {
+                        if upstream_tx_open {
+                            let _ = up_tx.send(TungWsMsg::Close(None)).await;
+                        }
+                        return;
+                    }
+                    if flow_control && byte_len > 0 && upstream_tx_open {
+                        // load-bearing: a remote that already closed its tunnel rejects acks while
+                        // buffered frames ahead of its Close frame still need to reach the client.
+                        let ack = format!(r#"{{"type": "ack", "bytes": {byte_len}}}"#);
+                        if up_tx.send(TungWsMsg::Text(ack)).await.is_err() {
+                            upstream_tx_open = false;
+                        }
+                    }
                 }
                 Some(Ok(TungWsMsg::Ping(d))) => {
-                    if client.send(AxumWsMsg::Ping(d)).await.is_err() { break; }
+                    if client.send(AxumWsMsg::Ping(d)).await.is_err() {
+                        return;
+                    }
                 }
                 Some(Ok(TungWsMsg::Pong(d))) => {
-                    if client.send(AxumWsMsg::Pong(d)).await.is_err() { break; }
+                    if client.send(AxumWsMsg::Pong(d)).await.is_err() {
+                        return;
+                    }
                 }
                 Some(Ok(TungWsMsg::Close(cf))) => {
-                    let close = cf.map(|c| CloseFrame {
-                        code: u16::from(c.code),
-                        reason: Cow::Owned(c.reason.into_owned()),
-                    });
-                    let _ = client.send(AxumWsMsg::Close(close)).await;
-                    break;
+                    match cf {
+                        Some(c) => {
+                            let code = valid_ws_close_code(u16::from(c.code));
+                            let reason = truncate_ws_close_reason(&c.reason);
+                            close_ws_with_handshake_timeout(client, code, &reason, Duration::from_secs(2)).await;
+                        }
+                        None => {
+                            let _ = client.send(AxumWsMsg::Close(None)).await;
+                        }
+                    }
+                    return;
                 }
                 Some(Ok(TungWsMsg::Frame(_))) => {}
-                _ => break,
+                _ => return,
             }
         }
     }
 }
 
-async fn relay_ws_upstream(
-    client: WebSocket,
+async fn connect_upstream_ws(
+    state: &RemoteProxyState,
+    server: &RemoteServerRecord,
+    lane: TunnelLane,
     quic_target: Option<crate::federation_quic::QuicFederationTarget>,
-    remote_token: &str,
     priority: u8,
-    addr: &str,
     path: &str,
     headers: &[(String, String)],
     protos: &[String],
-) {
+) -> Result<(UpstreamWs, Option<String>), (u16, String)> {
     // 1. Primary path: RFC-6455 WebSocket directly over QUIC MuxTunnel (`OP_FED_TUNNEL_STREAM`),
     // eliminating TCP-over-TCP and SSH lane head-of-line blocking.
     if let Some(ref target) = quic_target {
         let meta = FedTunnelReqMeta {
-            auth_token: remote_token.to_string(),
+            auth_token: server.token.clone(),
             mode: "local_http_raw".to_string(),
             session_id: None,
             port: None,
@@ -766,9 +891,18 @@ async fn relay_ws_upstream(
                 )
                 .await
                 {
-                    Ok(Ok((up_ws, _))) => {
-                        bridge_axum_and_tungstenite_ws(client, up_ws).await;
-                        return;
+                    Ok(Ok((up_ws, resp))) => {
+                        let selected = resp
+                            .headers()
+                            .get("sec-websocket-protocol")
+                            .and_then(|v| v.to_str().ok())
+                            .map(ToString::to_string);
+                        return Ok((UpstreamWs::Quic(up_ws), selected));
+                    }
+                    Ok(Err(tokio_tungstenite::tungstenite::Error::Http(resp))) => {
+                        let status = resp.status().as_u16();
+                        let code = if matches!(status, 401 | 403) { WS_CLOSE_POLICY_VIOLATION } else { 1011 };
+                        return Err((code, format!("remote returned {status}")));
                     }
                     Ok(Err(e)) => {
                         FederationQuicPool::global().record_fallback();
@@ -785,25 +919,52 @@ async fn relay_ws_upstream(
         }
     }
 
-    // 2. Fallback path: RFC-6455 WebSocket over TCP/SSH tunnel via `tokio-tungstenite`.
-    let ws_url = format!("ws://{addr}{path}");
-    let req = match build_ws_client_request(&ws_url, headers, protos) {
-        Ok(r) => r,
-        Err(e) => {
-            close_ws_with_handshake(client, 1011, &e).await;
-            return;
+    // 2. Fallback path: RFC-6455 WebSocket over TCP/SSH tunnel via `tokio-tungstenite`,
+    // falling back from a down/flapping secondary lane (surface/stream) to `Main` when `Main` is up.
+    let primary_lane = if lane != TunnelLane::Main && state.tunnels.lane_down_error(&server.id, lane).is_some() {
+        TunnelLane::Main
+    } else {
+        lane
+    };
+    if state.tunnels.lane_down_error(&server.id, primary_lane).is_some() {
+        return Err((1011, "remote server unreachable".into()));
+    }
+    let primary_addr = state.target_tcp_addr(server, primary_lane);
+    let main_addr = state.target_tcp_addr(server, TunnelLane::Main);
+    let fallback_addr = (primary_lane != TunnelLane::Main
+        && primary_addr != main_addr
+        && state.tunnels.lane_down_error(&server.id, TunnelLane::Main).is_none())
+    .then_some(main_addr);
+
+    let connect_one = |addr: String, timeout: Duration| async move {
+        let ws_url = format!("ws://{addr}{path}");
+        let req = build_ws_client_request(&ws_url, headers, protos).map_err(|e| (1011u16, e))?;
+        match tokio::time::timeout(timeout, tokio_tungstenite::connect_async(req)).await {
+            Ok(Ok((up_ws, resp))) => {
+                let selected = resp
+                    .headers()
+                    .get("sec-websocket-protocol")
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToString::to_string);
+                Ok((UpstreamWs::Tcp(up_ws), selected))
+            }
+            Ok(Err(tokio_tungstenite::tungstenite::Error::Http(resp))) => {
+                let status = resp.status().as_u16();
+                let code = if matches!(status, 401 | 403) { WS_CLOSE_POLICY_VIOLATION } else { 1011 };
+                Err((code, format!("remote returned {status}")))
+            }
+            _ => Err((1011, "remote server unreachable".into())),
         }
     };
-    match tokio::time::timeout(Duration::from_secs(5), tokio_tungstenite::connect_async(req)).await {
-        Ok(Ok((up_ws, _))) => {
-            bridge_axum_and_tungstenite_ws(client, up_ws).await;
-        }
-        Ok(Err(tokio_tungstenite::tungstenite::Error::Http(_))) => {
-            close_ws_with_handshake(client, 1011, "upstream websocket rejected").await;
-        }
-        _ => {
-            close_ws_with_handshake(client, 1011, "remote server unreachable").await;
-        }
+
+    let primary_timeout = if fallback_addr.is_some() { Duration::from_secs(5) } else { Duration::from_secs(10) };
+    match connect_one(primary_addr, primary_timeout).await {
+        Ok(ok) => Ok(ok),
+        Err(err) if err.1.starts_with("remote returned ") => Err(err),
+        Err(err) => match fallback_addr {
+            Some(fb_addr) => connect_one(fb_addr, Duration::from_secs(10)).await,
+            None => Err(err),
+        },
     }
 }
 
@@ -1482,5 +1643,252 @@ mod tests {
 
         srv.abort();
         up_task.abort();
+    }
+
+    #[tokio::test]
+    async fn remote_port_tunnel_negotiates_subprotocol_handles_flow_control_and_enforces_binary_only() {
+        use crate::port_tunnel::{router as port_tunnel_router, PORT_TUNNEL_PROTOCOL};
+        use axum::extract::RawQuery;
+
+        let hub_tok = "hub-tunnel-token-0123456789abcdef01234";
+        let remote_tok = "rem-tunnel-token-0123456789abcdef01234";
+        let hub_tok_proto = format!("{TOKEN_SUBPROTOCOL_PREFIX}{}", b64url_nopad(hub_tok.as_bytes()));
+        let remote_tok_proto = format!("{TOKEN_SUBPROTOCOL_PREFIX}{}", b64url_nopad(remote_tok.as_bytes()));
+
+        // 1. Real remote Rust `port_tunnel::router` + real TCP echo backend + browser surface.
+        let echo_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_port = echo_l.local_addr().unwrap().port();
+        let echo_task = tokio::spawn(async move {
+            loop {
+                if let Ok((mut s, _)) = echo_l.accept().await {
+                    tokio::spawn(async move {
+                        let mut b = [0u8; 4096];
+                        while let Ok(n) = s.read(&mut b).await {
+                            if n == 0 || s.write_all(&b[..n]).await.is_err() { break; }
+                        }
+                    });
+                }
+            }
+        });
+
+        let rem_dir = tempfile::tempdir().unwrap();
+        let rem_store = Arc::new(
+            ServerStore::open(rem_dir.path().join("rem.sqlite3").to_str().unwrap(), "Remote".into(), remote_tok.into()).unwrap(),
+        );
+        let browser_id = "browser_remote_test_1";
+        rem_store
+            .upsert_surface(&agentsdock_proto::Surface {
+                id: browser_id.into(),
+                kind: "browser".into(),
+                name: None,
+                folder: "General".into(),
+                cwd: None,
+                url: Some(format!("http://localhost:{echo_port}/")),
+                page_title: None,
+                created_at: "2026-12-09T00:00:00Z".into(),
+                updated_at: "2026-12-09T00:00:00Z".into(),
+            })
+            .unwrap();
+        let rem_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rem_addr = rem_l.local_addr().unwrap();
+        let rem_srv = tokio::spawn(async move {
+            let _ = axum::serve(rem_l, port_tunnel_router(rem_store)).await;
+        });
+
+        // 2. Mock remote for flow-control ack inspection, fast-close drain, legacy no-flow-control, and WS subprotocol echo.
+        let seen_queries = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_acks = Arc::new(Mutex::new(Vec::<String>::new()));
+        let q_ref = seen_queries.clone();
+        let a_ref = seen_acks.clone();
+        let expected_rem_proto = remote_tok_proto.clone();
+        let mock_app = Router::new()
+            .route(
+                "/api/sessions/:sid/ports/:port/tunnel/ws",
+                get(move |ws: WebSocketUpgrade, Path((sid, _port)): Path<(String, String)>, RawQuery(rq): RawQuery, h: HeaderMap| {
+                    let q_ref = q_ref.clone();
+                    let a_ref = a_ref.clone();
+                    let expected_rem_proto = expected_rem_proto.clone();
+                    async move {
+                        let protos: Vec<String> = h
+                            .get_all("sec-websocket-protocol")
+                            .iter()
+                            .filter_map(|v| v.to_str().ok())
+                            .flat_map(|s| s.split(',').map(str::trim).map(ToString::to_string))
+                            .collect();
+                        assert!(protos.contains(&PORT_TUNNEL_PROTOCOL.to_string()), "missing tunnel proto: {protos:?}");
+                        assert!(protos.contains(&expected_rem_proto), "token not swapped to remote: {protos:?}");
+                        q_ref.lock().push(rq.unwrap_or_default());
+                        ws.protocols([PORT_TUNNEL_PROTOCOL]).on_upgrade(move |mut s| async move {
+                            if sid != "browser_legacy_no_fc" {
+                                let _ = s.send(AxumWsMsg::Text(PORT_TUNNEL_FLOW_CONTROL.into())).await;
+                            }
+                            let _ = s.send(AxumWsMsg::Binary(b"12345".to_vec())).await;
+                            let _ = s.send(AxumWsMsg::Binary(b"1234567".to_vec())).await;
+                            if sid == "browser_reads_acks" {
+                                for _ in 0..2 {
+                                    if let Some(Ok(AxumWsMsg::Text(t))) = s.recv().await {
+                                        a_ref.lock().push(t);
+                                    }
+                                }
+                            } else if sid == "browser_legacy_no_fc" {
+                                // Legacy remote must never receive a text ack frame from the hub.
+                                let extra = tokio::time::timeout(Duration::from_millis(120), s.recv()).await;
+                                assert!(!matches!(extra, Ok(Some(Ok(AxumWsMsg::Text(_))))), "legacy remote received text frame: {extra:?}");
+                            }
+                            let _ = s.send(AxumWsMsg::Close(None)).await;
+                        })
+                    }
+                }),
+            )
+            .route(
+                "/api/ws/subproto",
+                get(move |ws: WebSocketUpgrade, h: HeaderMap| async move {
+                    let protos: Vec<String> = h
+                        .get_all("sec-websocket-protocol")
+                        .iter()
+                        .filter_map(|v| v.to_str().ok())
+                        .flat_map(|s| s.split(',').map(str::trim).map(ToString::to_string))
+                        .collect();
+                    let chosen = protos
+                        .iter()
+                        .find(|p| *p == "agentsdock-events-v1")
+                        .or_else(|| protos.iter().find(|p| p.starts_with(TOKEN_SUBPROTOCOL_PREFIX)))
+                        .cloned();
+                    let ws = match chosen { Some(p) => ws.protocols([p]), None => ws };
+                    ws.on_upgrade(|mut s| async move {
+                        let _ = s.send(AxumWsMsg::Text("ok".into())).await;
+                        let _ = s.send(AxumWsMsg::Close(None)).await;
+                    })
+                }),
+            );
+        let mock_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_l.local_addr().unwrap();
+        let mock_srv = tokio::spawn(async move { let _ = axum::serve(mock_l, mock_app).await; });
+
+        // 3. Hub with RemoteServerManager + RemoteProxyState.
+        let hub_dir = tempfile::tempdir().unwrap();
+        let hub_store = Arc::new(
+            ServerStore::open(hub_dir.path().join("hub.sqlite3").to_str().unwrap(), "Hub".into(), hub_tok.into()).unwrap(),
+        );
+        let mgr = RemoteServerManager::new(hub_store, hub_dir.path().to_path_buf());
+        let tunnels = SshTunnelPool::new();
+        let pstate = RemoteProxyState::with_skills_hook(mgr.clone(), tunnels.clone(), Arc::new(|_| {}), Duration::from_secs(5));
+        let hub_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hub_addr = hub_l.local_addr().unwrap();
+        let hub_srv = tokio::spawn(async move {
+            let _ = axum::serve(hub_l, admin_router(mgr).merge(router_with_state(pstate))).await;
+        });
+
+        let c = reqwest::Client::new();
+        let reg_real: Value = c.post(format!("http://{hub_addr}{ADMIN_PATH}"))
+            .header("X-AgentsDock-Token", hub_tok)
+            .json(&json!({"ssh_host": format!("http://{rem_addr}"), "install_dir": "~/.agentsdock-server", "remote_port": 7850, "token": remote_tok}))
+            .send().await.unwrap().json().await.unwrap();
+        let real_id = reg_real["id"].as_str().unwrap();
+
+        let reg_mock: Value = c.post(format!("http://{hub_addr}{ADMIN_PATH}"))
+            .header("X-AgentsDock-Token", hub_tok)
+            .json(&json!({"ssh_host": format!("http://{mock_addr}"), "install_dir": "~/.agentsdock-server", "remote_port": 7850, "token": remote_tok}))
+            .send().await.unwrap().json().await.unwrap();
+        let mock_id = reg_mock["id"].as_str().unwrap();
+
+        let client_proto = format!("{PORT_TUNNEL_PROTOCOL}, {hub_tok_proto}");
+
+        // (a) Real Hub -> real Rust port_tunnel -> real TCP echo: must echo `agentsdock-port-tunnel-v1`
+        //     (NOT `agentsdock-token.*`), strip `{"type": "flow_control"}`, and stream raw binary both ways.
+        let mut req = format!("ws://{hub_addr}{PROXY_PREFIX}/{real_id}/api/sessions/{browser_id}/ports/{echo_port}/tunnel/ws")
+            .into_client_request()
+            .unwrap();
+        req.headers_mut().insert("Sec-WebSocket-Protocol", client_proto.parse().unwrap());
+        let (mut ws, resp) = tokio_tungstenite::connect_async(req).await.unwrap();
+        assert_eq!(resp.status().as_u16(), 101);
+        assert_eq!(
+            resp.headers().get("sec-websocket-protocol").and_then(|v| v.to_str().ok()),
+            Some(PORT_TUNNEL_PROTOCOL),
+            "hub must echo agentsdock-port-tunnel-v1, not the token subprotocol"
+        );
+        ws.send(TungWsMsg::Binary(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".to_vec())).await.unwrap();
+        match tokio::time::timeout(Duration::from_secs(3), ws.next()).await.unwrap().unwrap().unwrap() {
+            TungWsMsg::Binary(b) => assert_eq!(b, b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+            other => panic!("port tunnel must only deliver binary frames to client, got {other:?}"),
+        }
+        // Sending a text frame from the client on a port tunnel must close with 4406.
+        ws.send(TungWsMsg::Text("forbidden".into())).await.unwrap();
+        match tokio::time::timeout(Duration::from_secs(3), ws.next()).await.unwrap().unwrap().unwrap() {
+            TungWsMsg::Close(Some(cf)) => assert_eq!(u16::from(cf.code), WS_CLOSE_MISSING_PROTOCOL),
+            other => panic!("expected 4406 close after client text frame, got {other:?}"),
+        }
+
+        // (b) Unauthorized / header-authed port tunnel must be rejected with 4401 (subprotocol-only auth).
+        let mut bad_req = format!("ws://{hub_addr}{PROXY_PREFIX}/{real_id}/api/sessions/{browser_id}/ports/{echo_port}/tunnel/ws")
+            .into_client_request()
+            .unwrap();
+        bad_req.headers_mut().insert("Sec-WebSocket-Protocol", PORT_TUNNEL_PROTOCOL.parse().unwrap());
+        bad_req.headers_mut().insert("X-AgentsDock-Token", hub_tok.parse().unwrap());
+        let (mut bad_ws, _) = tokio_tungstenite::connect_async(bad_req).await.unwrap();
+        match tokio::time::timeout(Duration::from_secs(3), bad_ws.next()).await.unwrap().unwrap().unwrap() {
+            TungWsMsg::Close(Some(cf)) => assert_eq!(u16::from(cf.code), WS_CLOSE_UNAUTHORIZED),
+            other => panic!("expected 4401 close for header-authed port tunnel, got {other:?}"),
+        }
+
+        // (c) Flow-control query + acks + fast-close drain + legacy pre-flow-control remote.
+        for (path, expected_frames) in [
+            ("browser_reads_acks/ports/20001/tunnel/ws?host=example.org&flow_control=1", vec![b"12345".to_vec(), b"1234567".to_vec()]),
+            ("browser_closes_fast/ports/20001/tunnel/ws", vec![b"12345".to_vec(), b"1234567".to_vec()]),
+            ("browser_legacy_no_fc/ports/20001/tunnel/ws", vec![b"12345".to_vec(), b"1234567".to_vec()]),
+        ] {
+            let mut r = format!("ws://{hub_addr}{PROXY_PREFIX}/{mock_id}/api/sessions/{path}").into_client_request().unwrap();
+            r.headers_mut().insert("Sec-WebSocket-Protocol", client_proto.parse().unwrap());
+            let (mut s, rsp) = tokio_tungstenite::connect_async(r).await.unwrap();
+            assert_eq!(rsp.headers().get("sec-websocket-protocol").and_then(|v| v.to_str().ok()), Some(PORT_TUNNEL_PROTOCOL));
+            let mut got = Vec::new();
+            while let Ok(Some(Ok(msg))) = tokio::time::timeout(Duration::from_secs(3), s.next()).await {
+                match msg {
+                    TungWsMsg::Binary(b) => got.push(b),
+                    TungWsMsg::Close(_) => break,
+                    TungWsMsg::Text(t) => panic!("flow_control text frame leaked to client on {path}: {t}"),
+                    _ => {}
+                }
+            }
+            assert_eq!(got, expected_frames, "frames mismatch for {path}");
+        }
+        assert_eq!(
+            *seen_queries.lock(),
+            vec!["host=example.org&flow_control=true", "flow_control=true", "flow_control=true"]
+        );
+        assert_eq!(
+            *seen_acks.lock(),
+            vec![r#"{"type": "ack", "bytes": 5}"#, r#"{"type": "ack", "bytes": 7}"#]
+        );
+
+        // (d) Subprotocol echo for non-port-tunnel WS: app protocol wins over token; token-only echoes client token (never remote token).
+        let mut ev_req = format!("ws://{hub_addr}{PROXY_PREFIX}/{mock_id}/api/ws/subproto").into_client_request().unwrap();
+        ev_req.headers_mut().insert("Sec-WebSocket-Protocol", format!("agentsdock-events-v1, {hub_tok_proto}").parse().unwrap());
+        let (_, ev_resp) = tokio_tungstenite::connect_async(ev_req).await.unwrap();
+        assert_eq!(ev_resp.headers().get("sec-websocket-protocol").and_then(|v| v.to_str().ok()), Some("agentsdock-events-v1"));
+
+        let mut tok_req = format!("ws://{hub_addr}{PROXY_PREFIX}/{mock_id}/api/ws/subproto").into_client_request().unwrap();
+        tok_req.headers_mut().insert("Sec-WebSocket-Protocol", hub_tok_proto.parse().unwrap());
+        let (_, tok_resp) = tokio_tungstenite::connect_async(tok_req).await.unwrap();
+        assert_eq!(tok_resp.headers().get("sec-websocket-protocol").and_then(|v| v.to_str().ok()), Some(hub_tok_proto.as_str()));
+
+        // (e) Secondary `Surface` lane marked down falls back cleanly to `Main`.
+        tunnels.mark_down(real_id, TunnelLane::Surface, "surface tunnel dropped");
+        let mut fb_req = format!("ws://{hub_addr}{PROXY_PREFIX}/{real_id}/api/sessions/{browser_id}/ports/{echo_port}/tunnel/ws")
+            .into_client_request()
+            .unwrap();
+        fb_req.headers_mut().insert("Sec-WebSocket-Protocol", client_proto.parse().unwrap());
+        let (mut fb_ws, fb_resp) = tokio_tungstenite::connect_async(fb_req).await.unwrap();
+        assert_eq!(fb_resp.headers().get("sec-websocket-protocol").and_then(|v| v.to_str().ok()), Some(PORT_TUNNEL_PROTOCOL));
+        fb_ws.send(TungWsMsg::Binary(b"via-main".to_vec())).await.unwrap();
+        match tokio::time::timeout(Duration::from_secs(3), fb_ws.next()).await.unwrap().unwrap().unwrap() {
+            TungWsMsg::Binary(b) => assert_eq!(b, b"via-main"),
+            other => panic!("expected binary echo via Main fallback, got {other:?}"),
+        }
+
+        hub_srv.abort();
+        mock_srv.abort();
+        rem_srv.abort();
+        echo_task.abort();
     }
 }

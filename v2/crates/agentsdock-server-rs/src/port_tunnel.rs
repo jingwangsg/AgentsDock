@@ -18,6 +18,7 @@ use tokio::net::TcpStream;
 use tokio::sync::watch;
 
 pub const PORT_TUNNEL_PROTOCOL: &str = "agentsdock-port-tunnel-v1";
+pub const PORT_TUNNEL_FLOW_CONTROL: &str = r#"{"type": "flow_control"}"#;
 const TOKEN_PREFIX: &str = "agentsdock-token.";
 const MIN_CHAT_PORT: u16 = 1024;
 const SSH_PORT: u16 = 22;
@@ -210,7 +211,7 @@ fn requested_protocols(headers: &HeaderMap) -> Vec<String> {
         .collect()
 }
 
-fn port_tunnel_authorized(store: &ServerStore, headers: &HeaderMap, raw_query: Option<&str>, protos: &[String]) -> bool {
+pub(crate) fn port_tunnel_authorized(store: &ServerStore, headers: &HeaderMap, raw_query: Option<&str>, protos: &[String]) -> bool {
     if !store.has_auth_token() { return false; }
     if let Some(qs) = raw_query {
         if qs.split('&').any(|pair| pair.split('=').next().map(|k| k.eq_ignore_ascii_case("token")).unwrap_or(false)) {
@@ -308,10 +309,29 @@ async fn send_close_and_drain(socket: &mut WebSocket, code: u16, reason: &str, t
 
 // --- WebSocket Route & Bridge ---
 
+fn deserialize_query_bool<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    struct BoolVisitor;
+    impl<'de> serde::de::Visitor<'de> for BoolVisitor {
+        type Value = bool;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a boolean query value (true/false/1/0/yes/no/on/off)")
+        }
+        fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<bool, E> { Ok(v) }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<bool, E> {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "t" | "yes" | "y" | "on" => Ok(true),
+                "" | "0" | "false" | "f" | "no" | "n" | "off" => Ok(false),
+                other => Err(E::custom(format!("invalid boolean query value: {other}"))),
+            }
+        }
+    }
+    deserializer.deserialize_any(BoolVisitor)
+}
+
 #[derive(Deserialize)]
 struct TunnelQuery {
     #[serde(default)] host: Option<String>,
-    #[serde(default)] flow_control: bool,
+    #[serde(default, deserialize_with = "deserialize_query_bool")] flow_control: bool,
 }
 
 /// Validates session/surface admission, port rules, DNS/IP SSRF policy, and slot limits,
@@ -436,7 +456,7 @@ async fn port_tunnel_ws(
             }
         };
         if q.flow_control {
-            if socket.send(Message::Text(r#"{"type": "flow_control"}"#.into())).await.is_err() { return; }
+            if socket.send(Message::Text(PORT_TUNNEL_FLOW_CONTROL.into())).await.is_err() { return; }
         }
         let (code, reason) = bridge_tunnel(&mut socket, stream, q.flow_control, &mut retire_rx).await;
         send_close_and_drain(&mut socket, code, &reason, if code == 1000 { NORMAL_CLOSE_TIMEOUT } else { ERROR_CLOSE_TIMEOUT }).await;
@@ -636,7 +656,7 @@ mod tests {
         let echo_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let echo_port = echo_l.local_addr().unwrap().port();
         tokio::spawn(async move {
-            for _ in 0..2 {
+            for _ in 0..4 {
                 if let Ok((mut s, _)) = echo_l.accept().await {
                     tokio::spawn(async move {
                         let mut b = [0u8; 256];
@@ -653,7 +673,8 @@ mod tests {
         assert_eq!(port_tunnel_status(&store)["active_connections"], 1);
         assert_eq!(port_tunnel_status(&store)["active_sessions"], 1);
 
-        // Flow-control mode sends {"type": "flow_control"} text frame and accepts ack
+        // Flow-control mode accepts both `flow_control=true` and `flow_control=1` (matching FastAPI hubs),
+        // sends {"type": "flow_control"} text frame, and accepts ack.
         let mut ws_fc = ws_connect(addr, &format!("/api/sessions/{}/ports/{echo_port}/tunnel/ws?flow_control=true", sess.id), Some(&good_proto)).await;
         let (op_fc, pl_fc) = ws_read_frame(&mut ws_fc).await;
         assert_eq!(op_fc, 0x1);
@@ -664,8 +685,26 @@ mod tests {
         assert_eq!(pl_d, b"fc-data");
         ws_send_masked(&mut ws_fc, 0x1, br#"{"type":"ack","bytes":7}"#).await;
 
+        let mut ws_fc_num = ws_connect(addr, &format!("/api/sessions/{}/ports/{echo_port}/tunnel/ws?flow_control=1", sess.id), Some(&good_proto)).await;
+        let (op_fcn, pl_fcn) = ws_read_frame(&mut ws_fc_num).await;
+        assert_eq!(op_fcn, 0x1);
+        assert_eq!(String::from_utf8_lossy(&pl_fcn), PORT_TUNNEL_FLOW_CONTROL);
+        ws_send_masked(&mut ws_fc_num, 0x2, b"fc-1").await;
+        let (op_d1, pl_d1) = ws_read_frame(&mut ws_fc_num).await;
+        assert_eq!(op_d1, 0x2);
+        assert_eq!(pl_d1, b"fc-1");
+        ws_send_masked(&mut ws_fc_num, 0x1, br#"{"type": "ack", "bytes": 4}"#).await;
+
+        let mut ws_fc_zero = ws_connect(addr, &format!("/api/sessions/{}/ports/{echo_port}/tunnel/ws?flow_control=0", sess.id), Some(&good_proto)).await;
+        ws_send_masked(&mut ws_fc_zero, 0x2, b"no-fc").await;
+        let (op_d0, pl_d0) = ws_read_frame(&mut ws_fc_zero).await;
+        assert_eq!(op_d0, 0x2);
+        assert_eq!(pl_d0, b"no-fc");
+        ws_send_masked(&mut ws_fc_zero, 0x8, &[]).await;
+        let _ = ws_read_frame(&mut ws_fc_zero).await;
+
         // Live retirement closes active tunnels with 4409 and drops RAII slot guards
-        assert_eq!(retire_session_tunnels(&sess.id).await, 2);
+        assert_eq!(retire_session_tunnels(&sess.id).await, 3);
         let (op, pl) = ws_read_frame(&mut ws).await;
         assert_eq!(op, 0x8);
         assert_eq!(u16::from_be_bytes([pl[0], pl[1]]), CLOSE_ARCHIVED);
@@ -674,6 +713,10 @@ mod tests {
         assert_eq!(op2, 0x8);
         assert_eq!(u16::from_be_bytes([pl2[0], pl2[1]]), CLOSE_ARCHIVED);
         ws_send_masked(&mut ws_fc, 0x8, &[]).await;
+        let (op3, pl3) = ws_read_frame(&mut ws_fc_num).await;
+        assert_eq!(op3, 0x8);
+        assert_eq!(u16::from_be_bytes([pl3[0], pl3[1]]), CLOSE_ARCHIVED);
+        ws_send_masked(&mut ws_fc_num, 0x8, &[]).await;
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(port_tunnel_status(&store)["active_connections"], 0);
     }
