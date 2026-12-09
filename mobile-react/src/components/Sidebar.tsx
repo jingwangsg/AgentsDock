@@ -607,6 +607,12 @@ export function Sidebar({ profiles, activeProfileId, switchingProfileId, onSwitc
     liftedMenu.current = openMenu
     drag()
   }
+  const startHandleDrag = (drag: () => void) => {
+    if (query.trim()) return
+    dismissSearchKeyboard()
+    liftedMenu.current = null
+    drag()
+  }
   const onDragEnd = ({ data, from, to }: DragEndParams<Row>) => {
     const openMenu = liftedMenu.current
     liftedMenu.current = null
@@ -636,7 +642,6 @@ export function Sidebar({ profiles, activeProfileId, switchingProfileId, onSwitc
     }
     if (moved.kind === 'group') {
       setDropped({ base: rows, data, refused: true })
-      setDropped(current => current?.data === data ? null : current)
       return
     }
     // Chat and folder drops are judged without the tab or group rows, which sit after the chats of a folder.
@@ -793,7 +798,7 @@ export function Sidebar({ profiles, activeProfileId, switchingProfileId, onSwitc
         /> : item.kind === 'surface' ? <SurfaceRow
           surface={item.surface}
           onLift={openMenu => lift(openMenu, drag)}
-          onDragStart={drag}
+          onDragStart={() => startHandleDrag(drag)}
           profileScope={profileScope}
           selected={selectedSurfaceId === item.surface.id}
           onDismissKeyboard={dismissSearchKeyboard}
@@ -820,7 +825,7 @@ export function Sidebar({ profiles, activeProfileId, switchingProfileId, onSwitc
             onHandover={() => openHandoverPicker(item.session)}
             onDismissKeyboard={dismissSearchKeyboard}
             onLift={openMenu => lift(openMenu, drag)}
-            onDragStart={drag}
+            onDragStart={() => startHandleDrag(drag)}
             onPress={() => {
               openSessionRow(item.session, item.searchResult)
             }}
@@ -1296,7 +1301,8 @@ function DragHandle({ onDragStart }: { onDragStart: () => void }) {
   return <Pressable
     accessibilityRole="button"
     accessibilityLabel="Drag to reorder"
-    hitSlop={{ top: 12, bottom: 12, left: 6, right: 6 }}
+    // Bias hit slop inward on Android so grabbing the grip stays clear of the system right-edge back gesture zone.
+    hitSlop={{ top: 12, bottom: 12, left: 10, right: Platform.OS === 'android' ? 0 : 6 }}
     onPressIn={onDragStart}
     style={styles.dragHandle}
   ><GripVertical size={16} color={colors.muted} /></Pressable>
@@ -1331,7 +1337,7 @@ const styles = StyleSheet.create({
   headerStatusDot: { width: 6, height: 6, borderRadius: 3 },
   count: { fontSize: 10 },
   sessionShell: { minHeight: 51, flexDirection: 'row', alignItems: 'stretch' },
-  dragHandle: { width: 24, alignSelf: 'stretch', alignItems: 'center', justifyContent: 'center', marginLeft: 2 },
+  dragHandle: { width: 24, alignSelf: 'stretch', alignItems: 'center', justifyContent: 'center', marginLeft: 2, marginRight: Platform.OS === 'android' ? 6 : 0 },
   session: { minHeight: 51, borderRadius: radius.compact, borderWidth: StyleSheet.hairlineWidth, paddingHorizontal: 7, flexDirection: 'row', alignItems: 'center', gap: 9, overflow: 'hidden' },
   sessionInShell: { flex: 1 },
   selectedIndicator: { position: 'absolute', top: 7, bottom: 7, left: 0, width: 3, borderRadius: 2 },

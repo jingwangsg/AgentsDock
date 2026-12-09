@@ -2036,31 +2036,75 @@ async fn execute_session_rewind_inner(
         }
         Backend::Cursor => {
             let cursor_sid = crate::providers::existing_resume_id(&sess);
-            if cursor_sid.is_none() || prefix_completed_turns == 0 {
-                (
-                    Some("cursor_reset".to_string()),
-                    crate::store::ProviderRewindUpdate::Clear,
-                )
-            } else {
-                let cur_sid = cursor_sid.unwrap();
-                let root_blob = resolved_run_id.as_deref().and_then(|rid| {
-                    removed.iter().find_map(|ev| {
-                        if ev.event_type == "process_started" && ev.run_id.as_deref() == Some(rid) {
-                            ev.extra
-                                .get("cursor_root_blob_id")
-                                .and_then(|v| v.as_str())
-                                .map(ToString::to_string)
-                        } else {
-                            None
-                        }
-                    })
-                });
-                match root_blob.as_deref() {
-                    Some("") => (
+            let is_imported = |ev: &agentsdock_proto::Event| -> bool {
+                ev.extra.get("imported").and_then(|v| v.as_bool()) == Some(true)
+                    || ev.extra.get("source").and_then(|v| v.as_str()) == Some("imported_history")
+            };
+            if events
+                .get(target_index)
+                .and_then(|ev| ev.extra.get("forked"))
+                .and_then(|v| v.as_bool())
+                == Some(true)
+            {
+                if cursor_sid.is_some() {
+                    (
                         Some("cursor_reset".to_string()),
                         crate::store::ProviderRewindUpdate::Clear,
-                    ),
-                    Some(rb) => {
+                    )
+                } else {
+                    (None, crate::store::ProviderRewindUpdate::Keep)
+                }
+            } else {
+                // Match `server/agent_server.py::cursor_rewind_root`: find the first removed event
+                // of a turn that actually reached Cursor's conversation (a non-standalone Cursor
+                // `process_started` or an imported `turn_started`). Turns stopped/errored before
+                // spawning `cursor-agent` never mutated Cursor's store, so leave it untouched.
+                let standalone_runs: std::collections::HashSet<&str> = events
+                    .iter()
+                    .filter(|ev| {
+                        ev.event_type == "turn_started"
+                            && ev
+                                .extra
+                                .get("provider_context_mode")
+                                .and_then(|v| v.as_str())
+                                == Some("standalone")
+                    })
+                    .filter_map(|ev| ev.run_id.as_deref().filter(|s| !s.is_empty()))
+                    .collect();
+                let reached = removed.iter().find(|ev| {
+                    (ev.event_type == "process_started"
+                        && ev.backend.map(|b| b == Backend::Cursor).unwrap_or(true)
+                        && !ev
+                            .run_id
+                            .as_deref()
+                            .is_some_and(|rid| standalone_runs.contains(rid)))
+                        || (ev.event_type == "turn_started" && is_imported(ev))
+                });
+                match reached {
+                    None => {
+                        // Nothing removed reached Cursor; keep the existing Cursor conversation intact.
+                        (None, crate::store::ProviderRewindUpdate::Keep)
+                    }
+                    Some(reached) => {
+                    let recorded = reached
+                        .extra
+                        .get("cursor_root_blob_id")
+                        .and_then(|v| v.as_str())
+                        .map(ToString::to_string);
+                    if recorded.as_deref() == Some("") {
+                        (
+                            Some("cursor_reset".to_string()),
+                            crate::store::ProviderRewindUpdate::Clear,
+                        )
+                    } else if recorded.is_none() && cursor_sid.is_none() {
+                        (None, crate::store::ProviderRewindUpdate::Keep)
+                    } else if cursor_sid.is_none() || prefix_completed_turns == 0 {
+                        (
+                            Some("cursor_reset".to_string()),
+                            crate::store::ProviderRewindUpdate::Clear,
+                        )
+                    } else {
+                        let cur_sid = cursor_sid.unwrap();
                         let Some(config_root) = crate::cursor_runner::cursor_config_root() else {
                             return Err(ApiError::detail_value(
                                 StatusCode::CONFLICT,
@@ -2070,77 +2114,205 @@ async fn execute_session_rewind_inner(
                                 }),
                             ));
                         };
-                        let copy_id = uuid::Uuid::new_v4().hyphenated().to_string();
                         let cwd = sess
                             .cwd
                             .clone()
                             .filter(|s| !s.trim().is_empty())
                             .unwrap_or_else(|| store.default_cwd().to_string_lossy().into_owned());
-                        let rb_owned = rb.to_string();
-                        let cur_sid_clone = cur_sid.clone();
-                        let copy_id_clone = copy_id.clone();
-                        let copy_res = tokio::task::spawn_blocking(move || {
-                            crate::cursor_runner::copy_cursor_session(
-                                &config_root,
-                                &cur_sid_clone,
-                                &copy_id_clone,
-                                &cwd,
-                                None,
-                                Some(&rb_owned),
+                        let source_cwd = sess
+                            .extra
+                            .get("cursor_session_cwd")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string);
+
+                        let resolved_root_blob: String = match recorded {
+                            Some(rb) => rb,
+                            None => {
+                                // Unrecorded root blob (e.g. older server or imported turn):
+                                // fall back to uniquely matching the turn's prompt in store.db.
+                                let run_id = reached.run_id.as_deref().unwrap_or("");
+                                let turn_rows: Vec<usize> = events
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, ev)| ev.event_type == "turn_started")
+                                    .map(|(idx, _)| idx)
+                                    .collect();
+                                let turn_pos = turn_rows.iter().position(|&idx| {
+                                    !run_id.is_empty()
+                                        && events[idx].run_id.as_deref() == Some(run_id)
+                                        && !is_imported(&events[idx])
+                                });
+                                let prompt = turn_pos
+                                    .and_then(|pos| events[turn_rows[pos]].prompt.as_deref())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let same_prompt_turns = turn_rows
+                                    .iter()
+                                    .filter(|&&idx| {
+                                        events[idx].prompt.as_deref().unwrap_or("") == prompt
+                                    })
+                                    .count();
+                                let stored = if !prompt.is_empty() && same_prompt_turns == 1 {
+                                    let cfg_for_scan = config_root.clone();
+                                    let cwd_for_scan = cwd.clone();
+                                    let sid_for_scan = cur_sid.clone();
+                                    let src_for_scan = source_cwd.clone();
+                                    match tokio::task::spawn_blocking(move || {
+                                        crate::cursor_runner::cursor_prompt_roots(
+                                            &cfg_for_scan,
+                                            &cwd_for_scan,
+                                            &sid_for_scan,
+                                            src_for_scan.as_deref(),
+                                        )
+                                    })
+                                    .await
+                                    {
+                                        Ok(Ok(entries)) => entries
+                                            .into_iter()
+                                            .filter(|(text, _)| {
+                                                let s = text.trim();
+                                                s != "go on"
+                                                    && s != "Continue from where output reached the stream ceiling without repeating prior work."
+                                                    && !s.contains("\n\n[AgentsDock interrupted sub-agents]\nThe previous Cursor CLI process in this turn was ended")
+                                            })
+                                            .collect::<Vec<_>>(),
+                                        Ok(Err(err)) => {
+                                            tracing::warn!(
+                                                session = %session_id,
+                                                cursor_session = %cur_sid,
+                                                error = %err,
+                                                "cursor rewind store scan failed"
+                                            );
+                                            return Err(ApiError::detail_value(
+                                                StatusCode::CONFLICT,
+                                                serde_json::json!({
+                                                    "code": "rewind_provider_unavailable",
+                                                    "message": "The Cursor conversation from before that turn is no longer available. The chat was left unchanged.",
+                                                }),
+                                            ));
+                                        }
+                                        Err(err) => {
+                                            tracing::warn!(
+                                                session = %session_id,
+                                                cursor_session = %cur_sid,
+                                                error = %err,
+                                                "cursor rewind store scan task failed"
+                                            );
+                                            return Err(ApiError::detail_value(
+                                                StatusCode::CONFLICT,
+                                                serde_json::json!({
+                                                    "code": "rewind_provider_unavailable",
+                                                    "message": "The Cursor conversation from before that turn is no longer available. The chat was left unchanged.",
+                                                }),
+                                            ));
+                                        }
+                                    }
+                                } else {
+                                    Vec::new()
+                                };
+                                let envelope = format!("[Current user prompt]\n{prompt}");
+                                let suf = format!("\n\n{envelope}");
+                                let matches: Vec<usize> = stored
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, (text, _))| {
+                                        text == &envelope || text.ends_with(&suf) || text == &prompt
+                                    })
+                                    .map(|(pos, _)| pos)
+                                    .collect();
+                                let matched_root = if matches.len() == 1 {
+                                    let pos = matches[0];
+                                    let in_bounds = turn_pos.is_some_and(|t| {
+                                        pos <= t && (stored.len() - pos) <= (turn_rows.len() - t)
+                                    });
+                                    if in_bounds {
+                                        stored[pos].1.clone()
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                };
+                                let Some(rb) = matched_root else {
+                                    return Err(ApiError::detail_value(
+                                        StatusCode::CONFLICT,
+                                        serde_json::json!({
+                                            "code": "rewind_boundary_ambiguous",
+                                            "message": "That turn's place in the Cursor conversation was not recorded, and it could not be matched to exactly one message there. The chat was left unchanged.",
+                                        }),
+                                    ));
+                                };
+                                rb
+                            }
+                        };
+
+                        if resolved_root_blob.is_empty() {
+                            (
+                                Some("cursor_reset".to_string()),
+                                crate::store::ProviderRewindUpdate::Clear,
                             )
-                        })
-                        .await;
-                        match copy_res {
-                            Ok(Ok(copy_dir)) => {
-                                created_cursor_copy_dir = Some(copy_dir);
-                                (
-                                    Some("cursor_fork".to_string()),
-                                    crate::store::ProviderRewindUpdate::Replace(copy_id),
+                        } else {
+                            let copy_id = uuid::Uuid::new_v4().hyphenated().to_string();
+                            let rb_owned = resolved_root_blob;
+                            let cur_sid_clone = cur_sid.clone();
+                            let copy_id_clone = copy_id.clone();
+                            let copy_res = tokio::task::spawn_blocking(move || {
+                                crate::cursor_runner::copy_cursor_session(
+                                    &config_root,
+                                    &cur_sid_clone,
+                                    &copy_id_clone,
+                                    &cwd,
+                                    source_cwd.as_deref(),
+                                    Some(&rb_owned),
                                 )
-                            }
-                            Ok(Err(err)) => {
-                                tracing::warn!(
-                                    session = %session_id,
-                                    cursor_session = %cur_sid,
-                                    error = %err,
-                                    "cursor rewind copy failed"
-                                );
-                                return Err(ApiError::detail_value(
-                                    StatusCode::CONFLICT,
-                                    serde_json::json!({
-                                        "code": "rewind_provider_unavailable",
-                                        "message": "The Cursor conversation from before that turn is no longer available. The chat was left unchanged.",
-                                    }),
-                                ));
-                            }
-                            Err(err) => {
-                                tracing::warn!(
-                                    session = %session_id,
-                                    cursor_session = %cur_sid,
-                                    error = %err,
-                                    "cursor rewind copy task failed"
-                                );
-                                return Err(ApiError::detail_value(
-                                    StatusCode::CONFLICT,
-                                    serde_json::json!({
-                                        "code": "rewind_provider_unavailable",
-                                        "message": "The Cursor conversation from before that turn is no longer available. The chat was left unchanged.",
-                                    }),
-                                ));
+                            })
+                            .await;
+                            match copy_res {
+                                Ok(Ok(copy_dir)) => {
+                                    created_cursor_copy_dir = Some(copy_dir);
+                                    (
+                                        Some("cursor_fork".to_string()),
+                                        crate::store::ProviderRewindUpdate::Replace(copy_id),
+                                    )
+                                }
+                                Ok(Err(err)) => {
+                                    tracing::warn!(
+                                        session = %session_id,
+                                        cursor_session = %cur_sid,
+                                        error = %err,
+                                        "cursor rewind copy failed"
+                                    );
+                                    return Err(ApiError::detail_value(
+                                        StatusCode::CONFLICT,
+                                        serde_json::json!({
+                                            "code": "rewind_provider_unavailable",
+                                            "message": "The Cursor conversation from before that turn is no longer available. The chat was left unchanged.",
+                                        }),
+                                    ));
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        session = %session_id,
+                                        cursor_session = %cur_sid,
+                                        error = %err,
+                                        "cursor rewind copy task failed"
+                                    );
+                                    return Err(ApiError::detail_value(
+                                        StatusCode::CONFLICT,
+                                        serde_json::json!({
+                                            "code": "rewind_provider_unavailable",
+                                            "message": "The Cursor conversation from before that turn is no longer available. The chat was left unchanged.",
+                                        }),
+                                    ));
+                                }
                             }
                         }
                     }
-                    None => {
-                        return Err(ApiError::detail_value(
-                            StatusCode::CONFLICT,
-                            serde_json::json!({
-                                "code": "rewind_provider_unavailable",
-                                "message": "The Cursor conversation from before that turn is no longer available. The chat was left unchanged.",
-                            }),
-                        ));
-                    }
                 }
             }
+        }
         }
         Backend::OpenCode => {
             if prefix_completed_turns == 0 || crate::providers::existing_resume_id(&sess).is_none() {
@@ -3956,8 +4128,11 @@ for raw in sys.stdin:
         });
     }
 
+    static CURSOR_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn rewind_serializes_per_session_cleans_up_failed_cursor_copy_and_commits_past_disconnect() {
+        let _cursor_env_lock = CURSOR_ENV_LOCK.lock().await;
         struct EnvRestore {
             key: &'static str,
             prev: Option<std::ffi::OsString>,
@@ -4179,6 +4354,198 @@ for raw in sys.stdin:
         let replay_body: serde_json::Value = replay.json().await.unwrap();
         assert_eq!(replay_body["replayed"], true);
         assert_eq!(count_bucket_dirs(), 2, "idempotent replay must not create a second Cursor copy");
+
+        srv.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cursor_rewind_handles_pre_spawn_stopped_turns_subsequent_runs_and_prompt_fallback() {
+        let _cursor_env_lock = CURSOR_ENV_LOCK.lock().await;
+        struct EnvRestore {
+            key: &'static str,
+            prev: Option<std::ffi::OsString>,
+        }
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                if let Some(ref v) = self.prev {
+                    std::env::set_var(self.key, v);
+                } else {
+                    std::env::remove_var(self.key);
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("rewind_cursor_prespawn.sqlite3");
+        let cursor_cfg = dir.path().join("cursor-cfg");
+        let work_dir = dir.path().join("workspace");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let work_cwd = std::fs::canonicalize(&work_dir).unwrap().to_string_lossy().to_string();
+
+        let _env_guard = EnvRestore {
+            key: "CURSOR_CONFIG_DIR",
+            prev: std::env::var_os("CURSOR_CONFIG_DIR"),
+        };
+        std::env::set_var("CURSOR_CONFIG_DIR", &cursor_cfg);
+
+        let orig_cursor_id = "33333333-4444-4555-8666-777777777777";
+        let src_dir = crate::cursor_runner::cursor_session_dir(&cursor_cfg, &work_cwd, orig_cursor_id);
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let root_before_t2 = "cc".repeat(32);
+        let root_after_t2 = "dd".repeat(32);
+        {
+            let conn = rusqlite::Connection::open(src_dir.join("store.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+                 CREATE TABLE blobs (id TEXT PRIMARY KEY, data BLOB);",
+            )
+            .unwrap();
+            let mk_id = |b: u8| -> ([u8; 32], String) { ([b; 32], hex::encode([b; 32])) };
+            let (sys_b, sys_h) = mk_id(0x11);
+            let (ctx_b, ctx_h) = mk_id(0x12);
+            let (u1_b, u1_h) = mk_id(0x13);
+            let (a1_b, a1_h) = mk_id(0x14);
+            let (u2_b, u2_h) = mk_id(0x15);
+            let (a2_b, a2_h) = mk_id(0x16);
+            let pack_root = |entries: &[[u8; 32]]| -> Vec<u8> {
+                let mut out = Vec::with_capacity(entries.len() * 34);
+                for e in entries {
+                    out.push(0x0a);
+                    out.push(0x20);
+                    out.extend_from_slice(e);
+                }
+                out
+            };
+            let meta_hex = hex::encode(
+                serde_json::to_vec(&serde_json::json!({
+                    "agentId": orig_cursor_id,
+                    "latestRootBlobId": &root_after_t2
+                }))
+                .unwrap(),
+            );
+            conn.execute("INSERT INTO meta (key, value) VALUES ('0', ?1)", [&meta_hex]).unwrap();
+            for (id, payload) in [
+                (sys_h, serde_json::json!({"role":"system","content":"sys"}).to_string().into_bytes()),
+                (ctx_h, serde_json::json!({"role":"user","content":[{"type":"text","text":"ctx"}]}).to_string().into_bytes()),
+                (u1_h, serde_json::json!({"role":"user","content":[{"type":"text","text":"<user_query>\n[Current user prompt]\nfirst\n</user_query>"}]}).to_string().into_bytes()),
+                (a1_h, serde_json::json!({"role":"assistant","content":[{"type":"text","text":"ok"}]}).to_string().into_bytes()),
+                (u2_h, serde_json::json!({"role":"user","content":[{"type":"text","text":"<user_query>\n[Current user prompt]\nlegacy unrecorded turn\n</user_query>"}]}).to_string().into_bytes()),
+                (a2_h, serde_json::json!({"role":"assistant","content":[{"type":"text","text":"done"}]}).to_string().into_bytes()),
+                (root_before_t2.clone(), pack_root(&[sys_b, ctx_b, u1_b, a1_b])),
+                (root_after_t2.clone(), pack_root(&[sys_b, ctx_b, u1_b, a1_b, u2_b, a2_b])),
+            ] {
+                conn.execute("INSERT INTO blobs (id, data) VALUES (?1, ?2)", rusqlite::params![id, payload]).unwrap();
+            }
+        }
+        std::fs::write(src_dir.join("meta.json"), serde_json::json!({"cwd": &work_cwd}).to_string()).unwrap();
+
+        let tok = "rewind-cursor-prespawn-token";
+        let store = Arc::new(
+            ServerStore::open(db_path.to_str().unwrap(), "hub".into(), tok.into()).unwrap(),
+        );
+        let app = build_router(store.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+        let auth_hdr = format!("Bearer {tok}");
+
+        // Case 1: Exact bug repro — user sent "yes" and stopped it BEFORE `cursor-agent` spawned
+        // (`turn_started` -> `turn_stopped`, zero `process_started`). Rewind must succeed and Keep
+        // the existing Cursor conversation intact without copying or returning 409.
+        let s1 = store
+            .create_session(None, "Pre-spawn stop".into(), Backend::Cursor, None, Some(work_cwd.clone()), None, None)
+            .unwrap();
+        store.record_provider_session_id(&s1.id, Backend::Cursor, orig_cursor_id).unwrap();
+        let _ = store.append_event(&s1.id, Event { event_type: "turn_started".into(), run_id: Some("r1".into()), prompt: Some("first".into()), ..Default::default() }, 4096).unwrap();
+        let _ = store.append_event(&s1.id, Event { event_type: "turn_finished".into(), run_id: Some("r1".into()), result_text: Some("ok".into()), ..Default::default() }, 4096).unwrap();
+        let e_yes = store.append_event(&s1.id, Event { event_type: "turn_started".into(), run_id: Some("r2".into()), prompt: Some("yes".into()), ..Default::default() }, 4096).unwrap();
+        let e_stop = store.append_event(&s1.id, Event { event_type: "turn_stopped".into(), run_id: Some("r2".into()), ..Default::default() }, 4096).unwrap();
+
+        let resp1 = client
+            .post(format!("{base}/api/sessions/{}/rewind", s1.id))
+            .header("Authorization", &auth_hdr)
+            .json(&serde_json::json!({
+                "to_run_id": "r2",
+                "to_seq": e_yes.seq,
+                "expected_latest_seq": e_stop.seq,
+                "confirmed": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp1.status(), StatusCode::OK, "pre-spawn stopped Cursor turn must rewind cleanly");
+        let body1: serde_json::Value = resp1.json().await.unwrap();
+        assert!(body1["provider_rewind"].is_null());
+        let s1_after = store.get_session(&s1.id).unwrap().unwrap();
+        assert_eq!(s1_after.provider_session_id.as_deref(), Some(orig_cursor_id));
+
+        // Case 2: Pre-spawn stopped turn ("yes") followed by a LATER turn that DID reach Cursor
+        // with `cursor_root_blob_id` — rewinding to the stopped turn must find the later run's
+        // root blob and fork cleanly.
+        let s2 = store
+            .create_session(None, "Pre-spawn then later run".into(), Backend::Cursor, None, Some(work_cwd.clone()), None, None)
+            .unwrap();
+        store.record_provider_session_id(&s2.id, Backend::Cursor, orig_cursor_id).unwrap();
+        let _ = store.append_event(&s2.id, Event { event_type: "turn_started".into(), run_id: Some("r1".into()), prompt: Some("first".into()), ..Default::default() }, 4096).unwrap();
+        let _ = store.append_event(&s2.id, Event { event_type: "turn_finished".into(), run_id: Some("r1".into()), result_text: Some("ok".into()), ..Default::default() }, 4096).unwrap();
+        let e2_yes = store.append_event(&s2.id, Event { event_type: "turn_started".into(), run_id: Some("r2".into()), prompt: Some("yes".into()), ..Default::default() }, 4096).unwrap();
+        let _ = store.append_event(&s2.id, Event { event_type: "turn_stopped".into(), run_id: Some("r2".into()), ..Default::default() }, 4096).unwrap();
+        let _ = store.append_event(&s2.id, Event { event_type: "turn_started".into(), run_id: Some("r3".into()), prompt: Some("follow-up".into()), ..Default::default() }, 4096).unwrap();
+        let mut ps3 = Event { event_type: "process_started".into(), run_id: Some("r3".into()), backend: Some(Backend::Cursor), ..Default::default() };
+        ps3.extra.insert("cursor_root_blob_id".into(), serde_json::json!(&root_before_t2));
+        let _ = store.append_event(&s2.id, ps3, 4096).unwrap();
+        let e2_end = store.append_event(&s2.id, Event { event_type: "turn_finished".into(), run_id: Some("r3".into()), result_text: Some("done".into()), ..Default::default() }, 4096).unwrap();
+
+        let resp2 = client
+            .post(format!("{base}/api/sessions/{}/rewind", s2.id))
+            .header("Authorization", &auth_hdr)
+            .json(&serde_json::json!({
+                "to_run_id": "r2",
+                "to_seq": e2_yes.seq,
+                "expected_latest_seq": e2_end.seq,
+                "confirmed": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp2.status(), StatusCode::OK, "rewinding past stopped turn into later reached run must fork from later run's root");
+        let body2: serde_json::Value = resp2.json().await.unwrap();
+        assert_eq!(body2["provider_rewind"], "cursor_fork");
+        let s2_after = store.get_session(&s2.id).unwrap().unwrap();
+        let forked_id = s2_after.provider_session_id.as_deref().unwrap();
+        assert_ne!(forked_id, orig_cursor_id);
+
+        // Case 3: Legacy/unrecorded `process_started` without `cursor_root_blob_id` falls back
+        // to `cursor_prompt_roots` and forks from `root_before_t2`.
+        let s3 = store
+            .create_session(None, "Legacy fallback".into(), Backend::Cursor, None, Some(work_cwd.clone()), None, None)
+            .unwrap();
+        store.record_provider_session_id(&s3.id, Backend::Cursor, orig_cursor_id).unwrap();
+        let _ = store.append_event(&s3.id, Event { event_type: "turn_started".into(), run_id: Some("r1".into()), prompt: Some("first".into()), ..Default::default() }, 4096).unwrap();
+        let _ = store.append_event(&s3.id, Event { event_type: "turn_finished".into(), run_id: Some("r1".into()), result_text: Some("ok".into()), ..Default::default() }, 4096).unwrap();
+        let e3_t2 = store.append_event(&s3.id, Event { event_type: "turn_started".into(), run_id: Some("r2".into()), prompt: Some("legacy unrecorded turn".into()), ..Default::default() }, 4096).unwrap();
+        let _ = store.append_event(&s3.id, Event { event_type: "process_started".into(), run_id: Some("r2".into()), backend: Some(Backend::Cursor), ..Default::default() }, 4096).unwrap();
+        let e3_end = store.append_event(&s3.id, Event { event_type: "turn_finished".into(), run_id: Some("r2".into()), result_text: Some("done".into()), ..Default::default() }, 4096).unwrap();
+
+        let resp3 = client
+            .post(format!("{base}/api/sessions/{}/rewind", s3.id))
+            .header("Authorization", &auth_hdr)
+            .json(&serde_json::json!({
+                "to_run_id": "r2",
+                "to_seq": e3_t2.seq,
+                "expected_latest_seq": e3_end.seq,
+                "confirmed": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp3.status(), StatusCode::OK, "unrecorded Cursor turn must fall back to cursor_prompt_roots");
+        let body3: serde_json::Value = resp3.json().await.unwrap();
+        assert_eq!(body3["provider_rewind"], "cursor_fork");
 
         srv.abort();
     }

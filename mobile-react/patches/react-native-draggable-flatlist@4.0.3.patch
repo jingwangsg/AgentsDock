@@ -1,8 +1,102 @@
+diff --git a/src/components/CellRendererComponent.tsx b/src/components/CellRendererComponent.tsx
+index 9c22bbe2..ad167286 100644
+--- a/src/components/CellRendererComponent.tsx
++++ b/src/components/CellRendererComponent.tsx
+@@ -60,7 +60,7 @@ function CellRendererComponent<T>(props: Props<T>) {
+     // the animated style may apply before the next paint, causing a flicker.
+     // Solution is to hold over the last animated value until the next onLayout.
+     // (Not required in web)
+-    if (translate.value && !isWeb) {
++    if (activeKey && !isWeb) {
+       heldTanslate.value = translate.value;
+     }
+     const t = activeKey ? translate.value : heldTanslate.value;
+@@ -104,6 +104,23 @@ function CellRendererComponent<T>(props: Props<T>) {
+     if (onLayout && e) onLayout(e);
+   });
+ 
++  useEffect(() => {
++    if (isWeb || activeKey) return;
++    // onCellLayout only fires when the cell's native layout frame changes. If a
++    // drag ends without moving this cell (mid-drag data change, cancelled touch,
++    // release in place, or refused drop), clear heldTanslate after layout has had
++    // a chance to commit so the cell never stays displaced over its neighbor.
++    let frame2 = 0;
++    const frame1 = requestAnimationFrame(() => {
++      frame2 = requestAnimationFrame(() => {
++        heldTanslate.value = 0;
++      });
++    });
++    return () => {
++      cancelAnimationFrame(frame1);
++      if (frame2) cancelAnimationFrame(frame2);
++    };
++  }, [activeKey, index, heldTanslate]);
+ 
+   useEffect(() => {
+     if (isWeb) {
 diff --git a/src/components/DraggableFlatList.tsx b/src/components/DraggableFlatList.tsx
-index 7c88afc..607e9aa 100644
+index 7c88afc5..8bf3ae63 100644
 --- a/src/components/DraggableFlatList.tsx
 +++ b/src/components/DraggableFlatList.tsx
-@@ -231,6 +231,11 @@ function DraggableFlatListInner<T>(props: DraggableFlatListProps<T>) {
+@@ -10,12 +10,12 @@ import {
+   ListRenderItem,
+   FlatListProps,
+   LayoutChangeEvent,
+-  InteractionManager,
+ } from "react-native";
+ import {
+   FlatList,
+   Gesture,
+   GestureDetector,
++  State as GestureState,
+ } from "react-native-gesture-handler";
+ import Animated, {
+   runOnJS,
+@@ -90,6 +90,10 @@ function DraggableFlatListInner<T>(props: DraggableFlatListProps<T>) {
+     touchTranslate.value = 0;
+     activeCellSize.value = -1;
+     activeCellOffset.value = -1;
++    placeholderOffset.value = 0;
++    panGestureState.value = GestureState.UNDETERMINED;
++    isTouchActiveNative.value = false;
++    disabled.value = false;
+     setActiveKey(null);
+   });
+ 
+@@ -112,6 +116,7 @@ function DraggableFlatListInner<T>(props: DraggableFlatListProps<T>) {
+   });
+ 
+   const dataRef = useRef(props.data);
++  const dataChangedInRenderRef = useRef(false);
+   const dataHasChanged =
+     dataRef.current.map(keyExtractor).join("") !==
+     props.data.map(keyExtractor).join("");
+@@ -119,9 +124,7 @@ function DraggableFlatListInner<T>(props: DraggableFlatListProps<T>) {
+   if (dataHasChanged) {
+     // When data changes make sure `activeKey` is nulled out in the same render pass
+     activeKey = null;
+-    InteractionManager.runAfterInteractions(() => {
+-      reset();
+-    });
++    dataChangedInRenderRef.current = true;
+   }
+ 
+   useEffect(() => {
+@@ -142,7 +145,11 @@ function DraggableFlatListInner<T>(props: DraggableFlatListProps<T>) {
+       const key = keyExtractor(d, i);
+       keyToIndexRef.current.set(key, i);
+     });
+-  }, [props.data, keyExtractor, keyToIndexRef]);
++    if (dataChangedInRenderRef.current) {
++      dataChangedInRenderRef.current = false;
++      reset();
++    }
++  }, [props.data, keyExtractor, keyToIndexRef, reset]);
+ 
+   const drag = useStableCallback((activeKey: string) => {
+     if (disabled.value) return;
+@@ -231,6 +238,11 @@ function DraggableFlatListInner<T>(props: DraggableFlatListProps<T>) {
        onDragEnd?.({ from, to, data: newData });
  
        setActiveKey(null);
@@ -14,8 +108,69 @@ index 7c88afc..607e9aa 100644
      }
    );
  
+@@ -301,19 +313,46 @@ function DraggableFlatListInner<T>(props: DraggableFlatListProps<T>) {
+       if (activeIndexAnim.value === -1 || disabled.value) return;
+       disabled.value = true;
+       runOnJS(onRelease)(activeIndexAnim.value);
++      if (evt.state === GestureState.CANCELLED) {
++        touchTranslate.value = withSpring(
++          0,
++          animationConfigRef.value,
++          () => {
++            runOnJS(reset)();
++            disabled.value = false;
++          }
++        );
++        return;
++      }
+       const springTo = placeholderOffset.value - activeCellOffset.value;
+       touchTranslate.value = withSpring(
+         springTo,
+         animationConfigRef.value,
+         () => {
+-          runOnJS(onDragEnd)({
+-            from: activeIndexAnim.value,
+-            to: spacerIndexAnim.value,
+-          });
++          const from = activeIndexAnim.value;
++          const to = spacerIndexAnim.value;
++          if (from >= 0 && to >= 0) {
++            runOnJS(onDragEnd)({ from, to });
++          } else {
++            runOnJS(reset)();
++          }
+           disabled.value = false;
+         }
+       );
+     })
++    .onFinalize((evt) => {
++      if (gestureDisabled.value) return;
++      panGestureState.value = evt.state;
++      if (
++        evt.state === GestureState.CANCELLED &&
++        activeIndexAnim.value >= 0 &&
++        !disabled.value
++      ) {
++        activeIndexAnim.value = -1;
++        isTouchActiveNative.value = false;
++        runOnJS(reset)();
++      }
++    })
+     .onTouchesDown(() => {
+       runOnJS(onContainerTouchStart)();
+     })
+@@ -321,6 +360,9 @@ function DraggableFlatListInner<T>(props: DraggableFlatListProps<T>) {
+       // Turning this into a worklet causes timing issues. We want it to run
+       // just after the finger lifts.
+       runOnJS(onContainerTouchEnd)();
++    })
++    .onTouchesCancelled(() => {
++      runOnJS(onContainerTouchEnd)();
+     });
+ 
+   if (dragHitSlop) panGesture.hitSlop(dragHitSlop);
 diff --git a/src/context/animatedValueContext.tsx b/src/context/animatedValueContext.tsx
-index c62360d..650c551 100644
+index c62360dd..320d0cc6 100644
 --- a/src/context/animatedValueContext.tsx
 +++ b/src/context/animatedValueContext.tsx
 @@ -122,9 +122,14 @@ function useSetupAnimatedValues<T>() {
@@ -37,7 +192,7 @@ index c62360d..650c551 100644
      // Make sure item is constrained to the boundaries of the scrollview
      return Math.min(
 diff --git a/src/hooks/useAutoScroll.tsx b/src/hooks/useAutoScroll.tsx
-index d3add83..be60e16 100644
+index d3add83e..ae0fa37e 100644
 --- a/src/hooks/useAutoScroll.tsx
 +++ b/src/hooks/useAutoScroll.tsx
 @@ -4,6 +4,7 @@ import {

@@ -665,15 +665,23 @@ pub fn cursor_transcript_dir(data_root: &StdPath, cwd: &str, provider_id: &str) 
         .join(provider_id)
 }
 
-pub fn cursor_latest_root_blob_id(config_root: &StdPath, cwd: &str, provider_id: &str) -> Option<String> {
+pub fn cursor_latest_root_blob_id(
+    config_root: &StdPath,
+    cwd: &str,
+    provider_id: &str,
+    source_cwd: Option<&str>,
+) -> Option<String> {
     if !valid_cursor_id(provider_id) {
         return None;
     }
-    let db_path = cursor_session_dir(config_root, cwd, provider_id).join("store.db");
-    if !db_path.is_file() {
-        return None;
-    }
-    let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    // load-bearing: resolve via canonicalized cwd + source_cwd + cross-bucket fallback so
+    // symlinked workspaces or changed cwds still record the pre-turn root blob id.
+    let db_path = find_cursor_source_dir(config_root, provider_id, cwd, source_cwd)?.join("store.db");
+    let conn = Connection::open_with_flags(
+        &db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
     let _ = conn.busy_timeout(Duration::from_secs(3));
     let hex_meta: String = conn.query_row("SELECT value FROM meta WHERE key = '0'", [], |r| r.get(0)).ok()?;
     let metadata: Value = serde_json::from_slice(&hex::decode(hex_meta.trim()).ok()?).ok()?;
@@ -683,6 +691,117 @@ pub fn cursor_latest_root_blob_id(config_root: &StdPath, cwd: &str, provider_id:
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
+}
+
+fn cursor_root_entries_prefix_len(data: &[u8]) -> usize {
+    let mut offset = 0;
+    while offset + 34 <= data.len() && data[offset] == 0x0a && data[offset + 1] == 0x20 {
+        offset += 34;
+    }
+    offset
+}
+
+fn extract_cursor_user_query(text: &str) -> Option<&str> {
+    let mut rest = text;
+    if let Some(after_open) = rest.strip_prefix("<timestamp>") {
+        let close = after_open.find("</timestamp>")?;
+        let ts = &after_open[..close];
+        if ts.is_empty()
+            || ts.len() > 128
+            || ts.contains('<')
+            || ts.contains('>')
+            || ts.contains('\r')
+            || ts.contains('\n')
+        {
+            return None;
+        }
+        rest = after_open[close + "</timestamp>".len()..].trim_start();
+    }
+    let after_open = rest.strip_prefix("<user_query>\n")?;
+    let trimmed = after_open.trim_end();
+    trimmed.strip_suffix("\n</user_query>")
+}
+
+/// Read-only scan of a Cursor `store.db` returning each user prompt (oldest first) paired with
+/// the root blob id from immediately before that prompt (`Some("")` for the opening prompt,
+/// `None` if zero or multiple candidate roots exist). Mirrors `server/cursor_history.py::prompt_roots`.
+pub fn cursor_prompt_roots(
+    config_root: &StdPath,
+    cwd: &str,
+    provider_id: &str,
+    source_cwd: Option<&str>,
+) -> Result<Vec<(String, Option<String>)>> {
+    if !valid_cursor_id(provider_id) {
+        bail!("Invalid Cursor session identifier");
+    }
+    let src_dir = find_cursor_source_dir(config_root, provider_id, cwd, source_cwd)
+        .ok_or_else(|| anyhow!("Source Cursor store.db not found"))?;
+    let db_path = src_dir.join("store.db");
+    let conn = Connection::open_with_flags(
+        &db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    let hex_meta: String = conn.query_row("SELECT value FROM meta WHERE key = '0'", [], |r| r.get(0))?;
+    let metadata: Value = serde_json::from_slice(&hex::decode(hex_meta.trim())?)?;
+    let latest_id = metadata
+        .get("latestRootBlobId")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("Missing latestRootBlobId in Cursor store metadata"))?;
+    let latest: Vec<u8> = conn.query_row("SELECT data FROM blobs WHERE id = ?1", [latest_id], |r| r.get(0))?;
+
+    let mut before: HashMap<usize, Vec<String>> = HashMap::new();
+    {
+        let mut stmt = conn.prepare("SELECT id, data FROM blobs WHERE substr(data, 1, 2) = X'0a20'")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
+        for row in rows {
+            let (blob_id, data) = row?;
+            let size = cursor_root_entries_prefix_len(&data);
+            if size <= latest.len() && data[..size] == latest[..size] {
+                before.entry(size).or_default().push(blob_id);
+            }
+        }
+    }
+
+    let latest_len = cursor_root_entries_prefix_len(&latest);
+    let mut prompts: Vec<(String, Option<String>)> = Vec::new();
+    let mut msg_stmt = conn.prepare("SELECT data FROM blobs WHERE id = ?1")?;
+    for offset in (0..latest_len).step_by(34) {
+        let msg_blob_id = hex::encode(&latest[offset + 2..offset + 34]);
+        let msg_bytes: Vec<u8> = msg_stmt.query_row([&msg_blob_id], |r| r.get(0))?;
+        let message: Value = serde_json::from_slice(&msg_bytes)?;
+        if message.get("role").and_then(|v| v.as_str()) != Some("user") {
+            continue;
+        }
+        let Some(blocks) = message.get("content").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        let mut combined = String::new();
+        for block in blocks {
+            if block.get("type").and_then(|v| v.as_str()) == Some("text") {
+                if let Some(t) = block.get("text").and_then(|v| v.as_str()) {
+                    combined.push_str(t);
+                }
+            }
+        }
+        if let Some(query) = extract_cursor_user_query(&combined) {
+            let root_before = if offset == 2 * 34 && prompts.is_empty() {
+                Some(String::new())
+            } else if let Some(roots) = before.get(&offset) {
+                if roots.len() == 1 {
+                    Some(roots[0].clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            prompts.push((query.to_string(), root_before));
+        }
+    }
+    Ok(prompts)
 }
 
 /// Migrate a Cursor session directory across MD5 workspace buckets and update sidecar `meta.json`.
@@ -1173,5 +1292,95 @@ mod tests {
             .query_row("SELECT value FROM meta WHERE key = '0'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(orig_meta, meta_hex);
+    }
+
+    #[test]
+    fn cursor_latest_root_blob_resolves_symlink_and_prompt_roots_maps_turns() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("cursor-cfg");
+        let real_work = dir.path().join("real-work");
+        std::fs::create_dir_all(&real_work).unwrap();
+        let real_cwd = std::fs::canonicalize(&real_work).unwrap().to_string_lossy().to_string();
+        #[cfg(unix)]
+        let link_cwd = {
+            let link = dir.path().join("link-work");
+            std::os::unix::fs::symlink(&real_work, &link).unwrap();
+            link.to_string_lossy().to_string()
+        };
+        #[cfg(not(unix))]
+        let link_cwd = real_cwd.clone();
+
+        let cid = "22222222-3333-4444-8555-666666666666";
+        let src_dir = cursor_session_dir(&cfg, &real_cwd, cid);
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let conn = Connection::open(src_dir.join("store.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+             CREATE TABLE blobs (id TEXT PRIMARY KEY, data BLOB);",
+        )
+        .unwrap();
+
+        let mk_id = |b: u8| -> ([u8; 32], String) {
+            let arr = [b; 32];
+            (arr, hex::encode(arr))
+        };
+        let (sys_b, sys_h) = mk_id(0x01);
+        let (ctx_b, ctx_h) = mk_id(0x02);
+        let (u1_b, u1_h) = mk_id(0x03);
+        let (a1_b, a1_h) = mk_id(0x04);
+        let (u2_b, u2_h) = mk_id(0x05);
+        let (a2_b, a2_h) = mk_id(0x06);
+
+        let pack_root = |entries: &[[u8; 32]]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(entries.len() * 34);
+            for e in entries {
+                out.push(0x0a);
+                out.push(0x20);
+                out.extend_from_slice(e);
+            }
+            out
+        };
+        let root_after_t1 = pack_root(&[sys_b, ctx_b, u1_b, a1_b]);
+        let root_after_t2 = pack_root(&[sys_b, ctx_b, u1_b, a1_b, u2_b, a2_b]);
+        let root1_id = "aa".repeat(32);
+        let root2_id = "bb".repeat(32);
+
+        let meta_hex = hex::encode(
+            serde_json::to_vec(&json!({"agentId": cid, "latestRootBlobId": &root2_id})).unwrap(),
+        );
+        conn.execute("INSERT INTO meta (key, value) VALUES ('0', ?1)", [&meta_hex]).unwrap();
+        for (id, payload) in [
+            (sys_h, json!({"role": "system", "content": "sys"}).to_string().into_bytes()),
+            (ctx_h, json!({"role": "user", "content": [{"type": "text", "text": "workspace"}]}).to_string().into_bytes()),
+            (u1_h, json!({"role": "user", "content": [{"type": "text", "text": "<timestamp>2026-12-09</timestamp>\n<user_query>\n[Current user prompt]\nfirst prompt\n</user_query>"}]}).to_string().into_bytes()),
+            (a1_h, json!({"role": "assistant", "content": [{"type": "text", "text": "done 1"}]}).to_string().into_bytes()),
+            (u2_h, json!({"role": "user", "content": [{"type": "text", "text": "<user_query>\n[Current user prompt]\nsecond prompt\n</user_query>\n"}]}).to_string().into_bytes()),
+            (a2_h, json!({"role": "assistant", "content": [{"type": "text", "text": "done 2"}]}).to_string().into_bytes()),
+            (root1_id.clone(), root_after_t1),
+            (root2_id.clone(), root_after_t2),
+        ] {
+            conn.execute("INSERT INTO blobs (id, data) VALUES (?1, ?2)", rusqlite::params![id, payload]).unwrap();
+        }
+        drop(conn);
+
+        // Symlinked cwd must still find store.db and return latestRootBlobId.
+        assert_eq!(
+            cursor_latest_root_blob_id(&cfg, &link_cwd, cid, None).as_deref(),
+            Some(root2_id.as_str())
+        );
+        // Cross-bucket fallback with stale cwd must also resolve.
+        assert_eq!(
+            cursor_latest_root_blob_id(&cfg, "/nonexistent/moved/cwd", cid, None).as_deref(),
+            Some(root2_id.as_str())
+        );
+
+        let prompts = cursor_prompt_roots(&cfg, &link_cwd, cid, None).unwrap();
+        assert_eq!(
+            prompts,
+            vec![
+                ("[Current user prompt]\nfirst prompt".to_string(), Some(String::new())),
+                ("[Current user prompt]\nsecond prompt".to_string(), Some(root1_id)),
+            ]
+        );
     }
 }

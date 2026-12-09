@@ -159,6 +159,19 @@ test('the draggable-flatlist patch is registered: a lifted row stays put until t
   assert.match(patch, /^\+\s+isTouchActiveNative\.value &&\n\+\s+panGestureState\.value === GestureState\.ACTIVE\n\+\s+\? constrained - activeCellOffset\.value/m)
   // A release in place resets the drag state, or the next lift reports a stale placeholder change and loses its menu.
   assert.match(patch, /^\+\s+if \(from === to\) reset\(\);$/m)
+  // heldTanslate clears even when onCellLayout does not fire (mid-drag data change, cancel, release in place, refused drop).
+  assert.match(patch, /^\+\s+if \(activeKey && !isWeb\) \{$/m)
+  assert.match(patch, /^\+\s+heldTanslate\.value = 0;$/m)
+  // Cancelled gestures and touches reset drag state cleanly instead of leaving rows wedged or committing stale drops.
+  assert.match(patch, /^\+\s+if \(evt\.state === GestureState\.CANCELLED\) \{$/m)
+  assert.match(patch, /^\+\s+\.onFinalize\(\(evt\) => \{$/m)
+  assert.match(patch, /^\+\s+\.onTouchesCancelled\(\(\) => \{$/m)
+})
+
+test('Android drag handle keeps its hit target clear of the right-edge back gesture zone and does not drag search results', () => {
+  assert.match(source, /const startHandleDrag = \(drag: \(\) => void\) => \{[\s\S]*?if \(query\.trim\(\)\) return[\s\S]*?liftedMenu\.current = null[\s\S]*?drag\(\)/)
+  assert.match(source, /hitSlop=\{\{ top: 12, bottom: 12, left: 10, right: Platform\.OS === 'android' \? 0 : 6 \}\}/)
+  assert.match(source, /marginRight: Platform\.OS === 'android' \? 6 : 0/)
 })
 
 test('a refused drop is drawn once, then undone, and a held order lasts only for its rows', () => {

@@ -2318,13 +2318,22 @@ fn spawn_provider_turn_inner(
             // subprocess cannot race and mutate `store.db` before our rewind anchor is recorded.
             let pre_spawn_cursor_root_blob = if backend == Backend::Cursor {
                 match existing_resume_id(&current_sess) {
-                    Some(ref cur_id) => crate::cursor_runner::cursor_config_root().and_then(|root| {
-                        crate::cursor_runner::cursor_latest_root_blob_id(
-                            &root,
-                            &spec.cwd.to_string_lossy(),
-                            cur_id,
-                        )
-                    }),
+                    Some(ref cur_id) => {
+                        let source_cwd = current_sess
+                            .extra
+                            .get("cursor_session_cwd")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        crate::cursor_runner::cursor_config_root().and_then(|root| {
+                            crate::cursor_runner::cursor_latest_root_blob_id(
+                                &root,
+                                &spec.cwd.to_string_lossy(),
+                                cur_id,
+                                source_cwd,
+                            )
+                        })
+                    }
                     None => Some(String::new()),
                 }
             } else {
