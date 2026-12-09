@@ -18,6 +18,7 @@ import type {
   BulkImportSessionResult,
   SessionExportFormat,
   ClaudePendingInteraction,
+  ProviderPendingInteraction,
   ClaudeMcpControlInput,
   ClaudeMcpSnapshot,
   ClaudeRuntimeSnapshot,
@@ -459,6 +460,12 @@ export interface AgentsDockAPI {
     searchAllProfiles(query: string, limit?: number): Promise<ProfileSessionSearchResult[]>
     markRead(sessionId: string, seq?: number | null): Promise<Session>
     markUnread(sessionId: string): Promise<Session>
+    interactions?(sessionId: string): Promise<{ pending_interactions: ProviderPendingInteraction[] }>
+    resolveInteraction?(
+      sessionId: string,
+      interactionId: string,
+      response: Record<string, JsonValue>
+    ): Promise<ProviderPendingInteraction>
     acknowledgeEmergency(sessionId: string, alertId: string): Promise<Session>
     importHistory(sessionId: string, force?: boolean): Promise<TimelinePage>
     reloadHistory(sessionId: string): Promise<SessionHistoryReloadResult>

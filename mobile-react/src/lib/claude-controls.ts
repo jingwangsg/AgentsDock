@@ -64,27 +64,37 @@ export function sessionNeedsClaudeInteraction(session: Pick<
 export function sessionPendingInteractionCount(session: Pick<
   Session,
   | 'backend'
+  | 'pending_interaction_count'
+  | 'needs_user_action'
   | 'codex_pending_interaction_count'
   | 'codex_needs_user_action'
   | 'claude_pending_interaction_count'
   | 'claude_needs_user_action'
   | 'latest_event_type'
 >): number {
+  const genericCount = Math.max(0, session.pending_interaction_count ?? 0)
+  const genericNeeds = Boolean(session.needs_user_action)
+    || Boolean(session.latest_event_type?.endsWith('_interaction_requested'))
   if (session.backend === 'claude') {
-    const count = Math.max(0, session.claude_pending_interaction_count ?? 0)
-    return session.claude_needs_user_action || session.latest_event_type === 'claude_interaction_requested'
+    const count = Math.max(genericCount, session.claude_pending_interaction_count ?? 0)
+    return session.claude_needs_user_action || session.latest_event_type === 'claude_interaction_requested' || genericNeeds
       ? Math.max(1, count)
       : count
   }
-  const count = Math.max(0, session.codex_pending_interaction_count ?? 0)
-  return session.codex_needs_user_action || session.latest_event_type === 'codex_interaction_requested'
-    ? Math.max(1, count)
-    : count
+  if (session.backend === 'codex') {
+    const count = Math.max(genericCount, session.codex_pending_interaction_count ?? 0)
+    return session.codex_needs_user_action || session.latest_event_type === 'codex_interaction_requested' || genericNeeds
+      ? Math.max(1, count)
+      : count
+  }
+  return genericNeeds ? Math.max(1, genericCount) : genericCount
 }
 
 export function sessionNeedsProviderInteraction(session: Pick<
   Session,
   | 'backend'
+  | 'pending_interaction_count'
+  | 'needs_user_action'
   | 'codex_pending_interaction_count'
   | 'codex_needs_user_action'
   | 'claude_pending_interaction_count'

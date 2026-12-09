@@ -24,6 +24,8 @@ export function isUntouchedNewChat(session: Session): boolean {
     && !session.pinned
     && !session.archived
     && !session.codex_goal
+    && (session.pending_interaction_count ?? 0) === 0
+    && !session.needs_user_action
     && (session.codex_pending_interaction_count ?? 0) === 0
     && !session.codex_needs_user_action
     && (session.claude_pending_interaction_count ?? 0) === 0

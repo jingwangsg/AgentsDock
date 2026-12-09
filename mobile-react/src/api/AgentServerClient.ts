@@ -70,6 +70,7 @@ import type {
   ProviderReloadResult,
   ProviderCommandSelection,
   ProviderCommandsSnapshot,
+  ProviderPendingInteraction,
   ProviderRuntimeChanged,
   QueuedRunNowResponse,
   QueuedTurn,
@@ -1293,6 +1294,23 @@ export class AgentServerClient {
   ): Promise<ClaudePendingInteraction> {
     return (await this.post<{ interaction: ClaudePendingInteraction }>(
       `/api/sessions/${encodeURIComponent(sessionId)}/claude/interactions/${encodeURIComponent(interactionId)}/resolve`,
+      { response },
+    )).interaction
+  }
+
+  getSessionInteractions(
+    sessionId: string,
+  ): Promise<{ session_id: string; pending_interactions: ProviderPendingInteraction[] }> {
+    return this.get(`/api/sessions/${encodeURIComponent(sessionId)}/interactions`)
+  }
+
+  async resolveSessionInteraction(
+    sessionId: string,
+    interactionId: string,
+    response: Record<string, JsonValue>,
+  ): Promise<ProviderPendingInteraction> {
+    return (await this.post<{ interaction: ProviderPendingInteraction }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/interactions/${encodeURIComponent(interactionId)}/resolve`,
       { response },
     )).interaction
   }

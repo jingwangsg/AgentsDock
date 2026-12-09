@@ -1792,6 +1792,230 @@ pub(crate) fn build_allow_commands_permission_reply(
     build_decline_permission_reply(params)
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct AntigravityQuestionMapping {
+    pub id: String,
+    pub multi_select: bool,
+    pub other_key: Option<String>,
+    pub options: Vec<(String, String)>, // (const_id, title_label)
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum AntigravityElicitationPlan {
+    Questions {
+        params: serde_json::Value,
+        mappings: Vec<AntigravityQuestionMapping>,
+    },
+    GenericForm {
+        params: serde_json::Value,
+    },
+}
+
+fn parse_antigravity_question_index(key: &str) -> Option<usize> {
+    let rest = key.strip_prefix('q')?;
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    rest.parse::<usize>().ok().filter(|&n| n > 0)
+}
+
+fn extract_schema_options(schema: &serde_json::Value) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for key in ["oneOf", "anyOf"] {
+        if let Some(items) = schema.get(key).and_then(|v| v.as_array()) {
+            for item in items {
+                if let Some(const_id) = item.get("const").and_then(|v| v.as_str()) {
+                    let label = item
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(const_id);
+                    out.push((const_id.to_string(), label.to_string()));
+                }
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        }
+    }
+    if let Some(enums) = schema.get("enum").and_then(|v| v.as_array()) {
+        for item in enums {
+            if let Some(s) = item.as_str() {
+                out.push((s.to_string(), s.to_string()));
+            }
+        }
+    }
+    out
+}
+
+/// Classify an Antigravity ACP `elicitation/create` payload: `agy` encodes built-in `ask_question`
+/// tool calls as `mode: "form"` with `q1`/`q1_other`, `q2`/`q2_other`, ... properties; convert
+/// those to canonical `item/tool/requestUserInput` questions while preserving non-question forms.
+pub(crate) fn parse_antigravity_elicitation(params: &serde_json::Value) -> AntigravityElicitationPlan {
+    let is_form = params
+        .get("mode")
+        .and_then(|v| v.as_str())
+        .map(|m| m.eq_ignore_ascii_case("form"))
+        .unwrap_or(true);
+    let Some(props) = params
+        .pointer("/requestedSchema/properties")
+        .and_then(|v| v.as_object())
+    else {
+        return AntigravityElicitationPlan::GenericForm { params: params.clone() };
+    };
+    if !is_form || props.is_empty() {
+        return AntigravityElicitationPlan::GenericForm { params: params.clone() };
+    }
+    let mut indexed: Vec<(usize, String)> = Vec::new();
+    let mut q_keys: HashSet<String> = HashSet::new();
+    for k in props.keys() {
+        if let Some(idx) = parse_antigravity_question_index(k) {
+            indexed.push((idx, k.clone()));
+            q_keys.insert(k.clone());
+        }
+    }
+    if indexed.is_empty() {
+        return AntigravityElicitationPlan::GenericForm { params: params.clone() };
+    }
+    let all_belong_to_questions = props.keys().all(|k| {
+        q_keys.contains(k)
+            || k.strip_suffix("_other")
+                .is_some_and(|base| q_keys.contains(base))
+    });
+    if !all_belong_to_questions {
+        return AntigravityElicitationPlan::GenericForm { params: params.clone() };
+    }
+    indexed.sort_by_key(|(idx, _)| *idx);
+    let mut questions = Vec::with_capacity(indexed.len());
+    let mut mappings = Vec::with_capacity(indexed.len());
+    for (_, key) in indexed {
+        let Some(prop) = props.get(&key) else {
+            continue;
+        };
+        let multi_select = prop.get("type").and_then(|v| v.as_str()) == Some("array");
+        let option_source = if multi_select {
+            prop.get("items").unwrap_or(prop)
+        } else {
+            prop
+        };
+        let options = extract_schema_options(option_source);
+        let other_candidate = format!("{key}_other");
+        let other_key = props.contains_key(&other_candidate).then_some(other_candidate);
+        let question_text = prop
+            .get("title")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&key);
+        let ui_options: Vec<serde_json::Value> = options
+            .iter()
+            .map(|(_, label)| serde_json::json!({ "label": label }))
+            .collect();
+        questions.push(serde_json::json!({
+            "id": key,
+            "question": question_text,
+            "isOther": other_key.is_some(),
+            "multiSelect": multi_select,
+            "options": ui_options,
+        }));
+        mappings.push(AntigravityQuestionMapping {
+            id: key,
+            multi_select,
+            other_key,
+            options,
+        });
+    }
+    AntigravityElicitationPlan::Questions {
+        params: serde_json::json!({ "questions": questions }),
+        mappings,
+    }
+}
+
+/// Convert a resolved AgentsDock interaction response back into an ACP `elicitation/create` result.
+pub(crate) fn build_antigravity_elicitation_reply(
+    plan: &AntigravityElicitationPlan,
+    response: &serde_json::Value,
+) -> serde_json::Value {
+    let AntigravityElicitationPlan::Questions { mappings, .. } = plan else {
+        return serde_json::json!({ "result": response });
+    };
+    if response.get("decision").and_then(|v| v.as_str()) == Some("cancel") {
+        return serde_json::json!({ "result": { "action": "cancel" } });
+    }
+    let Some(answers_obj) = response.get("answers").and_then(|v| v.as_object()) else {
+        return serde_json::json!({ "result": { "action": "decline" } });
+    };
+    let mut content = serde_json::Map::new();
+    for m in mappings {
+        let Some(raw) = answers_obj.get(&m.id) else {
+            continue;
+        };
+        let values: Vec<String> = match raw {
+            serde_json::Value::Object(o) => o
+                .get("answers")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            serde_json::Value::Array(arr) => arr
+                .iter()
+                .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string))
+                .collect(),
+            serde_json::Value::String(s) => {
+                let t = s.trim();
+                if t.is_empty() { Vec::new() } else { vec![t.to_string()] }
+            }
+            _ => Vec::new(),
+        };
+        if values.is_empty() {
+            continue;
+        }
+        let mut matched_consts: Vec<String> = Vec::new();
+        let mut other_texts: Vec<String> = Vec::new();
+        for val in values {
+            if let Some((cid, _)) = m.options.iter().find(|(cid, lbl)| lbl == &val || cid == &val) {
+                if !matched_consts.contains(cid) {
+                    matched_consts.push(cid.clone());
+                }
+            } else {
+                other_texts.push(val);
+            }
+        }
+        if m.multi_select {
+            if !matched_consts.is_empty() {
+                content.insert(m.id.clone(), serde_json::json!(matched_consts));
+            }
+            if !other_texts.is_empty() {
+                if let Some(ref ok) = m.other_key {
+                    content.insert(ok.clone(), serde_json::json!(other_texts.join(", ")));
+                } else {
+                    let mut combined = matched_consts;
+                    combined.extend(other_texts);
+                    content.insert(m.id.clone(), serde_json::json!(combined));
+                }
+            }
+        } else {
+            if let Some(cid) = matched_consts.first() {
+                content.insert(m.id.clone(), serde_json::json!(cid));
+            }
+            if !other_texts.is_empty() {
+                if let Some(ref ok) = m.other_key {
+                    content.insert(ok.clone(), serde_json::json!(other_texts.join(", ")));
+                } else if !content.contains_key(&m.id) {
+                    content.insert(m.id.clone(), serde_json::json!(other_texts.join(", ")));
+                }
+            }
+        }
+    }
+    if content.is_empty() {
+        serde_json::json!({ "result": { "action": "decline" } })
+    } else {
+        serde_json::json!({ "result": { "action": "accept", "content": serde_json::Value::Object(content) } })
+    }
+}
+
 /// Allow `session/request_permission` for `default`/`accept_edits` Antigravity chats ONLY when
 /// the requested command directly invokes `$AGENTSDOCK_HELPER_BIN helper ...` without chaining.
 fn is_scoped_helper_permission_request(params: &serde_json::Value) -> bool {
@@ -2746,6 +2970,70 @@ pub async fn run_gemini_acp_turn(
                                             } else {
                                                 build_decline_permission_reply(&in_params)
                                             }
+                                        } else if in_method == "elicitation/create" && native_id.is_some() {
+                                            let plan = parse_antigravity_elicitation(&in_params);
+                                            let (method_name, public_params) = match &plan {
+                                                AntigravityElicitationPlan::Questions { params, .. } => {
+                                                    ("item/tool/requestUserInput", params.clone())
+                                                }
+                                                AntigravityElicitationPlan::GenericForm { params } => {
+                                                    ("mcpServer/elicitation/request", params.clone())
+                                                }
+                                            };
+                                            let item_id = in_params
+                                                .get("toolCallId")
+                                                .and_then(|v| v.as_str())
+                                                .map(ToString::to_string);
+                                            let (public, rx) = store.provider_interactions.register_with_prefix(
+                                                "geminireq",
+                                                session_id.to_string(),
+                                                native_id.map(ToString::to_string),
+                                                Some(run_id.to_string()),
+                                                item_id,
+                                                Some(600_000),
+                                                method_name.to_string(),
+                                                public_params,
+                                            );
+                                            let iid = public.interaction_id.clone();
+                                            store.emit_provider_interaction_requested(session_id, Backend::Gemini, &public);
+                                            let wait_start = tokio::time::Instant::now();
+                                            let elicit_reply = tokio::select! {
+                                                biased;
+                                                _ = wait_cancelled(cancel_rx) => {
+                                                    *stopped = true;
+                                                    if store.provider_interactions.mark_expired(session_id, &iid) {
+                                                        store.emit_provider_interaction_resolved(
+                                                            session_id,
+                                                            Backend::Gemini,
+                                                            &iid,
+                                                            Some(run_id.to_string()),
+                                                            "dismissed",
+                                                        );
+                                                    }
+                                                    serde_json::json!({ "result": { "action": "cancel" } })
+                                                }
+                                                res = tokio::time::timeout(Duration::from_secs(600), rx) => {
+                                                    match res {
+                                                        Ok(Ok(user_resp)) => build_antigravity_elicitation_reply(&plan, &user_resp),
+                                                        _ => {
+                                                            if store.provider_interactions.mark_expired(session_id, &iid) {
+                                                                store.emit_provider_interaction_resolved(
+                                                                    session_id,
+                                                                    Backend::Gemini,
+                                                                    &iid,
+                                                                    Some(run_id.to_string()),
+                                                                    "dismissed",
+                                                                );
+                                                            }
+                                                            serde_json::json!({ "result": { "action": "decline" } })
+                                                        }
+                                                    }
+                                                }
+                                            };
+                                            if let Some(ref mut d) = step_deadline {
+                                                *d += wait_start.elapsed();
+                                            }
+                                            elicit_reply
                                         } else {
                                             serde_json::json!({
                                                 "error": { "code": -32601, "message": "Method not found" }
@@ -2763,6 +3051,18 @@ pub async fn run_gemini_acp_turn(
                                             .write_all(format!("{}\n", serde_json::Value::Object(envelope)).as_bytes())
                                             .await;
                                         let _ = child_in.flush().await;
+                                        if *stopped {
+                                            if let Some(nid) = native_id {
+                                                let cancel_msg = serde_json::json!({
+                                                    "jsonrpc": "2.0",
+                                                    "method": "session/cancel",
+                                                    "params": { "sessionId": nid },
+                                                });
+                                                let _ = child_in.write_all(format!("{cancel_msg}\n").as_bytes()).await;
+                                                let _ = child_in.flush().await;
+                                            }
+                                            return Err("Stopped by user".into());
+                                        }
                                     } else if val.get("method").and_then(|v| v.as_str()) == Some("session/update") {
                                         let params = val.get("params").unwrap_or(&serde_json::Value::Null);
                                         let sid_matches = match (native_id, params.get("sessionId").and_then(|v| v.as_str())) {
@@ -2804,7 +3104,8 @@ pub async fn run_gemini_acp_turn(
                         "clientInfo": { "name": "AgentsServer", "version": "1" },
                         "clientCapabilities": {
                             "fs": { "readTextFile": false, "writeTextFile": false },
-                            "terminal": false
+                            "terminal": false,
+                            "elicitation": { "form": {} }
                         }
                     }),
                     Some(Duration::from_secs(60)),
@@ -3147,6 +3448,7 @@ pub async fn run_gemini_acp_turn(
             for ev in projector.close_open_tools() {
                 let _ = store.emit_runner_event(&session_id, ev, 4096);
             }
+            store.decline_pending_interactions_for_session(&session_id, Backend::Gemini);
             drop(child_in);
         }
 
@@ -4757,5 +5059,257 @@ for raw in sys.stdin:
             build_allow_all_permission_reply(&once_only),
             serde_json::json!({ "result": { "outcome": { "outcome": "selected", "optionId": "opt_once" } } })
         );
+    }
+
+    #[test]
+    fn parse_and_reply_antigravity_elicitation_single_multi_other_skip_cancel() {
+        let params = serde_json::json!({
+            "mode": "form",
+            "message": "Please answer",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "q10": {
+                        "type": "string",
+                        "title": "Last question?",
+                        "oneOf": [{ "const": "1", "title": "Yes" }, { "const": "2", "title": "No" }]
+                    },
+                    "q1": {
+                        "type": "string",
+                        "title": "Pick one fruit",
+                        "oneOf": [{ "const": "1", "title": "Apple" }, { "const": "2", "title": "Banana" }]
+                    },
+                    "q1_other": { "type": "string", "title": "Other" },
+                    "q2": {
+                        "type": "array",
+                        "title": "Pick colors",
+                        "items": { "anyOf": [{ "const": "1", "title": "Red" }, { "const": "2", "title": "Blue" }] }
+                    },
+                    "q2_other": { "type": "string", "title": "Other" }
+                }
+            }
+        });
+        let plan = parse_antigravity_elicitation(&params);
+        let AntigravityElicitationPlan::Questions { params: ref ui_params, .. } = plan else {
+            panic!("expected Questions plan");
+        };
+        let qs = ui_params["questions"].as_array().unwrap();
+        // Numeric sort: q1, q2, q10 (NOT lexicographical q1, q10, q2).
+        let ids: Vec<&str> = qs.iter().map(|q| q["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, vec!["q1", "q2", "q10"]);
+        assert_eq!(qs[0]["multiSelect"], false);
+        assert_eq!(qs[0]["isOther"], true);
+        assert_eq!(qs[1]["multiSelect"], true);
+        assert_eq!(qs[2]["isOther"], false);
+
+        // Selected option + multi-select + custom Other.
+        let accepted = build_antigravity_elicitation_reply(
+            &plan,
+            &serde_json::json!({
+                "answers": {
+                    "q1": { "answers": ["Banana"] },
+                    "q2": { "answers": ["Red", "Green"] },
+                    "q10": { "answers": ["Yes"] }
+                }
+            }),
+        );
+        assert_eq!(
+            accepted,
+            serde_json::json!({
+                "result": {
+                    "action": "accept",
+                    "content": {
+                        "q1": "2",
+                        "q2": ["1"],
+                        "q2_other": "Green",
+                        "q10": "1"
+                    }
+                }
+            })
+        );
+
+        // Single-select custom Other only (must not set q1).
+        let custom_single = build_antigravity_elicitation_reply(
+            &plan,
+            &serde_json::json!({ "answers": { "q1": { "answers": ["Mango"] } } }),
+        );
+        assert_eq!(
+            custom_single,
+            serde_json::json!({ "result": { "action": "accept", "content": { "q1_other": "Mango" } } })
+        );
+
+        // Skip (empty answers) -> decline; explicit cancel -> cancel.
+        assert_eq!(
+            build_antigravity_elicitation_reply(&plan, &serde_json::json!({ "answers": {} })),
+            serde_json::json!({ "result": { "action": "decline" } })
+        );
+        assert_eq!(
+            build_antigravity_elicitation_reply(&plan, &serde_json::json!({ "decision": "cancel" })),
+            serde_json::json!({ "result": { "action": "cancel" } })
+        );
+
+        // Non-question form stays GenericForm.
+        let generic = parse_antigravity_elicitation(&serde_json::json!({
+            "mode": "form",
+            "requestedSchema": {
+                "type": "object",
+                "properties": { "apiKey": { "type": "string" } }
+            }
+        }));
+        assert!(matches!(generic, AntigravityElicitationPlan::GenericForm { .. }));
+    }
+
+    #[tokio::test]
+    async fn acp_turn_pauses_on_elicitation_and_resumes_after_interaction_resolve() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_agy = dir.path().join("fake-agy-elicit");
+        let script = r#"#!/usr/bin/env python3
+import json, sys
+
+while True:
+    raw = sys.stdin.readline()
+    if not raw:
+        break
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    mid = msg.get("id")
+    if method == "initialize":
+        caps = msg.get("params", {}).get("clientCapabilities", {})
+        has_elicit = isinstance(caps.get("elicitation"), dict) and "form" in caps["elicitation"]
+        if not has_elicit:
+            print(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {"code": -1, "message": "missing elicitation cap"}}), flush=True)
+            sys.exit(1)
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1}}), flush=True)
+    elif method in ("authenticate", "session/set_config_option", "session/set_mode"):
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "agy_elicit_1"}}), flush=True)
+    elif method == "session/prompt":
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "elicitation/create",
+            "params": {
+                "mode": "form",
+                "message": "Choose fruit",
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": {
+                        "q1": {
+                            "type": "string",
+                            "title": "Favorite fruit?",
+                            "oneOf": [
+                                {"const": "1", "title": "Apple"},
+                                {"const": "2", "title": "Banana"}
+                            ]
+                        },
+                        "q1_other": {"type": "string", "title": "Other"}
+                    }
+                }
+            }
+        }), flush=True)
+        reply_line = sys.stdin.readline()
+        reply = json.loads(reply_line)
+        ans = reply.get("result", {}).get("content", {}).get("q1", "none")
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "agy_elicit_1",
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"CHOSEN:{ans}"}}
+            }
+        }), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}), flush=True)
+"#;
+        std::fs::write(&fake_agy, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&fake_agy).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&fake_agy, perms).unwrap();
+        }
+
+        let db = dir.path().join("elicit.sqlite3");
+        let store = Arc::new(ServerStore::open(db.to_str().unwrap(), "test".into(), "tok".into()).unwrap());
+        let sess = store
+            .create_session(
+                None,
+                "Elicit".into(),
+                Backend::Gemini,
+                None,
+                Some(dir.path().to_string_lossy().to_string()),
+                None,
+                None,
+            )
+            .unwrap();
+        let store_bg = Arc::clone(&store);
+        let sess_bg = sess.clone();
+        let fake_bin = fake_agy.to_string_lossy().to_string();
+        let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        let turn_handle = tokio::spawn(async move {
+            run_gemini_acp_turn(
+                store_bg,
+                sess_bg,
+                "run_elicit_1".into(),
+                "Ask me".into(),
+                cancel_rx,
+                Some(GeminiRunOverrides {
+                    program: Some(fake_bin),
+                    hub_key: Some("nvapi-test".into()),
+                    upstream_base: Some("http://127.0.0.1:9".into()),
+                    isolate_app_data: Some(false),
+                    ..Default::default()
+                }),
+            )
+            .await;
+        });
+
+        let pending = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let list = store.provider_interactions.list_for_session(&sess.id);
+                if !list.is_empty() {
+                    return list;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("timed out waiting for pending elicitation");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].method, "item/tool/requestUserInput");
+        assert_eq!(pending[0].params["questions"][0]["id"], "q1");
+        let mid_sess = store.get_session(&sess.id).unwrap().unwrap();
+        assert!(mid_sess.needs_user_action);
+        assert_eq!(mid_sess.pending_interaction_count, 1);
+
+        let resolved = store
+            .provider_interactions
+            .resolve(
+                &sess.id,
+                &pending[0].interaction_id,
+                &serde_json::json!({ "answers": { "q1": { "answers": ["Banana"] } } }),
+            )
+            .unwrap();
+        store.emit_provider_interaction_resolved(
+            &sess.id,
+            Backend::Gemini,
+            &resolved.interaction_id,
+            resolved.turn_id,
+            "answered",
+        );
+
+        turn_handle.await.unwrap();
+        let after_sess = store.get_session(&sess.id).unwrap().unwrap();
+        assert!(!after_sess.needs_user_action);
+        assert_eq!(after_sess.pending_interaction_count, 0);
+        let evs = store.load_events_page(&sess.id, 0, None, 50).unwrap();
+        assert!(evs.iter().any(|e| e.event_type == "gemini_interaction_requested"));
+        assert!(evs.iter().any(|e| e.event_type == "gemini_interaction_resolved"));
+        let fin = evs.iter().find(|e| e.event_type == "turn_finished").unwrap();
+        assert_eq!(fin.result_text.as_deref(), Some("CHOSEN:2"));
     }
 }

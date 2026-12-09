@@ -149,7 +149,16 @@ fn build_runtime_snapshot(st: &CodexRouteState, sess: &Session) -> serde_json::V
     let mut pending = st.interactions.list_for_session(&sess.id);
     if let Some(ref m) = mgr { pending.extend(m.interactions.list_for_session(&sess.id)); }
     let goal_entry = st.goals.lock().get(&sess.id).cloned().unwrap_or_default();
-    let status = if !pending.is_empty() { serde_json::json!({ "type": "active", "activeFlags": ["waitingOnApproval"] }) }
+    let status = if !pending.is_empty() {
+        let mut active_flags: Vec<&str> = Vec::new();
+        if pending.iter().any(|p| p.method == "item/tool/requestUserInput") {
+            active_flags.push("waitingOnUserInput");
+        }
+        if pending.iter().any(|p| p.method != "item/tool/requestUserInput") {
+            active_flags.push("waitingOnApproval");
+        }
+        serde_json::json!({ "type": "active", "activeFlags": active_flags })
+    }
         else if sess.running { serde_json::json!({ "type": "active", "activeFlags": [] }) }
         else if loaded { serde_json::json!({ "type": "idle" }) }
         else { serde_json::json!({ "type": "notLoaded" }) };
@@ -863,6 +872,45 @@ mod tests {
 
         drop(guard);
         store.finish_active_run(&sess.id, "run_cx_1");
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn codex_runtime_sets_waiting_on_user_input_for_request_user_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ServerStore::open(dir.path().join("cx_flag.sqlite3").to_str().unwrap(), "test".into(), "adm".into()).unwrap());
+        let sess = store.create_session(None, "Codex Q".into(), Backend::Codex, None, None, None, None).unwrap();
+        let manager = crate::codex_app_server::CodexAppServerSupervisor::new(
+            "codex".into(),
+            Vec::new(),
+            dir.path().to_path_buf(),
+            4,
+        );
+        let (_item, _rx) = manager.interactions.register_full(
+            sess.id.clone(),
+            Some("thr_q".into()),
+            Some("turn_1".into()),
+            Some("item_1".into()),
+            None,
+            "item/tool/requestUserInput".into(),
+            serde_json::json!({ "questions": [{ "id": "q1", "question": "Color?", "options": [{ "label": "Red" }] }] }),
+        );
+        let app = router_with_config(store.clone(), dir.path().to_path_buf(), Some(manager));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let srv = tokio::spawn(async move { let _ = axum::serve(l, app).await; });
+
+        let rt: serde_json::Value = reqwest::Client::new()
+            .get(format!("http://{addr}/api/sessions/{}/codex/runtime", sess.id))
+            .header("X-AgentsDock-Token", "adm")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(rt["status"]["activeFlags"], serde_json::json!(["waitingOnUserInput"]));
+        assert_eq!(rt["pending_interactions"].as_array().unwrap().len(), 1);
         srv.abort();
     }
 }

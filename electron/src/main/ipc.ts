@@ -328,6 +328,10 @@ export function registerIpc(
   handle('sessions:search-all-profiles', (query, limit) => service.searchAllProfileSessions(query, limit))
   handle('sessions:read', (sessionId, seq) => service.markRead(sessionId, seq))
   handle('sessions:unread', sessionId => service.markUnread(sessionId))
+  handle('sessions:interactions', sessionId => service.sessionInteractions(sessionId))
+  handle('sessions:interaction:resolve', (sessionId, interactionId, response) => (
+    service.resolveSessionInteraction(sessionId, interactionId, response)
+  ))
   handle('sessions:emergency:acknowledge', (sessionId, alertId) => service.acknowledgeEmergency(sessionId, alertId))
   handle('sessions:import-history', (sessionId, force) => service.importHistory(sessionId, force))
   handle('sessions:reload-history', sessionId => service.reloadHistory(sessionId))

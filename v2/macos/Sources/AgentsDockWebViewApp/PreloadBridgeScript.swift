@@ -628,6 +628,8 @@ enum PreloadBridgeScript {
               searchAllProfiles: (query, limit) => invoke('sessions:search-all-profiles', query, limit),
               markRead: (sessionId, seq) => invoke('sessions:read', sessionId, seq),
               markUnread: sessionId => invoke('sessions:unread', sessionId),
+              interactions: sessionId => invoke('sessions:interactions', sessionId),
+              resolveInteraction: (sessionId, interactionId, response) => invoke('sessions:interaction:resolve', sessionId, interactionId, response),
               acknowledgeEmergency: (sessionId, alertId) => invoke('sessions:emergency:acknowledge', sessionId, alertId),
               importHistory: (sessionId, force) => invoke('sessions:import-history', sessionId, force),
               reloadHistory: sessionId => invoke('sessions:reload-history', sessionId),

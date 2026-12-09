@@ -6866,15 +6866,15 @@ function applyLiveEvent(scope: ConnectionScope, event: Event, set: (value: Parti
       ...selectedSync,
     }
   })
-  if ([
-    'turn_finished',
-    'artifact_created',
-    'file_uploaded',
-    'codex_interaction_requested',
-    'codex_interaction_resolved',
-    'claude_interaction_requested',
-    'claude_interaction_resolved',
-  ].includes(event.type)) scheduleSessionRowRefresh(scope, sessionId, set, get)
+  if (
+    event.type.endsWith('_interaction_requested')
+    || event.type.endsWith('_interaction_resolved')
+    || [
+      'turn_finished',
+      'artifact_created',
+      'file_uploaded',
+    ].includes(event.type)
+  ) scheduleSessionRowRefresh(scope, sessionId, set, get)
   if (event.type === 'history_rewound') {
     // The removed turns' children are gone server-side; refetch rather than guess which ids they were.
     set(state => {

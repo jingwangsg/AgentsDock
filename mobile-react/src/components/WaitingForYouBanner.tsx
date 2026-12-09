@@ -21,8 +21,17 @@ export function WaitingForYouBanner({ onScreenSessionId, onOpen }: { onScreenSes
   const key = waiting.map(session => session.id).sort().join(' ')
   if (!waiting.length || key === hidden) return null
   const [first] = waiting
+  const providerLabel = first.backend === 'codex'
+    ? 'Codex'
+    : first.backend === 'claude'
+      ? 'Claude'
+      : first.backend === 'gemini'
+        ? 'Antigravity'
+        : first.backend === 'cursor'
+          ? 'Cursor'
+          : 'Agent'
   const text = waiting.length === 1
-    ? `${first.backend === 'codex' ? 'Codex' : 'Claude'} is waiting for you in “${first.title || first.id}”`
+    ? `${providerLabel} is waiting for you in “${first.title || first.id}”`
     : `${waiting.length} chats are waiting for you: ${waiting.map(session => session.title || session.id).join(', ')}`
   return <View testID="waiting-banner" style={styles.slot}>
     <View style={[styles.banner, { backgroundColor: colors.surface, borderColor: colors.orange }]}>

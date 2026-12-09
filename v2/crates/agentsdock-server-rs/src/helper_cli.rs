@@ -32,6 +32,7 @@ const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 const MAX_HTTP_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_HTTP_RESPONSE_BODY_BYTES: usize = 32 * 1024 * 1024;
 const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(30);
+const ASK_QUESTION_IO_TIMEOUT: Duration = Duration::from_secs(620);
 
 /// Returns `$STATE_DIR/helper.sock`.
 pub fn helper_socket_path(state_dir: &Path) -> PathBuf {
@@ -572,6 +573,7 @@ fn execute_helper_cli_inner(
         "emergency" => handle_emergency(&ctx, subargs, stdin_override),
         "mail" => handle_mail(&ctx, subargs, stdin_override),
         "team" => handle_team(&ctx, subargs, stdin_override),
+        "ask-question" | "ask_question" => handle_ask_question(&ctx, subargs, stdin_override),
         other => Err(CliErr::usage(format!(
             "unknown helper '{other}' (expected chats, jobs, publish, emergency, mail, or team)"
         ))),
@@ -1464,6 +1466,31 @@ fn handle_team(
     }
 }
 
+fn handle_ask_question(
+    ctx: &AuthorityLeaseContext,
+    args: &[String],
+    stdin: Option<&[u8]>,
+) -> std::result::Result<Value, CliErr> {
+    let p = parse_args(args, &[])?;
+    let inline = p.flags.get("json").or_else(|| p.positionals.first());
+    let raw = read_body_text(inline, stdin, "ask-question JSON")?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CliErr::usage(
+            "ask-question requires JSON via --json '<json>' or stdin",
+        ));
+    }
+    let payload: Value = serde_json::from_str(trimmed)
+        .map_err(|e| CliErr::usage(format!("ask-question JSON must be valid: {e}")))?;
+    api_json_with_timeout(
+        ctx,
+        "POST",
+        "/api/agent/ask-question",
+        Some(payload),
+        ASK_QUESTION_IO_TIMEOUT,
+    )
+}
+
 // --- Zero-Dep Sync HTTP/1.1 Client (UDS primary, TCP fallback) ---
 
 struct RawHttpResponse {
@@ -1477,6 +1504,16 @@ fn api_json(
     path_and_query: &str,
     payload: Option<Value>,
 ) -> std::result::Result<Value, CliErr> {
+    api_json_with_timeout(ctx, method, path_and_query, payload, CLIENT_IO_TIMEOUT)
+}
+
+fn api_json_with_timeout(
+    ctx: &AuthorityLeaseContext,
+    method: &str,
+    path_and_query: &str,
+    payload: Option<Value>,
+    timeout: Duration,
+) -> std::result::Result<Value, CliErr> {
     let body_bytes = match payload {
         Some(v) => Some(
             serde_json::to_vec(&v)
@@ -1485,7 +1522,7 @@ fn api_json(
         None => None,
     };
 
-    let resp = send_request(ctx, method, path_and_query, body_bytes.as_deref())
+    let resp = send_request_with_timeout(ctx, method, path_and_query, body_bytes.as_deref(), timeout)
         .map_err(|e| CliErr::runtime(format!("transport error: {e}")))?;
 
     if (200..300).contains(&resp.status) {
@@ -1521,19 +1558,20 @@ fn extract_error_detail(body: &[u8]) -> String {
     }
 }
 
-fn send_request(
+fn send_request_with_timeout(
     ctx: &AuthorityLeaseContext,
     method: &str,
     path_and_query: &str,
     body: Option<&[u8]>,
+    timeout: Duration,
 ) -> Result<RawHttpResponse> {
     #[cfg(unix)]
     if let Some(sock_path) = ctx.helper_socket.as_deref() {
         if sock_path.exists() {
             let mut stream = std::os::unix::net::UnixStream::connect(sock_path)
                 .with_context(|| format!("connect UDS {}", sock_path.display()))?;
-            let _ = stream.set_read_timeout(Some(CLIENT_IO_TIMEOUT));
-            let _ = stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT));
+            let _ = stream.set_read_timeout(Some(timeout));
+            let _ = stream.set_write_timeout(Some(timeout));
             return exchange_http1(
                 &mut stream,
                 "127.0.0.1",
@@ -1548,8 +1586,8 @@ fn send_request(
     let (host_port, host_header) = parse_http_origin(&ctx.server_origin)?;
     let mut stream = TcpStream::connect(&host_port)
         .with_context(|| format!("connect TCP {}", host_port))?;
-    let _ = stream.set_read_timeout(Some(CLIENT_IO_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT));
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
     exchange_http1(
         &mut stream,
         &host_header,

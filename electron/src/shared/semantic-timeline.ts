@@ -233,7 +233,7 @@ function timelineSemanticUnitKey(event: Event): string {
  * one compact provider audit unit.
  */
 export function providerInteractionAuditKey(event: Event): string | null {
-  const match = /^(claude|codex|cursor)_interaction_(?:requested|resolved)$/.exec(event.type)
+  const match = /^(claude|codex|cursor|gemini|opencode)_interaction_(?:requested|resolved)$/.exec(event.type)
   if (!match) return null
   const runKey = event.run_id?.trim() || event.turn_id?.trim() || 'session'
   return `provider-interaction-audit:${match[1]}:${runKey}`

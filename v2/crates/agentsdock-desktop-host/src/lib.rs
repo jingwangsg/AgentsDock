@@ -2598,6 +2598,26 @@ mod tests {
                     }
                 }
             }))
+            .route("/api/sessions/:sid/interactions", get({
+                let cap = Arc::clone(&cap_c);
+                move || {
+                    let cap = Arc::clone(&cap);
+                    async move {
+                        cap.lock().push(("GET".into(), "/sessions/interactions".into(), None, None, None, Value::Null));
+                        Json(json!({ "session_id": "s1", "pending_interactions": [{ "id": "i3", "method": "item/tool/requestUserInput" }] }))
+                    }
+                }
+            }))
+            .route("/api/sessions/:sid/interactions/:iid/resolve", post({
+                let cap = Arc::clone(&cap_c);
+                move |Json(body): Json<Value>| {
+                    let cap = Arc::clone(&cap);
+                    async move {
+                        cap.lock().push(("POST".into(), "/sessions/resolve".into(), None, None, None, body));
+                        Json(json!({ "interaction": { "id": "i3", "status": "resolved" } }))
+                    }
+                }
+            }))
             .route("/api/sessions/:sid/codex/background-terminals/terminate", post(|| async { Json(json!({ "terminated": true })) }))
             .route("/api/sessions/:sid/codex/background-terminals/clean", post(|| async { Json(json!({ "cleaned": true })) }))
             .route("/api/sessions/:sid/turns", post({
@@ -2758,8 +2778,12 @@ mod tests {
         }
         assert_eq!(ipc::dispatch_ipc(&state, "codex:interaction:resolve", &[json!("s1"), json!("i1"), json!({ "approved": true })]).await.unwrap()["status"], "resolved");
         assert_eq!(ipc::dispatch_ipc(&state, "claude:interaction:resolve", &[json!("s1"), json!("i2"), json!({ "approved": true })]).await.unwrap()["status"], "resolved");
+        assert_eq!(ipc::dispatch_ipc(&state, "sessions:interactions", &[json!("s1")]).await.unwrap()["pending_interactions"][0]["id"], "i3");
+        assert_eq!(ipc::dispatch_ipc(&state, "sessions:interaction:resolve", &[json!("s1"), json!("i3"), json!({ "answers": { "q1": { "answers": ["Yes"] } } })]).await.unwrap()["status"], "resolved");
         assert!(captured.lock().iter().any(|r| r.1 == "/codex/resolve" && r.5["response"]["approved"] == true));
         assert!(captured.lock().iter().any(|r| r.1 == "/claude/resolve" && r.5["response"]["approved"] == true));
+        assert!(captured.lock().iter().any(|r| r.1 == "/sessions/interactions"));
+        assert!(captured.lock().iter().any(|r| r.1 == "/sessions/resolve" && r.5["response"]["answers"]["q1"]["answers"] == json!(["Yes"])));
         assert_eq!(ipc::dispatch_ipc(&state, "codex:background-terminal:terminate", &[json!("s1"), json!({})]).await.unwrap(), json!(true));
         assert_eq!(ipc::dispatch_ipc(&state, "codex:background-terminals:clean", &[json!("s1"), json!({})]).await.unwrap(), json!(true));
 

@@ -12,6 +12,7 @@ import { ChatOutputsPanel } from './ChatOutputsPanel'
 import { ClaudeInteractionShelf } from './ClaudeInteractionShelf'
 import { ClaudeRuntimeProvider } from './ClaudeRuntimeContext'
 import { CodexInteractionShelf } from './CodexInteractionShelf'
+import { SessionInteractionShelf } from './SessionInteractionShelf'
 import { CodexRuntimeProvider } from './CodexRuntimeContext'
 import { CursorRuntimeProvider } from './CursorRuntimeContext'
 import { Composer, type ComposerShellAction } from './Composer'
@@ -166,6 +167,7 @@ export function ChatScreen({ sessionId, compact, inlineInspectorAvailable, sideb
       {!welcome ? <RunActivityBar sessionId={sessionId} /> : null}
       {!welcome ? <CodexInteractionShelf /> : null}
       {!welcome ? <ClaudeInteractionShelf /> : null}
+      {!welcome ? <SessionInteractionShelf sessionId={sessionId} /> : null}
       <View
         style={[styles.composerDock, {
           paddingBottom: Platform.OS === 'ios'

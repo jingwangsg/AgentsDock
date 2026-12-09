@@ -53,4 +53,26 @@ describe('WaitingForYouBanner', () => {
     render(<WaitingForYouBanner />)
     expect(screen.queryByRole('status')).toBeNull()
   })
+
+  it('announces Antigravity and Cursor waiting chats via generic needs_user_action', () => {
+    useAppStore.setState({
+      selectedSessionId: 'current',
+      sessions: [
+        session({ id: 'current', title: 'Current' }),
+        session({ id: 'ag', title: 'Neon Task', backend: 'gemini', needs_user_action: true, pending_interaction_count: 1 }),
+      ],
+    })
+    const { rerender } = render(<WaitingForYouBanner />)
+    expect(screen.getByRole('button', { name: 'Antigravity is waiting for you in “Neon Task”' })).toBeInTheDocument()
+
+    useAppStore.setState({
+      selectedSessionId: 'current',
+      sessions: [
+        session({ id: 'current', title: 'Current' }),
+        session({ id: 'cur', title: 'Cursor Task', backend: 'cursor', needs_user_action: true, pending_interaction_count: 1 }),
+      ],
+    })
+    rerender(<WaitingForYouBanner />)
+    expect(screen.getByRole('button', { name: 'Cursor is waiting for you in “Cursor Task”' })).toBeInTheDocument()
+  })
 })

@@ -2121,7 +2121,7 @@ function chatTargetCandidates(sessions: readonly Session[], crossServer: CrossSe
 }
 
 function chatTargetStatus(session: Session, active: boolean, queued: number): string {
-  if (session.codex_needs_user_action || session.claude_needs_user_action) return 'Needs approval'
+  if (session.needs_user_action || (session.pending_interaction_count ?? 0) > 0 || session.codex_needs_user_action || session.claude_needs_user_action) return 'Needs approval'
   if (active) return 'Running'
   if (queued > 0) return `Queued ${queued}`
   return 'Idle'

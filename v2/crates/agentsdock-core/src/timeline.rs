@@ -1643,13 +1643,19 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
                 });
             }
 
-            "codex_interaction_requested" | "claude_interaction_requested" => {
+            t if t.ends_with("_interaction_requested") => {
                 open_assistant_idx = None;
                 open_reasoning_idx = None;
-                let default_msg = if ev_type.starts_with("codex_") {
+                let default_msg = if t.starts_with("codex_") {
                     "Codex interaction requested"
-                } else {
+                } else if t.starts_with("claude_") {
                     "Claude interaction requested"
+                } else if t.starts_with("gemini_") {
+                    "Antigravity interaction requested"
+                } else if t.starts_with("cursor_") {
+                    "Cursor interaction requested"
+                } else {
+                    "Provider interaction requested"
                 };
                 let msg = ev
                     .message
@@ -1676,13 +1682,19 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
                 });
             }
 
-            "codex_interaction_resolved" | "claude_interaction_resolved" => {
+            t if t.ends_with("_interaction_resolved") => {
                 open_assistant_idx = None;
                 open_reasoning_idx = None;
-                let default_msg = if ev_type.starts_with("codex_") {
+                let default_msg = if t.starts_with("codex_") {
                     "Codex interaction resolved"
-                } else {
+                } else if t.starts_with("claude_") {
                     "Claude interaction resolved"
+                } else if t.starts_with("gemini_") {
+                    "Antigravity interaction resolved"
+                } else if t.starts_with("cursor_") {
+                    "Cursor interaction resolved"
+                } else {
+                    "Provider interaction resolved"
                 };
                 rows.push(TimelineRow::SystemNotice {
                     seq: ev.seq,

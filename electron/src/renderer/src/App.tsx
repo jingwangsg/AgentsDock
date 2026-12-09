@@ -26,6 +26,7 @@ import { CodeReview } from './components/CodeReview'
 import { ClaudeInteractionShelf } from './components/ClaudeInteractionShelf'
 import { ClaudeRuntimeProvider } from './components/ClaudeRuntimeContext'
 import { CodexInteractionShelf } from './components/CodexInteractionShelf'
+import { SessionInteractionShelf } from './components/SessionInteractionShelf'
 import { CodexRuntimeProvider } from './components/CodexRuntimeContext'
 import { CursorRuntimeProvider } from './components/CursorRuntimeContext'
 import { Composer } from './components/Composer'
@@ -831,6 +832,7 @@ export function App() {
       <div className="chat-workspace-shelves">
         <CodexInteractionShelf key={`codex-interactions:${selectedRenderKey}`} />
         <ClaudeInteractionShelf key={`claude-interactions:${selectedRenderKey}`} />
+        <SessionInteractionShelf key={`session-interactions:${selectedRenderKey}`} />
       </div>
       {selectedSession && <EmergencyTimelineDock
         key={`emergency:${selectedRenderKey}`}

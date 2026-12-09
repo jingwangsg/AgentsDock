@@ -179,6 +179,12 @@ impl ClaudeStreamNormalizer {
         raw_ev.extra.insert("raw".into(), json!(trimmed));
         let mut out = vec![raw_ev];
         let Ok(v) = serde_json::from_str::<Value>(trimmed) else { return out; };
+        if matches!(
+            v.get("type").and_then(|t| t.as_str()),
+            Some("control_request" | "control_response")
+        ) {
+            return Vec::new();
+        }
         // load-bearing: `--resume-session-at` requires a main-chain `assistant` transcript UUID;
         // stream-json `result`/`system` frames carry synthetic UUIDs that do not exist in `.jsonl`.
         if v.get("type").and_then(|t| t.as_str()) == Some("assistant")
@@ -449,6 +455,117 @@ impl ClaudeControlState {
     pub fn set_stop_fence(&self, session_id: &str, pending: bool) { self.sessions.write().entry(session_id.into()).or_default().stop_fence_pending = pending; }
 }
 
+/// Convert Claude `AskUserQuestion` tool input into canonical `item/tool/requestUserInput` params.
+pub fn claude_question_params(input: &Value) -> Value {
+    let mut questions = Vec::new();
+    if let Some(raw_list) = input.get("questions").and_then(|v| v.as_array()) {
+        for (index, raw_q) in raw_list.iter().enumerate() {
+            let Some(obj) = raw_q.as_object() else { continue };
+            let mut q = obj.clone();
+            q.insert("id".into(), json!(format!("question_{}", index + 1)));
+            q.insert("isOther".into(), json!(true));
+            questions.push(Value::Object(q));
+        }
+    }
+    json!({ "questions": questions })
+}
+
+pub fn build_claude_allow_control_response(request_id: &str, input: &Value) -> Value {
+    json!({
+        "type": "control_response",
+        "response": {
+            "subtype": "success",
+            "request_id": request_id,
+            "response": {
+                "behavior": "allow",
+                "updatedInput": input,
+            }
+        }
+    })
+}
+
+pub fn build_claude_deny_control_response(request_id: &str, message: &str, interrupt: bool) -> Value {
+    json!({
+        "type": "control_response",
+        "response": {
+            "subtype": "success",
+            "request_id": request_id,
+            "response": {
+                "behavior": "deny",
+                "message": message,
+                "interrupt": interrupt,
+            }
+        }
+    })
+}
+
+/// Convert a resolved `item/tool/requestUserInput` response into Claude's `control_response` for `AskUserQuestion`.
+pub fn build_claude_ask_user_control_response(
+    request_id: &str,
+    original_input: &Value,
+    params: &Value,
+    response: &Value,
+) -> Value {
+    if response.get("decision").and_then(|v| v.as_str()) == Some("cancel") {
+        return build_claude_deny_control_response(request_id, "The user cancelled this question.", true);
+    }
+    let Some(answers_obj) = response.get("answers").and_then(|v| v.as_object()) else {
+        return build_claude_deny_control_response(request_id, "The user skipped this question.", false);
+    };
+    let mut by_id: HashMap<String, (&str, bool)> = HashMap::new();
+    if let Some(qs) = params.get("questions").and_then(|v| v.as_array()) {
+        for q in qs {
+            if let Some(qid) = q.get("id").and_then(|v| v.as_str()) {
+                let qtext = q.get("question").and_then(|v| v.as_str()).unwrap_or(qid);
+                let multi = q.get("multiSelect").and_then(|v| v.as_bool())
+                    .or_else(|| q.get("multi_select").and_then(|v| v.as_bool()))
+                    .or_else(|| q.get("is_multi_select").and_then(|v| v.as_bool()))
+                    .unwrap_or(false);
+                by_id.insert(qid.to_string(), (qtext, multi));
+            }
+        }
+    }
+    let mut answers_by_text = serde_json::Map::new();
+    for (qid, raw_ans) in answers_obj {
+        let values: Vec<String> = match raw_ans {
+            Value::Object(o) => o
+                .get("answers")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            Value::Array(arr) => arr
+                .iter()
+                .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string))
+                .collect(),
+            Value::String(s) => {
+                let t = s.trim();
+                if t.is_empty() { Vec::new() } else { vec![t.to_string()] }
+            }
+            _ => Vec::new(),
+        };
+        if values.is_empty() {
+            continue;
+        }
+        let (qtext, multi) = by_id.get(qid).copied().unwrap_or((qid.as_str(), false));
+        let formatted = if multi {
+            values.join(", ")
+        } else {
+            values[0].clone()
+        };
+        answers_by_text.insert(qtext.to_string(), Value::String(formatted));
+    }
+    if answers_by_text.is_empty() {
+        return build_claude_deny_control_response(request_id, "The user skipped this question.", false);
+    }
+    let mut updated = original_input.as_object().cloned().unwrap_or_default();
+    updated.insert("answers".into(), Value::Object(answers_by_text));
+    build_claude_allow_control_response(request_id, &Value::Object(updated))
+}
+
 #[derive(Clone)]
 struct ClaudeRouterState {
     store: Arc<ServerStore>,
@@ -578,8 +695,25 @@ fn claude_runtime_snapshot_value(st: &ClaudeRouterState, session_id: &str) -> Re
         .ok_or_else(|| json_error(StatusCode::NOT_FOUND, "session not found"))?;
     let is_claude = sess.backend == Backend::Claude;
     let ctrl = st.control.sessions.read().get(session_id).cloned().unwrap_or_default();
-    let pending: Vec<_> = st.control.interactions.read().values().filter(|i| i.session_id == session_id && !i.responded).cloned().collect();
-    let status = if sess.running { json!({ "type": "active", "activeFlags": if pending.is_empty() { json!([]) } else { json!(["waitingOnApproval"]) } }) }
+    let live_pending = st.store.provider_interactions.list_for_session(session_id);
+    let legacy_pending: Vec<_> = st.control.interactions.read().values().filter(|i| i.session_id == session_id && !i.responded).cloned().collect();
+    let mut pending: Vec<Value> = live_pending
+        .iter()
+        .filter_map(|item| serde_json::to_value(item).ok())
+        .collect();
+    for item in &legacy_pending {
+        if let Ok(v) = serde_json::to_value(item) {
+            pending.push(v);
+        }
+    }
+    let has_user_input = live_pending.iter().any(|i| i.method == "item/tool/requestUserInput")
+        || legacy_pending.iter().any(|i| i.method == "item/tool/requestUserInput" || i.method == "ask_user_question");
+    let has_approval = live_pending.iter().any(|i| i.method != "item/tool/requestUserInput")
+        || legacy_pending.iter().any(|i| i.method != "item/tool/requestUserInput" && i.method != "ask_user_question");
+    let mut flags: Vec<&str> = Vec::new();
+    if has_user_input { flags.push("waitingOnUserInput"); }
+    if has_approval { flags.push("waitingOnApproval"); }
+    let status = if !flags.is_empty() || sess.running { json!({ "type": "active", "activeFlags": flags }) }
         else if sess.provider_session_id.is_some() { json!({ "type": "idle" }) } else { json!({ "type": "notLoaded" }) };
     Ok(json!({
         "available": is_claude, "transport": sess.claude_transport.as_deref().unwrap_or("agent_sdk"),
@@ -705,6 +839,25 @@ async fn post_claude_context_usage_refresh(State(st): State<ClaudeRouterState>, 
 struct ResolveInteractionReq { response: Value }
 async fn post_resolve_claude_interaction(State(st): State<ClaudeRouterState>, headers: HeaderMap, Path((id, iid)): Path<(String, String)>, Json(req): Json<ResolveInteractionReq>) -> Response {
     if let Err(r) = require_session_auth(&st.store, &headers) { return r; }
+    match st.store.provider_interactions.resolve(&id, &iid, &req.response) {
+        Ok(interaction) => {
+            st.store.emit_provider_interaction_resolved(
+                &id,
+                Backend::Claude,
+                &interaction.interaction_id,
+                interaction.turn_id.clone(),
+                "answered",
+            );
+            return (StatusCode::OK, Json(json!({ "interaction": interaction }))).into_response();
+        }
+        Err(e) if e.to_string().contains("already resolved") => {
+            return json_error(StatusCode::CONFLICT, "Claude interaction is already resolved");
+        }
+        Err(e) if !e.to_string().contains("not found") => {
+            return json_error(StatusCode::BAD_REQUEST, e.to_string());
+        }
+        Err(_) => {}
+    }
     st.control.sweep_expired_interactions(Utc::now());
     let mut guard = st.control.interactions.write();
     let Some(item) = guard.get_mut(&iid).filter(|i| i.session_id == id) else { return json_error(StatusCode::NOT_FOUND, "pending Claude interaction not found"); };
@@ -801,5 +954,108 @@ mod tests {
         assert!(ctrl.interactions.read()[&i2.id].responded);
         let imp = cli.post(format!("http://{addr}/api/admin/provider-auth/import")).header("X-AgentsDock-Token", "admin-tok").json(&json!({"claude_oauth_token":"sk-ant-imp","gemini_inference_key":"nvapi-1"})).send().await.unwrap().json::<Value>().await.unwrap();
         assert_eq!(imp["synced"], json!(["claude", "gemini"]));
+    }
+
+    #[test]
+    fn claude_ask_user_question_conversion_and_control_response() {
+        let input = json!({
+            "questions": [
+                {
+                    "question": "Pick one color",
+                    "header": "Color",
+                    "multiSelect": false,
+                    "options": [{ "label": "Red" }, { "label": "Blue" }]
+                },
+                {
+                    "question": "Pick features",
+                    "header": "Features",
+                    "multiSelect": true,
+                    "options": [{ "label": "Auth" }, { "label": "Cache" }]
+                }
+            ]
+        });
+        let params = claude_question_params(&input);
+        assert_eq!(params["questions"][0]["id"], "question_1");
+        assert_eq!(params["questions"][0]["isOther"], true);
+        assert_eq!(params["questions"][1]["id"], "question_2");
+        assert_eq!(params["questions"][1]["multiSelect"], true);
+
+        let allow = build_claude_ask_user_control_response(
+            "req_1",
+            &input,
+            &params,
+            &json!({
+                "answers": {
+                    "question_1": { "answers": ["Blue"] },
+                    "question_2": { "answers": ["Auth", "Cache"] }
+                }
+            }),
+        );
+        assert_eq!(allow["response"]["request_id"], "req_1");
+        assert_eq!(allow["response"]["response"]["behavior"], "allow");
+        assert_eq!(
+            allow["response"]["response"]["updatedInput"]["answers"],
+            json!({
+                "Pick one color": "Blue",
+                "Pick features": "Auth, Cache"
+            })
+        );
+
+        let skipped = build_claude_ask_user_control_response("req_2", &input, &params, &json!({ "answers": {} }));
+        assert_eq!(skipped["response"]["response"]["behavior"], "deny");
+        assert_eq!(skipped["response"]["response"]["interrupt"], false);
+
+        let cancelled = build_claude_ask_user_control_response("req_3", &input, &params, &json!({ "decision": "cancel" }));
+        assert_eq!(cancelled["response"]["response"]["behavior"], "deny");
+        assert_eq!(cancelled["response"]["response"]["interrupt"], true);
+
+        let mut norm = ClaudeStreamNormalizer::default();
+        assert!(norm.normalize_line("s1", "r1", r#"{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool"}}"#).is_empty());
+        assert!(norm.normalize_line("s1", "r1", r#"{"type":"control_response","response":{"subtype":"success"}}"#).is_empty());
+    }
+
+    #[tokio::test]
+    async fn claude_runtime_and_resolve_use_provider_interactions_with_waiting_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ServerStore::open(dir.path().join("cl.sqlite3").to_str().unwrap(), "hub".into(), "admin-tok".into()).unwrap());
+        let sess = store.create_session(None, "Claude Q".into(), Backend::Claude, None, None, None, None).unwrap();
+        let ctrl = Arc::new(ClaudeControlState::new(dir.path().join("cfg/env"), false));
+        let (item, rx) = store.provider_interactions.register_with_prefix(
+            "clq",
+            sess.id.clone(),
+            None,
+            Some("run_1".into()),
+            Some("tu_1".into()),
+            None,
+            "item/tool/requestUserInput".into(),
+            json!({ "questions": [{ "id": "question_1", "question": "Proceed?", "options": [{ "label": "Yes" }] }] }),
+        );
+        let _ = store.set_pending_interactions(&sess.id, Backend::Claude, 1);
+
+        let addr = spawn_router(store.clone(), ctrl).await;
+        let cli = reqwest::Client::new();
+        let rt: Value = cli
+            .get(format!("http://{addr}/api/sessions/{}/claude/runtime", sess.id))
+            .header("X-AgentsDock-Token", "admin-tok")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(rt["status"]["activeFlags"], json!(["waitingOnUserInput"]));
+        assert_eq!(rt["pending_interactions"].as_array().unwrap().len(), 1);
+        assert_eq!(rt["pending_interactions"][0]["id"], item.interaction_id);
+
+        let resp = cli
+            .post(format!("http://{addr}/api/sessions/{}/claude/interactions/{}/resolve", sess.id, item.interaction_id))
+            .header("X-AgentsDock-Token", "admin-tok")
+            .json(&json!({ "response": { "answers": { "question_1": { "answers": ["Yes"] } } } }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let resolved_val = rx.await.unwrap();
+        assert_eq!(resolved_val["answers"]["question_1"]["answers"], json!(["Yes"]));
     }
 }

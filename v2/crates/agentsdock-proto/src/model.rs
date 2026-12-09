@@ -252,6 +252,8 @@ pub struct Session {
     pub running: bool,
     #[serde(default, deserialize_with = "de_lossy_bool", skip_serializing_if = "is_false")]
     pub needs_user_action: bool,
+    #[serde(default, deserialize_with = "de_lossy_usize", skip_serializing_if = "is_zero_usize")]
+    pub pending_interaction_count: usize,
     #[serde(default, deserialize_with = "de_lossy_bool", skip_serializing_if = "is_false")]
     pub codex_needs_user_action: bool,
     #[serde(default, deserialize_with = "de_lossy_usize", skip_serializing_if = "is_zero_usize")]

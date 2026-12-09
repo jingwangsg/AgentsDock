@@ -2010,6 +2010,33 @@ async fn dispatch_sessions_and_workspace(state: &Arc<DesktopHostState>, channel:
             let resp = state.hub_json(pid, Method::PATCH, &format!("/api/sessions/{}", pct_encode(sid)), Some(patch), HubAuthMode::Bearer).await?;
             Ok(resp.get("session").cloned().unwrap_or(resp))
         }
+        "sessions:interactions" => {
+            state
+                .hub_json(
+                    None,
+                    Method::GET,
+                    &format!("/api/sessions/{}/interactions", pct_encode(arg_str(args, 0))),
+                    None,
+                    HubAuthMode::Bearer,
+                )
+                .await
+        }
+        "sessions:interaction:resolve" => {
+            let resp = state
+                .hub_json(
+                    None,
+                    Method::POST,
+                    &format!(
+                        "/api/sessions/{}/interactions/{}/resolve",
+                        pct_encode(arg_str(args, 0)),
+                        pct_encode(arg_str(args, 1))
+                    ),
+                    Some(json!({ "response": arg_val(args, 2) })),
+                    HubAuthMode::Bearer,
+                )
+                .await?;
+            Ok(resp.get("interaction").cloned().unwrap_or(resp))
+        }
         "sessions:provider:reload" => {
             let sid = arg_str(args, 0);
             state.hub_json(None, Method::POST, &format!("/api/sessions/{}/provider/reload", pct_encode(sid)), Some(json!({})), HubAuthMode::Bearer).await

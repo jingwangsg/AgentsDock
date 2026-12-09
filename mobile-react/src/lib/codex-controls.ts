@@ -94,15 +94,13 @@ export function isTurnEndNotificationEvent(event: Pick<Event, 'type' | 'imported
 }
 
 export function isAgentActivityEvent(event: Pick<Event, 'type'>): boolean {
-  return [
+  return event.type.endsWith('_interaction_requested') || [
     'assistant_text',
     'turn_finished',
     'artifact_created',
     'file_uploaded',
     'job_finished',
     'job_error',
-    'codex_interaction_requested',
-    'claude_interaction_requested',
   ].includes(event.type)
 }
 

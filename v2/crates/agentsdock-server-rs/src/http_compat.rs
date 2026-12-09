@@ -159,6 +159,12 @@ pub fn build_router_with_services(
         .route("/api/sessions/:session_id/fork", post(fork_session))
         .route("/api/sessions/:session_id/read", post(mark_session_read_route))
         .route("/api/sessions/:session_id/unread", post(mark_session_unread_route))
+        .route("/api/sessions/:session_id/interactions", get(get_session_interactions))
+        .route(
+            "/api/sessions/:session_id/interactions/:interaction_id/resolve",
+            post(post_resolve_session_interaction),
+        )
+        .route("/api/agent/ask-question", post(post_agent_ask_question))
         .route("/api/sessions/:session_id/events", get(session_events_ws))
         .route("/api/session-summaries/events", get(session_summaries_ws))
         .with_state(store.clone());
@@ -2283,6 +2289,330 @@ async fn fork_session(
     }
 }
 
+async fn get_session_interactions(
+    State(store): State<Arc<ServerStore>>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+) -> Response {
+    if let Err(resp) = check_http_auth(&store, &headers, None) {
+        return resp;
+    }
+    let Some(sess) = store.get_session(&session_id).ok().flatten() else {
+        return ApiError::not_found().into_response();
+    };
+    let mut pending = store.provider_interactions.list_for_session(&session_id);
+    if sess.backend == Backend::Codex {
+        if let Some(mgr) = crate::codex_app_server::active_codex_manager() {
+            pending.extend(mgr.interactions.list_for_session(&session_id));
+        }
+    }
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        Json(serde_json::json!({ "pending_interactions": pending })),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct ResolveSessionInteractionBody {
+    response: serde_json::Value,
+}
+
+async fn post_resolve_session_interaction(
+    State(store): State<Arc<ServerStore>>,
+    headers: HeaderMap,
+    Path((session_id, interaction_id)): Path<(String, String)>,
+    Json(body): Json<ResolveSessionInteractionBody>,
+) -> Response {
+    if let Err(resp) = check_http_auth(&store, &headers, None) {
+        return resp;
+    }
+    let Some(sess) = store.get_session(&session_id).ok().flatten() else {
+        return ApiError::not_found().into_response();
+    };
+    match store.provider_interactions.resolve(&session_id, &interaction_id, &body.response) {
+        Ok(interaction) => {
+            store.emit_provider_interaction_resolved(
+                &session_id,
+                sess.backend,
+                &interaction.interaction_id,
+                interaction.turn_id.clone(),
+                "answered",
+            );
+            return (StatusCode::OK, Json(serde_json::json!({ "interaction": interaction }))).into_response();
+        }
+        Err(e) if e.to_string().contains("already resolved") => {
+            return ApiError::detail(StatusCode::CONFLICT, "Interaction is already resolved").into_response();
+        }
+        Err(e) if !e.to_string().contains("not found") => {
+            return ApiError::detail(StatusCode::BAD_REQUEST, e.to_string()).into_response();
+        }
+        Err(_) => {}
+    }
+    if sess.backend == Backend::Codex {
+        if let Some(mgr) = crate::codex_app_server::active_codex_manager() {
+            match mgr.interactions.resolve(&session_id, &interaction_id, &body.response) {
+                Ok(interaction) => {
+                    let remaining = mgr.interactions.pending_count_for_session(&session_id);
+                    let _ = store.set_pending_interactions(&session_id, Backend::Codex, remaining);
+                    let mut ev = Event {
+                        event_type: "codex_interaction_resolved".into(),
+                        backend: Some(Backend::Codex),
+                        ..Default::default()
+                    };
+                    ev.extra.insert("interaction_id".into(), serde_json::json!(interaction.interaction_id));
+                    ev.extra.insert("resolution".into(), serde_json::json!("answered"));
+                    let _ = store.append_event(&session_id, ev, 4096);
+                    return (StatusCode::OK, Json(serde_json::json!({ "interaction": interaction }))).into_response();
+                }
+                Err(e) if e.to_string().contains("already resolved") => {
+                    return ApiError::detail(StatusCode::CONFLICT, "Interaction is already resolved").into_response();
+                }
+                Err(e) if !e.to_string().contains("not found") => {
+                    return ApiError::detail(StatusCode::BAD_REQUEST, e.to_string()).into_response();
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    ApiError::detail(StatusCode::NOT_FOUND, "Pending interaction not found").into_response()
+}
+
+pub(crate) fn normalize_agent_ask_questions(raw_questions: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    let mut out = Vec::new();
+    for (idx, item) in raw_questions.iter().enumerate() {
+        let Some(obj) = item.as_object() else { continue };
+        let qtext = obj
+            .get("question")
+            .or_else(|| obj.get("prompt"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Some(qtext) = qtext else { continue };
+        let id = obj
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("question_{}", idx + 1));
+        let header = obj
+            .get("header")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let multi_select = obj
+            .get("multiSelect")
+            .or_else(|| obj.get("multi_select"))
+            .or_else(|| obj.get("is_multi_select"))
+            .or_else(|| obj.get("allowMultiple"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let is_other = obj
+            .get("isOther")
+            .or_else(|| obj.get("is_other"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let is_secret = obj
+            .get("isSecret")
+            .or_else(|| obj.get("is_secret"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let mut options = Vec::new();
+        if let Some(raw_opts) = obj.get("options").and_then(|v| v.as_array()) {
+            for opt in raw_opts {
+                match opt {
+                    serde_json::Value::String(s) => {
+                        let t = s.trim();
+                        if !t.is_empty() {
+                            options.push(serde_json::json!({ "label": t }));
+                        }
+                    }
+                    serde_json::Value::Object(o) => {
+                        if let Some(lbl) = o
+                            .get("label")
+                            .or_else(|| o.get("text"))
+                            .or_else(|| o.get("title"))
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            let mut opt_obj = serde_json::Map::new();
+                            opt_obj.insert("label".into(), serde_json::json!(lbl));
+                            if let Some(desc) = o
+                                .get("description")
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                opt_obj.insert("description".into(), serde_json::json!(desc));
+                            }
+                            options.push(serde_json::Value::Object(opt_obj));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut q = serde_json::Map::new();
+        q.insert("id".into(), serde_json::json!(id));
+        q.insert("question".into(), serde_json::json!(qtext));
+        q.insert("multiSelect".into(), serde_json::json!(multi_select));
+        q.insert("isOther".into(), serde_json::json!(is_other));
+        if is_secret {
+            q.insert("isSecret".into(), serde_json::json!(true));
+        }
+        if let Some(h) = header {
+            q.insert("header".into(), serde_json::json!(h));
+        }
+        q.insert("options".into(), serde_json::Value::Array(options));
+        out.push(serde_json::Value::Object(q));
+    }
+    out
+}
+
+async fn post_agent_ask_question(
+    State(store): State<Arc<ServerStore>>,
+    req: Request,
+) -> Response {
+    let peer = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|ci| ci.0);
+    let headers = req.headers().clone();
+    let reg = crate::agent_authority::registry_for_store(&store);
+    let cap = match reg.authorize(peer, &headers, crate::agent_authority::AgentScope::Chats, None) {
+        Ok(c) => c,
+        Err(err) => return err.into_response(),
+    };
+    let body_bytes = match axum::body::to_bytes(req.into_body(), 256 * 1024).await {
+        Ok(b) => b,
+        Err(_) => return ApiError::detail(StatusCode::BAD_REQUEST, "Invalid request body").into_response(),
+    };
+    let parsed: serde_json::Value = match serde_json::from_slice(&body_bytes) {
+        Ok(v) => v,
+        Err(_) => return ApiError::detail(StatusCode::BAD_REQUEST, "Request body must be valid JSON").into_response(),
+    };
+    let raw_questions: Vec<serde_json::Value> = if let Some(arr) = parsed.get("questions").and_then(|v| v.as_array()) {
+        arr.clone()
+    } else if let Some(arr) = parsed.as_array() {
+        arr.clone()
+    } else if parsed.get("question").is_some() || parsed.get("prompt").is_some() {
+        vec![parsed.clone()]
+    } else {
+        Vec::new()
+    };
+    let questions = normalize_agent_ask_questions(&raw_questions);
+    if questions.is_empty() {
+        return ApiError::detail(StatusCode::BAD_REQUEST, "At least one question is required").into_response();
+    }
+    let Some(sess) = store.get_session(&cap.session_id).ok().flatten() else {
+        return ApiError::not_found().into_response();
+    };
+    let params = serde_json::json!({ "questions": questions });
+    let prefix = format!("{}req", sess.backend.as_str());
+    let (public, rx) = store.provider_interactions.register_with_prefix(
+        &prefix,
+        cap.session_id.clone(),
+        sess.provider_session_id.clone(),
+        Some(cap.run_id.clone()),
+        None,
+        Some(600_000),
+        "item/tool/requestUserInput".into(),
+        params.clone(),
+    );
+    let iid = public.interaction_id.clone();
+    store.emit_provider_interaction_requested(&cap.session_id, sess.backend, &public);
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(600), rx).await;
+    match outcome {
+        Ok(Ok(resp)) => {
+            if resp.get("decision").and_then(|v| v.as_str()) == Some("cancel") {
+                return (
+                    StatusCode::OK,
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "cancelled": true,
+                        "skipped": false,
+                        "answers": {},
+                        "answers_by_question": {},
+                    })),
+                )
+                    .into_response();
+            }
+            let raw_answers = resp.get("answers").and_then(|v| v.as_object());
+            let mut answers_map = serde_json::Map::new();
+            let mut by_question = serde_json::Map::new();
+            if let Some(ans_obj) = raw_answers {
+                for q in &questions {
+                    let qid = q.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                    let qtext = q.get("question").and_then(|v| v.as_str()).unwrap_or(qid);
+                    let multi = q.get("multiSelect").and_then(|v| v.as_bool()).unwrap_or(false);
+                    if let Some(raw_val) = ans_obj.get(qid) {
+                        let vals: Vec<String> = raw_val
+                            .get("answers")
+                            .and_then(|v| v.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if !vals.is_empty() {
+                            answers_map.insert(
+                                qid.to_string(),
+                                serde_json::json!({ "question": qtext, "answers": vals }),
+                            );
+                            let summary_val = if multi {
+                                serde_json::json!(vals)
+                            } else {
+                                serde_json::json!(vals[0])
+                            };
+                            by_question.insert(qtext.to_string(), summary_val);
+                        }
+                    }
+                }
+            }
+            let skipped = answers_map.is_empty();
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "cancelled": false,
+                    "skipped": skipped,
+                    "answers": serde_json::Value::Object(answers_map),
+                    "answers_by_question": serde_json::Value::Object(by_question),
+                })),
+            )
+                .into_response()
+        }
+        _ => {
+            if store.provider_interactions.mark_expired(&cap.session_id, &iid) {
+                store.emit_provider_interaction_resolved(
+                    &cap.session_id,
+                    sess.backend,
+                    &iid,
+                    Some(cap.run_id.clone()),
+                    "dismissed",
+                );
+            }
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "cancelled": false,
+                    "skipped": true,
+                    "timed_out": true,
+                    "answers": {},
+                    "answers_by_question": {},
+                })),
+            )
+                .into_response()
+        }
+    }
+}
+
 #[derive(Deserialize, Default)]
 struct EventsWsQuery {
     #[serde(default)]
@@ -4176,6 +4506,124 @@ for raw in sys.stdin:
         assert_eq!(second_json["seq"], 4);
         assert_eq!(second_json["text"], "live ok");
 
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn session_interactions_and_agent_ask_question_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            ServerStore::open(dir.path().join("askq.sqlite3").to_str().unwrap(), "AskQ".into(), "tok".into()).unwrap(),
+        );
+        let sess = store
+            .create_session(None, "Cursor Chat".into(), agentsdock_proto::Backend::Cursor, None, None, None, None)
+            .unwrap();
+        let (cancel_tx, _cancel_rx) = tokio::sync::oneshot::channel();
+        store.register_active_run(&sess.id, "run_ask_1", cancel_tx);
+
+        let reg = crate::agent_authority::registry_for_store(&store);
+        let app = build_router(store.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await;
+        });
+        let origin = format!("http://{addr}");
+
+        // Health advertises unified session interactions and Claude interactive capability.
+        let cli = reqwest::Client::new();
+        let health: serde_json::Value = cli
+            .get(format!("{origin}/api/health"))
+            .header("X-AgentsDock-Token", "tok")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(health["capabilities"]["claude_controls"]["interactive_client_capability"], "claude_sdk_interactive_v1");
+        assert_eq!(health["capabilities"]["session_interactions_v1"]["available"], true);
+        assert_eq!(health["capabilities"]["cursor_controls"]["features"]["questions"], true);
+        assert_eq!(health["capabilities"]["gemini_backend"]["questions"], true);
+
+        let mut mreq = crate::agent_authority::MintCapabilityRequest::new(
+            &sess.id,
+            "run_ask_1",
+            [crate::agent_authority::AgentScope::Chats],
+        );
+        mreq.server_origin = Some(origin.clone());
+        let (minted, _lease) = reg.mint_leased(mreq).unwrap();
+
+        let origin_bg = origin.clone();
+        let cap_tok = minted.token.clone();
+        let ask_task = tokio::spawn(async move {
+            reqwest::Client::new()
+                .post(format!("{origin_bg}/api/agent/ask-question"))
+                .header(crate::agent_authority::PROVIDER_CAPABILITY_HEADER, cap_tok)
+                .json(&serde_json::json!({
+                    "questions": [{
+                        "question": "Pick frameworks",
+                        "is_multi_select": true,
+                        "options": ["React", "Vue"]
+                    }]
+                }))
+                .send()
+                .await
+                .unwrap()
+                .json::<serde_json::Value>()
+                .await
+                .unwrap()
+        });
+
+        let (pending_id, qid) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let body: serde_json::Value = cli
+                    .get(format!("{origin}/api/sessions/{}/interactions", sess.id))
+                    .header("X-AgentsDock-Token", "tok")
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                if let Some(arr) = body["pending_interactions"].as_array().filter(|a| !a.is_empty()) {
+                    assert_eq!(arr[0]["method"], "item/tool/requestUserInput");
+                    assert_eq!(arr[0]["params"]["questions"][0]["multiSelect"], true);
+                    assert_eq!(arr[0]["params"]["questions"][0]["options"][0]["label"], "React");
+                    return (
+                        arr[0]["id"].as_str().unwrap().to_string(),
+                        arr[0]["params"]["questions"][0]["id"].as_str().unwrap().to_string(),
+                    );
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("timed out waiting for pending ask-question interaction");
+
+        let mid = store.get_session(&sess.id).unwrap().unwrap();
+        assert!(mid.needs_user_action);
+        assert_eq!(mid.pending_interaction_count, 1);
+
+        let resolve_res = cli
+            .post(format!("{origin}/api/sessions/{}/interactions/{pending_id}/resolve", sess.id))
+            .header("X-AgentsDock-Token", "tok")
+            .json(&serde_json::json!({ "response": { "answers": { &qid: { "answers": ["React", "Vue"] } } } }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resolve_res.status(), StatusCode::OK);
+
+        let ask_out = tokio::time::timeout(std::time::Duration::from_secs(5), ask_task).await.unwrap().unwrap();
+        assert_eq!(ask_out["ok"], true);
+        assert_eq!(ask_out["cancelled"], false);
+        assert_eq!(ask_out["answers"][&qid]["answers"], serde_json::json!(["React", "Vue"]));
+        assert_eq!(ask_out["answers_by_question"]["Pick frameworks"], serde_json::json!(["React", "Vue"]));
+
+        let after = store.get_session(&sess.id).unwrap().unwrap();
+        assert!(!after.needs_user_action);
+        assert_eq!(after.pending_interaction_count, 0);
+        store.finish_active_run(&sess.id, "run_ask_1");
         srv.abort();
     }
 }

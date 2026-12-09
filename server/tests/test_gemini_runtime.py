@@ -159,3 +159,46 @@ class GeminiRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(diagnostic["status"], "error")
         self.assertIn("incompatible", diagnostic["message"])
         self.assertNotIn("403", diagnostic["message"])
+
+    def test_antigravity_elicitation_parse_and_reply(self):
+        params = {
+            "mode": "form",
+            "message": "Answer questions",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "q1": {
+                        "type": "string",
+                        "title": "Pick fruit",
+                        "oneOf": [{"const": "1", "title": "Apple"}, {"const": "2", "title": "Banana"}],
+                    },
+                    "q1_other": {"type": "string", "title": "Other"},
+                    "q2": {
+                        "type": "array",
+                        "title": "Pick colors",
+                        "items": {"anyOf": [{"const": "1", "title": "Red"}, {"const": "2", "title": "Blue"}]},
+                    },
+                    "q2_other": {"type": "string", "title": "Other"},
+                },
+            },
+        }
+        plan = gemini.parse_antigravity_elicitation(params)
+        self.assertEqual(plan["kind"], "questions")
+        self.assertEqual([q["id"] for q in plan["params"]["questions"]], ["q1", "q2"])
+        self.assertEqual(plan["params"]["questions"][0]["multiSelect"], False)
+        self.assertEqual(plan["params"]["questions"][1]["multiSelect"], True)
+
+        reply = gemini.build_antigravity_elicitation_reply(plan, {
+            "answers": {
+                "q1": {"answers": ["Banana"]},
+                "q2": {"answers": ["Red", "Teal"]},
+            }
+        })
+        self.assertEqual(reply, {
+            "result": {
+                "action": "accept",
+                "content": {"q1": "2", "q2": ["1"], "q2_other": "Teal"},
+            }
+        })
+        self.assertEqual(gemini.build_antigravity_elicitation_reply(plan, {"answers": {}}), {"result": {"action": "decline"}})
+        self.assertEqual(gemini.build_antigravity_elicitation_reply(plan, {"decision": "cancel"}), {"result": {"action": "cancel"}})

@@ -86,10 +86,10 @@ pub fn is_agent_visible_event(ev: &Event) -> bool {
         | "job_ran"
         | "job_finished"
         | "job_error"
-        | "handoff_digest_received"
-        | "codex_interaction_requested"
-        | "claude_interaction_requested" => true,
-        t if t.starts_with("cross_chat_") || t.starts_with("chat_conversation_message_") => true,
+        | "handoff_digest_received" => true,
+        t if t.ends_with("_interaction_requested")
+            || t.starts_with("cross_chat_")
+            || t.starts_with("chat_conversation_message_") => true,
         _ => false,
     }
 }
@@ -321,6 +321,8 @@ pub struct ServerStore {
     /// Per-session bounded broadcast channel: slow consumers lag & catch up from SQLite
     /// instead of blocking other viewers or disabling transport backpressure!
     event_hub: Mutex<HashMap<String, broadcast::Sender<Event>>>,
+    /// Shared live pending-interaction registry for Claude, Antigravity (Gemini), Cursor, and OpenCode.
+    pub provider_interactions: Arc<crate::codex_app_server::PendingInteractionRegistry>,
     /// Unified zero-copy `Arc<SafeWireEvent>` broadcast bus + `tokio::sync::watch` revision hub.
     event_bus: Arc<crate::event_bus::EventBus>,
     /// In-memory ephemeral reasoning stream accumulator keyed by `session_id -> (run_id, item_id)`.
@@ -583,6 +585,7 @@ impl ServerStore {
             sessions_cache: RwLock::new(None),
             health_cache: RwLock::new(None),
             event_hub: Mutex::new(HashMap::new()),
+            provider_interactions: Arc::new(crate::codex_app_server::PendingInteractionRegistry::default()),
             event_bus: Arc::new(crate::event_bus::EventBus::new()),
             reasoning_streams: Mutex::new(HashMap::new()),
             reasoning_stream_revision: AtomicU64::new(0),
@@ -1104,18 +1107,33 @@ impl ServerStore {
             "claude_controls".into(),
             serde_json::json!({
                 "available": true,
-                "version": 1,
-                "permission_modes": crate::claude_runner::CLAUDE_PERMISSION_MODES
+                "version": 3,
+                "interactive_client_capability": crate::process_guard::CLAUDE_SDK_INTERACTIVE_CLIENT_CAPABILITY,
+                "permission_modes": crate::claude_runner::CLAUDE_PERMISSION_MODES,
+                "features": {
+                    "native_steer": false,
+                    "force_send": true,
+                    "interrupt": true,
+                    "approvals": true,
+                    "questions": true,
+                    "permission_mode_control": true,
+                    "permission_modes": true,
+                    "context_usage_refresh": true,
+                    "mcp_management": true,
+                    "goals": true,
+                    "compact": true
+                }
             }),
         );
         caps.insert("claude_send_now_v1".into(), serde_json::json!({ "available": true, "version": 1 }));
+        caps.insert("session_interactions_v1".into(), serde_json::json!({ "available": true, "version": 1 }));
         caps.insert(
             "cursor_controls".into(),
             serde_json::json!({
                 "available": true,
                 "version": 1,
                 "permission_modes": crate::cursor_runner::CURSOR_PERMISSION_MODES,
-                "features": { "goals": true }
+                "features": { "goals": true, "questions": true }
             }),
         );
         caps.insert(
@@ -1128,7 +1146,7 @@ impl ServerStore {
         );
         caps.insert(
             "gemini_backend".into(),
-            serde_json::json!({ "available": true, "version": 1, "native_resume": true, "goals": true }),
+            serde_json::json!({ "available": true, "version": 1, "native_resume": true, "goals": true, "questions": true }),
         );
         caps.insert(
             "opencode_backend".into(),
@@ -2023,6 +2041,10 @@ impl ServerStore {
     }
 
     pub fn set_codex_pending_interactions(&self, session_id: &str, count: usize) -> Result<()> {
+        self.set_pending_interactions(session_id, Backend::Codex, count)
+    }
+
+    pub fn set_pending_interactions(&self, session_id: &str, backend: Backend, count: usize) -> Result<()> {
         let _guard = self.append_lock.lock();
         if self.deleting_sessions.lock().contains(session_id) {
             return Ok(());
@@ -2031,15 +2053,30 @@ impl ServerStore {
             return Ok(());
         };
         let needs_action = count > 0;
-        let combined_needs = needs_action || sess.claude_needs_user_action;
-        if sess.codex_pending_interaction_count == count
-            && sess.codex_needs_user_action == needs_action
+        let next_codex_count = if backend == Backend::Codex { count } else { sess.codex_pending_interaction_count };
+        let next_codex_needs = if backend == Backend::Codex { needs_action } else { sess.codex_needs_user_action };
+        let next_claude_count = if backend == Backend::Claude { count } else { sess.claude_pending_interaction_count };
+        let next_claude_needs = if backend == Backend::Claude { needs_action } else { sess.claude_needs_user_action };
+        let next_total_count = match backend {
+            Backend::Codex => next_codex_count + next_claude_count,
+            Backend::Claude => next_codex_count + next_claude_count,
+            _ => count + next_codex_count + next_claude_count,
+        };
+        let combined_needs = next_total_count > 0 || next_codex_needs || next_claude_needs;
+        if sess.codex_pending_interaction_count == next_codex_count
+            && sess.codex_needs_user_action == next_codex_needs
+            && sess.claude_pending_interaction_count == next_claude_count
+            && sess.claude_needs_user_action == next_claude_needs
+            && sess.pending_interaction_count == next_total_count
             && sess.needs_user_action == combined_needs
         {
             return Ok(());
         }
-        sess.codex_pending_interaction_count = count;
-        sess.codex_needs_user_action = needs_action;
+        sess.codex_pending_interaction_count = next_codex_count;
+        sess.codex_needs_user_action = next_codex_needs;
+        sess.claude_pending_interaction_count = next_claude_count;
+        sess.claude_needs_user_action = next_claude_needs;
+        sess.pending_interaction_count = next_total_count;
         sess.needs_user_action = combined_needs;
         let lsn = self.allocate_lsn();
         sess.global_lsn = lsn;
@@ -2047,6 +2084,59 @@ impl ServerStore {
         self.invalidate_cache_and_persist_lsn(lsn);
         let _ = self.summary_tx.send(sess);
         Ok(())
+    }
+
+    pub fn emit_provider_interaction_requested(
+        &self,
+        session_id: &str,
+        backend: Backend,
+        public: &crate::codex_app_server::PublicCodexInteraction,
+    ) {
+        let count = self.provider_interactions.pending_count_for_session(session_id);
+        let _ = self.set_pending_interactions(session_id, backend, count);
+        let mut ev = Event {
+            event_type: format!("{}_interaction_requested", backend.as_str()),
+            backend: Some(backend),
+            run_id: public.turn_id.clone(),
+            ..Default::default()
+        };
+        if let Ok(val) = serde_json::to_value(public) {
+            ev.extra.insert("interaction".into(), val);
+        }
+        ev.extra.insert("interaction_id".into(), serde_json::json!(public.interaction_id));
+        let _ = self.emit_runner_event(session_id, ev, 4096);
+    }
+
+    pub fn emit_provider_interaction_resolved(
+        &self,
+        session_id: &str,
+        backend: Backend,
+        interaction_id: &str,
+        turn_id: Option<String>,
+        resolution: &str,
+    ) {
+        let count = self.provider_interactions.pending_count_for_session(session_id);
+        let _ = self.set_pending_interactions(session_id, backend, count);
+        let mut ev = Event {
+            event_type: format!("{}_interaction_resolved", backend.as_str()),
+            backend: Some(backend),
+            run_id: turn_id,
+            ..Default::default()
+        };
+        ev.extra.insert("interaction_id".into(), serde_json::json!(interaction_id));
+        ev.extra.insert("resolution".into(), serde_json::json!(resolution));
+        let _ = self.emit_runner_event(session_id, ev, 4096);
+    }
+
+    pub fn decline_pending_interactions_for_session(&self, session_id: &str, backend: Backend) {
+        let ids = self.provider_interactions.decline_for_session(session_id);
+        if ids.is_empty() {
+            let _ = self.set_pending_interactions(session_id, backend, 0);
+            return;
+        }
+        for iid in ids {
+            self.emit_provider_interaction_resolved(session_id, backend, &iid, None, "dismissed");
+        }
     }
 
     /// Compare and persist an automatic title (`prompt`, `provider`, or `generated`) under the

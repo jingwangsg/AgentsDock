@@ -11,6 +11,7 @@ import { ChatOutputsPanel } from './ChatOutputsPanel'
 import { ClaudeInteractionShelf } from './ClaudeInteractionShelf'
 import { ClaudeRuntimeProvider } from './ClaudeRuntimeContext'
 import { CodexInteractionShelf } from './CodexInteractionShelf'
+import { SessionInteractionShelf } from './SessionInteractionShelf'
 import { CodexRuntimeProvider } from './CodexRuntimeContext'
 import { CursorRuntimeProvider } from './CursorRuntimeContext'
 import { Composer } from './Composer'
@@ -173,6 +174,7 @@ export const ChatPane = memo(function ChatPane({
       <div className="chat-workspace-shelves">
         <CodexInteractionShelf />
         <ClaudeInteractionShelf />
+        <SessionInteractionShelf session={session} />
       </div>
       <EmergencyTimelineDock sessionId={session.id} focused={focused} />
       <div className="chat-workspace-composer">

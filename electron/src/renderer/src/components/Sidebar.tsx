@@ -466,7 +466,12 @@ export function folderStatusKinds(sessions: Session[], activeSessionIds: Readonl
   const kinds = new Set<FolderStatusKind>()
   for (const session of sessions) {
     if (activeEmergencyAlert(session)) kinds.add('emergency')
-    if (session.codex_needs_user_action || session.claude_needs_user_action) kinds.add('attention')
+    if (
+      session.needs_user_action
+      || (session.pending_interaction_count ?? 0) > 0
+      || session.codex_needs_user_action
+      || session.claude_needs_user_action
+    ) kinds.add('attention')
     if (activeSessionIds.has(session.id)) kinds.add('running')
     if (sessionUnread(session)) kinds.add('unread')
   }
@@ -564,7 +569,12 @@ const SessionRow = memo(function SessionRow({ session, selected, visiblePane, se
   const unread = sessionUnread(session)
   const emergency = activeEmergencyAlert(session)
   const running = useAppStore(state => state.activeSessionIds.has(session.id))
-  const needsUserAction = Boolean(session.codex_needs_user_action || session.claude_needs_user_action)
+  const needsUserAction = Boolean(
+    session.needs_user_action
+    || (session.pending_interaction_count ?? 0) > 0
+    || session.codex_needs_user_action
+    || session.claude_needs_user_action
+  )
   const prefetchTimer = useRef<number | null>(null)
   useEffect(() => () => { if (prefetchTimer.current) window.clearTimeout(prefetchTimer.current) }, [])
   const schedulePrefetch = () => {
@@ -815,6 +825,8 @@ function sessionRowPropsEqual(current: SessionRowProps, next: SessionRowProps): 
     && left.manual_unread === right.manual_unread
     && left.latest_agent_event_seq === right.latest_agent_event_seq
     && left.last_read_agent_event_seq === right.last_read_agent_event_seq
+    && left.needs_user_action === right.needs_user_action
+    && left.pending_interaction_count === right.pending_interaction_count
     && left.codex_needs_user_action === right.codex_needs_user_action
     && left.claude_needs_user_action === right.claude_needs_user_action
     && left.emergency_alert?.id === right.emergency_alert?.id

@@ -67,6 +67,7 @@ const SESSION_PUBLIC_FIELDS: &[&str] = &[
     "codex_permission_profile", "codex_approvals_reviewer", "cursor_permission_mode",
     "provider_jobs_access", "codex_goal", "codex_goal_time_budget_seconds",
     "codex_goal_time_budget_exhausted", "codex_thread_status",
+    "pending_interaction_count", "needs_user_action",
     "codex_pending_interaction_count", "codex_needs_user_action",
     "claude_pending_interaction_count", "claude_needs_user_action",
     "claude_stop_fence_pending", "created_at", "updated_at", "archived",

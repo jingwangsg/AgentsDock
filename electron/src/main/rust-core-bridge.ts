@@ -240,8 +240,10 @@ export const RustCoreBridge = {
         )
         const needsUserAction = Boolean(
           extra.needs_user_action
+          || s.needs_user_action
           || s.codex_needs_user_action
           || s.claude_needs_user_action
+          || (typeof s.pending_interaction_count === 'number' && s.pending_interaction_count > 0)
           || (typeof s.codex_pending_interaction_count === 'number' && s.codex_pending_interaction_count > 0)
           || (typeof s.claude_pending_interaction_count === 'number' && s.claude_pending_interaction_count > 0)
         )

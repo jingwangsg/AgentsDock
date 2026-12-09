@@ -48,6 +48,7 @@ import type {
   ClaudeMcpControlInput,
   ClaudeMcpSnapshot,
   ClaudePendingInteraction,
+  ProviderPendingInteraction,
   ClaudeRuntimeSnapshot,
   CodexBackgroundTerminalTerminateInput,
   CodexBackgroundTerminalsCleanInput,
@@ -1723,6 +1724,21 @@ export class AgentServerClient {
   ): Promise<ClaudePendingInteraction> {
     return (await this.post<{ interaction: ClaudePendingInteraction }>(
       `/api/sessions/${encodeURIComponent(sessionId)}/claude/interactions/${encodeURIComponent(interactionId)}/resolve`,
+      { response }
+    )).interaction
+  }
+
+  sessionInteractions(sessionId: string): Promise<{ pending_interactions: ProviderPendingInteraction[] }> {
+    return this.get(`/api/sessions/${encodeURIComponent(sessionId)}/interactions`)
+  }
+
+  async resolveSessionInteraction(
+    sessionId: string,
+    interactionId: string,
+    response: Record<string, JsonValue>
+  ): Promise<ProviderPendingInteraction> {
+    return (await this.post<{ interaction: ProviderPendingInteraction }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/interactions/${encodeURIComponent(interactionId)}/resolve`,
       { response }
     )).interaction
   }

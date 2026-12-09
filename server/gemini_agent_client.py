@@ -76,13 +76,27 @@ def command(executable, permission, *, gemini_dir=None, app_data_dir=None):
 class AcpConnection:
     """JSON-RPC 2.0 over the CLI's stdio: this side's requests, and the CLI's notifications and requests in order."""
 
-    def __init__(self, proc, *, on_update=None, on_request=None):
+    def __init__(self, proc, *, on_update=None, on_request=None, supports_elicitation=False):
         self.proc = proc
         self.on_update = on_update
         self.on_request = on_request
+        self.supports_elicitation = bool(supports_elicitation)
         self.pending = {}
+        self.request_tasks = set()
         self.next_id = 0
         self.reader = asyncio.ensure_future(self.read())
+
+    async def _dispatch_request(self, req_id, method, params):
+        try:
+            reply = (await self.on_request(method, params)
+                     if self.on_request else {"error": {"code": -32601, "message": "Method not found"}})
+            await self.send({"jsonrpc": "2.0", "id": req_id, **reply})
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("gemini request handler failed method=%s error_type=%s", method, type(exc).__name__)
+            with suppress(Exception):
+                await self.send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32603, "message": "Internal error"}})
 
     async def read(self):
         error = AcpError("Antigravity CLI closed its connection.")
@@ -94,9 +108,11 @@ class AcpConnection:
                     if future is not None and not future.done():
                         future.set_result(message)
                 elif "id" in message:
-                    reply = (await self.on_request(message["method"], message.get("params") or {})
-                             if self.on_request else {"error": {"code": -32601, "message": "Method not found"}})
-                    await self.send({"jsonrpc": "2.0", "id": message["id"], **reply})
+                    task = asyncio.create_task(
+                        self._dispatch_request(message["id"], message["method"], message.get("params") or {})
+                    )
+                    self.request_tasks.add(task)
+                    task.add_done_callback(self.request_tasks.discard)
                 elif message["method"] == "session/update" and self.on_update:
                     await self.on_update(message.get("params") or {})
         except (ValueError, OSError) as exc:
@@ -107,6 +123,9 @@ class AcpConnection:
             logger.warning("gemini update could not be recorded error_type=%s", type(exc).__name__)
             error = AcpError("AgentsServer could not record the Antigravity CLI's output.")
         finally:
+            for task in list(self.request_tasks):
+                task.cancel()
+            self.request_tasks.clear()
             for future in self.pending.values():
                 if not future.done():
                     future.set_exception(error)
@@ -144,9 +163,12 @@ class AcpConnection:
 
     async def start(self):
         """Initialize, then sign in with the gateway token in GEMINI_API_KEY."""
+        caps = {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False}
+        if self.supports_elicitation:
+            caps["elicitation"] = {"form": {}}
         await self.request("initialize", {
             "protocolVersion": PROTOCOL_VERSION, "clientInfo": {"name": "AgentsServer", "version": "1"},
-            "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False},
+            "clientCapabilities": caps,
         })
         await self.request("authenticate", {"methodId": "gemini-api-key"})
 
@@ -352,6 +374,127 @@ async def allow_all(method, params):
     return {"result": {"outcome": {"outcome": "selected", "optionId": option["optionId"]}}}
 
 
+def _extract_schema_options(schema):
+    if not isinstance(schema, dict):
+        return []
+    for key in ("oneOf", "anyOf"):
+        items = schema.get(key)
+        if isinstance(items, list):
+            out = []
+            for item in items:
+                if isinstance(item, dict) and isinstance(item.get("const"), str):
+                    cid = item["const"]
+                    label = item.get("title") if isinstance(item.get("title"), str) and item["title"].strip() else cid
+                    out.append((cid, label))
+            if out:
+                return out
+    enums = schema.get("enum")
+    if isinstance(enums, list):
+        return [(v, v) for v in enums if isinstance(v, str)]
+    return []
+
+
+def parse_antigravity_elicitation(params):
+    """Convert Antigravity ACP elicitation/create ask_question forms to canonical requestUserInput."""
+    if not isinstance(params, dict):
+        return {"kind": "generic_form", "params": {}}
+    mode = str(params.get("mode") or "form").lower()
+    schema = params.get("requestedSchema")
+    props = schema.get("properties") if isinstance(schema, dict) else None
+    if mode != "form" or not isinstance(props, dict) or not props:
+        return {"kind": "generic_form", "params": dict(params)}
+    indexed = []
+    q_keys = set()
+    for key in props:
+        if isinstance(key, str) and key.startswith("q") and key[1:].isdigit() and int(key[1:]) > 0:
+            indexed.append((int(key[1:]), key))
+            q_keys.add(key)
+    if not indexed:
+        return {"kind": "generic_form", "params": dict(params)}
+    if not all(k in q_keys or (k.endswith("_other") and k[:-6] in q_keys) for k in props):
+        return {"kind": "generic_form", "params": dict(params)}
+    indexed.sort(key=lambda item: item[0])
+    questions = []
+    mappings = []
+    for _, key in indexed:
+        prop = props.get(key)
+        if not isinstance(prop, dict):
+            continue
+        multi = prop.get("type") == "array"
+        options = _extract_schema_options(prop.get("items") if multi else prop)
+        other_key = f"{key}_other" if f"{key}_other" in props else None
+        qtext = prop.get("title") if isinstance(prop.get("title"), str) and prop["title"].strip() else key
+        questions.append({
+            "id": key,
+            "question": qtext,
+            "isOther": other_key is not None,
+            "multiSelect": multi,
+            "options": [{"label": label} for _, label in options],
+        })
+        mappings.append({
+            "id": key,
+            "multi_select": multi,
+            "other_key": other_key,
+            "options": options,
+        })
+    return {"kind": "questions", "params": {"questions": questions}, "mappings": mappings}
+
+
+def build_antigravity_elicitation_reply(plan, response):
+    """Convert an AgentsDock interaction response into an ACP elicitation/create JSON-RPC reply."""
+    if not isinstance(plan, dict) or plan.get("kind") != "questions":
+        return {"result": response if isinstance(response, dict) else {"action": "decline"}}
+    if not isinstance(response, dict):
+        return {"result": {"action": "decline"}}
+    if str(response.get("decision") or "") == "cancel":
+        return {"result": {"action": "cancel"}}
+    answers_obj = response.get("answers")
+    if not isinstance(answers_obj, dict):
+        return {"result": {"action": "decline"}}
+    content = {}
+    for m in plan.get("mappings") or []:
+        raw = answers_obj.get(m["id"])
+        if isinstance(raw, dict):
+            raw_vals = raw.get("answers")
+        elif isinstance(raw, list):
+            raw_vals = raw
+        elif isinstance(raw, str):
+            raw_vals = [raw]
+        else:
+            raw_vals = []
+        values = [v.strip() for v in (raw_vals or []) if isinstance(v, str) and v.strip()]
+        if not values:
+            continue
+        matched = []
+        others = []
+        for val in values:
+            hit = next((cid for cid, lbl in m["options"] if lbl == val or cid == val), None)
+            if hit is not None:
+                if hit not in matched:
+                    matched.append(hit)
+            else:
+                others.append(val)
+        if m["multi_select"]:
+            if matched:
+                content[m["id"]] = matched
+            if others:
+                if m["other_key"]:
+                    content[m["other_key"]] = ", ".join(others)
+                else:
+                    content[m["id"]] = [*matched, *others]
+        else:
+            if matched:
+                content[m["id"]] = matched[0]
+            if others:
+                if m["other_key"]:
+                    content[m["other_key"]] = ", ".join(others)
+                elif m["id"] not in content:
+                    content[m["id"]] = ", ".join(others)
+    if not content:
+        return {"result": {"action": "decline"}}
+    return {"result": {"action": "accept", "content": content}}
+
+
 async def allow_commands(method, params):
     """Answer a side chat's requests: it reads and runs commands but edits no file. In the default mode reading asks
     nothing and a command asks as kind "execute"; an edit, an MCP tool and every other action are declined."""
@@ -362,6 +505,127 @@ async def allow_commands(method, params):
     if option is None:
         return await decline(method, params)
     return {"result": {"outcome": {"outcome": "selected", "optionId": option["optionId"]}}}
+
+
+def _extract_schema_options(schema):
+    if not isinstance(schema, dict):
+        return []
+    for key in ("oneOf", "anyOf"):
+        items = schema.get(key)
+        if isinstance(items, list):
+            out = []
+            for item in items:
+                if isinstance(item, dict) and isinstance(item.get("const"), str):
+                    cid = item["const"]
+                    label = item.get("title") if isinstance(item.get("title"), str) and item["title"].strip() else cid
+                    out.append((cid, label))
+            if out:
+                return out
+    enums = schema.get("enum")
+    if isinstance(enums, list):
+        return [(v, v) for v in enums if isinstance(v, str)]
+    return []
+
+
+def parse_antigravity_elicitation(params):
+    """Convert Antigravity ACP elicitation/create ask_question forms to canonical requestUserInput."""
+    if not isinstance(params, dict):
+        return {"kind": "generic_form", "params": {}}
+    mode = str(params.get("mode") or "form").lower()
+    schema = params.get("requestedSchema")
+    props = schema.get("properties") if isinstance(schema, dict) else None
+    if mode != "form" or not isinstance(props, dict) or not props:
+        return {"kind": "generic_form", "params": dict(params)}
+    indexed = []
+    q_keys = set()
+    for key in props:
+        if isinstance(key, str) and key.startswith("q") and key[1:].isdigit() and int(key[1:]) > 0:
+            indexed.append((int(key[1:]), key))
+            q_keys.add(key)
+    if not indexed:
+        return {"kind": "generic_form", "params": dict(params)}
+    if not all(k in q_keys or (k.endswith("_other") and k[:-6] in q_keys) for k in props):
+        return {"kind": "generic_form", "params": dict(params)}
+    indexed.sort(key=lambda item: item[0])
+    questions = []
+    mappings = []
+    for _, key in indexed:
+        prop = props.get(key)
+        if not isinstance(prop, dict):
+            continue
+        multi = prop.get("type") == "array"
+        options = _extract_schema_options(prop.get("items") if multi else prop)
+        other_key = f"{key}_other" if f"{key}_other" in props else None
+        qtext = prop.get("title") if isinstance(prop.get("title"), str) and prop["title"].strip() else key
+        questions.append({
+            "id": key,
+            "question": qtext,
+            "isOther": other_key is not None,
+            "multiSelect": multi,
+            "options": [{"label": label} for _, label in options],
+        })
+        mappings.append({
+            "id": key,
+            "multi_select": multi,
+            "other_key": other_key,
+            "options": options,
+        })
+    return {"kind": "questions", "params": {"questions": questions}, "mappings": mappings}
+
+
+def build_antigravity_elicitation_reply(plan, response):
+    """Convert an AgentsDock interaction response into an ACP elicitation/create JSON-RPC reply."""
+    if not isinstance(plan, dict) or plan.get("kind") != "questions":
+        return {"result": response if isinstance(response, dict) else {"action": "decline"}}
+    if not isinstance(response, dict):
+        return {"result": {"action": "decline"}}
+    if str(response.get("decision") or "") == "cancel":
+        return {"result": {"action": "cancel"}}
+    answers_obj = response.get("answers")
+    if not isinstance(answers_obj, dict):
+        return {"result": {"action": "decline"}}
+    content = {}
+    for m in plan.get("mappings") or []:
+        raw = answers_obj.get(m["id"])
+        if isinstance(raw, dict):
+            raw_vals = raw.get("answers")
+        elif isinstance(raw, list):
+            raw_vals = raw
+        elif isinstance(raw, str):
+            raw_vals = [raw]
+        else:
+            raw_vals = []
+        values = [v.strip() for v in (raw_vals or []) if isinstance(v, str) and v.strip()]
+        if not values:
+            continue
+        matched = []
+        others = []
+        for val in values:
+            hit = next((cid for cid, lbl in m["options"] if lbl == val or cid == val), None)
+            if hit is not None:
+                if hit not in matched:
+                    matched.append(hit)
+            else:
+                others.append(val)
+        if m["multi_select"]:
+            if matched:
+                content[m["id"]] = matched
+            if others:
+                if m["other_key"]:
+                    content[m["other_key"]] = ", ".join(others)
+                else:
+                    content[m["id"]] = [*matched, *others]
+        else:
+            if matched:
+                content[m["id"]] = matched[0]
+            if others:
+                if m["other_key"]:
+                    content[m["other_key"]] = ", ".join(others)
+                elif m["id"] not in content:
+                    content[m["id"]] = ", ".join(others)
+    if not content:
+        return {"result": {"action": "decline"}}
+    return {"result": {"action": "accept", "content": content}}
 
 
 def delete_conversation(executable, native_id):

@@ -235,6 +235,10 @@ const api: AgentsDockAPI = {
     searchAllProfiles: (query, limit) => ipcRenderer.invoke('sessions:search-all-profiles', query, limit),
     markRead: (sessionId, seq) => ipcRenderer.invoke('sessions:read', sessionId, seq),
     markUnread: sessionId => ipcRenderer.invoke('sessions:unread', sessionId),
+    interactions: sessionId => ipcRenderer.invoke('sessions:interactions', sessionId),
+    resolveInteraction: (sessionId, interactionId, response) => (
+      ipcRenderer.invoke('sessions:interaction:resolve', sessionId, interactionId, response)
+    ),
     acknowledgeEmergency: (sessionId, alertId) => ipcRenderer.invoke('sessions:emergency:acknowledge', sessionId, alertId),
     importHistory: (sessionId, force) => ipcRenderer.invoke('sessions:import-history', sessionId, force),
     reloadHistory: sessionId => ipcRenderer.invoke('sessions:reload-history', sessionId),

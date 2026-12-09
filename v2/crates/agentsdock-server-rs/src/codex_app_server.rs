@@ -255,7 +255,7 @@ pub fn native_login_revision(codex_home: Option<&Path>) -> Option<LoginRevision>
 
 pub fn default_decline_response(method: &str) -> Result<serde_json::Value> {
     match method {
-        "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => Ok(serde_json::json!({ "decision": "decline" })),
+        "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" | "item/tool/requestApproval" => Ok(serde_json::json!({ "decision": "decline" })),
         "applyPatchApproval" | "execCommandApproval" => Ok(serde_json::json!({ "decision": "denied" })),
         "item/tool/requestUserInput" => Ok(serde_json::json!({ "answers": {} })),
         "mcpServer/elicitation/request" => Ok(serde_json::json!({ "action": "decline" })),
@@ -265,15 +265,21 @@ pub fn default_decline_response(method: &str) -> Result<serde_json::Value> {
 }
 
 pub fn validate_interaction_response(method: &str, response: &serde_json::Value) -> Result<serde_json::Value> {
-    let Some(obj) = response.as_object() else { bail!("Codex interaction response must be a JSON object"); };
+    let Some(obj) = response.as_object() else { bail!("Interaction response must be a JSON object"); };
     match method {
-        "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => { if !obj.contains_key("decision") { bail!("Approval response requires decision"); } Ok(response.clone()) }
+        "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" | "item/tool/requestApproval" => { if !obj.contains_key("decision") { bail!("Approval response requires decision"); } Ok(response.clone()) }
         "applyPatchApproval" | "execCommandApproval" => {
             let dec = obj.get("decision").and_then(|v| v.as_str()).unwrap_or("");
             if !matches!(dec, "approved" | "approved_for_session" | "denied" | "abort") { bail!("Invalid legacy approval decision"); }
             Ok(serde_json::json!({ "decision": dec }))
         }
-        "item/tool/requestUserInput" => { if !obj.get("answers").map(|v| v.is_object()).unwrap_or(false) { bail!("User input response requires answers object"); } Ok(response.clone()) }
+        "item/tool/requestUserInput" => {
+            if obj.get("decision").and_then(|v| v.as_str()) == Some("cancel") {
+                return Ok(response.clone());
+            }
+            if !obj.get("answers").map(|v| v.is_object()).unwrap_or(false) { bail!("User input response requires answers object"); }
+            Ok(response.clone())
+        }
         "item/permissions/requestApproval" => { if !obj.get("permissions").map(|v| v.is_object()).unwrap_or(false) { bail!("Permissions approval response requires permissions object"); } Ok(response.clone()) }
         "mcpServer/elicitation/request" => {
             let a = obj.get("action").and_then(|v| v.as_str()).unwrap_or("");
@@ -321,7 +327,21 @@ impl PendingInteractionRegistry {
         method: String,
         params: serde_json::Value,
     ) -> (PublicCodexInteraction, oneshot::Receiver<serde_json::Value>) {
-        let id = format!("cxi_{}", &Uuid::new_v4().simple().to_string()[..16]);
+        self.register_with_prefix("cxi", session_id, thread_id, turn_id, item_id, auto_resolution_ms, method, params)
+    }
+
+    pub fn register_with_prefix(
+        &self,
+        prefix: &str,
+        session_id: String,
+        thread_id: Option<String>,
+        turn_id: Option<String>,
+        item_id: Option<String>,
+        auto_resolution_ms: Option<u64>,
+        method: String,
+        params: serde_json::Value,
+    ) -> (PublicCodexInteraction, oneshot::Receiver<serde_json::Value>) {
+        let id = format!("{prefix}_{}", &Uuid::new_v4().simple().to_string()[..16]);
         let public = PublicCodexInteraction { interaction_id: id.clone(), session_id, thread_id, turn_id, item_id, method, params, created_at: Utc::now().to_rfc3339(), auto_resolution_ms, resolved: false };
         let (tx, rx) = oneshot::channel();
         self.entries.lock().insert(id, PendingInteractionEntry { public: public.clone(), responder: Some(tx) });

@@ -44,7 +44,7 @@ pub const ENV_CURSOR_TOOL_SECRET: &str = "AGENTSDOCK_CURSOR_TOOL_SECRET";
 pub const PROVIDER_TOOL_UNAVAILABLE_MSG: &str =
     "Provider tool unavailable or authorization expired. Do not resend an accepted message.";
 
-const ALLOWED_HELPERS: &[&str] = &["chats", "emergency", "jobs", "mail", "publish", "team"];
+const ALLOWED_HELPERS: &[&str] = &["ask_question", "chats", "emergency", "jobs", "mail", "publish", "team"];
 const MAX_IPC_FRAME_BYTES: usize = 2 * 1024 * 1024;
 const MAX_ARGUMENTS: usize = 64;
 const MAX_ARGUMENT_BYTES: usize = 400 * 1024;
@@ -52,6 +52,7 @@ const MAX_STDIN_BYTES: usize = 400 * 1024;
 const MAX_OUTPUT_BYTES: usize = 128 * 1024;
 const MAX_CONCURRENT_BROKER_CONNS: usize = 8;
 const PROVIDER_TOOL_TIMEOUT_SECS: u64 = 90;
+const ASK_QUESTION_TOOL_TIMEOUT_SECS: u64 = 620;
 
 pub fn provider_tool_definition() -> Value {
     json!({
@@ -64,7 +65,7 @@ pub fn provider_tool_definition() -> Value {
             "properties": {
                 "helper": {
                     "type": "string",
-                    "enum": ["chats", "emergency", "jobs", "mail", "publish", "team"]
+                    "enum": ["ask_question", "chats", "emergency", "jobs", "mail", "publish", "team"]
                 },
                 "arguments": {
                     "type": "array",
@@ -178,8 +179,9 @@ pub async fn execute_provider_tool_call(
         Ok(c) => c,
         Err(msg) => return (msg, true),
     };
-    let is_wait = call.helper == "chats"
-        && call.arguments.first().map(String::as_str) == Some("wait");
+    let is_wait = call.helper == "ask_question"
+        || (call.helper == "chats"
+            && call.arguments.first().map(String::as_str) == Some("wait"));
     if !is_wait {
         if let Some(cached) = replay_cache.lock().get(replay_key).cloned() {
             return cached;
@@ -192,8 +194,13 @@ pub async fn execute_provider_tool_call(
     let env_clone = env.clone();
     let stdin_owned = call.stdin.clone();
 
+    let timeout_secs = if call.helper == "ask_question" {
+        ASK_QUESTION_TOOL_TIMEOUT_SECS
+    } else {
+        PROVIDER_TOOL_TIMEOUT_SECS
+    };
     let run_res = tokio::time::timeout(
-        Duration::from_secs(PROVIDER_TOOL_TIMEOUT_SECS),
+        Duration::from_secs(timeout_secs),
         tokio::task::spawn_blocking(move || {
             execute_helper_cli_with_io(&cli_args, &env_clone, stdin_owned.as_deref().map(str::as_bytes))
         }),
@@ -494,7 +501,7 @@ fn stdio_broker_request(port: u16, secret: &str, payload: Value) -> Result<Value
     }
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))?;
-    stream.set_read_timeout(Some(Duration::from_secs(240)))?;
+    stream.set_read_timeout(Some(Duration::from_secs(630)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     stream.write_all(&data)?;
     stream.flush()?;

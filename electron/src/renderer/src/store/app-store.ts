@@ -989,8 +989,17 @@ export const useAppStore = create<AppState>((set, get) => ({
             // Codex appends codex_* events after turn_finished, so its
             // latest_event_type rarely shows the turn end.
             const previousSession = previous.get(session.id)
-            const needsUser = Boolean(session.claude_needs_user_action || session.codex_needs_user_action)
-              && !(previousSession?.claude_needs_user_action || previousSession?.codex_needs_user_action)
+            const needsUser = Boolean(
+              session.needs_user_action
+              || (session.pending_interaction_count ?? 0) > 0
+              || session.claude_needs_user_action
+              || session.codex_needs_user_action
+            ) && !(
+              previousSession?.needs_user_action
+              || (previousSession?.pending_interaction_count ?? 0) > 0
+              || previousSession?.claude_needs_user_action
+              || previousSession?.codex_needs_user_action
+            )
             if (needsUser && (!document.hasFocus() || !visible)) {
               const current = get()
               const profile = current.profiles.find(candidate => candidate.id === current.activeProfileId)

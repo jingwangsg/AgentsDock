@@ -937,15 +937,24 @@ fn cursor_runtime_snapshot_value(st: &CursorRouterState, id: &str) -> Result<Val
     let sess = st.store.get_session(id).map_err(|e| json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .ok_or_else(|| json_error(StatusCode::NOT_FOUND, "session not found"))?;
     let is_cursor = sess.backend == Backend::Cursor;
-    let status = if sess.running { json!({ "type": "active", "activeFlags": [] }) }
+    let pending = if is_cursor { st.store.provider_interactions.list_for_session(id) } else { Vec::new() };
+    let mut active_flags: Vec<&str> = Vec::new();
+    if pending.iter().any(|p| p.method == "item/tool/requestUserInput") {
+        active_flags.push("waitingOnUserInput");
+    }
+    if pending.iter().any(|p| p.method != "item/tool/requestUserInput") {
+        active_flags.push("waitingOnApproval");
+    }
+    let status = if !active_flags.is_empty() || sess.running { json!({ "type": "active", "activeFlags": active_flags }) }
         else if sess.provider_session_id.is_some() { json!({ "type": "idle" }) } else { json!({ "type": "notLoaded" }) };
     Ok(json!({
         "available": is_cursor, "persisted_session": sess.provider_session_id.is_some(),
         "goal": if is_cursor { st.control.goals.read().get(id).cloned() } else { None },
         "goal_starting": false, "goal_clearing": false, "status": status,
+        "pending_interactions": pending,
         "policy": { "permission_mode": crate::providers::resolve_permission_mode(&sess) },
         "permission_modes": CURSOR_PERMISSION_MODES,
-        "features": { "goals": is_cursor },
+        "features": { "goals": is_cursor, "questions": is_cursor },
     }))
 }
 

@@ -63,6 +63,7 @@ import type {
   ClaudeMcpControlInput,
   ClaudeMcpSnapshot,
   ClaudePendingInteraction,
+  ProviderPendingInteraction,
   ClaudeRuntimeSnapshot,
   CodexBackgroundTerminalTerminateInput,
   CodexBackgroundTerminalsCleanInput,
@@ -5110,6 +5111,22 @@ export class AppService {
     response: Record<string, JsonValue>
   ): Promise<ClaudePendingInteraction> {
     return this.providerRequest(scope => scope.client.resolveClaudeInteraction(
+      sessionId,
+      interactionId,
+      response
+    ))
+  }
+
+  async sessionInteractions(sessionId: string): Promise<{ pending_interactions: ProviderPendingInteraction[] }> {
+    return this.providerRequest(scope => scope.client.sessionInteractions(sessionId))
+  }
+
+  async resolveSessionInteraction(
+    sessionId: string,
+    interactionId: string,
+    response: Record<string, JsonValue>
+  ): Promise<ProviderPendingInteraction> {
+    return this.providerRequest(scope => scope.client.resolveSessionInteraction(
       sessionId,
       interactionId,
       response

@@ -66379,6 +66379,7 @@ def codex_thread_params(
         if key == reserved_prefix or key.startswith(reserved_prefix + "."):
             flat_config.pop(key, None)
     flat_config.update(codex_provider_mcp_config())
+    flat_config.setdefault("features.default_mode_request_user_input", True)
     return params
 
 
@@ -77716,10 +77717,27 @@ async def run_gemini(
                 if not process_started_emitted:
                     await append_event(session_id, "process_started", {**metadata, "argv": cmd, "cwd": cwd, **rewind_record})
                     process_started_emitted = True
+                base_on_request = (
+                    gemini_agent_client.allow_all
+                    if permission == "full_access"
+                    else gemini_agent_client.decline
+                )
+
+                async def on_gemini_request(method: str, params: dict[str, Any]) -> dict[str, Any]:
+                    if method == "elicitation/create":
+                        return await handle_gemini_elicitation_request(
+                            session_id,
+                            run_id,
+                            native_id,
+                            params,
+                        )
+                    return await base_on_request(method, params)
+
                 connection = gemini_agent_client.AcpConnection(
                     proc,
                     on_update=on_update,
-                    on_request=gemini_agent_client.allow_all if permission == "full_access" else gemini_agent_client.decline,
+                    on_request=on_gemini_request,
+                    supports_elicitation=True,
                 )
                 await asyncio.wait_for(connection.start(), 60)
                 additional_dirs = await asyncio.to_thread(gemini_additional_directories, session_id)
@@ -92729,6 +92747,10 @@ async def health() -> dict[str, Any]:
                 },
                 "fallback_transport": CLAUDE_TRANSPORT_PRINT,
             },
+            "session_interactions_v1": {
+                "available": True,
+                "version": 1,
+            },
             "cursor_controls": {
                 "available": cursor_controls_available(),
                 "required": False,
@@ -102762,6 +102784,160 @@ async def post_claude_interaction_response(
             req.response,
         )
         return {"interaction": interaction}
+
+
+SESSION_PENDING_INTERACTIONS: dict[str, dict[str, Any]] = {}
+SESSION_PENDING_INTERACTIONS_LOCK = asyncio.Lock()
+
+
+async def update_session_pending_interaction_metadata(session_id: str) -> None:
+    async with SESSION_PENDING_INTERACTIONS_LOCK:
+        generic_count = sum(
+            1
+            for p in SESSION_PENDING_INTERACTIONS.values()
+            if p.get("session_id") == session_id and not p.get("responded")
+        )
+    async with STORE._lock:
+        session = STORE.sessions.get(session_id)
+        if not session:
+            return
+        codex_count = int(session.get("codex_pending_interaction_count") or 0)
+        claude_count = int(session.get("claude_pending_interaction_count") or 0)
+        total = generic_count + codex_count + claude_count
+        needs = bool(total > 0 or session.get("codex_needs_user_action") or session.get("claude_needs_user_action"))
+        changed = (
+            int(session.get("pending_interaction_count") or 0) != total
+            or bool(session.get("needs_user_action")) != needs
+        )
+        session["pending_interaction_count"] = total
+        session["needs_user_action"] = needs
+        if changed:
+            session["updated_at"] = now_iso()
+            await STORE.save()
+    if changed:
+        await broadcast_session_summary(session)
+
+
+async def handle_gemini_elicitation_request(
+    session_id: str,
+    run_id: str,
+    native_id: str | None,
+    params: dict[str, Any],
+) -> dict[str, Any]:
+    plan = gemini_agent_client.parse_antigravity_elicitation(params)
+    method = "item/tool/requestUserInput" if plan["kind"] == "questions" else "mcpServer/elicitation/request"
+    interaction_id = f"geminireq_{uuid.uuid4().hex[:16]}"
+    loop = asyncio.get_running_loop()
+    future: asyncio.Future[dict[str, Any]] = loop.create_future()
+    pending = {
+        "id": interaction_id,
+        "session_id": session_id,
+        "thread_id": native_id or session_id,
+        "turn_id": run_id or None,
+        "item_id": str(params.get("toolCallId") or "") or None,
+        "method": method,
+        "params": plan["params"],
+        "created_at": now_iso(),
+        "auto_resolution_ms": 600_000,
+        "future": future,
+        "responded": False,
+        "backend": BACKEND_GEMINI,
+    }
+    async with SESSION_PENDING_INTERACTIONS_LOCK:
+        SESSION_PENDING_INTERACTIONS[interaction_id] = pending
+    public = {
+        k: pending[k]
+        for k in ("id", "session_id", "thread_id", "turn_id", "item_id", "method", "params", "created_at", "auto_resolution_ms")
+    }
+    await update_session_pending_interaction_metadata(session_id)
+    await append_event(
+        session_id,
+        "gemini_interaction_requested",
+        {"interaction": public, "interaction_id": interaction_id, "run_id": run_id},
+    )
+    try:
+        response = await asyncio.wait_for(asyncio.shield(future), timeout=600)
+        return gemini_agent_client.build_antigravity_elicitation_reply(plan, response)
+    except asyncio.CancelledError:
+        return {"result": {"action": "cancel"}}
+    except asyncio.TimeoutError:
+        return {"result": {"action": "decline"}}
+    finally:
+        was_pending = False
+        async with SESSION_PENDING_INTERACTIONS_LOCK:
+            entry = SESSION_PENDING_INTERACTIONS.pop(interaction_id, None)
+            if entry is not None and not entry.get("responded"):
+                entry["responded"] = True
+                was_pending = True
+        await update_session_pending_interaction_metadata(session_id)
+        if was_pending:
+            with suppress(Exception):
+                await append_event(
+                    session_id,
+                    "gemini_interaction_resolved",
+                    {"interaction_id": interaction_id, "resolution": "dismissed", "run_id": run_id},
+                )
+
+
+@app.get("/api/sessions/{session_id}/interactions")
+async def get_session_interactions(session_id: str) -> dict[str, Any]:
+    if session_id not in STORE.sessions:
+        raise HTTPException(status_code=404, detail="session not found")
+    pending: list[dict[str, Any]] = []
+    async with SESSION_PENDING_INTERACTIONS_LOCK:
+        for entry in SESSION_PENDING_INTERACTIONS.values():
+            if entry.get("session_id") == session_id and not entry.get("responded"):
+                pending.append({
+                    k: entry[k]
+                    for k in ("id", "session_id", "thread_id", "turn_id", "item_id", "method", "params", "created_at", "auto_resolution_ms")
+                })
+    async with CLAUDE_PENDING_INTERACTIONS_LOCK:
+        for entry in CLAUDE_PENDING_INTERACTIONS.values():
+            if entry.get("session_id") == session_id and not entry.get("responded"):
+                pending.append(public_claude_interaction(entry))
+    async with CODEX_PENDING_INTERACTIONS_LOCK:
+        for entry in CODEX_PENDING_INTERACTIONS.values():
+            if entry.get("session_id") == session_id and not entry.get("responded"):
+                pending.append(public_codex_interaction(entry))
+    return {"pending_interactions": pending}
+
+
+@app.post("/api/sessions/{session_id}/interactions/{interaction_id}/resolve")
+async def post_session_interaction_response(
+    session_id: str,
+    interaction_id: str,
+    req: ClaudeInteractionResponseRequest,
+) -> dict[str, Any]:
+    async with session_lifecycle_lock(session_id):
+        ensure_session_not_deleting(session_id)
+        found_generic = None
+        async with SESSION_PENDING_INTERACTIONS_LOCK:
+            entry = SESSION_PENDING_INTERACTIONS.get(interaction_id)
+            if entry and entry.get("session_id") == session_id:
+                future = entry.get("future")
+                if entry.get("responded") or not isinstance(future, asyncio.Future) or future.done():
+                    raise HTTPException(status_code=409, detail="Interaction is already resolved")
+                entry["responded"] = True
+                future.set_result(dict(req.response))
+                found_generic = {
+                    k: entry[k]
+                    for k in ("id", "session_id", "thread_id", "turn_id", "item_id", "method", "params", "created_at", "auto_resolution_ms")
+                }
+                backend = str(entry.get("backend") or "provider")
+                turn_id = entry.get("turn_id")
+        if found_generic is not None:
+            await update_session_pending_interaction_metadata(session_id)
+            await append_event(
+                session_id,
+                f"{backend}_interaction_resolved",
+                {"interaction_id": interaction_id, "resolution": "answered", **({"run_id": turn_id} if turn_id else {})},
+            )
+            return {"interaction": found_generic}
+        async with CLAUDE_PENDING_INTERACTIONS_LOCK:
+            has_claude = interaction_id in CLAUDE_PENDING_INTERACTIONS
+        if has_claude:
+            return {"interaction": await resolve_claude_interaction(session_id, interaction_id, req.response)}
+        return {"interaction": await resolve_codex_interaction(session_id, interaction_id, req.response)}
 
 
 @app.get("/api/sessions/{session_id}/codex/permission-profiles")

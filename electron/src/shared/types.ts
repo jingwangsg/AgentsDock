@@ -513,6 +513,8 @@ export interface Session {
   codex_thread_status?: CodexThreadStatus | null
   codex_goal?: CodexGoal | null
   codex_goal_time_budget_seconds?: number | null
+  needs_user_action?: boolean | null
+  pending_interaction_count?: number | null
   codex_pending_interaction_count?: number | null
   codex_needs_user_action?: boolean | null
   claude_transport?: string | null

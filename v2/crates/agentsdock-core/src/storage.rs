@@ -2966,6 +2966,7 @@ fn deserialize_legacy_session(sid: &str, val: &serde_json::Value) -> Session {
         "manual_unread",
         "running",
         "needs_user_action",
+        "pending_interaction_count",
         "codex_needs_user_action",
         "codex_pending_interaction_count",
         "claude_needs_user_action",

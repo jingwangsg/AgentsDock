@@ -127,7 +127,13 @@ pub fn build_provider_instructions(
     }
     let runtime = build_provider_runtime_instructions(session_id, mcp_tool_ref, has_helper_cli);
     if !runtime.trim().is_empty() {
-        parts.push(runtime.trim().to_string());
+        let mut block = runtime.trim().to_string();
+        if backend == Backend::Cursor && has_helper_cli {
+            block.push_str(
+                "\n- Interactive questions: Cursor's built-in AskQuestion tool is auto-skipped in headless mode; when you need to ask the user structured multiple-choice questions and wait for their selection in the UI, run `\"$AGENTSDOCK_HELPER_BIN\" helper ask-question --json '{\"questions\":[{\"question\":\"...\",\"options\":[\"Option A\",\"Option B\"],\"multiSelect\":false}]}'` (or pipe the JSON via stdin).",
+            );
+        }
+        parts.push(block);
     }
     if let Some(custom) = user_system_prompt.map(str::trim).filter(|s| !s.is_empty()) {
         parts.push(format!(

@@ -37,6 +37,7 @@ vi.mock('./CursorRuntimeContext', () => ({
 }))
 vi.mock('./ClaudeInteractionShelf', () => ({ ClaudeInteractionShelf: () => null }))
 vi.mock('./CodexInteractionShelf', () => ({ CodexInteractionShelf: () => null }))
+vi.mock('./SessionInteractionShelf', () => ({ SessionInteractionShelf: () => null }))
 vi.mock('./CodexControls', () => ({ CodexGoalBar: () => null }))
 vi.mock('./Timeline', () => ({
   Timeline: ({ sessionId, focused }: { sessionId: string; focused: boolean }) => (

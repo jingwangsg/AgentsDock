@@ -121,4 +121,28 @@ equal(sessionPendingInteractionCount({
   codex_needs_user_action: false,
 }), 0)
 
+const geminiWaiting = {
+  id: 'gemini',
+  title: 'Antigravity',
+  backend: 'gemini',
+  needs_user_action: true,
+  pending_interaction_count: 1,
+} satisfies Session
+assert(sessionNeedsProviderInteraction(geminiWaiting))
+equal(sessionPendingInteractionCount(geminiWaiting), 1)
+assert(sessionNeedsProviderInteraction({
+  id: 'cursor',
+  title: 'Cursor',
+  backend: 'cursor',
+  latest_event_type: 'cursor_interaction_requested',
+}))
+equal(sessionPendingInteractionCount({
+  id: 'cursor',
+  title: 'Cursor',
+  backend: 'cursor',
+  needs_user_action: false,
+  pending_interaction_count: 0,
+  latest_event_type: 'cursor_interaction_resolved',
+}), 0)
+
 console.log('Claude control helpers passed')

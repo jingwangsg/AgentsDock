@@ -1368,9 +1368,17 @@ async fn run_codex_app_server_turn(
     let codex_policy = crate::codex_app_server::resolve_codex_policy(sess, fallback_sandbox);
     let model_override = sess.model.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string);
     let effort_override = sess.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string);
-    let mcp_cfg = (!agent_cli_env.is_empty()).then(|| {
-        serde_json::Value::Object(crate::provider_mcp::codex_provider_mcp_config(&store.http_origin()))
-    });
+    let mut codex_cfg_map = if !agent_cli_env.is_empty() {
+        crate::provider_mcp::codex_provider_mcp_config(&store.http_origin())
+    } else {
+        serde_json::Map::new()
+    };
+    // Enable Codex's interactive `request_user_input` tool in default mode (not only Plan mode).
+    codex_cfg_map.insert(
+        "features.default_mode_request_user_input".into(),
+        serde_json::json!(true),
+    );
+    let mcp_cfg = Some(serde_json::Value::Object(codex_cfg_map));
     let mcp_ref = (!agent_cli_env.is_empty()).then(|| {
         format!(
             "the run-bound MCP server `{}` and its `run` tool",
@@ -2161,6 +2169,14 @@ fn spawn_provider_turn_inner(
                             mcp_tool_name,
                         ]);
                     }
+                    // Enable bidirectional stream-json control channel so AskUserQuestion pauses
+                    // for user answers in desktop/mobile UI instead of auto-failing in print mode.
+                    spec.args.extend([
+                        "--input-format".into(),
+                        "stream-json".into(),
+                        "--permission-prompt-tool".into(),
+                        "stdio".into(),
+                    ]);
                 } else if backend == Backend::Codex {
                     // `codex exec` fallback path: inject Canvas + AgentsDock + per-chat developer instructions.
                     let codex_dev = crate::session_titles::build_provider_instructions(
@@ -2361,14 +2377,47 @@ fn spawn_provider_turn_inner(
                 }
             }
 
-            // Write stdin concurrently with stdout/stderr readers (prevents >64 KiB pipe deadlocks).
-            let stdin_task = spec.stdin_prompt.and_then(|prompt_body| {
-                child.stdin.take().map(|stdin| {
-                    let mut payload = prompt_body.into_bytes();
-                    payload.push(b'\n');
-                    write_stdin_async(stdin, payload)
-                })
-            });
+            let claude_interactive_stdio = backend == Backend::Claude && program_override.is_none();
+            let (claude_stdin_tx, stdin_task) = if claude_interactive_stdio {
+                let prompt_body = spec.stdin_prompt.take().unwrap_or_default();
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+                let init_frame = serde_json::json!({
+                    "type": "control_request",
+                    "request_id": format!("init_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
+                    "request": { "subtype": "initialize" },
+                });
+                let user_frame = serde_json::json!({
+                    "type": "user",
+                    "message": { "role": "user", "content": prompt_body },
+                });
+                let _ = tx.send(format!("{init_frame}\n"));
+                let _ = tx.send(format!("{user_frame}\n"));
+                let task = child.stdin.take().map(|mut stdin| {
+                    tokio::spawn(async move {
+                        use tokio::io::AsyncWriteExt;
+                        while let Some(line) = rx.recv().await {
+                            if let Err(e) = stdin.write_all(line.as_bytes()).await {
+                                return Err(e);
+                            }
+                            if let Err(e) = stdin.flush().await {
+                                return Err(e);
+                            }
+                        }
+                        Ok(())
+                    })
+                });
+                (Some(tx), task)
+            } else {
+                // Write stdin concurrently with stdout/stderr readers (prevents >64 KiB pipe deadlocks).
+                let task = spec.stdin_prompt.and_then(|prompt_body| {
+                    child.stdin.take().map(|stdin| {
+                        let mut payload = prompt_body.into_bytes();
+                        payload.push(b'\n');
+                        write_stdin_async(stdin, payload)
+                    })
+                });
+                (None, task)
+            };
 
             let stdout = child.stdout.take();
             let stderr = child.stderr.take();
@@ -2469,6 +2518,10 @@ fn spawn_provider_turn_inner(
                                     break;
                                 }
                             }
+                            if store.provider_interactions.pending_count_for_session(&session_id) > 0 {
+                                watchdog.record_activity(std::time::Instant::now());
+                                continue;
+                            }
                             if backend == Backend::Cursor && cursor_norm.has_open_work() {
                                 watchdog.record_activity(std::time::Instant::now());
                                 continue;
@@ -2527,8 +2580,70 @@ fn spawn_provider_turn_inner(
                                     let mut batch_events: Vec<Event> = Vec::new();
                                     match backend {
                                         Backend::Claude => {
-                                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) {
-                                                if let Some(origin) = claude_interruption.consume(&v) {
+                                            let parsed_json = serde_json::from_str::<serde_json::Value>(line.trim()).ok();
+                                            if let Some(ref v) = parsed_json {
+                                                if v.get("type").and_then(|t| t.as_str()) == Some("control_request") {
+                                                    let req_id = v.get("request_id").and_then(|s| s.as_str()).unwrap_or("").to_string();
+                                                    let subtype = v.pointer("/request/subtype").and_then(|s| s.as_str()).unwrap_or("");
+                                                    if subtype == "can_use_tool" && !req_id.is_empty() {
+                                                        let tool_name = v.pointer("/request/tool_name").and_then(|s| s.as_str()).unwrap_or("").to_string();
+                                                        let tool_input = v.pointer("/request/input").cloned().unwrap_or_else(|| serde_json::json!({}));
+                                                        let tool_use_id = v.pointer("/request/tool_use_id").and_then(|s| s.as_str()).map(ToString::to_string);
+                                                        if tool_name == "AskUserQuestion" {
+                                                            let q_params = crate::claude_runner::claude_question_params(&tool_input);
+                                                            let (public, rx) = store.provider_interactions.register_with_prefix(
+                                                                "claudereq",
+                                                                session_id.clone(),
+                                                                claude_norm.provider_session_id.clone(),
+                                                                Some(run_id.clone()),
+                                                                tool_use_id,
+                                                                Some(600_000),
+                                                                "item/tool/requestUserInput".into(),
+                                                                q_params.clone(),
+                                                            );
+                                                            let iid = public.interaction_id.clone();
+                                                            store.emit_provider_interaction_requested(&session_id, Backend::Claude, &public);
+                                                            if let Some(tx_stdin) = claude_stdin_tx.clone() {
+                                                                let st_wait = store.clone();
+                                                                let sid_wait = session_id.clone();
+                                                                let rid_wait = run_id.clone();
+                                                                tokio::spawn(async move {
+                                                                    let reply = match tokio::time::timeout(std::time::Duration::from_secs(600), rx).await {
+                                                                        Ok(Ok(user_resp)) => crate::claude_runner::build_claude_ask_user_control_response(
+                                                                            &req_id,
+                                                                            &tool_input,
+                                                                            &q_params,
+                                                                            &user_resp,
+                                                                        ),
+                                                                        _ => {
+                                                                            if st_wait.provider_interactions.mark_expired(&sid_wait, &iid) {
+                                                                                st_wait.emit_provider_interaction_resolved(
+                                                                                    &sid_wait,
+                                                                                    Backend::Claude,
+                                                                                    &iid,
+                                                                                    Some(rid_wait),
+                                                                                    "dismissed",
+                                                                                );
+                                                                            }
+                                                                            crate::claude_runner::build_claude_deny_control_response(
+                                                                                &req_id,
+                                                                                "The user skipped this question.",
+                                                                                false,
+                                                                            )
+                                                                        }
+                                                                    };
+                                                                    let _ = tx_stdin.send(format!("{reply}\n"));
+                                                                });
+                                                            }
+                                                        } else if let Some(ref tx_stdin) = claude_stdin_tx {
+                                                            let allow = crate::claude_runner::build_claude_allow_control_response(&req_id, &tool_input);
+                                                            let _ = tx_stdin.send(format!("{allow}\n"));
+                                                        }
+                                                    }
+                                                    watchdog.record_activity(std::time::Instant::now());
+                                                    continue;
+                                                }
+                                                if let Some(origin) = claude_interruption.consume(v) {
                                                     let mut ev = Event {
                                                         event_type: "provider_interruption".into(),
                                                         run_id: Some(run_id.clone()),
@@ -2712,6 +2827,8 @@ fn spawn_provider_turn_inner(
                 }
             }
 
+            store.decline_pending_interactions_for_session(&session_id, backend);
+            drop(claude_stdin_tx);
             if let Some(t) = stdin_task {
                 t.abort();
             }

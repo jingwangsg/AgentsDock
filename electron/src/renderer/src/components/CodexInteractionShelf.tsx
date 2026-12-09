@@ -917,8 +917,12 @@ function parseQuestions(raw: JsonValue | undefined): AskQuestion[] {
       question: text,
       isOther: question.isOther === true,
       isSecret: question.isSecret === true,
-      multiSelect: question.multiSelect === true || question.multi_select === true,
+      multiSelect: question.multiSelect === true || question.multi_select === true || question.is_multi_select === true,
       options: arrayValue(question.options).flatMap(optionValue => {
+        if (typeof optionValue === 'string') {
+          const label = optionValue.trim()
+          return label ? [{ label, description: '' }] : []
+        }
         const option = recordValue(optionValue)
         const label = stringValue(option.label)
         return label ? [{ label, description: stringValue(option.description) }] : []
