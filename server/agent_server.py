@@ -64522,48 +64522,87 @@ def cursor_catalog_command(cmd: list[str]) -> str:
 
 GEMINI_HUB_CACHED_REQUEST_TIMEOUT_SECONDS = 4
 GEMINI_HUB_DIRECT_KEY_CACHE_LOCK = threading.Lock()
-# In-memory fallback for HUB_PROVIDER_INSTALL Gemini Inference Hub keys when the hub SSH auth relay
-# is unreachable. Never persisted to disk; cleared immediately if a reachable hub denies the grant
-# or omits directKey.
+# In-memory fallback for HUB_PROVIDER_INSTALL Gemini Inference Hub keys and live SSH relays
+# when the hub SSH auth relay is temporarily unreachable or congested. Never persisted to disk;
+# cleared immediately if a reachable hub denies the grant.
 GEMINI_HUB_DIRECT_KEY_CACHE: dict[str, str] = {}
+GEMINI_HUB_RELAY_CACHE: dict[str, tuple[int, str, bool, tuple[int, int] | None]] = {}
 
 
-def resolve_hub_gemini_route(*, require_antigravity: bool = False) -> dict[str, Any]:
+def resolve_hub_gemini_route(*, require_antigravity: bool = False, allow_cached_relay: bool = True) -> dict[str, Any]:
     cache_key = str(Path(HUB_PROVIDER_INSTALL).resolve()) if HUB_PROVIDER_INSTALL else None
     cached_key = ""
+    cached_relay = None
     if cache_key is not None:
         with GEMINI_HUB_DIRECT_KEY_CACHE_LOCK:
             cached_key = GEMINI_HUB_DIRECT_KEY_CACHE.get(cache_key, "")
-    can_use_cached = bool(cached_key) and not gemini_gateway.direct_in_cooldown()
-    timeout = GEMINI_HUB_CACHED_REQUEST_TIMEOUT_SECONDS if can_use_cached else 18
+            cached_relay = GEMINI_HUB_RELAY_CACHE.get(cache_key)
+    current_sig = hub_auth_socket_signature() if cache_key is not None else None
+    can_use_cached_direct = bool(cached_key) and not gemini_gateway.direct_in_cooldown()
+    can_use_cached_relay = (
+        allow_cached_relay
+        and cached_relay is not None
+        and cached_relay[0] > 0
+        and bool(cached_relay[1])
+        and (not require_antigravity or cached_relay[2])
+        and cached_relay[3] is not None
+        and current_sig == cached_relay[3]
+    )
+    can_use_cached = can_use_cached_direct or can_use_cached_relay
+    timeout = GEMINI_HUB_CACHED_REQUEST_TIMEOUT_SECONDS if can_use_cached else 30
     try:
         grant = hub_provider_auth.request(HUB_PROVIDER_INSTALL, BACKEND_GEMINI, timeout=timeout)
     except hub_provider_auth.HubTransportError:
-        if not can_use_cached:
+        relay_still_alive = (
+            can_use_cached_relay
+            and cached_relay is not None
+            and cached_relay[3] is not None
+            and hub_auth_socket_signature() == cached_relay[3]
+        )
+        if not (can_use_cached_direct or relay_still_alive):
             raise
-        logger.info("Using cached in-memory Gemini direct key while hub auth relay is unavailable")
-        return {"direct_key": cached_key, "relay": None, "relay_port": None, "relay_token": ""}
+        logger.info(
+            "Using cached in-memory Gemini hub route while hub auth relay is unavailable (direct=%s relay=%s)",
+            can_use_cached_direct,
+            relay_still_alive,
+        )
+        relay_tuple = (f"http://127.0.0.1:{cached_relay[0]}", cached_relay[1]) if relay_still_alive else None
+        return {
+            "direct_key": cached_key if can_use_cached_direct else "",
+            "relay": relay_tuple,
+            "relay_port": cached_relay[0] if relay_still_alive else None,
+            "relay_token": cached_relay[1] if relay_still_alive else "",
+        }
     except hub_provider_auth.HubLoginError:
-        # Reachable hub explicitly denied the grant: drop any cached direct key.
+        # Reachable hub explicitly denied the grant: drop any cached direct key and relay.
         if cache_key is not None:
             with GEMINI_HUB_DIRECT_KEY_CACHE_LOCK:
                 GEMINI_HUB_DIRECT_KEY_CACHE.pop(cache_key, None)
+                GEMINI_HUB_RELAY_CACHE.pop(cache_key, None)
         raise
     if require_antigravity and grant.get("supportsAntigravity") is not True:
         if cache_key is not None:
             with GEMINI_HUB_DIRECT_KEY_CACHE_LOCK:
                 GEMINI_HUB_DIRECT_KEY_CACHE.pop(cache_key, None)
+                GEMINI_HUB_RELAY_CACHE.pop(cache_key, None)
         raise gemini_agent_client.GeminiConfigurationError(
             "Update the hub: its Gemini gateway predates the Antigravity CLI.")
     direct_key = grant.get("directKey") or ""
     if direct_key and not gemini_gateway.CREDENTIAL_RE.fullmatch(direct_key):
         direct_key = ""
+    grant_sig = hub_auth_socket_signature() if cache_key is not None else None
     if cache_key is not None:
         with GEMINI_HUB_DIRECT_KEY_CACHE_LOCK:
             if direct_key:
                 GEMINI_HUB_DIRECT_KEY_CACHE[cache_key] = direct_key
             else:
                 GEMINI_HUB_DIRECT_KEY_CACHE.pop(cache_key, None)
+            GEMINI_HUB_RELAY_CACHE[cache_key] = (
+                grant["port"],
+                grant["accessToken"],
+                grant.get("supportsAntigravity") is True,
+                grant_sig,
+            )
     return {
         "direct_key": direct_key,
         "relay": (f"http://127.0.0.1:{grant['port']}", grant["accessToken"]),
@@ -64582,7 +64621,7 @@ async def open_gemini_turn_access(resources: ExitStack) -> dict[str, Any]:
     return resources.enter_context(gemini_gateway.open_gateway(
         direct_key=route["direct_key"],
         relay=route["relay"],
-        refresh_route=resolve_hub_gemini_route,
+        refresh_route=functools.partial(resolve_hub_gemini_route, allow_cached_relay=False),
     ))
 
 

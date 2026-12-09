@@ -3264,7 +3264,7 @@ pub async fn run_gemini_acp_turn(
                 }
             };
             let refresh_cb: RefreshRouteCallback = Arc::new(move || {
-                crate::hub_provider_auth::resolve_hub_gemini_route(&install, false).ok()
+                crate::hub_provider_auth::resolve_hub_gemini_route_fresh(&install, false).ok()
             });
             match GeminiGateway::start_with_routes(
                 route.direct_key,
@@ -4693,7 +4693,7 @@ pub async fn run_gemini_side_chat(
         .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, crate::hub_provider_auth::FAILURE.into()))?
         .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e.to_string()))?;
         let refresh_cb: RefreshRouteCallback = Arc::new(move || {
-            crate::hub_provider_auth::resolve_hub_gemini_route(&install, false).ok()
+            crate::hub_provider_auth::resolve_hub_gemini_route_fresh(&install, false).ok()
         });
         GeminiGateway::start_with_routes(route.direct_key, upstream_base, route.relay, Some(refresh_cb))
             .await

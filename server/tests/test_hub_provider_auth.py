@@ -1,8 +1,10 @@
 import asyncio
 import base64
 import json
+import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -629,8 +631,10 @@ class GeminiHubDirectKeyCacheTests(unittest.IsolatedAsyncioTestCase):
         self.path = auth.socket_path(self.install)
         self.addCleanup(shutil.rmtree, self.path.parent, True)
         self.addCleanup(server.GEMINI_HUB_DIRECT_KEY_CACHE.clear)
+        self.addCleanup(server.GEMINI_HUB_RELAY_CACHE.clear)
         self.addCleanup(server.gemini_gateway.mark_direct_reachable)
         server.GEMINI_HUB_DIRECT_KEY_CACHE.clear()
+        server.GEMINI_HUB_RELAY_CACHE.clear()
         server.gemini_gateway.mark_direct_reachable()
 
     async def start_relay(self, answer_seconds=None):
@@ -771,4 +775,175 @@ class GeminiHubDirectKeyCacheTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await self.end_relay(new_relay)
             await asyncio.wait_for(forward_new, 3)
+
+    async def test_congested_same_relay_falls_back_to_cached_relay_under_direct_cooldown_and_skips_closed_clients(self):
+        # 1. Closed queued clients are skipped without forwarding zombie requests over SSH.
+        gate = asyncio.Event()
+        calls = []
+
+        async def gated_issue(backend, previous, refresh):
+            calls.append(backend)
+            if len(calls) == 1:
+                await gate.wait()
+            return {
+                "accessToken": f"tok-{len(calls)}",
+                "port": 44123,
+                "supportsAntigravity": True,
+                "directKey": "nvapi-cached-direct-key",
+            }
+
+        relay = await self.start_relay()
+        forward = asyncio.create_task(auth.forward_requests(relay, "d" * 64, gated_issue))
+        try:
+            await wait_until(lambda: self.path.is_socket(), 5)
+            # First request holds remote_relay inside select waiting on hub.
+            first_req = asyncio.create_task(asyncio.to_thread(auth.request, self.install, "gemini", timeout=5))
+            await wait_until(lambda: len(calls) == 1, 5)
+
+            # Queue a zombie client that writes its request and immediately closes (simulating client timeout),
+            # followed by a live client that stays open.
+            zombie = socket.socket(socket.AF_UNIX)
+            zombie.connect(str(self.path))
+            zombie.sendall(b'["cursor", "", false]\n')
+            zombie.close()
+
+            live_req = asyncio.create_task(asyncio.to_thread(auth.request, self.install, "gemini", timeout=5))
+            await asyncio.sleep(0.1)
+            gate.set()
+            r_first = await first_req
+            r_live = await live_req
+            self.assertEqual(r_first["accessToken"], "tok-1")
+            self.assertEqual(r_live["accessToken"], "tok-2")
+            self.assertEqual(calls, ["gemini", "gemini"])
+        finally:
+            gate.set()
+            await self.end_relay(relay)
+            await asyncio.wait_for(forward, 3)
+
+        # 2. Verify live-same-socket cached relay fallback under direct cooldown,
+        # and fail-closed behavior on allow_cached_relay=False or socket death.
+        block_next = False
+        hold = asyncio.Event()
+
+        async def controllable_issue(backend, previous, refresh):
+            if block_next:
+                await hold.wait()
+            return {
+                "accessToken": "relay-live-tok",
+                "port": 44888,
+                "supportsAntigravity": True,
+                "directKey": "nvapi-live-key",
+            }
+
+        relay2 = await self.start_relay()
+        forward2 = asyncio.create_task(auth.forward_requests(relay2, "d" * 64, controllable_issue))
+        try:
+            await wait_until(lambda: self.path.is_socket(), 5)
+            with patch.object(server, "HUB_PROVIDER_INSTALL", self.install):
+                r_init = await asyncio.to_thread(server.resolve_hub_gemini_route, require_antigravity=True)
+                self.assertEqual(r_init["relay"], ("http://127.0.0.1:44888", "relay-live-tok"))
+
+                # Air-gapped OCI pod: direct is unreachable, and the SAME relay stalls behind uploads.
+                server.gemini_gateway.mark_direct_unreachable()
+                block_next = True
+                with patch.object(server, "GEMINI_HUB_CACHED_REQUEST_TIMEOUT_SECONDS", 0.25):
+                    fallback = await asyncio.to_thread(server.resolve_hub_gemini_route, require_antigravity=True)
+                    self.assertEqual(fallback["direct_key"], "")
+                    self.assertEqual(fallback["relay"], ("http://127.0.0.1:44888", "relay-live-tok"))
+
+                    # Explicit fresh route refresh must NOT return the cached relay.
+                    with patch.object(auth, "request", side_effect=auth.HubTransportError(auth.FAILURE)):
+                        with self.assertRaises(auth.HubTransportError):
+                            await asyncio.to_thread(
+                                server.resolve_hub_gemini_route,
+                                require_antigravity=True,
+                                allow_cached_relay=False,
+                            )
+        finally:
+            hold.set()
+            await self.end_relay(relay2)
+            await asyncio.wait_for(forward2, 3)
+
+        # Once the relay exits and unlinks its socket, air-gapped Gemini must fail closed.
+        with patch.object(server, "HUB_PROVIDER_INSTALL", self.install):
+            with self.assertRaises(auth.HubTransportError):
+                await asyncio.to_thread(server.resolve_hub_gemini_route, require_antigravity=True)
+
+    async def test_gemini_grant_bounds_slow_skill_sync_and_coalesces(self):
+        import remote_servers as rs
+
+        config_dir = self.install.parent / "hub-config"
+        config_dir.mkdir(mode=0o700, exist_ok=True)
+        (config_dir / "gemini-inference-key").write_text("nvapi-sync-test\n", encoding="utf-8")
+        (config_dir / "gemini-inference-key").chmod(0o600)
+
+        sync_calls = 0
+        release_sync = asyncio.Event()
+        sync_finished = asyncio.Event()
+
+        async def slow_skill_sync():
+            nonlocal sync_calls
+            sync_calls += 1
+            await release_sync.wait()
+            sync_finished.set()
+
+        class FakeProc:
+            def __init__(self, stdout: bytes = b""):
+                self.pid = 424242
+                self.returncode = 0
+                self._stdout = stdout
+
+            async def communicate(self):
+                return (self._stdout, b"")
+
+            def kill(self):
+                pass
+
+            async def wait(self):
+                return 0
+
+        async def fake_exec(*args, **kwargs):
+            if "-O" in args and "forward" in args:
+                return FakeProc(b"54321\n")
+            return FakeProc()
+
+        observed: list[dict] = []
+
+        async def fake_forward(_proc, _key, issue):
+            observed.append(await issue("gemini", "", False))
+            observed.append(await issue("gemini", "", False))
+            release_sync.set()
+            await asyncio.wait_for(sync_finished.wait(), 5)
+            raise asyncio.CancelledError()
+
+        remote = rs.RemoteServer(
+            id="rem123456789",
+            name="oci-test",
+            ssh_host="oci-test",
+            install_dir=".agentsdock-server",
+            remote_port=7850,
+            local_port=17850,
+            token="t" * 48,
+            created_at="2026-12-09T00:00:00Z",
+        )
+        tunnel = rs.Tunnel(remote, None, on_gemini_grant=slow_skill_sync)
+        started = asyncio.get_running_loop().time()
+        with patch.dict(os.environ, {"AGENTS_SERVER_CONFIG_DIR": str(config_dir)}), \
+                patch.object(rs.gemini_gateway, "hub_key", ""), \
+                patch.object(rs.asyncio, "create_subprocess_exec", fake_exec), \
+                patch.object(rs, "tell_group_killer", lambda *_a, **_kw: None), \
+                patch.object(rs, "kill_process_group", lambda *_a, **_kw: None), \
+                patch.object(rs.hub_provider_auth, "forward_requests", fake_forward):
+            with self.assertRaises(asyncio.CancelledError):
+                await tunnel._serve_provider_auth(rs.SSHRoute([], "oci-test", {}))
+        elapsed = asyncio.get_running_loop().time() - started
+
+        self.assertEqual(len(observed), 2)
+        self.assertEqual(observed[0]["port"], 54321)
+        self.assertEqual(observed[1]["port"], 54321)
+        # First grant bounds wait at 2.5s; second grant returns immediately while the in-flight
+        # sync continues in the background instead of duplicating or stacking timeouts.
+        self.assertLess(elapsed, 4.5)
+        self.assertEqual(sync_calls, 1)
+        self.assertTrue(sync_finished.is_set())
 

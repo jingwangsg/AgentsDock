@@ -20,7 +20,7 @@ pub const FAILURE: &str =
     "Hub provider login is unavailable. Check the hub login and its SSH connection.";
 pub const HUB_PROVIDER_AUTH_ACTION: &str =
     "Reconnect the hub or sign in on the hub, then click Recheck CLIs.";
-const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(18);
+const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const CACHED_REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
 const CURSOR_EXPIRY_MARGIN_SECS: f64 = 90.0;
 const CURSOR_FAST_PATH_MARGIN_SECS: f64 = 300.0;
@@ -91,11 +91,22 @@ pub struct GeminiHubGrant {
     pub direct_key: String,
 }
 
-// In-memory-only fallbacks when the hub SSH auth relay is temporarily unreachable.
+#[derive(Debug, Clone)]
+struct CachedGeminiGrant {
+    direct_key: String,
+    port: u16,
+    access_token: String,
+    supports_antigravity: bool,
+    socket_sig: Option<(u64, i128)>,
+}
+
+// In-memory-only fallbacks when the hub SSH auth relay is temporarily unreachable or congested.
 // Never persisted to disk; cleared immediately if a reachable hub denies a grant.
+static CODEX_GRANT_CACHE: LazyLock<Mutex<HashMap<PathBuf, (CodexHubGrant, String, f64)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 static CURSOR_TOKEN_CACHE: LazyLock<Mutex<HashMap<PathBuf, (String, f64)>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
-static GEMINI_DIRECT_KEY_CACHE: LazyLock<Mutex<HashMap<PathBuf, String>>> =
+static GEMINI_GRANT_CACHE: LazyLock<Mutex<HashMap<PathBuf, CachedGeminiGrant>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 // Cache resolved install paths so /api/health's socket_signature checks only stat /tmp
 // instead of calling canonicalize() on shared filesystems (Lustre/NFS) on every probe.
@@ -103,8 +114,9 @@ static CANONICAL_INSTALL_CACHE: LazyLock<Mutex<HashMap<PathBuf, PathBuf>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 pub fn clear_caches() {
+    CODEX_GRANT_CACHE.lock().clear();
     CURSOR_TOKEN_CACHE.lock().clear();
-    GEMINI_DIRECT_KEY_CACHE.lock().clear();
+    GEMINI_GRANT_CACHE.lock().clear();
     CANONICAL_INSTALL_CACHE.lock().clear();
 }
 
@@ -336,7 +348,49 @@ pub fn request_codex_grant(
     previous: &str,
     refresh: bool,
 ) -> Result<CodexHubGrant, HubAuthError> {
-    let val = request_raw_grant(install, "codex", previous, refresh, DEFAULT_REQUEST_TIMEOUT)?;
+    let key = cache_key(install);
+    let now = unix_now_secs();
+    let cached = if refresh {
+        None
+    } else {
+        let mut cache = CODEX_GRANT_CACHE.lock();
+        match cache.get(&key).cloned() {
+            Some((grant, identity, exp)) if exp > now + CURSOR_EXPIRY_MARGIN_SECS => {
+                if previous.is_empty() || identity == previous {
+                    Some((grant, exp))
+                } else {
+                    None
+                }
+            }
+            Some(_) => {
+                cache.remove(&key);
+                None
+            }
+            None => None,
+        }
+    };
+    let timeout = match &cached {
+        Some((_, exp)) if *exp > now + CURSOR_FAST_PATH_MARGIN_SECS => CACHED_REQUEST_TIMEOUT,
+        _ => DEFAULT_REQUEST_TIMEOUT,
+    };
+    let val = match request_raw_grant(install, "codex", previous, refresh, timeout) {
+        Ok(v) => v,
+        Err(HubAuthError::Transport(msg)) => {
+            if let Some((grant, exp)) = cached {
+                if exp > unix_now_secs() + CURSOR_EXPIRY_MARGIN_SECS {
+                    tracing::info!(
+                        "Using cached in-memory Codex hub token while hub auth relay is unavailable"
+                    );
+                    return Ok(grant);
+                }
+            }
+            return Err(HubAuthError::Transport(msg));
+        }
+        Err(err @ HubAuthError::Login(_)) => {
+            CODEX_GRANT_CACHE.lock().remove(&key);
+            return Err(err);
+        }
+    };
     let access_token = val
         .get("accessToken")
         .and_then(|v| v.as_str())
@@ -349,10 +403,24 @@ pub fn request_codex_grant(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| HubAuthError::Login(FAILURE.into()))?
         .to_string();
-    Ok(CodexHubGrant {
+    let grant = CodexHubGrant {
         access_token,
         chatgpt_account_id,
-    })
+    };
+    if let Ok(identity) = codex_identity(&grant.access_token) {
+        let exp = jwt_claims(&grant.access_token)
+            .ok()
+            .and_then(|c| c.get("exp").and_then(|v| v.as_f64()))
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+        let mut cache = CODEX_GRANT_CACHE.lock();
+        if exp > unix_now_secs() + CURSOR_EXPIRY_MARGIN_SECS {
+            cache.insert(key, (grant.clone(), identity, exp));
+        } else {
+            cache.remove(&key);
+        }
+    }
+    Ok(grant)
 }
 
 pub fn request_cursor_grant(
@@ -496,13 +564,42 @@ pub fn resolve_hub_gemini_route(
     install: &Path,
     require_antigravity: bool,
 ) -> Result<GatewayRouteUpdate, HubAuthError> {
+    resolve_hub_gemini_route_inner(install, require_antigravity, true)
+}
+
+/// Refreshes the Hub Gemini/Antigravity route without falling back to a previously cached
+/// SSH relay port (used by `GeminiGateway` after an actual relay failure).
+pub fn resolve_hub_gemini_route_fresh(
+    install: &Path,
+    require_antigravity: bool,
+) -> Result<GatewayRouteUpdate, HubAuthError> {
+    resolve_hub_gemini_route_inner(install, require_antigravity, false)
+}
+
+fn resolve_hub_gemini_route_inner(
+    install: &Path,
+    require_antigravity: bool,
+    allow_cached_relay: bool,
+) -> Result<GatewayRouteUpdate, HubAuthError> {
     let key = cache_key(install);
-    let cached_key = GEMINI_DIRECT_KEY_CACHE
-        .lock()
-        .get(&key)
-        .cloned()
-        .unwrap_or_default();
-    let can_use_cached = !cached_key.is_empty() && !crate::gemini_acp::direct_in_cooldown();
+    let cached = GEMINI_GRANT_CACHE.lock().get(&key).cloned();
+    let current_sig = socket_signature(install);
+    let can_use_cached_direct = cached
+        .as_ref()
+        .is_some_and(|c| !c.direct_key.is_empty())
+        && !crate::gemini_acp::direct_in_cooldown();
+    // load-bearing: `hub_provider_auth.py` keeps the same SSH reverse forward port and token for
+    // the lifetime of its Unix socket. Matching `socket_signature` lets air-gapped OCI pods reuse
+    // the live relay when active Gemini uploads temporarily congest the shared SSH auth channel.
+    let can_use_cached_relay = allow_cached_relay
+        && cached.as_ref().is_some_and(|c| {
+            c.port > 0
+                && !c.access_token.is_empty()
+                && (!require_antigravity || c.supports_antigravity)
+                && c.socket_sig.is_some()
+                && current_sig == c.socket_sig
+        });
+    let can_use_cached = can_use_cached_direct || can_use_cached_relay;
     let timeout = if can_use_cached {
         CACHED_REQUEST_TIMEOUT
     } else {
@@ -511,35 +608,53 @@ pub fn resolve_hub_gemini_route(
     let grant = match request_gemini_grant(install, timeout) {
         Ok(g) => g,
         Err(HubAuthError::Transport(msg)) => {
-            if can_use_cached {
-                tracing::info!(
-                    "Using cached in-memory Gemini direct key while hub auth relay is unavailable"
-                );
-                return Ok(GatewayRouteUpdate {
-                    direct_key: cached_key,
-                    relay: None,
-                });
+            if let Some(c) = cached {
+                let relay_still_alive = can_use_cached_relay
+                    && c.socket_sig.is_some()
+                    && socket_signature(install) == c.socket_sig;
+                if can_use_cached_direct || relay_still_alive {
+                    tracing::info!(
+                        direct = can_use_cached_direct,
+                        relay = relay_still_alive,
+                        "Using cached in-memory Gemini hub route while hub auth relay is unavailable"
+                    );
+                    return Ok(GatewayRouteUpdate {
+                        direct_key: if can_use_cached_direct {
+                            c.direct_key
+                        } else {
+                            String::new()
+                        },
+                        relay: relay_still_alive
+                            .then(|| (format!("http://127.0.0.1:{}", c.port), c.access_token)),
+                    });
+                }
             }
             return Err(HubAuthError::Transport(msg));
         }
         Err(err @ HubAuthError::Login(_)) => {
-            GEMINI_DIRECT_KEY_CACHE.lock().remove(&key);
+            GEMINI_GRANT_CACHE.lock().remove(&key);
             return Err(err);
         }
     };
     if require_antigravity && !grant.supports_antigravity {
-        GEMINI_DIRECT_KEY_CACHE.lock().remove(&key);
+        GEMINI_GRANT_CACHE.lock().remove(&key);
         return Err(HubAuthError::Login(
             "Update the hub: its Gemini gateway predates the Antigravity CLI.".into(),
         ));
     }
+    let grant_sig = socket_signature(install);
     {
-        let mut cache = GEMINI_DIRECT_KEY_CACHE.lock();
-        if !grant.direct_key.is_empty() {
-            cache.insert(key, grant.direct_key.clone());
-        } else {
-            cache.remove(&key);
-        }
+        let mut cache = GEMINI_GRANT_CACHE.lock();
+        cache.insert(
+            key,
+            CachedGeminiGrant {
+                direct_key: grant.direct_key.clone(),
+                port: grant.port,
+                access_token: grant.access_token.clone(),
+                supports_antigravity: grant.supports_antigravity,
+                socket_sig: grant_sig,
+            },
+        );
     }
     Ok(GatewayRouteUpdate {
         direct_key: grant.direct_key,
@@ -632,8 +747,14 @@ mod tests {
         assert_eq!(codex_identity(&tok).unwrap(), expected);
     }
 
+    // Serialize tests in this module that mutate process-global caches or direct cooldown state.
+    static TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
     #[test]
     fn relay_grants_cursor_cache_and_gemini_direct_fallback_work_and_evict_on_denial() {
+        let _guard = TEST_LOCK.lock();
+        crate::gemini_acp::mark_direct_reachable();
+        clear_caches();
         let install_dir = tempfile::tempdir().unwrap();
         let future_exp = unix_now_secs() + 3600.0;
         let codex_tok = make_jwt(&json!({
@@ -713,6 +834,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn socket_path_caches_canonicalized_install_dir() {
+        let _guard = TEST_LOCK.lock();
         let dir = tempfile::tempdir().unwrap();
         let real_dir = dir.path().join("real-install");
         let link_dir = dir.path().join("link-install");
@@ -729,5 +851,86 @@ mod tests {
         let p_link_after = socket_path(&link_dir);
         assert_eq!(p_link_after, p_real);
         clear_caches();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn congested_same_relay_falls_back_to_cached_gemini_relay_and_codex_grant_under_direct_cooldown() {
+        let _guard = TEST_LOCK.lock();
+        crate::gemini_acp::mark_direct_reachable();
+        clear_caches();
+        let install_dir = tempfile::tempdir().unwrap();
+        let future_exp = unix_now_secs() + 3600.0;
+        let codex_tok = make_jwt(&json!({
+            "sub": "sub-oci",
+            "exp": future_exp,
+            "https://api.openai.com/auth": { "chatgpt_account_id": "acct-oci" }
+        }));
+        let codex_tok_c = codex_tok.clone();
+        let stall = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stall_c = stall.clone();
+
+        let (sock_dir, _handle) = spawn_mock_relay(install_dir.path(), move |req| {
+            if stall_c.load(std::sync::atomic::Ordering::Acquire) {
+                std::thread::sleep(Duration::from_secs(10));
+            }
+            match req[0].as_str().unwrap_or("") {
+                "codex" => json!({ "accessToken": codex_tok_c, "chatgptAccountId": "acct-oci" }),
+                "gemini" => json!({
+                    "accessToken": "relay-oci-tok",
+                    "port": 38905,
+                    "supportsAntigravity": true,
+                    "directKey": "nvapi-oci-key"
+                }),
+                _ => json!({}),
+            }
+        });
+
+        // Populate both caches while relay is healthy, then mark direct egress unreachable (air-gapped OCI pod).
+        let route1 = resolve_hub_gemini_route(install_dir.path(), true).unwrap();
+        assert_eq!(route1.relay, Some(("http://127.0.0.1:38905".into(), "relay-oci-tok".into())));
+        let codex1 = request_codex_grant(install_dir.path(), "", false).unwrap();
+        assert_eq!(codex1.access_token, codex_tok);
+
+        crate::gemini_acp::mark_direct_unreachable(Duration::from_secs(300));
+        stall.store(true, std::sync::atomic::Ordering::Release);
+
+        // Same live relay socket is congested -> falls back cleanly in ~4s to cached relay & Codex grant.
+        let started = std::time::Instant::now();
+        let route_fallback = resolve_hub_gemini_route(install_dir.path(), true).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(8));
+        assert_eq!(route_fallback.direct_key, "");
+        assert_eq!(
+            route_fallback.relay,
+            Some(("http://127.0.0.1:38905".into(), "relay-oci-tok".into()))
+        );
+
+        let codex_fallback = request_codex_grant(install_dir.path(), "", false).unwrap();
+        assert_eq!(codex_fallback.access_token, codex_tok);
+
+        // Once the socket disappears (relay actually died), air-gapped Gemini must fail closed
+        // instead of reusing a dead forward port, while Codex still falls back on !refresh
+        // and fails closed on explicit refresh=true.
+        let _ = std::fs::remove_file(sock_dir.join("socket"));
+        assert!(matches!(
+            resolve_hub_gemini_route(install_dir.path(), true),
+            Err(HubAuthError::Transport(_))
+        ));
+        assert!(matches!(
+            resolve_hub_gemini_route_fresh(install_dir.path(), true),
+            Err(HubAuthError::Transport(_))
+        ));
+        assert_eq!(
+            request_codex_grant(install_dir.path(), "", false).unwrap().access_token,
+            codex_tok
+        );
+        assert!(matches!(
+            request_codex_grant(install_dir.path(), "", true),
+            Err(HubAuthError::Transport(_))
+        ));
+
+        crate::gemini_acp::mark_direct_reachable();
+        clear_caches();
+        let _ = std::fs::remove_dir_all(&sock_dir);
     }
 }

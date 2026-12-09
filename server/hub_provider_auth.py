@@ -80,7 +80,7 @@ def socket_path(install):
     return Path("/tmp") / f"agentsdock-auth-{os.getuid()}-{digest}" / "socket"
 
 
-def request(install, backend, previous="", refresh=False, *, timeout=18):
+def request(install, backend, previous="", refresh=False, *, timeout=30):
     path = socket_path(install)
     try:
         info = path.parent.lstat()
@@ -182,6 +182,15 @@ def remote_relay(install):
                             continue
                     except OSError:
                         continue
+                    # Skip forwarding zombie requests whose local client already timed out and
+                    # closed while queued in the listen backlog; PROBE closes intentionally.
+                    # Non-blocking select avoids Python's socketmodule timeout poll on conn.recv.
+                    if line != PROBE:
+                        try:
+                            if select.select([conn], [], [], 0)[0] and conn.recv(1, socket.MSG_PEEK) == b"":
+                                continue
+                        except OSError:
+                            continue
                     sys.stdout.buffer.write(line)
                     sys.stdout.buffer.flush()
                     # No answer: the connection to the hub is dead. Waiting on would keep the lock.

@@ -1685,14 +1685,24 @@ class Tunnel:
             resources = contextlib.ExitStack()
             control = str(Path(resources.enter_context(tempfile.TemporaryDirectory(prefix="ad-auth-", dir="/tmp"))) / "ssh")
             gemini_access = None
+            active_skill_sync: asyncio.Task[Any] | None = None
 
             async def issue(backend, previous, refresh):
-                nonlocal gemini_access
+                nonlocal gemini_access, active_skill_sync
                 if backend != "gemini":
                     return await self._issue_provider_grant(backend, previous, refresh)
                 if self._on_gemini_grant is not None:
-                    with suppress(Exception):
-                        await self._on_gemini_grant()
+                    # load-bearing: skill sync must never consume forward_requests's 15s grant
+                    # budget or head-of-line block other auth requests on this SSH relay.
+                    on_grant = self._on_gemini_grant
+                    if active_skill_sync is None or active_skill_sync.done():
+                        async def _run_skill_sync():
+                            with suppress(Exception):
+                                await on_grant()
+
+                        active_skill_sync = asyncio.create_task(_run_skill_sync())
+                        with suppress(Exception):
+                            await asyncio.wait_for(asyncio.shield(active_skill_sync), 2.5)
                 if gemini_access is None:
                     with contextlib.ExitStack() as opening:
                         gateway = opening.enter_context(gemini_gateway.open_gateway(config_dir))
