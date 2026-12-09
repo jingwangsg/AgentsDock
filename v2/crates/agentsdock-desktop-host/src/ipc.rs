@@ -2,7 +2,8 @@
 //! and `electron/src/preload/index.ts`.
 
 use crate::state::{
-    base64_decode, normalize_url, pct_encode, read_token_file, DesktopHostState, HubAuthMode,
+    base64_decode, derive_has_more, json_events_max_end_seq, normalize_timeline_snapshot,
+    normalize_url, pct_encode, read_token_file, DesktopHostState, HubAuthMode, TIMELINE_TAIL_LIMIT,
 };
 use anyhow::{anyhow, Result};
 use reqwest::Method;
@@ -62,26 +63,6 @@ fn build_query(pairs: &[(&str, Option<String>)]) -> String {
     } else {
         format!("?{}", parts.join("&"))
     }
-}
-
-fn json_events_max_end_seq(events: &[Value]) -> Option<u64> {
-    events
-        .iter()
-        .filter_map(|e| {
-            e.get("merged_through_seq")
-                .and_then(|s| s.as_u64())
-                .into_iter()
-                .chain(e.get("seq").and_then(|s| s.as_u64()))
-                .max()
-        })
-        .max()
-}
-
-fn derive_has_more(obj: &serde_json::Map<String, Value>) -> bool {
-    obj.get("hasMoreEvents").and_then(|v| v.as_bool()).unwrap_or(false)
-        || obj.get("has_more").and_then(|v| v.as_bool()).unwrap_or(false)
-        || obj.get("events_omitted_before").and_then(|v| v.as_u64()).unwrap_or(0) > 0
-        || obj.get("semantic_omitted_before").and_then(|v| v.as_u64()).unwrap_or(0) > 0
 }
 
 fn normalize_timeline_page(mut page: Value) -> Value {
@@ -1985,8 +1966,13 @@ async fn dispatch_sessions_and_workspace(state: &Arc<DesktopHostState>, channel:
     match channel {
         // ── Sessions ────────────────────────────────────────────────────────────────────────
         "sessions:list" => {
+            let pid = state.active_profile_id();
             let resp = state.hub_json(None, Method::GET, "/api/sessions?summary=true", None, HubAuthMode::Bearer).await?;
-            Ok(resp.get("sessions").cloned().unwrap_or_else(|| json!([])))
+            let sessions = resp.get("sessions").cloned().unwrap_or_else(|| json!([]));
+            if let Some(arr) = sessions.as_array() {
+                state.set_runtime_sessions(&pid, arr.clone());
+            }
+            Ok(sessions)
         }
         "sessions:list-with-provider-ids" => {
             let resp = state.hub_json(None, Method::GET, "/api/sessions", None, HubAuthMode::Bearer).await?;
@@ -2371,49 +2357,12 @@ async fn dispatch_sessions_and_workspace(state: &Arc<DesktopHostState>, channel:
                 .hub_json(
                     None,
                     Method::GET,
-                    &format!("/api/sessions/{}?limit=120&tail=true&visible=true", pct_encode(sid)),
+                    &format!("/api/sessions/{}?limit={TIMELINE_TAIL_LIMIT}&tail=true&visible=true", pct_encode(sid)),
                     None,
                     HubAuthMode::Bearer,
                 )
                 .await?;
-            let latest_seq = snap
-                .get("latest_seq")
-                .and_then(|v| v.as_u64())
-                .or_else(|| {
-                    snap.get("events")
-                        .and_then(|v| v.as_array())
-                        .and_then(|a| json_events_max_end_seq(a))
-                })
-                .unwrap_or(0);
-            if let Some(obj) = snap.as_object_mut() {
-                let queued = obj
-                    .get("queuedTurns")
-                    .or_else(|| obj.get("queued_turns"))
-                    .cloned()
-                    .unwrap_or_else(|| json!([]));
-                let files = obj
-                    .get("files")
-                    .cloned()
-                    .unwrap_or_else(|| json!([]));
-                let files_total = files.as_array().map(|a| a.len()).unwrap_or(0);
-                let has_more = derive_has_more(obj);
-                let events_total = obj
-                    .get("eventsTotal")
-                    .or_else(|| obj.get("event_count"))
-                    .or_else(|| obj.get("total"))
-                    .cloned();
-                obj.entry("queuedTurns".to_string()).or_insert(queued);
-                obj.entry("files".to_string()).or_insert(files);
-                obj.entry("filesTotal".to_string()).or_insert_with(|| json!(files_total));
-                obj.insert("has_more".to_string(), json!(has_more));
-                obj.insert("hasMoreEvents".to_string(), json!(has_more));
-                obj.entry("historyVerified".to_string()).or_insert_with(|| json!(true));
-                obj.entry("queuedAsOfSeq".to_string()).or_insert_with(|| json!(latest_seq));
-                obj.entry("cachedAt".to_string()).or_insert_with(|| json!(chrono::Utc::now().timestamp_millis()));
-                if let Some(total) = events_total {
-                    obj.entry("eventsTotal".to_string()).or_insert(total);
-                }
-            }
+            let latest_seq = normalize_timeline_snapshot(&mut snap, None, true);
             state.set_cached_timeline(&pid, sid, snap.clone());
             // load-bearing: Electron renderer's `app-store.ts` assumes `timeline:open` activates
             // the live session event stream (needed for `history_rewound` & live turn updates).
@@ -2562,7 +2511,7 @@ async fn dispatch_sessions_and_workspace(state: &Arc<DesktopHostState>, channel:
             let sid = arg_str(args, 0).to_string();
             let after = arg_u64(args, 1);
             state.set_selected_session(Some(sid.clone()));
-            state.subscribe_session_ws(sid, after);
+            state.subscribe_session_timeline(sid, after);
             Ok(json!(true))
         }
         "timeline:unsubscribe" => {

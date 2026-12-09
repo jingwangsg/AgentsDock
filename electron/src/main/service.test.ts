@@ -5409,6 +5409,124 @@ describe('split-chat timeline subscriptions', () => {
     expect(cache.snapshot('profile:a', 'chat')?.events).toEqual([fresh])
   })
 
+  it('defers timeline socket for stale cached chats and reconciles moderate or overflow catchup in one shot', async () => {
+    const toolEvents = (from: number, to: number): Event[] =>
+      Array.from({ length: to - from + 1 }, (_, index) => {
+        const seq = from + index
+        return seq % 2 === 1
+          ? { id: `tool-start-${seq}`, session_id: 'chat', seq, type: 'tool_started', ts: 'now', run_id: 'run-1', tool_id: `t-${seq}`, tool: { name: 'exec' } }
+          : { id: `tool-end-${seq}`, session_id: 'chat', seq, type: 'tool_finished', ts: 'now', run_id: 'run-1', tool_id: `t-${seq - 1}`, output: 'ok' }
+      })
+
+    // Case A: moderate stale lag (80 events > 8, <= 480) waits for one HTTP delta instead of streaming WS catchup.
+    const deltaDeferred = deferred<TimelinePage>()
+    const moderateSession: Session = { id: 'chat', title: 'Stale chat', backend: 'claude', latest_event_seq: 90 }
+    const old: Event = { id: 'old', session_id: 'chat', seq: 10, type: 'assistant_text', ts: 'now', text: 'Earlier' }
+    const moderateClient = fakeClient({
+      sessionPage: async () => deltaDeferred.promise,
+      stream: vi.fn((_id, _after, _onEvent, onState) => { onState(true); return vi.fn() })
+    })
+    const { service: moderateService } = createProfileService({ 'http://a.test:7850': [moderateClient] }, value => {
+      value.putSession('profile:a', moderateSession)
+      value.putEvents('profile:a', 'chat', [old])
+      value.putTimelineState('profile:a', 'chat', false, 10, 1, null, true)
+    })
+    Object.assign(moderateService, { validatedGeneration: 1 })
+    const moderateSend = vi.fn()
+    moderateService.addWindow({ isDestroyed: () => false, on: vi.fn(), webContents: { send: moderateSend } } as never)
+
+    await moderateService.subscribeTimeline('chat', 10)
+    await settleBackgroundWork()
+    expect(moderateClient.stream).not.toHaveBeenCalled()
+
+    deltaDeferred.resolve({
+      session: moderateSession,
+      events: toolEvents(11, 90),
+      queued_turns: [],
+      has_more: false,
+      latest_seq: 90,
+      events_omitted_after: 0
+    })
+    await settleBackgroundWork()
+    expect(moderateSend.mock.calls.filter(([name]) => name === 'server:event')).toHaveLength(0)
+    expect(moderateSend.mock.calls.filter(([name]) => name === 'server:timeline')).toHaveLength(1)
+    expect(moderateClient.stream).toHaveBeenCalledTimes(1)
+    expect(moderateClient.stream.mock.calls[0]?.[1]).toBe(90)
+
+    // Case B: overflow stale lag (690 events > 480) skips delta and fetches semantic tail directly in one shot.
+    const overflowDeferred = deferred<TimelinePage>()
+    const overflowSession: Session = { id: 'chat-big', title: 'Long stale chat', backend: 'claude', latest_event_seq: 700 }
+    const overflowOld: Event = { id: 'old-big', session_id: 'chat-big', seq: 10, type: 'assistant_text', ts: 'now', text: 'Earlier' }
+    const overflowClient = fakeClient({
+      sessionPage: vi.fn(async () => overflowDeferred.promise),
+      stream: vi.fn((_id, _after, _onEvent, onState) => { onState(true); return vi.fn() })
+    })
+    const { service: overflowService } = createProfileService({ 'http://a.test:7850': [overflowClient] }, value => {
+      value.putSession('profile:a', overflowSession)
+      value.putEvents('profile:a', 'chat-big', [overflowOld])
+      value.putTimelineState('profile:a', 'chat-big', false, 10, 1, null, true)
+    })
+    Object.assign(overflowService, { validatedGeneration: 1 })
+    const overflowSend = vi.fn()
+    overflowService.addWindow({ isDestroyed: () => false, on: vi.fn(), webContents: { send: overflowSend } } as never)
+
+    await overflowService.subscribeTimeline('chat-big', 10)
+    await settleBackgroundWork()
+    expect(overflowClient.stream).not.toHaveBeenCalled()
+    expect(overflowClient.sessionPage).toHaveBeenCalledWith('chat-big', expect.objectContaining({ tail: true, pageMode: 'semantic' }))
+
+    overflowDeferred.resolve({
+      session: overflowSession,
+      events: toolEvents(621, 700).map(ev => ({ ...ev, session_id: 'chat-big' })),
+      queued_turns: [],
+      has_more: true,
+      latest_seq: 700,
+      semantic_item_count: 40,
+      semantic_paging: true
+    })
+    await settleBackgroundWork()
+    expect(overflowSend.mock.calls.filter(([name]) => name === 'server:event')).toHaveLength(0)
+    expect(overflowSend.mock.calls.filter(([name]) => name === 'server:timeline')).toHaveLength(1)
+    expect(overflowClient.stream).toHaveBeenCalledTimes(1)
+    expect(overflowClient.stream.mock.calls[0]?.[1]).toBe(700)
+
+    // Case C: stale cached session metadata allows parallel WS, then suppresses surprise catchup floods past 8 events.
+    const burstDeferred = deferred<TimelinePage>()
+    const staleMetaSession: Session = { id: 'chat-burst', title: 'Stale meta', backend: 'claude' }
+    const burstOld: Event = { id: 'old-burst', session_id: 'chat-burst', seq: 10, type: 'assistant_text', ts: 'now', text: 'Earlier' }
+    let receiveBurst!: (event: Event) => void
+    const burstClient = fakeClient({
+      sessionPage: async () => burstDeferred.promise,
+      stream: vi.fn((_id, _after, onEvent, onState) => { receiveBurst = onEvent; onState(true); return vi.fn() })
+    })
+    const { service: burstService, cache: burstCache } = createProfileService({ 'http://a.test:7850': [burstClient] }, value => {
+      value.putSession('profile:a', staleMetaSession)
+      value.putEvents('profile:a', 'chat-burst', [burstOld])
+      value.putTimelineState('profile:a', 'chat-burst', false, 10, 1, null, true)
+    })
+    Object.assign(burstService, { validatedGeneration: 1 })
+    const burstSend = vi.fn()
+    burstService.addWindow({ isDestroyed: () => false, on: vi.fn(), webContents: { send: burstSend } } as never)
+
+    await burstService.subscribeTimeline('chat-burst', 10)
+    await settleBackgroundWork()
+    const burstEvents = toolEvents(11, 50).map(ev => ({ ...ev, session_id: 'chat-burst' }))
+    for (const ev of burstEvents) receiveBurst(ev)
+    expect(burstSend.mock.calls.filter(([name]) => name === 'server:event')).toHaveLength(8)
+
+    burstDeferred.resolve({
+      session: { ...staleMetaSession, latest_event_seq: 48 },
+      events: burstEvents.slice(0, 38),
+      queued_turns: [],
+      has_more: false,
+      latest_seq: 48,
+      events_omitted_after: 0
+    })
+    await settleBackgroundWork()
+    expect(burstSend.mock.calls.filter(([name]) => name === 'server:timeline')).toHaveLength(1)
+    expect(burstCache.snapshot('profile:a', 'chat-burst')?.events.at(-1)?.seq).toBe(50)
+  })
+
   it.each([false, true])('waits for fresh health before a disconnected chat socket retries (initially connected: %s)', async connected => {
     const stop = vi.fn()
     let emitState!: (connected: boolean, error?: string) => void

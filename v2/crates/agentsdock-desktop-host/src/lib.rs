@@ -3840,4 +3840,522 @@ mod tests {
             queries[1]
         );
     }
+
+    #[tokio::test]
+    async fn timeline_subscribe_reconciles_large_catchup_in_one_shot_without_streaming_old_events() {
+        use axum::{
+            extract::{ws::Message as AxMsg, RawQuery, WebSocketUpgrade},
+            routing::get,
+            Json, Router,
+        };
+        use parking_lot::Mutex;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let http_queries: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let ws_queries: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let server_latest = Arc::new(AtomicU64::new(10));
+
+        let http_q = Arc::clone(&http_queries);
+        let ws_q = Arc::clone(&ws_queries);
+        let latest_for_list = Arc::clone(&server_latest);
+        let latest_for_get = Arc::clone(&server_latest);
+
+        let make_tool_events = |from: u64, to: u64| -> Vec<Value> {
+            (from..=to)
+                .map(|seq| {
+                    if seq % 2 == 1 {
+                        json!({
+                            "id": format!("ev-{seq}"),
+                            "seq": seq,
+                            "session_id": "s1",
+                            "type": "tool_started",
+                            "run_id": "run-1",
+                            "tool_id": format!("tool-{seq}"),
+                            "tool": { "name": "exec" },
+                            "ts": "2026-12-09T00:00:00Z"
+                        })
+                    } else {
+                        json!({
+                            "id": format!("ev-{seq}"),
+                            "seq": seq,
+                            "session_id": "s1",
+                            "type": "tool_finished",
+                            "run_id": "run-1",
+                            "tool_id": format!("tool-{}", seq - 1),
+                            "output": "ok",
+                            "ts": "2026-12-09T00:00:00Z"
+                        })
+                    }
+                })
+                .collect()
+        };
+
+        let app = Router::new()
+            .route(
+                "/api/sessions",
+                get(move || {
+                    let latest = latest_for_list.load(Ordering::SeqCst);
+                    async move {
+                        Json(json!({
+                            "sessions": [{
+                                "id": "s1",
+                                "title": "Long Trace Chat",
+                                "backend": "claude",
+                                "latest_event_seq": latest,
+                                "history_revision": 0,
+                                "running": true
+                            }]
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/api/sessions/:sid",
+                get(move |RawQuery(q): RawQuery| {
+                    let q_str = q.unwrap_or_default();
+                    http_q.lock().push(q_str.clone());
+                    let latest = latest_for_get.load(Ordering::SeqCst);
+                    let tail_events = if q_str.contains("tail=true") {
+                        let start = latest.saturating_sub(119).max(1);
+                        make_tool_events(start, latest)
+                    } else {
+                        make_tool_events(1, latest.min(10))
+                    };
+                    async move {
+                        Json(json!({
+                            "session": {
+                                "id": "s1",
+                                "title": "Long Trace Chat",
+                                "backend": "claude",
+                                "latest_event_seq": latest,
+                                "history_revision": 0,
+                                "running": true
+                            },
+                            "events": tail_events,
+                            "queued_turns": [],
+                            "files": [{ "id": "f-1", "name": "report.md" }],
+                            "has_more": latest > 120,
+                            "events_omitted_before": latest.saturating_sub(120),
+                            "events_omitted_after": 0,
+                            "latest_seq": latest,
+                            "event_count": latest
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/api/sessions/:sid/events",
+                get(move |RawQuery(q): RawQuery, ws: WebSocketUpgrade| {
+                    let q_str = q.unwrap_or_default();
+                    ws_q.lock().push(q_str);
+                    async move {
+                        ws.protocols(["agentsdock-events-v1"]).on_upgrade(|mut s| async move {
+                            // Emit one genuinely new live event after the reconciled cursor.
+                            let _ = s
+                                .send(AxMsg::Text(
+                                    json!({
+                                        "id": "ev-611",
+                                        "seq": 611,
+                                        "session_id": "s1",
+                                        "type": "assistant_text",
+                                        "text": "live after catchup",
+                                        "ts": "2026-12-09T00:01:00Z"
+                                    })
+                                    .to_string(),
+                                ))
+                                .await;
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                        })
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = DesktopHostState::new(
+            dir.path().join("userdata"),
+            dir.path().join("renderer"),
+            "bridge-tok-catchup".into(),
+            Some(format!("http://{addr}")),
+            Some("tok-catchup".into()),
+        )
+        .unwrap();
+
+        // Initial open at seq=10, then switch away (unsubscribe).
+        let _ = ipc::dispatch_ipc(&state, "timeline:open", &[json!("s1")]).await.unwrap();
+        let _ = ipc::dispatch_ipc(&state, "timeline:unsubscribe", &[json!("s1")]).await.unwrap();
+
+        // Advance server by 600 tool-call events while chat is unsubscribed, refresh session list.
+        server_latest.store(610, Ordering::SeqCst);
+        let _ = ipc::dispatch_ipc(&state, "sessions:list", &[]).await.unwrap();
+        http_queries.lock().clear();
+        ws_queries.lock().clear();
+
+        let mut rx = state.event_tx.subscribe();
+        let _ = ipc::dispatch_ipc(&state, "timeline:subscribe", &[json!("s1"), json!(10)])
+            .await
+            .unwrap();
+
+        let mut timeline_updates = Vec::new();
+        let mut streamed_events = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+                if env.name == "server:timeline" {
+                    timeline_updates.push(env.payload);
+                } else if env.name == "server:event" {
+                    let done = env.payload["event"]["seq"].as_u64() == Some(611);
+                    streamed_events.push(env.payload);
+                    if done {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let got_http = http_queries.lock().clone();
+        let got_ws = ws_queries.lock().clone();
+        state.unsubscribe_session_ws("s1");
+        state.shutdown();
+        srv.abort();
+
+        assert_eq!(got_http.len(), 1, "overflow reopen must issue 1 direct tail request, got {got_http:?}");
+        assert!(got_http[0].contains("tail=true"), "expected direct tail=true, got {}", got_http[0]);
+        assert_eq!(timeline_updates.len(), 1, "expected one atomic server:timeline update");
+        assert_eq!(timeline_updates[0]["mode"], "replace");
+        assert_eq!(timeline_updates[0]["authoritative"], true);
+        assert_eq!(timeline_updates[0]["snapshot"]["latest_seq"], 610);
+        assert_eq!(got_ws.len(), 1, "expected 1 WS connection after HTTP reconcile, got {got_ws:?}");
+        assert!(got_ws[0].contains("after=610"), "WS must connect at reconciled cursor 610, got {}", got_ws[0]);
+        assert_eq!(
+            streamed_events.len(),
+            1,
+            "must emit ZERO historical server:event frames (only live seq=611), got {streamed_events:?}"
+        );
+        assert_eq!(streamed_events[0]["event"]["seq"], 611);
+    }
+
+    #[tokio::test]
+    async fn timeline_subscribe_reconciles_moderate_delta_and_reconnect_in_one_shot() {
+        use axum::{
+            extract::{ws::Message as AxMsg, RawQuery, WebSocketUpgrade},
+            routing::get,
+            Json, Router,
+        };
+        use parking_lot::Mutex;
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+        let http_queries: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let ws_queries: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let server_latest = Arc::new(AtomicU64::new(110));
+        let ws_count = Arc::new(AtomicUsize::new(0));
+
+        let http_q = Arc::clone(&http_queries);
+        let ws_q = Arc::clone(&ws_queries);
+        let latest_for_get = Arc::clone(&server_latest);
+        let latest_for_ws = Arc::clone(&server_latest);
+        let ws_count_c = Arc::clone(&ws_count);
+
+        let app = Router::new()
+            .route(
+                "/api/sessions/:sid",
+                get(move |RawQuery(q): RawQuery| {
+                    let q_str = q.unwrap_or_default();
+                    http_q.lock().push(q_str.clone());
+                    let latest = latest_for_get.load(Ordering::SeqCst);
+                    let after_param: u64 = q_str
+                        .split('&')
+                        .find_map(|p| p.strip_prefix("after="))
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0);
+                    let events: Vec<Value> = ((after_param + 1)..=latest)
+                        .map(|seq| {
+                            json!({
+                                "id": format!("ev-{seq}"),
+                                "seq": seq,
+                                "session_id": "s1",
+                                "type": if seq % 2 == 1 { "tool_started" } else { "tool_finished" },
+                                "run_id": "run-1",
+                                "tool_id": format!("t-{}", (seq + 1) / 2),
+                                "ts": "2026-12-09T00:00:00Z"
+                            })
+                        })
+                        .collect();
+                    async move {
+                        Json(json!({
+                            "session": {
+                                "id": "s1",
+                                "title": "Delta Chat",
+                                "backend": "claude",
+                                "latest_event_seq": latest,
+                                "history_revision": 0,
+                                "running": false
+                            },
+                            "events": events,
+                            "queued_turns": [],
+                            "has_more": false,
+                            "events_omitted_before": 0,
+                            "events_omitted_after": 0,
+                            "latest_seq": latest,
+                            "event_count": latest
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/api/sessions/:sid/events",
+                get(move |RawQuery(q): RawQuery, ws: WebSocketUpgrade| {
+                    let q_str = q.unwrap_or_default();
+                    ws_q.lock().push(q_str);
+                    let idx = ws_count_c.fetch_add(1, Ordering::SeqCst);
+                    let latest_ws = Arc::clone(&latest_for_ws);
+                    async move {
+                        ws.protocols(["agentsdock-events-v1"]).on_upgrade(move |mut s| async move {
+                            if idx == 0 {
+                                // Simulate sleep/disconnect while 150 more events happen on the server.
+                                latest_ws.store(260, Ordering::SeqCst);
+                                let _ = s.close().await;
+                            } else {
+                                let _ = s
+                                    .send(AxMsg::Text(
+                                        json!({
+                                            "id": "ev-261",
+                                            "seq": 261,
+                                            "session_id": "s1",
+                                            "type": "assistant_text",
+                                            "text": "after reconnect",
+                                            "ts": "2026-12-09T00:02:00Z"
+                                        })
+                                        .to_string(),
+                                    ))
+                                    .await;
+                                tokio::time::sleep(Duration::from_secs(5)).await;
+                            }
+                        })
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = DesktopHostState::new(
+            dir.path().join("userdata"),
+            dir.path().join("renderer"),
+            "bridge-tok-delta".into(),
+            Some(format!("http://{addr}")),
+            Some("tok-delta".into()),
+        )
+        .unwrap();
+
+        let mut rx = state.event_tx.subscribe();
+        let _ = ipc::dispatch_ipc(&state, "timeline:subscribe", &[json!("s1"), json!(10)])
+            .await
+            .unwrap();
+
+        let mut timeline_updates = Vec::new();
+        let mut streamed_events = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+                if env.name == "server:timeline" {
+                    timeline_updates.push(env.payload);
+                } else if env.name == "server:event" {
+                    let done = env.payload["event"]["seq"].as_u64() == Some(261);
+                    streamed_events.push(env.payload);
+                    if done {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let got_http = http_queries.lock().clone();
+        let got_ws = ws_queries.lock().clone();
+        state.unsubscribe_session_ws("s1");
+        state.shutdown();
+        srv.abort();
+
+        assert_eq!(got_http.len(), 2, "expected initial delta + reconnect delta HTTP calls, got {got_http:?}");
+        assert!(got_http[0].contains("after=10") && got_http[0].contains("tail=false"), "got {}", got_http[0]);
+        assert!(got_http[1].contains("after=110") && got_http[1].contains("tail=false"), "got {}", got_http[1]);
+        assert_eq!(timeline_updates.len(), 2, "expected 2 atomic merge updates (initial + reconnect)");
+        assert_eq!(timeline_updates[0]["mode"], "merge");
+        assert_eq!(timeline_updates[0]["snapshot"]["latest_seq"], 110);
+        assert_eq!(timeline_updates[0]["snapshot"]["events"].as_array().map(Vec::len), Some(100));
+        assert_eq!(timeline_updates[1]["mode"], "merge");
+        assert_eq!(timeline_updates[1]["snapshot"]["latest_seq"], 260);
+        assert_eq!(timeline_updates[1]["snapshot"]["events"].as_array().map(Vec::len), Some(150));
+        assert!(got_ws.len() >= 2, "expected 2 WS connects, got {got_ws:?}");
+        assert!(got_ws[0].contains("after=110"), "initial WS must start at 110, got {}", got_ws[0]);
+        assert!(got_ws[1].contains("after=260"), "reconnect WS must start at 260, got {}", got_ws[1]);
+        assert_eq!(streamed_events.len(), 1, "only live seq=261 should arrive via server:event");
+        assert_eq!(streamed_events[0]["event"]["seq"], 261);
+    }
+
+    #[tokio::test]
+    async fn desktop_host_e2e_real_server_stale_reopen_jumps_in_one_shot() {
+        let srv_dir = tempfile::tempdir().unwrap();
+        let server = RunningServer::start(agentsdock_server_rs::ServerOptions {
+            bind_http: "127.0.0.1:0".parse().unwrap(),
+            bind_quic: "127.0.0.1:0".parse().unwrap(),
+            state_dir: srv_dir.path().to_path_buf(),
+            auth_token: "live-catchup-token".to_string(),
+            server_name: "Catchup Hub".to_string(),
+        })
+        .await
+        .unwrap();
+
+        let data_dir = tempfile::tempdir().unwrap();
+        let ren_dir = tempfile::tempdir().unwrap();
+        std::fs::write(ren_dir.path().join("index.html"), "<!doctype html><html><body>OK</body></html>").unwrap();
+
+        let (port, bridge_token, state, tx) = start_async(
+            data_dir.path().to_path_buf(),
+            ren_dir.path().to_path_buf(),
+            Some(format!("http://{}", server.http_addr)),
+            Some("live-catchup-token".to_string()),
+        )
+        .await
+        .unwrap();
+
+        let client = reqwest::Client::new();
+        let base = format!("http://127.0.0.1:{port}");
+        let ipc_call = |channel: &'static str, args: Value| {
+            let client = client.clone();
+            let base = base.clone();
+            let tok = bridge_token.clone();
+            async move {
+                client
+                    .post(format!("{base}/__bridge/ipc"))
+                    .header("X-AgentsDock-Bridge-Token", &tok)
+                    .json(&json!({ "channel": channel, "args": args }))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json::<Value>()
+                    .await
+                    .unwrap()
+            }
+        };
+
+        assert_eq!(ipc_call("app:bootstrap", json!([])).await["ok"], true);
+        let created = ipc_call(
+            "sessions:create",
+            json!([{ "title": "Real Stale Trace", "backend": "claude", "cwd": srv_dir.path().to_string_lossy() }]),
+        )
+        .await;
+        assert_eq!(created["ok"], true);
+        let sid = created["result"]["id"].as_str().unwrap().to_string();
+
+        // Seed 4 initial events and open + unsubscribe so the chat is cached at seq=4.
+        let append_ev = |ev: Value| {
+            let parsed: agentsdock_proto::Event = serde_json::from_value(ev).unwrap();
+            server.store.append_event(&sid, parsed, 0).unwrap();
+        };
+        append_ev(json!({ "type": "turn_started", "run_id": "run-1", "prompt": "Start" }));
+        append_ev(json!({ "type": "reasoning_summary", "run_id": "run-1", "text": "Checking files" }));
+        append_ev(json!({ "type": "tool_started", "run_id": "run-1", "tool_id": "t0", "tool": { "name": "exec" } }));
+        append_ev(json!({ "type": "tool_finished", "run_id": "run-1", "tool_id": "t0", "output": "ok" }));
+
+        let open = ipc_call("timeline:open", json!([sid])).await;
+        assert_eq!(open["ok"], true);
+        assert_eq!(open["result"]["latest_seq"], 4);
+        assert_eq!(ipc_call("timeline:unsubscribe", json!([sid])).await["ok"], true);
+
+        // Append 100 real tool calls (200 events: seq=5..204) directly into the real RunningServer store.
+        for i in 1..=100u64 {
+            append_ev(json!({ "type": "tool_started", "run_id": "run-1", "tool_id": format!("t{i}"), "tool": { "name": "exec" } }));
+            append_ev(json!({ "type": "tool_finished", "run_id": "run-1", "tool_id": format!("t{i}"), "output": format!("ok {i}") }));
+        }
+        assert_eq!(ipc_call("sessions:list", json!([])).await["ok"], true);
+
+        // Subscribe to real SSE bridge and invoke real timeline:subscribe(sid, 4).
+        let mut rx = state.event_tx.subscribe();
+        assert_eq!(ipc_call("timeline:subscribe", json!([sid, 4])).await["ok"], true);
+
+        let mut mod_timelines = Vec::new();
+        let mut mod_events = Vec::new();
+        let mut live_seen = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(150), rx.recv()).await {
+                if env.name == "server:timeline" && env.payload["sessionId"] == sid {
+                    mod_timelines.push(env.payload);
+                } else if env.name == "server:event" && env.payload["event"]["session_id"] == sid {
+                    mod_events.push(env.payload);
+                } else if env.name == "server:sync" && env.payload["sessionId"] == sid && env.payload["state"] == "live" {
+                    live_seen = true;
+                    break;
+                }
+            }
+        }
+        assert!(live_seen, "expected server:sync live after one-shot moderate catchup");
+        assert_eq!(mod_timelines.len(), 1, "expected exactly 1 server:timeline merge for 200 events");
+        assert_eq!(mod_timelines[0]["mode"], "merge");
+        assert_eq!(mod_timelines[0]["snapshot"]["latest_seq"], 204);
+        assert_eq!(mod_timelines[0]["snapshot"]["events"].as_array().map(Vec::len), Some(200));
+        assert_eq!(mod_events.len(), 0, "must emit ZERO historical server:event frames for seq 5..204");
+
+        // Now verify a genuinely new live event (seq=205) still arrives immediately over WS!
+        append_ev(json!({ "type": "assistant_text", "run_id": "run-1", "text": "all done" }));
+        let mut got_live_205 = false;
+        let deadline2 = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline2 {
+            if let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(150), rx.recv()).await {
+                if env.name == "server:event" && env.payload["event"]["seq"].as_u64() == Some(205) {
+                    got_live_205 = true;
+                    break;
+                }
+            }
+        }
+        assert!(got_live_205, "live event seq=205 must stream immediately after catchup");
+
+        // Unsubscribe again, add 300 more tool calls (600 events: seq=206..805, overflow > 480),
+        // and confirm one-shot authoritative tail replace with ZERO historical server:event frames!
+        assert_eq!(ipc_call("timeline:unsubscribe", json!([sid])).await["ok"], true);
+        for i in 101..=400u64 {
+            append_ev(json!({ "type": "tool_started", "run_id": "run-1", "tool_id": format!("t{i}"), "tool": { "name": "exec" } }));
+            append_ev(json!({ "type": "tool_finished", "run_id": "run-1", "tool_id": format!("t{i}"), "output": format!("ok {i}") }));
+        }
+        assert_eq!(ipc_call("sessions:list", json!([])).await["ok"], true);
+        let mut rx2 = state.event_tx.subscribe();
+        assert_eq!(ipc_call("timeline:subscribe", json!([sid, 205])).await["ok"], true);
+
+        let mut ovf_timelines = Vec::new();
+        let mut ovf_events = Vec::new();
+        let mut live_seen2 = false;
+        let deadline3 = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline3 {
+            if let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(150), rx2.recv()).await {
+                if env.name == "server:timeline" && env.payload["sessionId"] == sid {
+                    ovf_timelines.push(env.payload);
+                } else if env.name == "server:event" && env.payload["event"]["session_id"] == sid {
+                    ovf_events.push(env.payload);
+                } else if env.name == "server:sync" && env.payload["sessionId"] == sid && env.payload["state"] == "live" {
+                    live_seen2 = true;
+                    break;
+                }
+            }
+        }
+        assert!(live_seen2, "expected server:sync live after one-shot overflow catchup");
+        assert_eq!(ovf_timelines.len(), 1, "expected exactly 1 server:timeline replace for 600 events");
+        assert_eq!(ovf_timelines[0]["mode"], "replace");
+        assert_eq!(ovf_timelines[0]["authoritative"], true);
+        assert_eq!(ovf_timelines[0]["snapshot"]["latest_seq"], 805);
+        assert_eq!(ovf_events.len(), 0, "must emit ZERO historical server:event frames for seq 206..805");
+
+        state.shutdown();
+        let _ = tx.send(());
+        server.shutdown();
+    }
 }

@@ -809,6 +809,12 @@ impl DesktopHostState {
             .unwrap_or_default()
     }
 
+    pub fn set_runtime_sessions(&self, profile_id: &str, sessions: Vec<Value>) {
+        let mut rts = self.runtimes.write();
+        let rt = rts.entry(profile_id.to_string()).or_default();
+        rt.sessions = sessions;
+    }
+
     pub fn set_runtime_jobs(&self, profile_id: &str, jobs: Vec<Value>) {
         let mut rts = self.runtimes.write();
         let rt = rts.entry(profile_id.to_string()).or_default();
@@ -959,12 +965,113 @@ impl DesktopHostState {
 
     pub fn set_cached_timeline(&self, profile_id: &str, session_id: &str, mut snap: Value) {
         if let Some(obj) = snap.as_object_mut() {
-            // load-bearing: cached copy is unverified so renderer still calls timeline:open to revalidate & subscribe WS.
+            // load-bearing: cached copy is marked unverified until timeline:subscribe or timeline:open reconciles with the server.
             obj.insert("historyVerified".to_string(), Value::Bool(false));
         }
         self.timeline_cache
             .write()
             .insert((profile_id.to_string(), session_id.to_string()), snap);
+    }
+
+    pub fn merge_cached_timeline(&self, profile_id: &str, session_id: &str, after: u64, delta_snap: &Value) {
+        const MAX_CACHED_EVENTS: usize = 500;
+        let key = (profile_id.to_string(), session_id.to_string());
+        let mut cache = self.timeline_cache.write();
+        let Some(existing) = cache.get_mut(&key) else {
+            return;
+        };
+        let existing_end_seq = existing
+            .get("latest_seq")
+            .and_then(|v| v.as_u64())
+            .into_iter()
+            .chain(
+                existing
+                    .get("events")
+                    .and_then(|v| v.as_array())
+                    .and_then(|a| json_events_max_end_seq(a)),
+            )
+            .max()
+            .unwrap_or(0);
+        // load-bearing: never splice a forward delta onto a cache entry whose tail stopped
+        // before `after` (for example after live WS events advanced only renderer memory),
+        // or a subsequent `timeline:cached` read would serve a silent hole in history.
+        if existing_end_seq < after {
+            cache.remove(&key);
+            return;
+        }
+        let Some(existing_obj) = existing.as_object_mut() else {
+            return;
+        };
+        let Some(delta_obj) = delta_snap.as_object() else {
+            return;
+        };
+
+        if let Some(sess) = delta_obj.get("session") {
+            if !sess.is_null() {
+                existing_obj.insert("session".to_string(), sess.clone());
+            }
+        }
+        if let Some(qt) = delta_obj.get("queuedTurns").or_else(|| delta_obj.get("queued_turns")) {
+            existing_obj.insert("queuedTurns".to_string(), qt.clone());
+        }
+        if let Some(as_of) = delta_obj.get("queuedAsOfSeq") {
+            existing_obj.insert("queuedAsOfSeq".to_string(), as_of.clone());
+        }
+        if let Some(total) = delta_obj.get("eventsTotal") {
+            if !total.is_null() {
+                existing_obj.insert("eventsTotal".to_string(), total.clone());
+            }
+        }
+        if let Some(latest) = delta_obj.get("latest_seq").and_then(|v| v.as_u64()) {
+            let prev = existing_obj.get("latest_seq").and_then(|v| v.as_u64()).unwrap_or(0);
+            existing_obj.insert("latest_seq".to_string(), json!(prev.max(latest)));
+        }
+
+        if let Some(new_events) = delta_obj.get("events").and_then(|v| v.as_array()) {
+            if !new_events.is_empty() {
+                let mut by_seq: std::collections::BTreeMap<u64, Value> = std::collections::BTreeMap::new();
+                let mut no_seq: Vec<Value> = Vec::new();
+                if let Some(prev_events) = existing_obj.get("events").and_then(|v| v.as_array()) {
+                    for ev in prev_events {
+                        if let Some(seq) = ev.get("seq").and_then(|v| v.as_u64()) {
+                            by_seq.insert(seq, ev.clone());
+                        } else {
+                            no_seq.push(ev.clone());
+                        }
+                    }
+                }
+                for ev in new_events {
+                    if let Some(seq) = ev.get("seq").and_then(|v| v.as_u64()) {
+                        let replace = match by_seq.get(&seq) {
+                            Some(prev) => {
+                                let prev_end = prev.get("merged_through_seq").and_then(|v| v.as_u64()).unwrap_or(seq).max(seq);
+                                let next_end = ev.get("merged_through_seq").and_then(|v| v.as_u64()).unwrap_or(seq).max(seq);
+                                next_end >= prev_end
+                            }
+                            None => true,
+                        };
+                        if replace {
+                            by_seq.insert(seq, ev.clone());
+                        }
+                    } else {
+                        no_seq.push(ev.clone());
+                    }
+                }
+                let mut merged: Vec<Value> = by_seq.into_values().collect();
+                merged.extend(no_seq);
+                if merged.len() > MAX_CACHED_EVENTS {
+                    let drop_count = merged.len() - MAX_CACHED_EVENTS;
+                    merged.drain(0..drop_count);
+                    existing_obj.insert("has_more".to_string(), Value::Bool(true));
+                    existing_obj.insert("hasMoreEvents".to_string(), Value::Bool(true));
+                    if let Some(first_seq) = merged.first().and_then(|e| e.get("seq")).cloned() {
+                        existing_obj.insert("nextTimelineBefore".to_string(), first_seq);
+                    }
+                }
+                existing_obj.insert("events".to_string(), Value::Array(merged));
+            }
+        }
+        existing_obj.insert("cachedAt".to_string(), json!(chrono::Utc::now().timestamp_millis()));
     }
 
     pub fn invalidate_cached_timeline(&self, profile_id: &str, session_id: &str) {
@@ -2173,7 +2280,127 @@ impl DesktopHostState {
         *self.runtime_retry_abort.lock() = Some(handle.abort_handle());
     }
 
+    async fn reconcile_timeline_http(
+        &self,
+        pid: &str,
+        sid: &str,
+        after: u64,
+    ) -> Result<ReconciledTimeline> {
+        let cached_before = self.get_cached_timeline(pid, sid);
+        let cached_history_rev = cached_before
+            .as_ref()
+            .and_then(|c| c.get("session"))
+            .and_then(|s| s.get("history_revision"))
+            .and_then(|v| v.as_u64());
+        let known_session = self.runtimes.read().get(pid).and_then(|rt| {
+            rt.sessions
+                .iter()
+                .find(|s| s.get("id").and_then(|v| v.as_str()) == Some(sid))
+                .cloned()
+        });
+        let known_latest_seq = known_session
+            .as_ref()
+            .and_then(|s| s.get("latest_event_seq"))
+            .and_then(|v| v.as_u64());
+        let known_history_rev = known_session
+            .as_ref()
+            .and_then(|s| s.get("history_revision"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+
+        let known_rewind =
+            known_history_rev > 0 && cached_history_rev.is_some_and(|c| c < known_history_rev);
+        let known_overflow = after > 0
+            && known_latest_seq.is_some_and(|latest| latest > after && latest - after > TIMELINE_DELTA_LIMIT);
+
+        let mut is_replace = after == 0 || known_rewind || known_overflow;
+        let tail_path = format!(
+            "/api/sessions/{}?limit={TIMELINE_TAIL_LIMIT}&tail=true&visible=true",
+            pct_encode(sid)
+        );
+        let mut snap = if is_replace {
+            self.hub_json(Some(pid), reqwest::Method::GET, &tail_path, None, HubAuthMode::Bearer)
+                .await?
+        } else {
+            let delta_path = format!(
+                "/api/sessions/{}?after={after}&limit={TIMELINE_DELTA_LIMIT}&tail=false&visible=true",
+                pct_encode(sid)
+            );
+            self.hub_json(Some(pid), reqwest::Method::GET, &delta_path, None, HubAuthMode::Bearer)
+                .await?
+        };
+
+        if !is_replace {
+            let omitted_after = snap
+                .get("events_omitted_after")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let resp_latest = snap
+                .get("latest_seq")
+                .and_then(|v| v.as_u64())
+                .into_iter()
+                .chain(
+                    snap.get("events")
+                        .and_then(|v| v.as_array())
+                        .and_then(|a| json_events_max_end_seq(a)),
+                )
+                .max();
+            let seq_regressed = resp_latest.is_some_and(|l| l < after);
+            let resp_history_rev = snap
+                .get("session")
+                .and_then(|s| s.get("history_revision"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let history_diverged =
+                resp_history_rev > 0 && cached_history_rev.is_some_and(|c| c < resp_history_rev);
+            if omitted_after > 0 || seq_regressed || history_diverged {
+                snap = self
+                    .hub_json(Some(pid), reqwest::Method::GET, &tail_path, None, HubAuthMode::Bearer)
+                    .await?;
+                is_replace = true;
+            }
+        }
+
+        let normalized_latest = normalize_timeline_snapshot(&mut snap, cached_before.as_ref(), is_replace);
+        let effective_latest_seq = if is_replace {
+            normalized_latest
+        } else {
+            normalized_latest.max(after)
+        };
+        let running = snap
+            .get("session")
+            .and_then(|s| s.get("running"))
+            .and_then(|v| v.as_bool());
+
+        if is_replace {
+            self.set_cached_timeline(pid, sid, snap.clone());
+        } else {
+            self.merge_cached_timeline(pid, sid, after, &snap);
+        }
+
+        Ok(ReconciledTimeline {
+            snapshot: snap,
+            latest_seq: effective_latest_seq,
+            mode: if is_replace { "replace" } else { "merge" },
+            authoritative: is_replace,
+            running,
+        })
+    }
+
     pub fn subscribe_session_ws(self: &Arc<Self>, session_id: String, after: Option<u64>) {
+        self.spawn_session_timeline_stream(session_id, after, false);
+    }
+
+    pub fn subscribe_session_timeline(self: &Arc<Self>, session_id: String, after: Option<u64>) {
+        self.spawn_session_timeline_stream(session_id, after, true);
+    }
+
+    fn spawn_session_timeline_stream(
+        self: &Arc<Self>,
+        session_id: String,
+        after: Option<u64>,
+        reconcile_initial: bool,
+    ) {
         self.unsubscribe_session_ws(&session_id);
         let state = Arc::clone(self);
         let sid = session_id.clone();
@@ -2193,6 +2420,8 @@ impl DesktopHostState {
                 .unwrap_or(false);
             let mut backoff_ms = 250u64;
             let mut power_rx = state.power_suspended_tx.subscribe();
+            let mut needs_http_reconcile = reconcile_initial;
+            let mut first_attempt = true;
 
             loop {
                 if state.profile_generation() != gen || state.active_profile_id() != pid {
@@ -2203,10 +2432,53 @@ impl DesktopHostState {
                         break;
                     }
                     backoff_ms = 250;
+                    needs_http_reconcile = true;
                     continue;
                 }
                 let Some(profile) = state.profile_by_id(&pid) else { break };
                 let ident = profile.server_identity.clone();
+
+                // Reconcile cached/reconnecting timelines through one HTTP delta/tail before
+                // dialing the event socket so stale chats jump straight to latest instead of
+                // visibly streaming historical tool calls one frame at a time.
+                if needs_http_reconcile {
+                    if first_attempt {
+                        state.emit(
+                            "server:sync",
+                            json!({
+                                "profileId": pid,
+                                "profileGeneration": gen,
+                                "serverIdentity": ident,
+                                "sessionId": sid,
+                                "state": "syncing",
+                            }),
+                        );
+                    }
+                    if let Ok(reconciled) = state.reconcile_timeline_http(&pid, &sid, last_seq).await {
+                        if state.profile_generation() != gen || state.active_profile_id() != pid {
+                            break;
+                        }
+                        last_seq = reconciled.latest_seq;
+                        if let Some(running) = reconciled.running {
+                            active_session = running;
+                        }
+                        state.emit(
+                            "server:timeline",
+                            json!({
+                                "profileId": pid,
+                                "profileGeneration": gen,
+                                "serverIdentity": ident,
+                                "sessionId": sid,
+                                "snapshot": reconciled.snapshot,
+                                "source": "server",
+                                "mode": reconciled.mode,
+                                "authoritative": reconciled.authoritative,
+                            }),
+                        );
+                    }
+                }
+                first_attempt = false;
+
                 let path = format!(
                     "/api/sessions/{}/events?after={last_seq}&visible=true&reasoning_stream=true&reasoning_text=true",
                     pct_encode(&sid)
@@ -2363,9 +2635,11 @@ impl DesktopHostState {
                                             last_seq = seq;
                                         }
                                     }
-                                    match ev.get("type").and_then(|t| t.as_str()).unwrap_or("") {
+                                    let ev_type = ev.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                                    match ev_type {
                                         "turn_started" => active_session = true,
                                         "turn_finished" | "turn_stopped" | "error" => active_session = false,
+                                        "history_rewound" => state.invalidate_cached_timeline(&pid, &sid),
                                         _ => {}
                                     }
                                     let active_run_id = if active_session {
@@ -2388,6 +2662,7 @@ impl DesktopHostState {
                                 _ => {}
                             }
                         }
+                        needs_http_reconcile = true;
                         if opened_at.elapsed() >= Duration::from_secs(10) {
                             backoff_ms = 250;
                         }
@@ -2409,6 +2684,7 @@ impl DesktopHostState {
                         );
                     }
                     Err(_) => {
+                        needs_http_reconcile = true;
                         if state.profile_generation() != gen || state.active_profile_id() != pid {
                             break;
                         }
@@ -4288,4 +4564,149 @@ fn extract_content_disposition_filename(header_val: &str) -> Option<String> {
         }
     }
     None
+}
+
+pub(crate) const TIMELINE_TAIL_LIMIT: u64 = 120;
+pub(crate) const TIMELINE_DELTA_LIMIT: u64 = 480;
+
+struct ReconciledTimeline {
+    snapshot: Value,
+    latest_seq: u64,
+    mode: &'static str,
+    authoritative: bool,
+    running: Option<bool>,
+}
+
+pub(crate) fn json_events_max_end_seq(events: &[Value]) -> Option<u64> {
+    events
+        .iter()
+        .filter_map(|e| {
+            e.get("merged_through_seq")
+                .and_then(|s| s.as_u64())
+                .into_iter()
+                .chain(e.get("seq").and_then(|s| s.as_u64()))
+                .max()
+        })
+        .max()
+}
+
+pub(crate) fn derive_has_more(obj: &serde_json::Map<String, Value>) -> bool {
+    obj.get("hasMoreEvents").and_then(|v| v.as_bool()).unwrap_or(false)
+        || obj.get("has_more").and_then(|v| v.as_bool()).unwrap_or(false)
+        || obj.get("events_omitted_before").and_then(|v| v.as_u64()).unwrap_or(0) > 0
+        || obj.get("semantic_omitted_before").and_then(|v| v.as_u64()).unwrap_or(0) > 0
+}
+
+pub(crate) fn normalize_timeline_snapshot(
+    snap: &mut Value,
+    cached_before: Option<&Value>,
+    is_replace: bool,
+) -> u64 {
+    let latest_seq = snap
+        .get("latest_seq")
+        .and_then(|v| v.as_u64())
+        .into_iter()
+        .chain(
+            snap.get("events")
+                .and_then(|v| v.as_array())
+                .and_then(|a| json_events_max_end_seq(a)),
+        )
+        .max()
+        .unwrap_or(0);
+    if let Some(obj) = snap.as_object_mut() {
+        let queued = obj
+            .get("queuedTurns")
+            .or_else(|| obj.get("queued_turns"))
+            .cloned()
+            .unwrap_or_else(|| json!([]));
+        let (files, files_total) = if is_replace {
+            let files = obj
+                .get("files")
+                .filter(|v| v.is_array())
+                .cloned()
+                .or_else(|| {
+                    cached_before
+                        .and_then(|c| c.get("files"))
+                        .filter(|v| v.is_array())
+                        .cloned()
+                })
+                .unwrap_or_else(|| json!([]));
+            let count = files.as_array().map(|a| a.len()).unwrap_or(0);
+            (files, count)
+        } else {
+            let files = obj
+                .get("files")
+                .filter(|v| v.is_array())
+                .cloned()
+                .unwrap_or_else(|| json!([]));
+            let count = obj
+                .get("files")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                .or_else(|| {
+                    cached_before
+                        .and_then(|c| c.get("filesTotal"))
+                        .and_then(|v| v.as_u64())
+                        .map(|n| n as usize)
+                })
+                .unwrap_or(0);
+            (files, count)
+        };
+        let has_more = if is_replace {
+            derive_has_more(obj)
+        } else {
+            let prev_has_more = cached_before
+                .and_then(|c| c.as_object())
+                .map(derive_has_more)
+                .unwrap_or(false);
+            prev_has_more || derive_has_more(obj)
+        };
+        let events_total = obj
+            .get("eventsTotal")
+            .or_else(|| obj.get("event_count"))
+            .or_else(|| obj.get("total"))
+            .filter(|v| !v.is_null())
+            .cloned()
+            .or_else(|| {
+                if is_replace {
+                    None
+                } else {
+                    cached_before
+                        .and_then(|c| c.get("eventsTotal"))
+                        .filter(|v| !v.is_null())
+                        .cloned()
+                }
+            });
+        if is_replace {
+            let next_before = if has_more {
+                obj.get("next_before")
+                    .filter(|v| !v.is_null())
+                    .or_else(|| obj.get("before").filter(|v| !v.is_null()))
+                    .or_else(|| {
+                        obj.get("events")
+                            .and_then(|v| v.as_array())
+                            .and_then(|a| a.first())
+                            .and_then(|e| e.get("seq"))
+                    })
+                    .cloned()
+                    .unwrap_or(Value::Null)
+            } else {
+                Value::Null
+            };
+            obj.insert("nextTimelineBefore".to_string(), next_before);
+        }
+        obj.insert("queuedTurns".to_string(), queued);
+        obj.insert("files".to_string(), files);
+        obj.insert("filesTotal".to_string(), json!(files_total));
+        obj.insert("has_more".to_string(), json!(has_more));
+        obj.insert("hasMoreEvents".to_string(), json!(has_more));
+        obj.insert("historyVerified".to_string(), json!(true));
+        obj.insert("queuedAsOfSeq".to_string(), json!(latest_seq));
+        obj.insert("cachedAt".to_string(), json!(chrono::Utc::now().timestamp_millis()));
+        obj.insert("latest_seq".to_string(), json!(latest_seq));
+        if let Some(total) = events_total {
+            obj.insert("eventsTotal".to_string(), total);
+        }
+    }
+    latest_seq
 }

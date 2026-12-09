@@ -436,9 +436,108 @@ try {
   assert.equal(reopenRewoundReqs.length, 1, 'reopening previously opened rewound chat uses a single delta request')
   assert.equal(reopenRewoundReqs[0]?.query.get('after'), '40', 'recorded historyRevision prevents false knownRewind full-tail refetch')
 
+  // ── Scenario 6: Stale cached chat with moderate lag (> 8, <= TAIL_LIMIT) waits for one-shot HTTP delta ──
+  // Evict chat-2 from warm streams via background/foreground cycle, then advance server chat-2 by 120 events.
+  appState.__emitAppState('background')
+  appState.__emitAppState('active')
+  await waitFor(() => useAppStore.getState().syncStatus === 'live', 'foreground recovery before stale chat-2 test')
+  const staleChat2 = sessionOf('chat-2', 125)
+  sessionsById.set('chat-2', staleChat2)
+  useAppStore.setState(state => ({
+    sessions: state.sessions.map(item => item.id === 'chat-2' ? staleChat2 : item),
+  }))
+  let releaseChat2Page!: () => void
+  holdSessionPage = {
+    sessionId: 'chat-2',
+    promise: new Promise<void>(resolve => { releaseChat2Page = resolve }),
+    release: () => releaseChat2Page(),
+  }
+  const chat2WsBefore = timelineSocketsFor('chat-2').length
+  const chat2ObservedSeqs: Array<number | undefined> = []
+  let lastChat2Snap = useAppStore.getState().snapshots['chat-2']
+  const unsubChat2 = useAppStore.subscribe(state => {
+    if (state.snapshots['chat-2'] !== lastChat2Snap) {
+      lastChat2Snap = state.snapshots['chat-2']
+      chat2ObservedSeqs.push(lastChat2Snap?.latestSeq)
+    }
+  })
+  const staleSelectPromise = useAppStore.getState().selectSession('chat-2')
+  await waitFor(
+    () => requests.some(r => r.pathname === '/api/sessions/chat-2' && r.query.get('after') === '5'),
+    'stale chat-2 must issue HTTP delta request',
+  )
+  assert.equal(
+    timelineSocketsFor('chat-2').length,
+    chat2WsBefore,
+    'stale cached chat with catchup backlog must NOT open WS at old cursor before HTTP delta resolves',
+  )
+  holdSessionPage.release()
+  holdSessionPage = null
+  await staleSelectPromise
+  unsubChat2()
+  assert.deepEqual(
+    chat2ObservedSeqs,
+    [5, 125],
+    `stale cached chat must paint cache (5) then jump straight to 125 with zero intermediate ticks (got ${JSON.stringify(chat2ObservedSeqs)})`,
+  )
+  assert.equal(useAppStore.getState().snapshots['chat-2']?.latestSeq, 125)
+  assert.equal(
+    new URL(timelineSocketsFor('chat-2').at(-1)!.url).searchParams.get('after'),
+    '125',
+    'WS opens at reconciled latest seq after one-shot HTTP delta',
+  )
+
+  // ── Scenario 7: Stale session metadata causing a surprise WS catchup burst buffers past 8 events ──
+  // Keep chat-3 cached at seq=5 with stale session metadata latest_event_seq=5, while server actually has seq=60.
+  appState.__emitAppState('background')
+  appState.__emitAppState('active')
+  await waitFor(() => useAppStore.getState().syncStatus === 'live', 'foreground recovery before burst test')
+  const staleMetaChat3 = sessionOf('chat-3', 5)
+  sessionsById.set('chat-3', sessionOf('chat-3', 60))
+  useAppStore.setState(state => ({
+    sessions: state.sessions.map(item => item.id === 'chat-3' ? staleMetaChat3 : item),
+  }))
+  let releaseChat3Page!: () => void
+  holdSessionPage = {
+    sessionId: 'chat-3',
+    promise: new Promise<void>(resolve => { releaseChat3Page = resolve }),
+    release: () => releaseChat3Page(),
+  }
+  const chat3WsBefore = timelineSocketsFor('chat-3').length
+  let chat3SnapshotUpdatesDuringBurst = 0
+  let lastChat3Snap = useAppStore.getState().snapshots['chat-3']
+  const unsubChat3 = useAppStore.subscribe(state => {
+    if (state.snapshots['chat-3'] !== lastChat3Snap) {
+      lastChat3Snap = state.snapshots['chat-3']
+      chat3SnapshotUpdatesDuringBurst += 1
+    }
+  })
+  const burstSelectPromise = useAppStore.getState().selectSession('chat-3')
+  await waitFor(
+    () => timelineSocketsFor('chat-3').length === chat3WsBefore + 1 && useAppStore.getState().syncStatus === 'live',
+    'chat-3 with stale zero-lag metadata starts parallel WS',
+  )
+  const burstSocket = timelineSocketsFor('chat-3').at(-1)!
+  for (let seq = 6; seq <= 62; seq += 1) {
+    burstSocket.emitMessage(eventOf('chat-3', seq, `catchup ${seq}`))
+  }
+  assert.ok(
+    chat3SnapshotUpdatesDuringBurst <= 9,
+    `surprise WS catchup burst must buffer past live budget instead of committing 57 renders (got ${chat3SnapshotUpdatesDuringBurst})`,
+  )
+  holdSessionPage.release()
+  holdSessionPage = null
+  await burstSelectPromise
+  unsubChat3()
+  assert.equal(
+    useAppStore.getState().snapshots['chat-3']?.latestSeq,
+    62,
+    'buffered WS events newer than HTTP page (seq 61..62) are folded into the single HTTP reconcile commit',
+  )
+
   unsubscribeStatus()
   appState.__emitAppState('background')
-  console.log('reopen sync, warm stream pool, parallel reconcile, and non-semantic caching regressions passed')
+  console.log('reopen sync, warm stream pool, parallel reconcile, one-shot stale catchup, and non-semantic caching regressions passed')
 } finally {
   globalThis.setInterval = originalSetInterval
   globalThis.WebSocket = originalWebSocket

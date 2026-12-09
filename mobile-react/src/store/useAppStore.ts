@@ -160,6 +160,10 @@ const MIN_API_CONTRACT = 8
 const SEMANTIC_PAGING_API_CONTRACT = 9
 const TAIL_LIMIT = 240
 const SEMANTIC_TAIL_LIMIT = 20
+// Maximum known sequence lag (and immediate WS event budget while HTTP reconcile is in flight)
+// for racing a cached timeline WebSocket against HTTP. Larger gaps wait for one-shot HTTP
+// delta/tail reconciliation so historical tool calls never visibly tick upward one by one.
+const PARALLEL_STREAM_MAX_KNOWN_LAG = 8
 const SEMANTIC_OLDER_LIMIT = 96
 const LEGACY_OLDER_LIMIT = 240
 const OLDER_TARGET_EVENTS = 96
@@ -186,6 +190,10 @@ interface TimelineStreamEntry {
   latestSeq: number
   /** Highest seq already applied from HTTP reconcile so lagging WS catchup skips duplicates. */
   reconciledThrough: number | null
+  /** True while an HTTP reconcile is in flight alongside a parallel WS opened on cached selection. */
+  reconciling: boolean
+  reconcileAppliedCount: number
+  bufferedDuringReconcile: Event[]
   idleTimer: ReturnType<typeof setTimeout> | null
 }
 
@@ -2778,10 +2786,22 @@ export const useAppStore = create<AppState>((set, get) => ({
       const exposeProgress = !streamIsLive && (fullTail || get().syncStatus !== 'live')
       if (exposeProgress) set({ syncSessionId: sessionId, syncStatus: 'syncing', syncError: null })
       const releaseSyncPriority = scope.client.enterSyncPriority()
-      // Cached chats with events can start their WebSocket handshake in parallel with the HTTP delta
-      // read (like desktop service.ts), cutting open latency from RTT(HTTP) + RTT(WS) to max/min.
-      if (!fullTail && existingAtStart?.events.length && after > 0 && !hasSelectedStream(sessionId)) {
-        startSelectedStream(sessionId, after, set, get)
+      const knownSessionAtStart = get().sessions.find(value => value.id === sessionId)
+      const knownLag = knownSessionAtStart?.latest_event_seq != null
+        ? Math.max(0, knownSessionAtStart.latest_event_seq - after)
+        : 0
+      // Caught-up cached chats can start their WebSocket handshake in parallel with the HTTP delta
+      // read on foreground selection, cutting open latency from RTT(HTTP) + RTT(WS) to max/min.
+      // Stale chats with a catchup backlog or foreground/recovery wakes wait for the one-shot HTTP
+      // delta/tail so historical tool calls jump straight to latest instead of visibly climbing.
+      const startParallelStream = !fullTail
+        && reason === 'selection'
+        && knownLag <= PARALLEL_STREAM_MAX_KNOWN_LAG
+        && Boolean(existingAtStart?.events.length)
+        && after > 0
+        && !hasSelectedStream(sessionId)
+      if (startParallelStream) {
+        startSelectedStream(sessionId, after, set, get, { reconciling: true })
       }
       try {
         let fullTailSemanticPaging: boolean | null = existingAtStart?.semanticPaging ?? null
@@ -2810,17 +2830,29 @@ export const useAppStore = create<AppState>((set, get) => ({
         const pageReportsRunning = page.session.running === true
           && (page.session.latest_event_seq ?? 0) >= currentLatestSeq
         const now = Date.now()
-        const next = snapshotFromPage(current, page, {
+        const bufferedDuringReconcile = selectedStream?.sessionId === sessionId
+          ? selectedStream.bufferedDuringReconcile.splice(0)
+          : []
+        if (selectedStream?.sessionId === sessionId) {
+          selectedStream.reconciling = false
+          selectedStream.reconcileAppliedCount = 0
+        }
+        let next = snapshotFromPage(current, page, {
           session: reconciledSession, fetchedFullTail, fullTailSemanticPaging, historyDiverged, eventIdsAtStart,
         })
+        const pageThrough = page.latest_seq ?? next.latestSeq ?? after
+        if (bufferedDuringReconcile.length && !historyDiverged && (page.latest_seq ?? after) >= after) {
+          const newerBuffered = bufferedDuringReconcile.filter(ev => eventEndSeq(ev) > pageThrough)
+          if (newerBuffered.length) next = ingestSnapshot(next, { events: newerBuffered })
+        }
         const needsStreamRestart = hasSelectedStream(sessionId) && (
           historyDiverged
           || (page.latest_seq ?? after) < after
+          || (fetchedFullTail && bufferedDuringReconcile.length > 0)
         )
         if (needsStreamRestart) {
           stopTimelineStream(sessionId)
         } else if (selectedStream?.sessionId === sessionId) {
-          const pageThrough = page.latest_seq ?? next.latestSeq ?? after
           selectedStream.reconciledThrough = Math.max(selectedStream.reconciledThrough ?? 0, pageThrough)
         }
         set(state => {
@@ -2883,6 +2915,21 @@ export const useAppStore = create<AppState>((set, get) => ({
       } catch (error) {
         if (NativeAppState.currentState !== 'active') return
         if (isStaleConnectionError(error, scope) || epoch !== selectionEpoch || get().selectedSessionId !== sessionId) return
+        const bufferedOnError = selectedStream?.sessionId === sessionId
+          ? selectedStream.bufferedDuringReconcile.splice(0)
+          : []
+        if (selectedStream?.sessionId === sessionId) {
+          selectedStream.reconciling = false
+          selectedStream.reconcileAppliedCount = 0
+        }
+        if (bufferedOnError.length) {
+          set(state => {
+            const snapshot = state.snapshots[sessionId]
+            if (!snapshot) return {}
+            const next = ingestSnapshot(snapshot, { events: bufferedOnError })
+            return next === snapshot ? {} : { snapshots: snapshotMapWith(state.snapshots, sessionId, next, state.selectedSessionId) }
+          })
+        }
         const message = errorMessage(error)
         const transient = syncFailureIsTransient(error)
         if (!transient) cancelSyncRecovery(set)
@@ -2911,6 +2958,11 @@ export const useAppStore = create<AppState>((set, get) => ({
         })
         if (transient) scheduleSyncRecovery(scope, sessionId, epoch, get, set)
       } finally {
+        if (selectedStream?.sessionId === sessionId) {
+          selectedStream.reconciling = false
+          selectedStream.reconcileAppliedCount = 0
+          selectedStream.bufferedDuringReconcile.length = 0
+        }
         releaseSyncPriority()
       }
     })()
@@ -7409,6 +7461,7 @@ function startSelectedStream(
   after: number,
   set: (value: Partial<AppState> | ((state: AppState) => Partial<AppState>)) => void,
   get: () => AppState,
+  options?: { reconciling?: boolean },
 ): void {
   if (selectedStream && selectedStream.sessionId !== sessionId) {
     const stale = selectedStream
@@ -7428,6 +7481,9 @@ function startSelectedStream(
     connected: false,
     latestSeq: after,
     reconciledThrough: null,
+    reconciling: options?.reconciling === true,
+    reconcileAppliedCount: 0,
+    bufferedDuringReconcile: [],
     idleTimer: null,
   }
   selectedStream = entry
@@ -7444,6 +7500,16 @@ function startSelectedStream(
       entry.latestSeq = Math.max(entry.latestSeq, eventEndSeq(event))
       if (event.type === 'raw_event') return
       if (entry.reconciledThrough !== null && eventEndSeq(event) <= entry.reconciledThrough) return
+      if (entry.reconciling) {
+        // If knownSession.latest_event_seq was stale and the socket begins replaying a large
+        // catchup backlog before HTTP resolves, buffer past the small live budget instead of
+        // committing hundreds of per-event renders one by one.
+        if (entry.reconcileAppliedCount >= PARALLEL_STREAM_MAX_KNOWN_LAG) {
+          entry.bufferedDuringReconcile.push(event)
+          return
+        }
+        entry.reconcileAppliedCount += 1
+      }
       applyLiveEvent(scope, event, set, get)
     },
     onReasoningStream: stream => {

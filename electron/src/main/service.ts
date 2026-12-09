@@ -253,6 +253,10 @@ const CLI_UPDATE_RUNNING_RETRY_MS = 5_000
 const HUB_NO_ANSWER_MS = 300_000
 const INITIAL_SEMANTIC_ITEM_LIMIT = 48
 const DELTA_EVENT_LIMIT = 480
+// Maximum known sequence lag (and unsuppressed live-event budget while HTTP reconcile is in flight)
+// for racing a cached timeline WebSocket against HTTP. Larger gaps wait for the one-shot HTTP
+// delta/tail so historical tool calls never visibly tick upward frame by frame.
+const PARALLEL_STREAM_MAX_KNOWN_LAG = 8
 const HISTORY_PAGE_SEMANTIC_ITEM_LIMIT = 120
 const LEGACY_TIMELINE_EVENT_LIMIT = 480
 const LEGACY_BOUNDARY_BACKFILL_EVENT_LIMIT = 1_000
@@ -7824,14 +7828,29 @@ export class AppService {
     if (this.timelineReconcileInFlight.has(reconcileKey)) return
     this.timelineReconcileInFlight.add(reconcileKey)
     let liveDuringReconcile: Event[] | null = []
+    let liveBurstSuppressed = false
     let streamStarted = false
     let reconciledThrough: number | null = null
     try {
       const before = this.cache.snapshot(scope.namespace, sessionId)
       const timelineState = this.cache.timelineState(scope.namespace, sessionId)
-      const initialRequestIsSemantic = cachedLast <= 0
+      const knownSession = this.sessions.find(session => session.id === sessionId)
+        ?? this.cache.session(scope.namespace, sessionId)
+        ?? before?.session
+      const knownRewind = Boolean(
+        before?.events.length
+        && knownSession?.history_revision != null
+        && knownSession.history_revision > 0
+        && (timelineState?.historyRevision ?? 0) < knownSession.history_revision
+      )
+      const knownLag = cachedLast > 0 && knownSession?.latest_event_seq != null
+        ? Math.max(0, knownSession.latest_event_seq - cachedLast)
+        : 0
+      const knownOverflow = knownLag > DELTA_EVENT_LIMIT
+      const initialRequestIsSemantic = cachedLast <= 0 || knownRewind || knownOverflow
       const needsCompletenessAudit = Boolean(
         before
+        && !initialRequestIsSemantic
         && cachedLast > 0
         && (
           timelineState?.pagingSchemaVersion !== TIMELINE_PAGING_SCHEMA_VERSION
@@ -7841,20 +7860,31 @@ export class AppService {
           )
         )
       )
-      // Cached chats can receive replay and new output immediately. Keep HTTP
-      // for imports, metadata, queues and cache-schema repairs. Empty first
-      // opens still wait for their authoritative page.
-      if (before?.events.length && cachedLast > 0) {
+      // Caught-up cached chats can receive new output immediately while HTTP checks
+      // imports, metadata, queues and cache-schema repairs. Stale chats with a known
+      // catchup backlog (or rewind) wait for the one-shot HTTP delta/tail so historical
+      // tool calls do not stream into the UI one frame at a time.
+      const allowParallelStream = Boolean(before?.events.length)
+        && cachedLast > 0
+        && !knownRewind
+        && knownLag <= PARALLEL_STREAM_MAX_KNOWN_LAG
+      if (allowParallelStream) {
         this.activateTimelineStream(scope, sessionId, cachedLast, lease, event => {
           // Once HTTP has supplied this range, a slower socket replay must not
           // reapply old queue mutations over its newer authoritative snapshot.
           if (reconciledThrough !== null && eventEndSeq(event) <= reconciledThrough) return false
-          liveDuringReconcile?.push(event)
+          if (liveDuringReconcile) {
+            liveDuringReconcile.push(event)
+            if (liveDuringReconcile.length > PARALLEL_STREAM_MAX_KNOWN_LAG) {
+              liveBurstSuppressed = true
+              return false
+            }
+          }
           return true
         })
         streamStarted = true
       }
-      const pageRequest = cachedLast > 0
+      const pageRequest = !initialRequestIsSemantic
         ? scope.client.sessionPage(sessionId, { after: cachedLast, limit: DELTA_EVENT_LIMIT, tail: false, visible: true })
         : this.semanticTimelinePage(scope, sessionId, {
           limit: INITIAL_SEMANTIC_ITEM_LIMIT, tail: true, visible: true
@@ -7872,7 +7902,7 @@ export class AppService {
       if (!this.isCurrentTimeline(scope, sessionId, lease)) return
 
       let mode: 'merge' | 'replace' = initialRequestIsSemantic ? 'replace' : 'merge'
-      let historyDiverged = false
+      let historyDiverged = knownRewind
       if (auditPage) {
         pageWasSemanticAttempt = true
         const auditSucceeded = semanticAttemptSucceeded(auditPage)
@@ -7891,7 +7921,7 @@ export class AppService {
           semanticItems: auditPage.semantic_item_count,
           tailEvents: auditPage.events.length
         })
-      } else {
+      } else if (!initialRequestIsSemantic) {
         const serverRevision = page.session.history_revision
         const seenRevision = seenHistoryRevision(timelineState?.historyRevision, page)
         historyDiverged = Boolean(before?.events.length) && serverRevision != null && serverRevision > 0 && seenRevision < serverRevision
@@ -7910,21 +7940,28 @@ export class AppService {
       // Settle old socket writes before either a refresh or a log reset. A
       // delayed cache batch must not reinsert the retired log after replacement.
       if (streamStarted) this.flushEventCache()
-      // A replaced/truncated server log needs a socket with its new cursor.
-      if (streamStarted && (page.latest_seq ?? cachedLast) < cachedLast) streamStarted = false
+      // A replaced/truncated server log (or a surprise catchup burst superseded by a full tail)
+      // needs a socket anchored at the reconciled cursor.
+      if (streamStarted && ((page.latest_seq ?? cachedLast) < cachedLast || (mode === 'replace' && liveBurstSuppressed))) {
+        streamStarted = false
+      }
       if (streamStarted) {
         // A delayed HTTP snapshot can predate messages or queue changes already
         // delivered by the socket. Retain that newer tail in either merge or
         // replacement mode.
         const pageThrough = page.latest_seq ?? (page.events.length ? eventsEndSeq(page.events) : cachedLast)
         reconciledThrough = pageThrough
-        const newerLive = liveDuringReconcile!.filter(event => eventEndSeq(event) > pageThrough)
+        const bufferedLive = liveDuringReconcile ?? []
+        liveDuringReconcile = null
+        const newerLive = bufferedLive.filter(event => eventEndSeq(event) > pageThrough)
         if (newerLive.length) page = {
           ...page,
           events: mergeEventsBySequence(page.events, newerLive),
           queued_turns: newerLive.reduce(updateQueuedTurns, page.queued_turns ?? []),
           latest_seq: Math.max(pageThrough, eventsEndSeq(newerLive))
         }
+      } else {
+        liveDuringReconcile = null
       }
       this.cache.putSession(scope.namespace, page.session)
       this.rememberSessionDetail(scope, page.session)
@@ -8002,6 +8039,20 @@ export class AppService {
     } catch (error) {
       reportStorageError(error)
       appLog('timeline', 'tail refresh failed; keeping cached transcript', { sessionId, error: errorText(error) })
+      if (streamStarted && liveBurstSuppressed && liveDuringReconcile?.length && this.isCurrentTimeline(scope, sessionId, lease)) {
+        const suppressed = liveDuringReconcile.slice(PARALLEL_STREAM_MAX_KNOWN_LAG)
+        liveDuringReconcile = null
+        if (suppressed.length) {
+          this.ingestEventsIntoCache(scope, sessionId, suppressed, { replace: false, reconciledAfter: cachedLast })
+          const recovered = this.cache.snapshot(scope.namespace, sessionId)
+          if (recovered) {
+            this.emit('server:timeline', {
+              sessionId, snapshot: recovered, source: 'server', mode: 'merge',
+              profileId: scope.profileId, profileGeneration: scope.generation
+            })
+          }
+        }
+      }
       if (!streamStarted && this.isCurrentTimeline(scope, sessionId, lease)) this.activateTimelineStream(scope, sessionId, cachedLast, lease)
     } finally {
       liveDuringReconcile = null
