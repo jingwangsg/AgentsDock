@@ -18,7 +18,7 @@ test('every chat table carries an Expand table overlay in its top-right corner',
 })
 
 test('the expanded table is a full-screen sheet that re-renders the same table through MarkdownContent', () => {
-  assert.match(markdown, /const chatMarkdown = installMarkdownTableSource\(installMathMarkdown\(new MarkdownIt/)
+  assert.match(markdown, /const chatMarkdown = .*installMarkdownTableSource\(installMathMarkdown\(new MarkdownIt/)
   assert.match(markdown, /const \[expandedTable, setExpandedTable\] = useState<string \| null>\(null\)/)
   assert.match(markdown, /expandableTables = true,/)
   // Mounted only while open: a collapsed table is never laid out a second time.

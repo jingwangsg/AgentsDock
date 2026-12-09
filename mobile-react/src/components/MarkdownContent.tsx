@@ -9,7 +9,7 @@ import { SvgXml } from 'react-native-svg'
 
 import type { ChatReference } from '../types'
 import { showActionMenu } from '../lib/action-menu'
-import { createMarkdownStyle, installChatMarkdownLinks, installMarkdownTableSource, markdownTableColumnWidths, markdownTableSource } from '../lib/markdown'
+import { createMarkdownStyle, installChatMarkdownLinks, installInlineHtmlMarkdown, installMarkdownTableSource, markdownTableColumnWidths, markdownTableSource } from '../lib/markdown'
 import { installMathMarkdown } from '../lib/math-markdown'
 import {
   inlineRouteReferenceIsInteractive,
@@ -38,7 +38,7 @@ import { IconButton } from './ui'
 // constantly. Same fix as the desktop's remark-cjk-friendly.
 // linkify: a bare URL in a reply is tappable like a Markdown link. Only addresses with a scheme,
 // like the desktop's autolinks: fuzzy matching would turn `setup.py` in prose into a web link.
-const chatMarkdown = installChatMarkdownLinks(installMarkdownTableSource(installMathMarkdown(new MarkdownIt({ typographer: true, linkify: true }).use(markdownItCjkFriendly))))
+const chatMarkdown = installChatMarkdownLinks(installInlineHtmlMarkdown(installMarkdownTableSource(installMathMarkdown(new MarkdownIt({ typographer: true, linkify: true }).use(markdownItCjkFriendly)))))
 chatMarkdown.linkify.set({ fuzzyLink: false, fuzzyEmail: false })
 const isWebLink = (href: string) => /^https?:\/\//i.test(href)
 const EMPTY_CHAT_REFERENCES: readonly ChatReference[] = []
@@ -155,6 +155,18 @@ export function MarkdownContent({
     s: (node, children, _parents, styles) => (
       <SelectableText key={node.key} style={styles.s}>{children}</SelectableText>
     ),
+    html_small: (node, children, _parents, styles) => (
+      <SelectableText key={node.key} style={styles.html_small}>{children}</SelectableText>
+    ),
+    html_u: (node, children, _parents, styles) => (
+      <SelectableText key={node.key} style={styles.html_u}>{children}</SelectableText>
+    ),
+    html_sub: (node, children, _parents, styles) => (
+      <SelectableText key={node.key} style={styles.html_sub}>{children}</SelectableText>
+    ),
+    html_sup: (node, children, _parents, styles) => (
+      <SelectableText key={node.key} style={styles.html_sup}>{children}</SelectableText>
+    ),
     link: (node, children, _parents, styles) => {
       const href = String(node.attributes.href ?? '')
       // markdown-it percent-encodes hrefs; as on desktop, Copy path strips file:// and line/range fragments.
@@ -197,9 +209,11 @@ export function MarkdownContent({
     ),
     text: (node, _children, parents, styles, inheritedStyles) => {
       const hasMarker = prepared.markers.some(candidate => node.content.includes(candidate.marker))
-      if (!hasMarker) return <SelectableText key={node.key} style={[inheritedStyles, styles.text]}>{node.content}</SelectableText>
+      // load-bearing: inheritedStyles comes after styles.text so nested inline typography
+      // (html_small, headings, links, sub/sup) overrides the generic body text fallback.
+      if (!hasMarker) return <SelectableText key={node.key} style={[styles.text, inheritedStyles]}>{node.content}</SelectableText>
       const insideLink = parents.some(parent => parent.type === 'link')
-      return <SelectableText key={node.key} style={[inheritedStyles, styles.text]}>{splitInlineRouteMarkerText(node.content, prepared.markers).map((segment, index) => {
+      return <SelectableText key={node.key} style={[styles.text, inheritedStyles]}>{splitInlineRouteMarkerText(node.content, prepared.markers).map((segment, index) => {
         if (!segment.reference) return <SelectableText key={`${node.key}:text:${index}`}>{segment.text}</SelectableText>
         const remote = timelineChatReferenceIsRemote(segment.reference)
         const interactive = !insideLink

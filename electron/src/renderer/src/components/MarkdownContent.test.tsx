@@ -839,4 +839,31 @@ v_{\text{OBJ}}$$`
     fireEvent.click(screen.getByRole('link', { name: 'trace log' }))
     await waitFor(() => expect(openLocalPath).toHaveBeenCalledWith('chat-7', '/tmp/run output.log'))
   })
+
+  it('renders safe zero-attribute inline HTML formatting (<br>, <small>, etc.) in tables and prose while keeping unsafe HTML literal', () => {
+    const table = [
+      '| 岗位 | 常见月薪（SGD） |',
+      '|---|---|',
+      '| NUS 博士后 (RF) | 6,000 – 8,000<br><small>（冷门/紧经费可低至5,500；AI/CS可至8,000–9,000+）</small> |',
+      '| A*STAR Scientist I<br><small>（应届博士主力岗）</small> | 6,000 – 7,500<br/><small>（AI/工程/有经验可至7,500–8,500）</small> |',
+      '| A*STAR Senior Scientist I / II | SS I: 7,500 – 10,000<br />SS II: 9,000 – 12,000+<br><small>（跨度大，<b>2026</b> 报数）</small> |',
+      '',
+      'Inline `<br><small>code</small>` stays literal, and <small onclick="alert(1)">attributed</small> <script>alert(1)</script> stay literal.'
+    ].join('\n')
+
+    const { container } = render(<MarkdownContent text={table} sessionId="chat-7" />)
+
+    expect(container.querySelectorAll('table br')).toHaveLength(5)
+    const smalls = Array.from(container.querySelectorAll('table small'))
+    expect(smalls).toHaveLength(4)
+    expect(smalls[0].textContent).toContain('冷门/紧经费')
+    expect(smalls[1].textContent).toBe('（应届博士主力岗）')
+    expect(smalls[3].querySelector('strong')?.textContent).toBe('2026')
+    expect(container.querySelector('table')?.textContent).not.toContain('<br')
+    expect(container.querySelector('table')?.textContent).not.toContain('<small')
+    expect(container.querySelector('table')?.textContent).not.toContain('</small>')
+    expect(container.querySelector('code')?.textContent).toBe('<br><small>code</small>')
+    expect(container.querySelector('script')).toBeNull()
+    expect(container.textContent).toContain('<small onclick="alert(1)">')
+  })
 })

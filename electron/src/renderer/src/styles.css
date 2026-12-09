@@ -807,6 +807,7 @@ body.column-resizing { cursor: col-resize; user-select: none; }
 .timeline-inline-chat-reference[role="link"]:focus-visible { outline: 2px solid #9e8fe0; outline-offset: 2px; }
 .timeline-inline-chat-reference.remote { color: #c8bedf; background: #252138; box-shadow: inset 0 0 0 1px #4d4568; cursor: default; }
 .markdown { min-width: 0; color: #ececea; font-family: var(--chat-font-family); font-size: var(--chat-font-size); line-height: 1.55; overflow-wrap: anywhere; }
+.markdown small { font-size: 0.85em; color: var(--muted); }
 .message-row.user .markdown { font-size: var(--chat-font-size); }
 .markdown.compact { color: #d2d2cf; font-size: 12px; }
 .markdown :is(strong, b) { font-weight: var(--text-weight-emphasis); }

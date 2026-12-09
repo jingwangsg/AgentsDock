@@ -36,7 +36,7 @@ const COLLAPSED_CHARACTERS = 6300
 const COLLAPSED_LINES = 72
 // remarkCjkFriendly: CommonMark refuses `**…：**Ruijie` as bold because the
 // closing `**` sits between CJK punctuation and a letter; models write this constantly.
-const REMARK_PLUGINS = [remarkGfm, remarkMath, remarkCjkFriendly]
+const REMARK_PLUGINS = [remarkGfm, remarkMath, remarkCjkFriendly, remarkSafeInlineHtml]
 const REHYPE_PLUGINS = [rehypeHighlight, rehypeKatex]
 const EMPTY_FILES: AgentFile[] = []
 const EMPTY_CHAT_REFERENCES: readonly ChatReference[] = []
@@ -496,6 +496,83 @@ function prepareInlineChatReferences(
   }
   output += text.slice(cursor)
   return { text: output, markers }
+}
+
+const SAFE_INLINE_HTML_BREAK_TAG = /^<br\s*\/?>$/i
+const SAFE_INLINE_HTML_OPEN_TAG = /^<(small|b|strong|i|em|s|del|u|sub|sup|code)\s*>$/i
+const SAFE_INLINE_HTML_CLOSE_TAG = /^<\/(small|b|strong|i|em|s|del|u|sub|sup|code)\s*>$/i
+
+/**
+ * Turn whitelisted zero-attribute inline HTML formatting tags (`<br>`, `<small>`,
+ * `<b>`, `<i>`, `<s>`, `<u>`, `<sub>`, `<sup>`, `<code>`) into semantic mdast nodes
+ * without enabling arbitrary raw HTML (`<div>`, `<img>`, `<script>`, or any tag with
+ * attributes remain literal text in chat Markdown).
+ */
+function remarkSafeInlineHtml() {
+  return (tree: MarkdownAstNode) => {
+    if (tree.children) tree.children = transformSafeInlineHtmlChildren(tree.children)
+  }
+}
+
+function transformSafeInlineHtmlChildren(children: MarkdownAstNode[]): MarkdownAstNode[] {
+  const output: MarkdownAstNode[] = []
+  let index = 0
+  while (index < children.length) {
+    const child = children[index]
+    if (child.type === 'html' && typeof child.value === 'string') {
+      const trimmed = child.value.trim()
+      if (SAFE_INLINE_HTML_BREAK_TAG.test(trimmed)) {
+        output.push({ type: 'break' })
+        index += 1
+        continue
+      }
+      const openMatch = SAFE_INLINE_HTML_OPEN_TAG.exec(trimmed)
+      if (openMatch) {
+        const tag = openMatch[1].toLowerCase()
+        let depth = 1
+        let closeIndex = -1
+        for (let scan = index + 1; scan < children.length; scan += 1) {
+          const candidate = children[scan]
+          if (candidate.type !== 'html' || typeof candidate.value !== 'string') continue
+          const candidateTrimmed = candidate.value.trim()
+          const closeMatch = SAFE_INLINE_HTML_CLOSE_TAG.exec(candidateTrimmed)
+          if (closeMatch && closeMatch[1].toLowerCase() === tag) {
+            depth -= 1
+            if (depth === 0) {
+              closeIndex = scan
+              break
+            }
+            continue
+          }
+          const nestedOpen = SAFE_INLINE_HTML_OPEN_TAG.exec(candidateTrimmed)
+          if (nestedOpen && nestedOpen[1].toLowerCase() === tag) depth += 1
+        }
+        if (closeIndex >= 0) {
+          const innerSlice = children.slice(index + 1, closeIndex)
+          if (tag === 'code' && innerSlice.every(node => node.type === 'text' && typeof node.value === 'string')) {
+            output.push({ type: 'inlineCode', value: innerSlice.map(node => node.value ?? '').join('') })
+          } else {
+            const inner = transformSafeInlineHtmlChildren(innerSlice)
+            if (tag === 'b' || tag === 'strong') output.push({ type: 'strong', children: inner })
+            else if (tag === 'i' || tag === 'em') output.push({ type: 'emphasis', children: inner })
+            else if (tag === 's' || tag === 'del') output.push({ type: 'delete', children: inner })
+            else output.push({ type: 'inlineHtmlFormatting', data: { hName: tag }, children: inner })
+          }
+          index = closeIndex + 1
+          continue
+        }
+      }
+      output.push(child)
+      index += 1
+      continue
+    }
+    if (child.children && child.type !== 'code' && child.type !== 'inlineCode') {
+      child.children = transformSafeInlineHtmlChildren(child.children)
+    }
+    output.push(child)
+    index += 1
+  }
+  return output
 }
 
 function remarkInlineChatReferences(markers: readonly InlineChatReferenceMarker[]) {

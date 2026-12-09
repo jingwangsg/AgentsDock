@@ -10,6 +10,7 @@ import {
   MARKDOWN_TABLE_MIN_COLUMN_WIDTH,
   createMarkdownStyle,
   installChatMarkdownLinks,
+  installInlineHtmlMarkdown,
   installMarkdownTableSource,
   markdownTableColumnWidths,
   markdownTableSource,
@@ -146,5 +147,63 @@ assert(
 )
 assert(linksIn('[xss](javascript:alert(1))').length === 0, 'javascript: links stay blocked')
 assert(linksIn('[vb](vbscript:msgbox(1))').length === 0, 'vbscript: links stay blocked')
+
+// Safe zero-attribute inline HTML formatting (<br>, <small>, <b>, <i>, <s>, <u>, <sub>, <sup>, <code>)
+// renders semantically inside Markdown tables and prose while rejecting arbitrary HTML or attributes.
+const inlineHtmlMarkdown = installInlineHtmlMarkdown(installMarkdownTableSource(new MarkdownIt({ typographer: true, linkify: true })))
+type AstNode = { type: string; content?: string; children?: AstNode[] }
+const parseAst = (source: string): AstNode[] => parser(source, (ast: AstNode[]) => ast, inlineHtmlMarkdown)
+const findNodes = (nodes: AstNode[], type: string): AstNode[] => nodes.flatMap(node =>
+  node.type === type ? [node, ...findNodes(node.children ?? [], type)] : findNodes(node.children ?? [], type),
+)
+const collectText = (nodes: AstNode[] = []): string => nodes.map(node =>
+  (node.type === 'softbreak' || node.type === 'hardbreak' ? '\n' : node.content ?? '') + collectText(node.children),
+).join('')
+
+const salaryTableSource = [
+  '| 岗位 | 常见月薪（SGD） |',
+  '|---|---|',
+  '| NUS 博士后 (RF) | 6,000 – 8,000<br><small>（冷门/紧经费可低至5,500；AI/CS可至8,000–9,000+）</small> |',
+  '| A*STAR Scientist I<br><small>（应届博士主力岗）</small> | 6,000 – 7,500<br><small>（AI/工程/有经验可至7,500–8,500）</small> |',
+  '| A*STAR Senior Scientist I / II | SS I: 7,500 – 10,000<br/>SS II: 9,000 – 12,000+<br /><small>（跨度大，2026小红书报数集中在7k–11k）</small> |',
+].join('\n')
+const salaryAst = parseAst(salaryTableSource)
+const salaryText = collectText(salaryAst)
+assert(!salaryText.includes('<br') && !salaryText.includes('<small') && !salaryText.includes('</small>'), `literal <br>/<small> leaked into rendered text: ${salaryText}`)
+assert(findNodes(salaryAst, 'softbreak').length === 5, `expected 5 inline <br> softbreaks in salary table, got ${findNodes(salaryAst, 'softbreak').length}`)
+const smallNodes = findNodes(salaryAst, 'html_small')
+assert(smallNodes.length === 4, `expected 4 <small> nodes in salary table, got ${smallNodes.length}`)
+assert(collectText(smallNodes[0]!.children).includes('冷门/紧经费'), 'first <small> content preserved')
+assert(collectText(smallNodes[1]!.children) === '（应届博士主力岗）', 'col 1 <small> content preserved')
+
+// Table column widths with CJK + <br> must wrap cleanly instead of treating Chinese sentences as unbreakable 320pt tokens.
+const salaryTableNode = findNodes(salaryAst, 'table')[0]!
+const salaryWidths = markdownTableColumnWidths(salaryTableNode, 1)
+assert(salaryWidths.length === 2, 'salary table has 2 columns')
+assert(salaryWidths[0]! < MARKDOWN_TABLE_MAX_COLUMN_WIDTH, `col 1 with <br> must not stretch to max width (${salaryWidths[0]})`)
+assert(salaryWidths[1]! === 240 + 12, `CJK prose column wraps at target 240+12 instead of 320 (got ${salaryWidths[1]})`)
+
+// Nested formatting, code spans, unclosed tags, attributes, and arbitrary HTML safety.
+const nestedAst = parseAst('A <small>note with <b>bold</b> and <br> <i>italics</i> and <u>u</u> and <code>x_1</code> and H<sub>2</sub>O x<sup>2</sup> and <del>old</del></small>')
+assert(findNodes(nestedAst, 'html_small').length === 1, 'outer <small> parsed')
+assert(findNodes(nestedAst, 'strong').length === 1 && collectText(findNodes(nestedAst, 'strong')[0]!.children) === 'bold', 'nested <b> parsed as strong')
+assert(findNodes(nestedAst, 'em').length === 1 && collectText(findNodes(nestedAst, 'em')[0]!.children) === 'italics', 'nested <i> parsed as em')
+assert(findNodes(nestedAst, 'html_u').length === 1 && collectText(findNodes(nestedAst, 'html_u')[0]!.children) === 'u', 'nested <u> parsed')
+assert(findNodes(nestedAst, 'code_inline').length === 1 && findNodes(nestedAst, 'code_inline')[0]!.content === 'x_1', 'nested <code> parsed as code_inline')
+assert(findNodes(nestedAst, 'html_sub').length === 1 && findNodes(nestedAst, 'html_sup').length === 1, '<sub> and <sup> parsed')
+assert(findNodes(nestedAst, 's').length === 1 && collectText(findNodes(nestedAst, 's')[0]!.children) === 'old', '<del> parsed as strikethrough')
+assert(findNodes(nestedAst, 'softbreak').length === 1, 'nested <br> inside <small> stays inline without breaking textgroup')
+
+const codeProtectedText = collectText(parseAst('Inline `<br><small>lit</small>` and \\<br>'))
+assert(codeProtectedText.includes('<br><small>lit</small>') && codeProtectedText.includes('<br>'), `inline code and escaped tags must stay literal: ${codeProtectedText}`)
+
+const unsafeAst = parseAst('<div align="center"><img src="x"></div> <small onclick="alert(1)">nope</small> <br style="x"> <small>unclosed')
+assert(findNodes(unsafeAst, 'html_small').length === 0, 'attributed or unclosed <small> must not parse as html_small')
+assert(findNodes(unsafeAst, 'softbreak').length === 0, 'attributed <br> must not parse as softbreak')
+const unsafeText = collectText(unsafeAst)
+assert(unsafeText.includes('<div align=') && unsafeText.includes('<small onclick=') && unsafeText.includes('<br style=') && unsafeText.includes('<small>unclosed'), `unsafe/attributed/unclosed HTML stays literal text: ${unsafeText}`)
+
+assert(darkStyle.html_small?.color === darkPalette.muted && Number(darkStyle.html_small?.fontSize) < Number(darkStyle.body?.fontSize), '<small> uses muted smaller typography')
+assert(lightStyle.html_small?.color === lightPalette.muted, 'light <small> uses light muted color')
 
 console.log('Markdown theme and typography regressions passed')

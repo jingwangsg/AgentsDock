@@ -14,7 +14,7 @@ const mocks = {
   'lucide-react-native': `export const Maximize2 = 'Maximize2';`,
   '@bsky.app/react-native-uitextview': `export const UITextView = 'SelectableText';`,
   'react-native-svg': `export const SvgXml = 'SvgXml';`,
-  'react-native-markdown-display': `import React from 'react'; export default 'Markdown'; export class MarkdownIt { core = { ruler: { push() {} } }; linkify = { set() {} }; use() { return this } } export const renderRules = { image: node => ({ libraryImage: node.attributes.src }), list_item: (node, children) => React.createElement('View', { key: node.key }, React.createElement('Text', null, '\\u00B7'), React.createElement('View', null, children)) };`,
+  'react-native-markdown-display': `import React from 'react'; export default 'Markdown'; export class MarkdownIt { core = { ruler: { push() {} } }; inline = { ruler: { before() {} } }; linkify = { set() {} }; use() { return this } } export const renderRules = { image: node => ({ libraryImage: node.attributes.src }), list_item: (node, children) => React.createElement('View', { key: node.key }, React.createElement('Text', null, '\\u00B7'), React.createElement('View', null, children)) };`,
   '../lib/math-markdown': `export const installMathMarkdown = value => value;`,
   '../lib/tex-svg': `export const texToSvg = () => null;`,
   '../lib/canvas-links': `export const openCanvasLink = () => false;`,
@@ -123,5 +123,22 @@ test('iOS draws list bullets with the Android glyph', async () => {
     assert.deepEqual(bullet.props.children[1].props.children, ['item'])
     const numbered = rules.list_item({ key: 'li' }, ['item'], [{ type: 'ordered_list' }], {}, {})
     assert.equal(numbered.props.children[0].props.children, '\u00B7', 'other lists keep the library item')
+  } finally { await act(async () => renderer.unmount()) }
+})
+
+test('inline html formatting rules render and leaf text lets inherited styles override base text style', async () => {
+  let renderer
+  await act(async () => { renderer = TestRenderer.create(React.createElement(MarkdownContent, { value: 'Note' })) })
+  try {
+    const { rules, style } = renderer.root.findByType('Markdown').props
+    const smallEl = rules.html_small({ key: 'sm' }, ['subnote'], [], style)
+    assert.equal(smallEl.props.style, style.html_small)
+    assert.equal(smallEl.props.style.color, '#999999')
+    assert.ok(smallEl.props.style.fontSize < style.body.fontSize)
+    const leaf = rules.text({ key: 't1', content: 'subnote' }, [], [], style, { color: '#999999', fontSize: 13 })
+    assert.deepEqual(leaf.props.style, [style.text, { color: '#999999', fontSize: 13 }])
+    assert.equal(rules.html_u({ key: 'u1' }, ['u'], [], style).props.style, style.html_u)
+    assert.equal(rules.html_sub({ key: 'sub1' }, ['2'], [], style).props.style, style.html_sub)
+    assert.equal(rules.html_sup({ key: 'sup1' }, ['2'], [], style).props.style, style.html_sup)
   } finally { await act(async () => renderer.unmount()) }
 })

@@ -29,7 +29,7 @@ export function markdownTableColumnWidths(node: MarkdownTableNode, fontScale: nu
 
   const cellText = (candidate: MarkdownTableNode): string => {
     if (candidate.type === 'text' || candidate.type === 'code_inline') return typeof candidate.content === 'string' ? candidate.content : ''
-    if (candidate.type === 'softbreak' || candidate.type === 'hardbreak') return ' '
+    if (candidate.type === 'softbreak' || candidate.type === 'hardbreak') return '\n'
     return candidate.children?.map(cellText).join('') ?? ''
   }
   const textUnits = (text: string): number => {
@@ -37,15 +37,31 @@ export function markdownTableColumnWidths(node: MarkdownTableNode, fontScale: nu
     for (const character of text) units += WIDE_CHARACTER.test(character) ? 2 : 1
     return units
   }
+  // CJK characters can break between glyphs rather than forming one unbreakable word;
+  // only contiguous non-whitespace, non-CJK runs (URLs, identifiers, numbers) widen past the wrap target.
+  const longestUnbreakableUnits = (text: string): number => {
+    let maxUnits = 0
+    let runUnits = 0
+    for (const character of text) {
+      if (/\s/u.test(character) || WIDE_CHARACTER.test(character)) {
+        if (runUnits > maxUnits) maxUnits = runUnits
+        runUnits = 0
+      } else {
+        runUnits += 1
+      }
+    }
+    return Math.max(maxUnits, runUnits)
+  }
   const visit = (candidate: MarkdownTableNode): void => {
     if (candidate.type !== 'tr') {
       candidate.children?.forEach(visit)
       return
     }
     candidate.children?.filter(child => child.type === 'th' || child.type === 'td').forEach((cell, column) => {
-      const text = cellText(cell).trim()
-      const line = Math.min(textUnits(text) * MARKDOWN_TABLE_UNIT_WIDTH, MARKDOWN_TABLE_WRAP_WIDTH)
-      const longestWord = Math.max(0, ...text.split(/\s+/u).map(textUnits)) * MARKDOWN_TABLE_UNIT_WIDTH
+      const lines = cellText(cell).split('\n').map(part => part.trim())
+      const longestLineUnits = Math.max(0, ...lines.map(textUnits))
+      const line = Math.min(longestLineUnits * MARKDOWN_TABLE_UNIT_WIDTH, MARKDOWN_TABLE_WRAP_WIDTH)
+      const longestWord = Math.max(0, ...lines.map(longestUnbreakableUnits)) * MARKDOWN_TABLE_UNIT_WIDTH
       const width = Math.max(line, longestWord) + MARKDOWN_TABLE_CELL_PADDING
       widths[column] = Math.max(widths[column] ?? 0, Math.min(MARKDOWN_TABLE_MAX_COLUMN_WIDTH, Math.max(MARKDOWN_TABLE_MIN_COLUMN_WIDTH, width)))
     })
@@ -89,6 +105,161 @@ export function installMarkdownTableSource<T extends MarkdownItCoreLike>(markdow
   return markdown
 }
 
+interface MarkdownItInlineTokenLike {
+  content: string
+  markup: string
+}
+
+interface MarkdownItInlineStateLike {
+  src: string
+  pos: number
+  posMax: number
+  env: Record<string, unknown>
+  tokens: unknown[]
+  md: {
+    inline: {
+      parse: (src: string, md: unknown, env: Record<string, unknown>, outTokens: unknown[]) => void
+    }
+  }
+  push: (type: string, tag: string, nesting: number) => MarkdownItInlineTokenLike
+}
+
+interface MarkdownItInlineRulerLike {
+  inline?: {
+    ruler?: {
+      before: (
+        beforeName: string,
+        ruleName: string,
+        rule: (state: MarkdownItInlineStateLike, silent: boolean) => boolean,
+      ) => void
+    }
+  }
+}
+
+const SAFE_INLINE_HTML_BREAK_RE = /^<br\s*\/?>/i
+const SAFE_INLINE_HTML_OPEN_RE = /^<(small|b|strong|i|em|s|del|u|sub|sup|code)\s*>/i
+const SAFE_INLINE_HTML_TOKEN_MAP: Record<string, string> = {
+  small: 'html_small',
+  b: 'strong',
+  strong: 'strong',
+  i: 'em',
+  em: 'em',
+  s: 's',
+  del: 's',
+  u: 'html_u',
+  sub: 'html_sub',
+  sup: 'html_sup',
+}
+
+function findMatchingInlineHtmlClose(
+  src: string,
+  from: number,
+  max: number,
+  tag: string,
+  skipMarkdownCode: boolean,
+): { closeStart: number; closeEnd: number } | null {
+  const openRe = new RegExp(`^<${tag}\\s*>`, 'i')
+  const closeRe = new RegExp(`^<\\/${tag}\\s*>`, 'i')
+  let depth = 1
+  let cursor = from
+  while (cursor < max) {
+    const ch = src.charCodeAt(cursor)
+    if (skipMarkdownCode && ch === 0x5C && cursor + 1 < max) {
+      cursor += 2
+      continue
+    }
+    if (skipMarkdownCode && ch === 0x60) {
+      let ticks = 1
+      while (cursor + ticks < max && src.charCodeAt(cursor + ticks) === 0x60) ticks += 1
+      let scan = cursor + ticks
+      let closed = false
+      while (scan < max) {
+        if (src.charCodeAt(scan) === 0x60) {
+          let run = 1
+          while (scan + run < max && src.charCodeAt(scan + run) === 0x60) run += 1
+          if (run === ticks) {
+            cursor = scan + run
+            closed = true
+            break
+          }
+          scan += run
+          continue
+        }
+        scan += 1
+      }
+      if (closed) continue
+      cursor += ticks
+      continue
+    }
+    if (ch === 0x3C) {
+      const slice = src.slice(cursor, max)
+      const closeMatch = closeRe.exec(slice)
+      if (closeMatch) {
+        depth -= 1
+        if (depth === 0) return { closeStart: cursor, closeEnd: cursor + closeMatch[0].length }
+        cursor += closeMatch[0].length
+        continue
+      }
+      const openMatch = openRe.exec(slice)
+      if (openMatch) {
+        depth += 1
+        cursor += openMatch[0].length
+        continue
+      }
+    }
+    cursor += 1
+  }
+  return null
+}
+
+/**
+ * Render safe zero-attribute inline HTML formatting tags (`<br>`, `<small>`, `<b>`, `<i>`,
+ * `<s>`, `<u>`, `<sub>`, `<sup>`, `<code>`) without enabling arbitrary raw HTML.
+ * `<br>` emits `softbreak` (not `hardbreak`) because react-native-markdown-display marks
+ * `hardbreak` as `block: true`, which splits `textgroup` and breaks nested inline tags.
+ */
+export function installInlineHtmlMarkdown<T extends MarkdownItInlineRulerLike>(markdown: T): T {
+  markdown.inline?.ruler?.before('html_inline', 'agentsdock_inline_html', (state, silent) => {
+    const pos = state.pos
+    if (state.src.charCodeAt(pos) !== 0x3C) return false
+    const slice = state.src.slice(pos, state.posMax)
+
+    const brMatch = SAFE_INLINE_HTML_BREAK_RE.exec(slice)
+    if (brMatch) {
+      if (!silent) state.push('softbreak', 'br', 0)
+      state.pos = pos + brMatch[0].length
+      return true
+    }
+
+    const openMatch = SAFE_INLINE_HTML_OPEN_RE.exec(slice)
+    if (!openMatch) return false
+    const tag = openMatch[1]!.toLowerCase()
+    const openEnd = pos + openMatch[0].length
+    const close = findMatchingInlineHtmlClose(state.src, openEnd, state.posMax, tag, tag !== 'code')
+    if (!close) return false
+
+    if (!silent) {
+      if (tag === 'code') {
+        const token = state.push('code_inline', 'code', 0)
+        token.markup = openMatch[0]
+        token.content = state.src.slice(openEnd, close.closeStart)
+      } else {
+        const tokenBase = SAFE_INLINE_HTML_TOKEN_MAP[tag]!
+        const openToken = state.push(`${tokenBase}_open`, tag, 1)
+        openToken.markup = openMatch[0]
+        const innerTokens: unknown[] = []
+        state.md.inline.parse(state.src.slice(openEnd, close.closeStart), state.md, state.env, innerTokens)
+        state.tokens.push(...innerTokens)
+        const closeToken = state.push(`${tokenBase}_close`, tag, -1)
+        closeToken.markup = state.src.slice(close.closeStart, close.closeEnd)
+      }
+    }
+    state.pos = close.closeEnd
+    return true
+  })
+  return markdown
+}
+
 /**
  * Agents such as Antigravity emit `[file.ts](file:///abs/path#L10-L20)`.
  * markdown-it blocks `file:` by default; allow `file://` so openCanvasLink /
@@ -107,6 +278,9 @@ export function markdownTableSource(table: { type?: unknown; sourceMeta?: unknow
 export function createMarkdownStyle(colors: Palette, fontScale: number, compact = false): Record<string, Record<string, string | number>> {
   const bodySize = scaleChatFont(compact ? 12 : 15.5, fontScale)
   const bodyLineHeight = scaleChatFont(compact ? 19 : 23, fontScale)
+  const smallSize = scaleChatFont(compact ? 10.5 : 13, fontScale)
+  const smallLineHeight = scaleChatFont(compact ? 15.5 : 19, fontScale)
+  const scriptSize = scaleChatFont(compact ? 9.5 : 11.5, fontScale)
   const codeSize = scaleChatFont(compact ? 11 : 12.5, fontScale)
   const codeLineHeight = scaleChatFont(compact ? 16 : 18, fontScale)
   const blockSpacing = compact ? 6 : 10
@@ -170,6 +344,10 @@ export function createMarkdownStyle(colors: Palette, fontScale: number, compact 
     link: { color: colors.blue, textDecorationLine: 'underline' },
     strong: { color: colors.text },
     em: { color: colors.text },
+    html_small: { color: colors.muted, fontSize: smallSize, lineHeight: smallLineHeight },
+    html_u: { textDecorationLine: 'underline' },
+    html_sub: { fontSize: scriptSize, lineHeight: smallLineHeight },
+    html_sup: { fontSize: scriptSize, lineHeight: smallLineHeight },
     code_inline: {
       color: colors.text,
       backgroundColor: colors.raised,
