@@ -6,6 +6,7 @@ import * as Notifications from 'expo-notifications'
 import { AppState as NativeAppState } from 'react-native'
 import { AgentServerClient, AgentServerClientUnvalidatedError, ServerError } from '../api/AgentServerClient'
 import { SNAPSHOT_CACHE_VERSION } from '../lib/history'
+import { runtimeSelectionError } from '../lib/runtime-catalog'
 import { projectTimeline, rowText } from '../lib/timeline'
 import type { AgentFile, Event, Health, QueuedTurn, Session, Snapshot, StoredProfileSettings, WorkspacePreferences } from '../types'
 
@@ -27,6 +28,8 @@ class MockAgentsServer {
   identity: string
   sessionTitle: string
   healthStatus = 200
+  healthExtras: Record<string, unknown> = {}
+  runtimeCatalogBody: Record<string, unknown> = { backends: {} }
   private readonly server: Server
   private nextSessionsGate: Deferred | null = null
   private nextSessionUpdateGate: { gate: Deferred; started: Deferred } | null = null
@@ -169,6 +172,7 @@ class MockAgentsServer {
         server_version: `test-${this.label}`,
         api_contract_version: 8,
         active_sessions: [],
+        ...this.healthExtras,
       })
       return
     }
@@ -206,7 +210,7 @@ class MockAgentsServer {
     }
 
     if (url.pathname === '/api/runtime/catalog') {
-      writeJSON(response, 200, { backends: {} })
+      writeJSON(response, 200, this.runtimeCatalogBody)
       return
     }
     if (url.pathname === '/api/jobs') {
@@ -580,6 +584,96 @@ try {
   state = useAppStore.getState()
   assert.equal(state.connected, true)
   assert.equal(storeModule.client.isValidated, true)
+
+  // Recheck (refreshRuntime) must merge freshly probed catalog diagnostics over a stale
+  // pre-refresh health snapshot even if pre-refresh health had a newer timestamp (e.g., an
+  // error or shallow "unknown" snapshot captured right before /api/runtime/catalog?refresh=true
+  // preserved or recovered a ready Gemini diagnostic).
+  serverB.healthExtras = {
+    capabilities: { gemini_backend: { available: true, version: 1 } },
+    runtimes: {
+      gemini: {
+        backend: 'gemini',
+        status: 'error',
+        available: false,
+        installed: true,
+        authenticated: null,
+        message: 'NVIDIA Inference Hub is unavailable.',
+        checked_at: '2026-12-09T10:05:00Z',
+      },
+    },
+  }
+  serverB.runtimeCatalogBody = {
+    generated_at: '2026-12-09T10:05:01Z',
+    backends: {
+      gemini: {
+        available: true,
+        models: [{ value: 'gemini-4-neon', label: 'Gemini 4 Neon' }],
+        efforts: [],
+        diagnostic: {
+          backend: 'gemini',
+          status: 'ready',
+          available: true,
+          installed: true,
+          authenticated: true,
+          message: 'Signed in through the hub.',
+          checked_at: '2026-12-09T10:00:00Z',
+        },
+      },
+    },
+  }
+  await useAppStore.getState().refreshRuntime()
+  state = useAppStore.getState()
+  assert.equal(state.health?.runtimes?.gemini?.status, 'ready')
+  assert.equal(runtimeSelectionError(state.health, state.runtime, 'gemini', 'gemini-4-neon'), null)
+
+  // If runtime had a stale degraded Gemini entry while health already reports ready with a newer
+  // checked_at, refreshSessions must still trigger a catalog reload instead of staying stuck.
+  const catalogBeforePoll = serverB.requests.filter(request => request.path === '/api/runtime/catalog').length
+  useAppStore.setState({
+    runtime: {
+      backends: {
+        gemini: {
+          available: false,
+          models: [],
+          efforts: [],
+          diagnostic: {
+            backend: 'gemini',
+            status: 'error',
+            available: false,
+            installed: true,
+            message: 'NVIDIA Inference Hub is unavailable.',
+            checked_at: '2026-12-09T10:00:00Z',
+          },
+        },
+      },
+    },
+  })
+  serverB.healthExtras = {
+    capabilities: { gemini_backend: { available: true, version: 1 } },
+    runtimes: {
+      gemini: {
+        backend: 'gemini',
+        status: 'ready',
+        available: true,
+        installed: true,
+        authenticated: true,
+        message: 'Signed in through the hub.',
+        checked_at: '2026-12-09T10:06:00Z',
+      },
+    },
+  }
+  await useAppStore.getState().refreshSessions()
+  await waitFor(
+    () => serverB.requests.filter(request => request.path === '/api/runtime/catalog').length > catalogBeforePoll,
+    'refreshSessions should reload degraded runtime when health reports a fresher ready Gemini diagnostic',
+  )
+  await waitFor(
+    () => useAppStore.getState().runtime?.backends.gemini?.available === true,
+    'reloaded runtime should restore Gemini availability',
+  )
+  serverB.healthExtras = {}
+  serverB.runtimeCatalogBody = { backends: {} }
 
   serverB.healthStatus = 401
   await useAppStore.getState().refreshSessions()

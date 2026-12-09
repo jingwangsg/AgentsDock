@@ -20,9 +20,9 @@ use std::time::{Duration, Instant};
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const CATALOG_CACHE_TTL: Duration = Duration::from_secs(300);
 const CATALOG_DEGRADED_CACHE_TTL: Duration = Duration::from_secs(5);
+const CATALOG_TRANSIENT_RECHECK_TTL: Duration = Duration::from_secs(60);
 const NATIVE_STORE_MAX_BYTES: usize = 4 * 1024 * 1024;
 const NATIVE_STORE_MAX_ENTRIES: usize = 16;
-const HUB_MODELS_URL: &str = "https://inference-api.nvidia.com/v1/models";
 const HUB_MODEL_PREFIX: &str = "gcp/google/";
 const CURSOR_FREE_LOCKED_REASON: &str =
     "Requires a paid Cursor plan - this account is on the free plan, which can only use Auto";
@@ -140,6 +140,10 @@ pub struct RuntimeErrorState {
 
 static NATIVE_STORE: LazyLock<NativeModelStore> = LazyLock::new(NativeModelStore::new);
 static CATALOG_CACHE: LazyLock<RwLock<Option<(Instant, Value, axum::body::Bytes)>>> = LazyLock::new(|| RwLock::new(None));
+// load-bearing: preserved separately from CATALOG_CACHE so unrelated backend completions
+// (`record_runtime_success`/`record_runtime_failure`) do not erase Gemini's last known ready
+// catalog before a transient Inference Hub 5xx/429/network blip (matching Python da1a25ef).
+static LAST_READY_GEMINI_CATALOG: LazyLock<RwLock<Option<Value>>> = LazyLock::new(|| RwLock::new(None));
 static CATALOG_HUB_SOCKET_SIG: LazyLock<RwLock<Option<(u64, i128)>>> = LazyLock::new(|| RwLock::new(None));
 static CATALOG_REFRESH_LOCK: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
 static CATALOG_BG_REFRESHING: AtomicBool = AtomicBool::new(false);
@@ -147,13 +151,16 @@ static RUNTIME_STATUS: LazyLock<RwLock<HashMap<String, RuntimeErrorState>>> = La
 
 pub fn configure_native_model_store(state_dir: &Path) { NATIVE_STORE.configure(state_dir); }
 pub fn native_model_store() -> &'static NativeModelStore { &NATIVE_STORE }
-pub fn invalidate_catalog_cache() { *CATALOG_CACHE.write() = None; }
+pub fn invalidate_catalog_cache() {
+    *CATALOG_CACHE.write() = None;
+    *LAST_READY_GEMINI_CATALOG.write() = None;
+}
 
 pub fn record_runtime_success(backend: &str) {
     RUNTIME_STATUS.write().insert(backend.trim().to_ascii_lowercase(), RuntimeErrorState {
         status_override: Some("ready".into()), last_error: None, last_error_at: None,
     });
-    invalidate_catalog_cache();
+    *CATALOG_CACHE.write() = None;
 }
 
 pub fn record_runtime_failure(backend: &str, error: &str, spawn_failure: bool, auth_failure: Option<bool>) {
@@ -175,10 +182,14 @@ pub fn record_runtime_failure(backend: &str, error: &str, spawn_failure: bool, a
     } else {
         trimmed.chars().take(700).collect()
     };
-    RUNTIME_STATUS.write().insert(backend.trim().to_ascii_lowercase(), RuntimeErrorState {
+    let key = backend.trim().to_ascii_lowercase();
+    if key == "gemini" && status.is_some() {
+        *LAST_READY_GEMINI_CATALOG.write() = None;
+    }
+    RUNTIME_STATUS.write().insert(key, RuntimeErrorState {
         status_override: status, last_error: Some(msg), last_error_at: Some(Utc::now().to_rfc3339()),
     });
-    invalidate_catalog_cache();
+    *CATALOG_CACHE.write() = None;
 }
 
 pub fn runtime_error_state(backend: &str) -> RuntimeErrorState {
@@ -607,7 +618,22 @@ fn effort_rank(level: &str) -> usize {
     EFFORT_ORDER.iter().position(|&e| e == level).unwrap_or(EFFORT_ORDER.len())
 }
 
-async fn fetch_nvidia_hub_model_ids() -> (Vec<String>, Option<String>) {
+#[derive(Debug, Clone)]
+enum HubModelsProbe {
+    Ok(Vec<String>),
+    TransientError {
+        message: String,
+        from_hub_relay: bool,
+    },
+    DefinitiveError {
+        status: u16,
+        message: String,
+        from_hub_relay: bool,
+    },
+    Unconfigured,
+}
+
+async fn fetch_nvidia_hub_model_ids() -> HubModelsProbe {
     if let Some(install) = crate::hub_provider_auth::hub_provider_install() {
         let route = match tokio::task::spawn_blocking(move || {
             crate::hub_provider_auth::resolve_hub_gemini_route(&install, true)
@@ -615,31 +641,190 @@ async fn fetch_nvidia_hub_model_ids() -> (Vec<String>, Option<String>) {
         .await
         {
             Ok(Ok(r)) => r,
-            Ok(Err(e)) => return (Vec::new(), Some(e.to_string())),
-            Err(_) => return (Vec::new(), Some(crate::hub_provider_auth::FAILURE.into())),
+            Ok(Err(crate::hub_provider_auth::HubAuthError::Login(e))) => {
+                return HubModelsProbe::DefinitiveError {
+                    status: 401,
+                    message: e,
+                    from_hub_relay: true,
+                };
+            }
+            Ok(Err(crate::hub_provider_auth::HubAuthError::Transport(e))) => {
+                return HubModelsProbe::DefinitiveError {
+                    status: 503,
+                    message: e,
+                    from_hub_relay: true,
+                };
+            }
+            Err(_) => {
+                return HubModelsProbe::DefinitiveError {
+                    status: 503,
+                    message: crate::hub_provider_auth::FAILURE.into(),
+                    from_hub_relay: true,
+                };
+            }
         };
         return match crate::gemini_acp::fetch_hub_model_ids_with_route(&route).await {
-            Ok(ids) => (ids, None),
-            Err(e) => (Vec::new(), Some(e)),
+            Ok(ids) => HubModelsProbe::Ok(ids),
+            Err(e) if e.transient => HubModelsProbe::TransientError {
+                message: e.message,
+                from_hub_relay: true,
+            },
+            Err(e) => HubModelsProbe::DefinitiveError {
+                status: e.status,
+                message: e.message,
+                from_hub_relay: true,
+            },
         };
     }
     let Ok(key) = crate::gemini_acp::load_hub_credential_from(None) else {
-        return (Vec::new(), None);
+        return HubModelsProbe::Unconfigured;
     };
-    let Ok(client) = reqwest::Client::builder().timeout(PROBE_TIMEOUT).redirect(reqwest::redirect::Policy::none()).build() else {
-        return (Vec::new(), None);
+    let route = crate::gemini_acp::GatewayRouteUpdate {
+        direct_key: key,
+        relay: None,
     };
-    let Ok(resp) = client.get(HUB_MODELS_URL).bearer_auth(&key).send().await else {
-        return (Vec::new(), None);
-    };
-    if !resp.status().is_success() {
-        return (Vec::new(), None);
+    match crate::gemini_acp::fetch_hub_model_ids_with_route(&route).await {
+        Ok(ids) => HubModelsProbe::Ok(ids),
+        Err(e) if e.transient => HubModelsProbe::TransientError {
+            message: e.message,
+            from_hub_relay: false,
+        },
+        Err(e) => HubModelsProbe::DefinitiveError {
+            status: e.status,
+            message: e.message,
+            from_hub_relay: false,
+        },
     }
-    let ids = resp.json::<Value>().await.ok()
-        .and_then(|b| b.get("data")?.as_array().cloned())
-        .map(|arr| arr.iter().filter_map(|i| i.get("id").and_then(|v| v.as_str()).map(ToString::to_string)).collect())
-        .unwrap_or_default();
-    (ids, None)
+}
+
+fn is_ready_gemini_entry(entry: &Value) -> bool {
+    entry.get("available").and_then(|v| v.as_bool()) == Some(true)
+        && entry
+            .get("diagnostic")
+            .and_then(|d| d.get("status"))
+            .and_then(|s| s.as_str())
+            == Some("ready")
+        && entry
+            .get("models")
+            .and_then(|m| m.as_array())
+            .is_some_and(|arr| !arr.is_empty())
+}
+
+/// Resolve the Gemini catalog entry from a Hub model-list probe, preserving a prior ready entry
+/// across transient Inference Hub errors (`5xx`, `429`, connect/timeout) or unanswered `agy models`
+/// probes while still failing closed on definitive refusals (`401`, `403`, budget, Hub auth errors,
+/// or a missing `agy` binary). Returns `(entry, preserved_ready)`.
+fn finalize_gemini_catalog_entry(
+    installed: bool,
+    version: Option<String>,
+    agy_out: Option<&str>,
+    probe: &HubModelsProbe,
+    checked_at: &str,
+    hub_managed: bool,
+    prev_ready: Option<&Value>,
+) -> (Value, bool) {
+    let err_override = runtime_error_state("gemini").status_override;
+    let can_preserve_ready = installed
+        && prev_ready.is_some_and(is_ready_gemini_entry)
+        && !matches!(err_override.as_deref(), Some("unauthenticated" | "missing"));
+    let empty_entry = |diag: Value| {
+        json!({
+            "available": diag["available"], "models": [], "efforts": [], "model_efforts": {},
+            "model_source": "NVIDIA Inference Hub", "effort_source": "agy models",
+            "default_model": Value::Null, "default_effort": Value::Null,
+            "permission_modes": ["default", "accept_edits", "plan", "full_access"],
+            "default_permission_mode": "full_access", "diagnostic": diag,
+        })
+    };
+    let error_entry = |status: &str, authenticated: Value, message: &str, with_hub_action: bool| {
+        let mut diag = build_diagnostic("gemini", true, false, version.clone(), checked_at);
+        diag["status"] = json!(status);
+        diag["available"] = json!(false);
+        diag["authenticated"] = authenticated;
+        diag["message"] = json!(message);
+        if with_hub_action {
+            diag["action"] = json!(crate::hub_provider_auth::HUB_PROVIDER_AUTH_ACTION);
+        }
+        (empty_entry(diag), false)
+    };
+
+    if !installed {
+        return (empty_entry(build_diagnostic("gemini", false, false, version, checked_at)), false);
+    }
+
+    match probe {
+        HubModelsProbe::TransientError { message, from_hub_relay } => {
+            if can_preserve_ready {
+                if let Some(prev) = prev_ready {
+                    return (prev.clone(), true);
+                }
+            }
+            error_entry("error", Value::Null, message, *from_hub_relay)
+        }
+        HubModelsProbe::DefinitiveError { status, message, from_hub_relay } => {
+            let unauth = *status == 401 && !*from_hub_relay;
+            error_entry(
+                if unauth { "unauthenticated" } else { "error" },
+                if unauth { json!(false) } else { Value::Null },
+                message,
+                *from_hub_relay,
+            )
+        }
+        HubModelsProbe::Unconfigured => {
+            let mut diag = build_diagnostic("gemini", true, false, version, checked_at);
+            diag["message"] = json!("Antigravity CLI is installed, but NVIDIA Inference Hub credential (gemini-inference-key) is not configured.");
+            diag["action"] = json!("Configure ~/.config/agents-server/gemini-inference-key or AGENTSDOCK_GEMINI_INFERENCE_KEY, then recheck runtimes.");
+            (empty_entry(diag), false)
+        }
+        HubModelsProbe::Ok(hub_models) => {
+            let Some(output) = agy_out else {
+                if can_preserve_ready {
+                    if let Some(prev) = prev_ready {
+                        return (prev.clone(), true);
+                    }
+                }
+                return error_entry("error", Value::Null, "The Antigravity CLI is incompatible or could not be checked.", false);
+            };
+            let mut families = intersect_agy_with_hub_models(parse_agy_models(output), hub_models);
+            let (mut models, mut model_efforts) = (Vec::new(), Map::new());
+            // Preserve native picker order; each family appears once per supported thinking level.
+            for (family, _, _, _) in output.lines().filter_map(agy_model_line) {
+                let Some((display, mut levels)) = families.remove(family) else { continue };
+                levels.sort_by_key(|(lvl, _)| effort_rank(lvl));
+                let effs: Vec<ModelOption> = levels.into_iter().map(|(v, l)| ModelOption::new(v, l)).collect();
+                model_efforts.insert(family.to_owned(), json!(effs));
+                models.push(ModelOption::new(family, display));
+            }
+            if models.is_empty() {
+                return error_entry(
+                    "error",
+                    Value::Null,
+                    "This credential cannot access the requested Inference Hub model.",
+                    hub_managed,
+                );
+            }
+            let default_model = [crate::gemini_acp::DEFAULT_GEMINI_MODEL, "gemini-4-argon"].into_iter()
+                .find(|family| model_efforts.contains_key(*family))
+                .or_else(|| models.first().map(|m| m.value.as_str()));
+            let default_effort = default_model.and_then(|model| model_efforts[model].as_array())
+                .filter(|levels| levels.iter().any(|e| e["value"] == crate::gemini_acp::DEFAULT_GEMINI_EFFORT))
+                .map(|_| crate::gemini_acp::DEFAULT_GEMINI_EFFORT);
+            let mut diag = build_diagnostic("gemini", true, true, version, checked_at);
+            if hub_managed && diag["status"] == "ready" {
+                diag["message"] = json!("Signed in through the hub.");
+            }
+            (
+                json!({
+                    "available": diag["available"], "models": models, "efforts": [], "model_efforts": model_efforts,
+                    "model_source": "NVIDIA Inference Hub", "effort_source": "agy models",
+                    "default_model": default_model, "default_effort": default_effort,
+                    "permission_modes": ["default", "accept_edits", "plan", "full_access"],
+                    "default_permission_mode": "full_access", "diagnostic": diag,
+                }),
+                false,
+            )
+        }
+    }
 }
 
 fn hub_socket_changed_since_cache() -> bool {
@@ -671,7 +856,7 @@ fn probe_version(bin: Option<&str>) -> Option<String> {
     })
 }
 
-fn discover_backend_blocking(backend: &str, checked_at: &str, hub_models: &[String], hub_gemini_err: Option<&str>) -> Value {
+fn discover_backend_blocking(backend: &str, checked_at: &str) -> Value {
     let bin = resolve_catalog_binary(backend);
     let installed = bin.is_some();
     let bin_ref = bin.as_deref();
@@ -848,54 +1033,6 @@ fn discover_backend_blocking(backend: &str, checked_at: &str, hub_models: &[Stri
                 })
             }
         }
-        "gemini" => {
-            let hub_auth = if hub_install.is_some() {
-                hub_gemini_err.is_none() && !hub_models.is_empty()
-            } else {
-                crate::gemini_acp::is_hub_credential_configured()
-            };
-            let (version, agy_out) = std::thread::scope(|s| {
-                let h_ver = s.spawn(|| probe_version(bin_ref));
-                let h_mod = s.spawn(|| bin_ref.and_then(probe_agy_models));
-                (h_ver.join().ok().flatten(), h_mod.join().ok().flatten())
-            });
-            let output = agy_out.as_deref().unwrap_or_default();
-            let mut families = intersect_agy_with_hub_models(parse_agy_models(output), hub_models);
-            let (mut models, mut model_efforts) = (Vec::new(), Map::new());
-            // Preserve native picker order; each family appears once per supported thinking level.
-            for (family, _, _, _) in output.lines().filter_map(agy_model_line) {
-                let Some((display, mut levels)) = families.remove(family) else { continue };
-                levels.sort_by_key(|(lvl, _)| effort_rank(lvl));
-                let effs: Vec<ModelOption> = levels.into_iter().map(|(v, l)| ModelOption::new(v, l)).collect();
-                model_efforts.insert(family.to_owned(), json!(effs));
-                models.push(ModelOption::new(family, display));
-            }
-            let default_model = [crate::gemini_acp::DEFAULT_GEMINI_MODEL, "gemini-4-argon"].into_iter()
-                .find(|family| model_efforts.contains_key(*family))
-                .or_else(|| models.first().map(|m| m.value.as_str()));
-            let default_effort = default_model.and_then(|model| model_efforts[model].as_array())
-                .filter(|levels| levels.iter().any(|e| e["value"] == crate::gemini_acp::DEFAULT_GEMINI_EFFORT))
-                .map(|_| crate::gemini_acp::DEFAULT_GEMINI_EFFORT);
-            let mut diag = build_diagnostic("gemini", installed, installed && hub_auth, version, checked_at);
-            if installed && hub_install.is_some() {
-                if hub_auth {
-                    diag["message"] = json!("Signed in through the hub.");
-                } else if let Some(msg) = hub_gemini_err {
-                    diag["status"] = json!("error");
-                    diag["available"] = json!(false);
-                    diag["authenticated"] = Value::Null;
-                    diag["message"] = json!(msg);
-                    diag["action"] = json!(crate::hub_provider_auth::HUB_PROVIDER_AUTH_ACTION);
-                }
-            }
-            json!({
-                "available": diag["available"], "models": models, "efforts": [], "model_efforts": model_efforts,
-                "model_source": "NVIDIA Inference Hub", "effort_source": "agy models",
-                "default_model": default_model, "default_effort": default_effort,
-                "permission_modes": ["default", "accept_edits", "plan", "full_access"], "default_permission_mode": "full_access",
-                "diagnostic": diag,
-            })
-        }
         _ => {
             let (version, help_raw, models_raw) = std::thread::scope(|s| {
                 let h_ver = s.spawn(|| probe_version(bin_ref));
@@ -925,8 +1062,11 @@ fn discover_backend_blocking(backend: &str, checked_at: &str, hub_models: &[Stri
 
 async fn compute_and_store_catalog() -> (Value, axum::body::Bytes) {
     let checked_at = Utc::now().to_rfc3339();
-    let hub_sig = crate::hub_provider_auth::hub_provider_install()
-        .and_then(|inst| crate::hub_provider_auth::socket_signature(&inst));
+    let hub_install = crate::hub_provider_auth::hub_provider_install();
+    let hub_sig = hub_install
+        .as_deref()
+        .and_then(crate::hub_provider_auth::socket_signature);
+    let prev_ready_gemini = LAST_READY_GEMINI_CATALOG.read().clone();
     let checked_non_gemini = checked_at.clone();
     // Run blocking CLI probes on a detached OS thread (not Tokio's spawn_blocking pool) so
     // graceful SIGTERM shutdown never stalls waiting on external CLI subprocess timeouts.
@@ -938,7 +1078,7 @@ async fn compute_and_store_catalog() -> (Value, axum::body::Bytes) {
                 .iter()
                 .map(|&name| {
                     let ts = checked_non_gemini.as_str();
-                    s.spawn(move || (name, discover_backend_blocking(name, ts, &[], None)))
+                    s.spawn(move || (name, discover_backend_blocking(name, ts)))
                 })
                 .collect();
             handles
@@ -948,20 +1088,45 @@ async fn compute_and_store_catalog() -> (Value, axum::body::Bytes) {
         });
         let _ = tx_non.send(res);
     });
-    let ((hub_models, hub_gemini_err), non_gemini_res) = tokio::join!(fetch_nvidia_hub_model_ids(), rx_non);
+    let (hub_probe, non_gemini_res) = tokio::join!(fetch_nvidia_hub_model_ids(), rx_non);
     let checked_gemini = checked_at.clone();
+    let hub_managed = hub_install.is_some();
     let (tx_gem, rx_gem) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
-        let _ = tx_gem.send(discover_backend_blocking(
-            "gemini",
+        let bin = resolve_catalog_binary("gemini");
+        let installed = bin.is_some();
+        let bin_ref = bin.as_deref();
+        let (version, agy_out) = if installed {
+            std::thread::scope(|s| {
+                let h_ver = s.spawn(|| probe_version(bin_ref));
+                let h_mod = s.spawn(|| bin_ref.and_then(probe_agy_models));
+                (h_ver.join().ok().flatten(), h_mod.join().ok().flatten())
+            })
+        } else {
+            (None, None)
+        };
+        let _ = tx_gem.send(finalize_gemini_catalog_entry(
+            installed,
+            version,
+            agy_out.as_deref(),
+            &hub_probe,
             &checked_gemini,
-            &hub_models,
-            hub_gemini_err.as_deref(),
+            hub_managed,
+            prev_ready_gemini.as_ref(),
         ));
     });
-    let gemini_val = rx_gem
+    let (gemini_val, preserved_gemini_ready) = rx_gem
         .await
-        .unwrap_or_else(|_| json!({ "available": false, "models": [], "efforts": [] }));
+        .unwrap_or_else(|_| (json!({ "available": false, "models": [], "efforts": [] }), false));
+
+    if !preserved_gemini_ready {
+        let mut last_ready = LAST_READY_GEMINI_CATALOG.write();
+        if is_ready_gemini_entry(&gemini_val) {
+            *last_ready = Some(gemini_val.clone());
+        } else {
+            *last_ready = None;
+        }
+    }
 
     let mut backends = Map::new();
     if let Ok(results) = non_gemini_res {
@@ -972,9 +1137,33 @@ async fn compute_and_store_catalog() -> (Value, axum::body::Bytes) {
     backends.insert("gemini".into(), gemini_val);
     let payload = json!({ "generated_at": checked_at, "backends": backends });
     let bytes = axum::body::Bytes::from(serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec()));
+    let cache_at = if preserved_gemini_ready {
+        Instant::now()
+            .checked_sub(CATALOG_CACHE_TTL.saturating_sub(CATALOG_TRANSIENT_RECHECK_TTL))
+            .unwrap_or_else(Instant::now)
+    } else {
+        Instant::now()
+    };
     *CATALOG_HUB_SOCKET_SIG.write() = hub_sig;
-    *CATALOG_CACHE.write() = Some((Instant::now(), payload.clone(), bytes.clone()));
+    *CATALOG_CACHE.write() = Some((cache_at, payload.clone(), bytes.clone()));
     (payload, bytes)
+}
+
+fn trigger_background_refresh() {
+    if std::env::var("AGENTSDOCK_MOCK_PROVIDER").ok().as_deref() == Some("1") {
+        return;
+    }
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    if CATALOG_BG_REFRESHING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    handle.spawn(async move {
+        let _guard = CATALOG_REFRESH_LOCK.lock().await;
+        let _ = compute_and_store_catalog().await;
+        CATALOG_BG_REFRESHING.store(false, Ordering::Release);
+    });
 }
 
 /// Non-blocking startup prewarm so the first `/api/runtime/catalog` request hits a warm cache.
@@ -999,11 +1188,26 @@ pub fn spawn_background_prewarm() {
 
 pub fn cached_backend_diagnostic(backend: &str) -> Option<Value> {
     if hub_socket_changed_since_cache() {
+        trigger_background_refresh();
         return None;
     }
     let guard = CATALOG_CACHE.read();
-    let (_, payload, _) = guard.as_ref()?;
-    payload.get("backends")?.get(backend)?.get("diagnostic").cloned()
+    if let Some((at, payload, _)) = guard.as_ref() {
+        if catalog_is_degraded(payload) && at.elapsed() >= CATALOG_DEGRADED_CACHE_TTL {
+            trigger_background_refresh();
+        }
+        return payload.get("backends")?.get(backend)?.get("diagnostic").cloned();
+    }
+    drop(guard);
+    #[cfg(not(test))]
+    trigger_background_refresh();
+    if backend == "gemini" {
+        return LAST_READY_GEMINI_CATALOG
+            .read()
+            .as_ref()
+            .and_then(|entry| entry.get("diagnostic").cloned());
+    }
+    None
 }
 
 fn catalog_is_degraded(payload: &Value) -> bool {
@@ -1220,7 +1424,7 @@ printf 'gemini-4-neon-high\tGemini 4 Neon (High)\n'
 
     #[test]
     fn public_catalog_omits_executable_path_and_never_uses_gemini_bin() {
-        let diag = discover_backend_blocking("claude", "2026-01-01T00:00:00Z", &[], None);
+        let diag = discover_backend_blocking("claude", "2026-01-01T00:00:00Z");
         assert!(diag.get("executable").is_none() && diag["diagnostic"].get("_executable").is_none());
         let dir = tempfile::tempdir().unwrap();
         let fake_gemini = dir.path().join("fake-gemini");
@@ -1281,5 +1485,88 @@ printf 'gemini-4-neon-high\tGemini 4 Neon (High)\n'
         assert_eq!(health_diag["message"], "Signed in through the hub.");
         assert_eq!(health_diag["checked_at"], "2026-12-07T00:00:00Z");
         invalidate_catalog_cache();
+    }
+
+    #[test]
+    fn transient_inference_hub_error_preserves_ready_gemini_catalog_while_refusal_replaces_it() {
+        invalidate_catalog_cache();
+        let agy_out = "gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\ngemini-4-neon-high\tGemini 4 Neon (High)\n";
+        let ok_probe = HubModelsProbe::Ok(vec!["gcp/google/gemini-4-neon-preview".into()]);
+        let (ready_entry, preserved) = finalize_gemini_catalog_entry(
+            true,
+            Some("1.5.19".into()),
+            Some(agy_out),
+            &ok_probe,
+            "2026-12-09T10:00:00Z",
+            true,
+            None,
+        );
+        assert!(!preserved);
+        assert!(is_ready_gemini_entry(&ready_entry));
+        assert_eq!(ready_entry["diagnostic"]["status"], "ready");
+        assert_eq!(ready_entry["diagnostic"]["checked_at"], "2026-12-09T10:00:00Z");
+
+        // Transient 5xx/429/unreachable keeps the previously ready entry and its original checked_at.
+        let transient_probe = HubModelsProbe::TransientError {
+            message: "NVIDIA Inference Hub is unavailable.".into(),
+            from_hub_relay: true,
+        };
+        let (kept, was_preserved) = finalize_gemini_catalog_entry(
+            true,
+            Some("1.5.19".into()),
+            Some(agy_out),
+            &transient_probe,
+            "2026-12-09T10:05:00Z",
+            true,
+            Some(&ready_entry),
+        );
+        assert!(was_preserved);
+        assert_eq!(kept, ready_entry);
+
+        // Cold start without a prior ready entry still surfaces the error truthfully.
+        let (cold_err, cold_preserved) = finalize_gemini_catalog_entry(
+            true,
+            Some("1.5.19".into()),
+            Some(agy_out),
+            &transient_probe,
+            "2026-12-09T10:05:00Z",
+            true,
+            None,
+        );
+        assert!(!cold_preserved);
+        assert_eq!(cold_err["available"], false);
+        assert_eq!(cold_err["diagnostic"]["status"], "error");
+        assert_eq!(cold_err["diagnostic"]["message"], "NVIDIA Inference Hub is unavailable.");
+
+        // Definitive refusal (403) or Hub auth loss replaces the prior ready entry.
+        let refused_probe = HubModelsProbe::DefinitiveError {
+            status: 403,
+            message: "This credential cannot access the requested Inference Hub model.".into(),
+            from_hub_relay: true,
+        };
+        let (refused, refused_preserved) = finalize_gemini_catalog_entry(
+            true,
+            Some("1.5.19".into()),
+            Some(agy_out),
+            &refused_probe,
+            "2026-12-09T10:06:00Z",
+            true,
+            Some(&ready_entry),
+        );
+        assert!(!refused_preserved);
+        assert_eq!(refused["available"], false);
+        assert_eq!(refused["diagnostic"]["status"], "error");
+
+        // Unrelated backend completion (e.g. Cursor) must not erase LAST_READY_GEMINI_CATALOG.
+        *LAST_READY_GEMINI_CATALOG.write() = Some(ready_entry.clone());
+        *CATALOG_HUB_SOCKET_SIG.write() = None;
+        record_runtime_success("cursor");
+        assert!(LAST_READY_GEMINI_CATALOG.read().is_some());
+        let diag = cached_backend_diagnostic("gemini").expect("ready gemini diagnostic survives cursor completion");
+        assert_eq!(diag["status"], "ready");
+        assert_eq!(diag["checked_at"], "2026-12-09T10:00:00Z");
+
+        invalidate_catalog_cache();
+        assert!(LAST_READY_GEMINI_CATALOG.read().is_none());
     }
 }

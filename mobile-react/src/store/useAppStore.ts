@@ -2061,10 +2061,17 @@ export const useAppStore = create<AppState>((set, get) => ({
       const runtime = await scope.client.runtimeCatalog(true)
       if (NativeAppState.currentState !== 'active' || !validatedRevisionIsCurrent(scope, acceptedValidationRevision)) return
       runtimeServerInstance = health.server_instance_id
+      // Sync freshly probed backend diagnostics onto the pre-refresh health snapshot so
+      // tapping Recheck never leaves a stale health diagnostic overriding the refreshed catalog.
+      const refreshedRuntimes = { ...(health.runtimes ?? {}) }
+      for (const [backend, entry] of Object.entries(runtime.backends ?? {})) {
+        if (entry?.diagnostic) refreshedRuntimes[backend] = entry.diagnostic
+      }
+      const nextHealth = Object.keys(refreshedRuntimes).length ? { ...health, runtimes: refreshedRuntimes } : health
       set(state => ({
         runtime,
-        health,
-        activeSessionIds: reconcileHealthActiveSessions(health, state.activeSessionIds, activeRevisionAtRequest, activeSessionRevision),
+        health: nextHealth,
+        activeSessionIds: reconcileHealthActiveSessions(nextHealth, state.activeSessionIds, activeRevisionAtRequest, activeSessionRevision),
         error: null,
       }))
     } catch (error) {
@@ -2167,7 +2174,9 @@ export const useAppStore = create<AppState>((set, get) => ({
       let mergedSessions = sessions
       let sessionsChanged = false
       const previous = get()
-      if (health.runtimes?.gemini?.status === 'ready' && previous.health?.runtimes?.gemini?.status !== 'ready'
+      if (health.runtimes?.gemini?.status === 'ready'
+        && (previous.health?.runtimes?.gemini?.status !== 'ready'
+          || previous.health?.runtimes?.gemini?.checked_at !== health.runtimes.gemini.checked_at)
         && previous.runtime && !previous.runtime.backends.gemini?.available) {
         reloadRuntimeIfUnchanged(get, set, previous.runtime)
       }

@@ -242,6 +242,10 @@ pub fn runtime_diagnostic_for(backend: &str, checked_at: &str) -> serde_json::Va
                 if override_status == "unauthenticated" {
                     obj.insert("authenticated".into(), serde_json::json!(false));
                 }
+                if override_status == "ready" && err_state.last_error.is_none() {
+                    obj.insert("last_error".into(), serde_json::Value::Null);
+                    obj.insert("last_error_at".into(), serde_json::Value::Null);
+                }
             }
             if err_state.last_error.is_some() {
                 obj.insert("last_error".into(), serde_json::json!(err_state.last_error));

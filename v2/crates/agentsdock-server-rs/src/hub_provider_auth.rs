@@ -584,10 +584,14 @@ fn resolve_hub_gemini_route_inner(
     let key = cache_key(install);
     let cached = GEMINI_GRANT_CACHE.lock().get(&key).cloned();
     let current_sig = socket_signature(install);
+    // load-bearing: `direct_in_cooldown()` expires every 300s so requests that hold a live
+    // relay can re-probe direct egress with the relay as safety net. On air-gapped hosts where
+    // direct egress has never succeeded since its last failure, we must NOT cut the Hub auth
+    // timeout to 4s or drop the relay for a dead direct-only fallback when the socket rotates.
     let can_use_cached_direct = cached
         .as_ref()
         .is_some_and(|c| !c.direct_key.is_empty())
-        && !crate::gemini_acp::direct_in_cooldown();
+        && !crate::gemini_acp::direct_last_unreachable();
     // load-bearing: `hub_provider_auth.py` keeps the same SSH reverse forward port and token for
     // the lifetime of its Unix socket. Matching `socket_signature` lets air-gapped OCI pods reuse
     // the live relay when active Gemini uploads temporarily congest the shared SSH auth channel.
@@ -747,12 +751,9 @@ mod tests {
         assert_eq!(codex_identity(&tok).unwrap(), expected);
     }
 
-    // Serialize tests in this module that mutate process-global caches or direct cooldown state.
-    static TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
-
     #[test]
     fn relay_grants_cursor_cache_and_gemini_direct_fallback_work_and_evict_on_denial() {
-        let _guard = TEST_LOCK.lock();
+        let _guard = crate::gemini_acp::DIRECT_STATE_TEST_LOCK.lock();
         crate::gemini_acp::mark_direct_reachable();
         clear_caches();
         let install_dir = tempfile::tempdir().unwrap();
@@ -834,7 +835,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn socket_path_caches_canonicalized_install_dir() {
-        let _guard = TEST_LOCK.lock();
+        let _guard = crate::gemini_acp::DIRECT_STATE_TEST_LOCK.lock();
         let dir = tempfile::tempdir().unwrap();
         let real_dir = dir.path().join("real-install");
         let link_dir = dir.path().join("link-install");
@@ -856,7 +857,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn congested_same_relay_falls_back_to_cached_gemini_relay_and_codex_grant_under_direct_cooldown() {
-        let _guard = TEST_LOCK.lock();
+        let _guard = crate::gemini_acp::DIRECT_STATE_TEST_LOCK.lock();
         crate::gemini_acp::mark_direct_reachable();
         clear_caches();
         let install_dir = tempfile::tempdir().unwrap();
@@ -932,5 +933,73 @@ mod tests {
         crate::gemini_acp::mark_direct_reachable();
         clear_caches();
         let _ = std::fs::remove_dir_all(&sock_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn expired_direct_cooldown_on_airgapped_host_waits_for_rotated_relay_instead_of_direct_only() {
+        let _guard = crate::gemini_acp::DIRECT_STATE_TEST_LOCK.lock();
+        crate::gemini_acp::mark_direct_reachable();
+        clear_caches();
+        let install_dir = tempfile::tempdir().unwrap();
+
+        // Populate cache with directKey + relay from relay #1.
+        let (sock_dir1, _h1) = spawn_mock_relay(install_dir.path(), |req| match req[0].as_str().unwrap_or("") {
+            "gemini" => json!({
+                "accessToken": "relay-old",
+                "port": 38911,
+                "supportsAntigravity": true,
+                "directKey": "nvapi-airgapped-key"
+            }),
+            _ => json!({}),
+        });
+        let r1 = resolve_hub_gemini_route(install_dir.path(), true).unwrap();
+        assert_eq!(r1.relay, Some(("http://127.0.0.1:38911".into(), "relay-old".into())));
+        drop(_h1);
+        let _ = std::fs::remove_dir_all(&sock_dir1);
+
+        // Simulate air-gapped host whose 300s direct probe cooldown already expired:
+        // direct_in_cooldown() is false, yet direct_last_unreachable() remains true.
+        crate::gemini_acp::mark_direct_unreachable(Duration::ZERO);
+        assert!(!crate::gemini_acp::direct_in_cooldown());
+        assert!(crate::gemini_acp::direct_last_unreachable());
+
+        // When relay #2 binds a new socket (rotated signature) and its first Gemini grant takes
+        // > CACHED_REQUEST_TIMEOUT (4s), resolve_hub_gemini_route must wait up to DEFAULT_REQUEST_TIMEOUT
+        // and return the live relay instead of timing out at 4s and falling back to dead direct_key-only.
+        let (sock_dir2, _h2) = spawn_mock_relay(install_dir.path(), |req| {
+            std::thread::sleep(Duration::from_secs(5));
+            match req[0].as_str().unwrap_or("") {
+                "gemini" => json!({
+                    "accessToken": "relay-rotated",
+                    "port": 38912,
+                    "supportsAntigravity": true,
+                    "directKey": "nvapi-airgapped-key"
+                }),
+                _ => json!({}),
+            }
+        });
+        let r2 = resolve_hub_gemini_route(install_dir.path(), true).unwrap();
+        assert_eq!(
+            r2.relay,
+            Some(("http://127.0.0.1:38912".into(), "relay-rotated".into()))
+        );
+
+        // If the rotated relay then vanishes, air-gapped host still fails closed with Transport
+        // rather than substituting a dead direct-only route.
+        let _ = std::fs::remove_file(sock_dir2.join("socket"));
+        assert!(matches!(
+            resolve_hub_gemini_route(install_dir.path(), true),
+            Err(HubAuthError::Transport(_))
+        ));
+
+        // Once direct egress actually succeeds, offline direct-key fallback is re-enabled.
+        crate::gemini_acp::mark_direct_reachable();
+        let offline_direct = resolve_hub_gemini_route(install_dir.path(), true).unwrap();
+        assert_eq!(offline_direct.direct_key, "nvapi-airgapped-key");
+        assert_eq!(offline_direct.relay, None);
+
+        clear_caches();
+        let _ = std::fs::remove_dir_all(&sock_dir2);
     }
 }

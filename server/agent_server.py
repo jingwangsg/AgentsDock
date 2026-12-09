@@ -64538,7 +64538,11 @@ def resolve_hub_gemini_route(*, require_antigravity: bool = False, allow_cached_
             cached_key = GEMINI_HUB_DIRECT_KEY_CACHE.get(cache_key, "")
             cached_relay = GEMINI_HUB_RELAY_CACHE.get(cache_key)
     current_sig = hub_auth_socket_signature() if cache_key is not None else None
-    can_use_cached_direct = bool(cached_key) and not gemini_gateway.direct_in_cooldown()
+    # load-bearing: `direct_in_cooldown()` expires every 300s so requests that hold a live
+    # relay can re-probe direct egress with the relay as safety net. On air-gapped hosts where
+    # direct egress failed and has not since succeeded, never shrink the Hub auth timeout to 4s
+    # or drop the relay for a dead direct-only fallback when the auth socket rotates.
+    can_use_cached_direct = bool(cached_key) and not gemini_gateway.direct_last_unreachable()
     can_use_cached_relay = (
         allow_cached_relay
         and cached_relay is not None

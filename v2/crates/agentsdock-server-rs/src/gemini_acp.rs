@@ -292,35 +292,191 @@ fn json_error_response(status: u16, kind: &str, message: &str) -> Response {
         .into_response()
 }
 
-fn direct_cooldown_until() -> &'static Mutex<Option<Instant>> {
-    static UNTIL: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
-    UNTIL.get_or_init(|| Mutex::new(None))
+#[derive(Debug, Clone, Copy, Default)]
+enum DirectReachability {
+    #[default]
+    Unknown,
+    Reachable,
+    Unreachable {
+        cooldown_until: Instant,
+    },
+}
+
+fn direct_reachability_state() -> &'static Mutex<DirectReachability> {
+    static STATE: OnceLock<Mutex<DirectReachability>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(DirectReachability::Unknown))
 }
 
 pub fn direct_in_cooldown() -> bool {
-    direct_cooldown_until()
-        .lock()
-        .map(|deadline| Instant::now() < deadline)
-        .unwrap_or(false)
+    matches!(
+        *direct_reachability_state().lock(),
+        DirectReachability::Unreachable { cooldown_until } if Instant::now() < cooldown_until
+    )
+}
+
+/// True when the most recent direct Inference Hub transport attempt failed and no subsequent
+/// direct request has succeeded (remains true even after `direct_in_cooldown()` expires).
+pub fn direct_last_unreachable() -> bool {
+    matches!(
+        *direct_reachability_state().lock(),
+        DirectReachability::Unreachable { .. }
+    )
 }
 
 pub fn mark_direct_unreachable(cooldown: Duration) {
     let deadline = Instant::now() + cooldown;
-    let mut guard = direct_cooldown_until().lock();
-    if guard.map(|prev| deadline > prev).unwrap_or(true) {
-        *guard = Some(deadline);
+    let mut guard = direct_reachability_state().lock();
+    let next_deadline = match *guard {
+        DirectReachability::Unreachable { cooldown_until } if cooldown_until > deadline => {
+            cooldown_until
+        }
+        _ => deadline,
+    };
+    *guard = DirectReachability::Unreachable {
+        cooldown_until: next_deadline,
+    };
+}
+
+#[cfg(test)]
+pub(crate) static DIRECT_STATE_TEST_LOCK: std::sync::LazyLock<Mutex<()>> =
+    std::sync::LazyLock::new(|| Mutex::new(()));
+
+pub fn mark_direct_reachable() {
+    *direct_reachability_state().lock() = DirectReachability::Reachable;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HubModelsError {
+    pub status: u16,
+    pub budget: bool,
+    pub unreachable: bool,
+    pub transient: bool,
+    pub message: String,
+}
+
+impl std::fmt::Display for HubModelsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
     }
 }
 
-pub fn mark_direct_reachable() {
-    *direct_cooldown_until().lock() = None;
+async fn fetch_models_over_route(
+    client: &reqwest::Client,
+    route: &UpstreamRoute,
+    has_fallback: bool,
+    revoked: Option<&AtomicBool>,
+) -> Result<Vec<String>, HubModelsError> {
+    let url = format!("{}/v1/models", route.base.trim_end_matches('/'));
+    for attempt in 0..=MODELS_RETRY_WAITS_MS.len() {
+        if revoked.is_some_and(|r| r.load(Ordering::Acquire)) {
+            return Err(HubModelsError {
+                status: 502,
+                budget: false,
+                unreachable: false,
+                transient: true,
+                message: gateway_error_message(502, false).to_string(),
+            });
+        }
+        let resp = client
+            .get(&url)
+            .header(header::AUTHORIZATION, format!("Bearer {}", route.token))
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await;
+        match resp {
+            Ok(r) => {
+                let status = r.status().as_u16();
+                if status == 200 {
+                    let body = r.json::<serde_json::Value>().await.map_err(|_| HubModelsError {
+                        status: 502,
+                        budget: false,
+                        unreachable: false,
+                        transient: true,
+                        message: gateway_error_message(502, false).to_string(),
+                    })?;
+                    let rows = body
+                        .get("data")
+                        .and_then(|v| v.as_array())
+                        .ok_or_else(|| HubModelsError {
+                            status: 502,
+                            budget: false,
+                            unreachable: false,
+                            transient: true,
+                            message: gateway_error_message(502, false).to_string(),
+                        })?;
+                    let mut ids: Vec<String> = rows
+                        .iter()
+                        .filter_map(|row| row.get("id").and_then(|v| v.as_str()))
+                        .filter(|id| is_valid_hub_model_id(id))
+                        .map(ToString::to_string)
+                        .collect();
+                    ids.sort();
+                    ids.dedup();
+                    return Ok(ids);
+                }
+                let budget = if (400..500).contains(&status) {
+                    detect_budget_exceeded(r).await
+                } else {
+                    false
+                };
+                if is_transient_http_status(status) && attempt < MODELS_RETRY_WAITS_MS.len() {
+                    tokio::time::sleep(Duration::from_millis(MODELS_RETRY_WAITS_MS[attempt])).await;
+                    continue;
+                }
+                return Err(HubModelsError {
+                    status,
+                    budget,
+                    unreachable: false,
+                    transient: is_transient_http_status(status) || status == 429,
+                    message: gateway_error_message(status, budget).to_string(),
+                });
+            }
+            Err(err) => {
+                let unreachable = err.is_connect() || err.is_timeout();
+                let fail_fast_direct = route.kind == UpstreamRouteKind::Direct && has_fallback && unreachable;
+                if !unreachable && !fail_fast_direct && attempt < MODELS_RETRY_WAITS_MS.len() {
+                    tokio::time::sleep(Duration::from_millis(MODELS_RETRY_WAITS_MS[attempt])).await;
+                    continue;
+                }
+                return Err(HubModelsError {
+                    status: 502,
+                    budget: false,
+                    unreachable: unreachable || route.kind == UpstreamRouteKind::Relay,
+                    transient: true,
+                    message: gateway_error_message(502, false).to_string(),
+                });
+            }
+        }
+    }
+    Err(HubModelsError {
+        status: 502,
+        budget: false,
+        unreachable: true,
+        transient: true,
+        message: gateway_error_message(502, false).to_string(),
+    })
 }
 
 /// Fetch available model IDs from NVIDIA Inference Hub using direct-first with optional Hub relay fallback.
-pub async fn fetch_hub_model_ids_with_route(route: &GatewayRouteUpdate) -> Result<Vec<String>, String> {
-    let routes = build_upstream_routes(DEFAULT_UPSTREAM_HUB, &route.direct_key, route.relay.as_ref());
+pub async fn fetch_hub_model_ids_with_route(
+    route: &GatewayRouteUpdate,
+) -> Result<Vec<String>, HubModelsError> {
+    fetch_hub_model_ids_with_base(DEFAULT_UPSTREAM_HUB, route).await
+}
+
+pub(crate) async fn fetch_hub_model_ids_with_base(
+    direct_base: &str,
+    route: &GatewayRouteUpdate,
+) -> Result<Vec<String>, HubModelsError> {
+    let routes = build_upstream_routes(direct_base, &route.direct_key, route.relay.as_ref());
     if routes.is_empty() {
-        return Err("NVIDIA Inference Hub credential is not configured.".into());
+        return Err(HubModelsError {
+            status: 401,
+            budget: false,
+            unreachable: false,
+            transient: false,
+            message: "NVIDIA Inference Hub credential is not configured.".into(),
+        });
     }
     let has_fallback = routes.len() > 1;
     let client_direct_fallback = reqwest::Client::builder()
@@ -328,60 +484,82 @@ pub async fn fetch_hub_model_ids_with_route(route: &GatewayRouteUpdate) -> Resul
         .timeout(Duration::from_secs(8))
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .map_err(|e| e.to_string())?;
-    let client_default = reqwest::Client::builder()
+        .map_err(|e| HubModelsError {
+            status: 502,
+            budget: false,
+            unreachable: true,
+            transient: true,
+            message: e.to_string(),
+        })?;
+    let client_direct = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .map_err(|e| e.to_string())?;
-    let mut last_err = "NVIDIA Inference Hub is unavailable.".to_string();
+        .map_err(|e| HubModelsError {
+            status: 502,
+            budget: false,
+            unreachable: true,
+            transient: true,
+            message: e.to_string(),
+        })?;
+    // load-bearing: never send loopback SSH relay traffic through HTTP_PROXY/HTTPS_PROXY.
+    let client_relay = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| HubModelsError {
+            status: 502,
+            budget: false,
+            unreachable: true,
+            transient: true,
+            message: e.to_string(),
+        })?;
+    let mut last_err: Option<HubModelsError> = None;
     for (idx, r) in routes.iter().enumerate() {
-        let client = if r.kind == UpstreamRouteKind::Direct && has_fallback {
-            &client_direct_fallback
-        } else {
-            &client_default
+        let route_has_fallback = idx + 1 < routes.len();
+        let client = match r.kind {
+            UpstreamRouteKind::Relay => &client_relay,
+            UpstreamRouteKind::Direct if has_fallback => &client_direct_fallback,
+            UpstreamRouteKind::Direct => &client_direct,
         };
-        let url = format!("{}/v1/models", r.base.trim_end_matches('/'));
-        match client.get(&url).bearer_auth(&r.token).send().await {
-            Ok(resp) if resp.status().is_success() => {
+        match fetch_models_over_route(client, r, route_has_fallback, None).await {
+            Ok(ids) => {
                 if r.kind == UpstreamRouteKind::Direct {
                     mark_direct_reachable();
                 }
-                let ids: Vec<String> = resp
-                    .json::<serde_json::Value>()
-                    .await
-                    .ok()
-                    .and_then(|b| b.get("data")?.as_array().cloned())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|i| i.get("id").and_then(|v| v.as_str()).map(ToString::to_string))
-                            .collect()
-                    })
-                    .unwrap_or_default();
                 return Ok(ids);
             }
-            Ok(resp) => {
-                let code = resp.status().as_u16();
-                last_err = gateway_error_message(code, false).to_string();
-                let should_fallback = idx + 1 < routes.len() && (code >= 500 || code == 429);
-                if r.kind == UpstreamRouteKind::Direct && should_fallback {
+            Err(err) => {
+                if r.kind == UpstreamRouteKind::Direct && err.unreachable {
                     mark_direct_unreachable(Duration::from_secs(DIRECT_UNREACHABLE_COOLDOWN_SECS));
+                }
+                let can_fallback = route_has_fallback
+                    && (err.unreachable
+                        || is_transient_http_status(err.status)
+                        || (r.kind == UpstreamRouteKind::Relay && err.status == 403));
+                let keep_prev_definitive = r.kind == UpstreamRouteKind::Direct
+                    && err.unreachable
+                    && last_err
+                        .as_ref()
+                        .is_some_and(|prev| !prev.unreachable && !prev.transient);
+                if !keep_prev_definitive {
+                    last_err = Some(err);
+                }
+                if can_fallback {
                     continue;
                 }
-                if !should_fallback {
-                    return Err(last_err);
-                }
-            }
-            Err(_) => {
-                last_err = "NVIDIA Inference Hub is unavailable.".to_string();
-                if r.kind == UpstreamRouteKind::Direct && idx + 1 < routes.len() {
-                    mark_direct_unreachable(Duration::from_secs(DIRECT_UNREACHABLE_COOLDOWN_SECS));
-                    continue;
-                }
+                break;
             }
         }
     }
-    Err(last_err)
+    Err(last_err.unwrap_or_else(|| HubModelsError {
+        status: 502,
+        budget: false,
+        unreachable: true,
+        transient: true,
+        message: "NVIDIA Inference Hub is unavailable.".to_string(),
+    }))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -455,6 +633,7 @@ struct GatewayState {
     refresh_route: Option<RefreshRouteCallback>,
     client_direct_fallback: reqwest::Client,
     client_default: reqwest::Client,
+    client_relay: reqwest::Client,
     offered: Mutex<Vec<String>>,
     revoked: AtomicBool,
 }
@@ -503,69 +682,25 @@ impl GatewayState {
     }
 
     fn client_for(&self, route: &UpstreamRoute, has_fallback: bool) -> &reqwest::Client {
-        if route.kind == UpstreamRouteKind::Direct && has_fallback {
-            &self.client_direct_fallback
-        } else {
-            &self.client_default
+        match route.kind {
+            UpstreamRouteKind::Relay => &self.client_relay,
+            UpstreamRouteKind::Direct if has_fallback => &self.client_direct_fallback,
+            UpstreamRouteKind::Direct => &self.client_default,
         }
     }
 
-    async fn fetch_models_from(&self, route: &UpstreamRoute, has_fallback: bool) -> Result<Vec<String>, (u16, bool, bool)> {
-        let url = format!("{}/v1/models", route.base.trim_end_matches('/'));
-        for attempt in 0..=MODELS_RETRY_WAITS_MS.len() {
-            if self.revoked.load(Ordering::Acquire) {
-                return Err((502, false, false));
-            }
-            let resp = self
-                .client_for(route, has_fallback)
-                .get(&url)
-                .header(header::AUTHORIZATION, format!("Bearer {}", route.token))
-                .timeout(Duration::from_secs(10))
-                .send()
-                .await;
-            match resp {
-                Ok(r) => {
-                    let status = r.status().as_u16();
-                    if status == 200 {
-                        let body = r.json::<serde_json::Value>().await.map_err(|_| (502, false, false))?;
-                        let rows = body
-                            .get("data")
-                            .and_then(|v| v.as_array())
-                            .ok_or((502, false, false))?;
-                        let mut ids: Vec<String> = rows
-                            .iter()
-                            .filter_map(|row| row.get("id").and_then(|v| v.as_str()))
-                            .filter(|id| is_valid_hub_model_id(id))
-                            .map(ToString::to_string)
-                            .collect();
-                        ids.sort();
-                        ids.dedup();
-                        return Ok(ids);
-                    }
-                    let budget = if (400..500).contains(&status) {
-                        detect_budget_exceeded(r).await
-                    } else {
-                        false
-                    };
-                    if is_transient_http_status(status) && attempt < MODELS_RETRY_WAITS_MS.len() {
-                        tokio::time::sleep(Duration::from_millis(MODELS_RETRY_WAITS_MS[attempt]))
-                            .await;
-                        continue;
-                    }
-                    return Err((status, budget, is_transient_http_status(status)));
-                }
-                Err(err) => {
-                    let unreachable = err.is_connect() || err.is_timeout();
-                    if !unreachable && attempt < MODELS_RETRY_WAITS_MS.len() {
-                        tokio::time::sleep(Duration::from_millis(MODELS_RETRY_WAITS_MS[attempt]))
-                            .await;
-                        continue;
-                    }
-                    return Err((502, false, unreachable));
-                }
-            }
-        }
-        Err((502, false, true))
+    async fn fetch_models_from(
+        &self,
+        route: &UpstreamRoute,
+        has_fallback: bool,
+    ) -> Result<Vec<String>, HubModelsError> {
+        fetch_models_over_route(
+            self.client_for(route, has_fallback),
+            route,
+            has_fallback,
+            Some(&self.revoked),
+        )
+        .await
     }
 
     async fn fetch_models(&self) -> Result<Vec<String>, (u16, bool)> {
@@ -575,24 +710,33 @@ impl GatewayState {
             if routes.is_empty() {
                 return Err((401, false));
             }
-            let mut last_err = (502, false);
+            let mut last_err: Option<HubModelsError> = None;
             let mut try_again = false;
             for (idx, route) in routes.iter().enumerate() {
                 let has_fallback = idx + 1 < routes.len();
                 match self.fetch_models_from(route, has_fallback).await {
                     Ok(ids) => {
-                        if route.kind == UpstreamRouteKind::Direct && has_fallback {
+                        if route.kind == UpstreamRouteKind::Direct {
                             mark_direct_reachable();
                         }
                         return Ok(ids);
                     }
-                    Err((status, budget, unreachable_or_retryable)) => {
-                        last_err = (status, budget);
-                        if route.kind == UpstreamRouteKind::Direct && unreachable_or_retryable && status == 502 {
+                    Err(err) => {
+                        if route.kind == UpstreamRouteKind::Direct && err.unreachable {
                             mark_direct_unreachable(Duration::from_secs(DIRECT_UNREACHABLE_COOLDOWN_SECS));
                         }
+                        let retryable_or_unreachable = err.unreachable || is_transient_http_status(err.status);
+                        let keep_prev_definitive = route.kind == UpstreamRouteKind::Direct
+                            && err.unreachable
+                            && last_err
+                                .as_ref()
+                                .is_some_and(|prev| !prev.unreachable && !prev.transient);
+                        let relay_403 = route.kind == UpstreamRouteKind::Relay && err.status == 403;
+                        if !keep_prev_definitive {
+                            last_err = Some(err);
+                        }
                         if route.kind == UpstreamRouteKind::Relay
-                            && (unreachable_or_retryable || status == 403)
+                            && (retryable_or_unreachable || relay_403)
                             && !refreshed
                             && self.try_refresh_route()
                         {
@@ -600,19 +744,24 @@ impl GatewayState {
                             try_again = true;
                             break;
                         }
-                        if (unreachable_or_retryable || (route.kind == UpstreamRouteKind::Relay && status == 403))
-                            && has_fallback
-                        {
+                        if (retryable_or_unreachable || relay_403) && has_fallback {
                             continue;
                         }
-                        return Err((status, budget));
+                        let final_err = last_err.unwrap_or_else(|| HubModelsError {
+                            status: 502,
+                            budget: false,
+                            unreachable: true,
+                            transient: true,
+                            message: gateway_error_message(502, false).to_string(),
+                        });
+                        return Err((final_err.status, final_err.budget));
                     }
                 }
             }
             if try_again {
                 continue;
             }
-            return Err(last_err);
+            return Err(last_err.map_or((502, false), |e| (e.status, e.budget)));
         }
     }
 }
@@ -788,19 +937,19 @@ async fn gateway_generate_handler(
                             *state.offered.lock() = ids.clone();
                             ids
                         }
-                        Err((status, budget, unreachable)) => {
-                            if unreachable && status == 502 {
+                        Err(err) => {
+                            if err.unreachable {
                                 mark_direct_unreachable(Duration::from_secs(DIRECT_UNREACHABLE_COOLDOWN_SECS));
                             }
-                            last_err = Some((status, budget, unreachable));
-                            if (unreachable || is_transient_http_status(status)) && has_fallback {
+                            last_err = Some((err.status, err.budget, err.unreachable));
+                            if (err.unreachable || is_transient_http_status(err.status)) && has_fallback {
                                 continue;
                             }
-                            if !is_transient_http_status(status) && !unreachable {
+                            if !is_transient_http_status(err.status) && !err.unreachable {
                                 return json_error_response(
-                                    status,
-                                    if budget { "budget_exceeded" } else { "gateway_error" },
-                                    gateway_error_message(status, budget),
+                                    err.status,
+                                    if err.budget { "budget_exceeded" } else { "gateway_error" },
+                                    gateway_error_message(err.status, err.budget),
                                 );
                             }
                             break;
@@ -832,7 +981,7 @@ async fn gateway_generate_handler(
 
             match resp {
                 Ok(r) => {
-                    if route.kind == UpstreamRouteKind::Direct && has_fallback {
+                    if route.kind == UpstreamRouteKind::Direct {
                         mark_direct_reachable();
                     }
                     let status = r.status().as_u16();
@@ -1004,6 +1153,13 @@ impl GeminiGateway {
             .read_timeout(Duration::from_secs(240))
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
+        // load-bearing: never route loopback SSH relay traffic through HTTP_PROXY/HTTPS_PROXY.
+        let client_relay = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(240))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
         let state = Arc::new(GatewayState {
             token: token.clone(),
             upstream_base,
@@ -1014,6 +1170,7 @@ impl GeminiGateway {
             refresh_route,
             client_direct_fallback,
             client_default,
+            client_relay,
             offered: Mutex::new(Vec::new()),
             revoked: AtomicBool::new(false),
         });
@@ -5685,6 +5842,7 @@ for raw in sys.stdin:
 
     #[tokio::test]
     async fn gateway_rejects_transfer_encoding_and_falls_back_to_relay() {
+        let _guard = DIRECT_STATE_TEST_LOCK.lock();
         mark_direct_reachable();
         let relay_app = Router::new().route(
             "/v1beta/models/*rest",
@@ -6628,5 +6786,95 @@ for raw in sys.stdin:
             "explicit 1s timeout must not be clamped to 60s (elapsed={:?})",
             started.elapsed()
         );
+    }
+
+    #[tokio::test]
+    async fn fetch_hub_model_ids_marks_direct_unreachable_without_fallback_and_keeps_http_502_transient() {
+        let _guard = DIRECT_STATE_TEST_LOCK.lock();
+        mark_direct_reachable();
+        // Bind and drop a listener to obtain a deterministically closed loopback port.
+        let closed_port = {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let direct_only = GatewayRouteUpdate {
+            direct_key: "nvapi-direct-only".into(),
+            relay: None,
+        };
+        let err = fetch_hub_model_ids_with_base(&format!("http://127.0.0.1:{closed_port}"), &direct_only)
+            .await
+            .expect_err("unreachable direct-only route must fail");
+        assert!(err.transient && err.unreachable);
+        assert_eq!(err.message, "NVIDIA Inference Hub is unavailable.");
+        assert!(direct_in_cooldown(), "direct-only connect failure must still enter cooldown");
+        assert!(direct_last_unreachable(), "direct-only connect failure must mark direct unreachable");
+
+        // HTTP 502 from a reachable direct upstream falls back to relay without marking direct unreachable.
+        mark_direct_reachable();
+        let direct_502_app = Router::new().route(
+            "/v1/models",
+            get(|| async { (StatusCode::BAD_GATEWAY, r#"{"error":{"message":"bad gateway"}}"#) }),
+        );
+        let l_direct = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let direct_port = l_direct.local_addr().unwrap().port();
+        tokio::spawn(async move { let _ = axum::serve(l_direct, direct_502_app).await; });
+
+        let relay_ok_app = Router::new().route(
+            "/v1/models",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    r#"{"data":[{"id":"gcp/google/gemini-4-neon-preview"}]}"#,
+                )
+            }),
+        );
+        let l_relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_port = l_relay.local_addr().unwrap().port();
+        tokio::spawn(async move { let _ = axum::serve(l_relay, relay_ok_app).await; });
+
+        let both = GatewayRouteUpdate {
+            direct_key: "nvapi-direct-502".into(),
+            relay: Some((format!("http://127.0.0.1:{relay_port}"), "relay-tok".into())),
+        };
+        let ids = fetch_hub_model_ids_with_base(&format!("http://127.0.0.1:{direct_port}"), &both)
+            .await
+            .expect("relay fallback should recover from direct HTTP 502");
+        assert_eq!(ids, vec!["gcp/google/gemini-4-neon-preview".to_string()]);
+        assert!(!direct_in_cooldown(), "HTTP 502 from reachable direct host must not set unreachable cooldown");
+        assert!(!direct_last_unreachable(), "HTTP 502 from reachable direct host must not mark direct unreachable");
+
+        // HTTP 429 is transient (preserves ready catalog) but does not fall back to relay; 401/403 are definitive.
+        let status_code = Arc::new(std::sync::atomic::AtomicU16::new(429));
+        let status_c = status_code.clone();
+        let status_app = Router::new().route(
+            "/v1/models",
+            get(move || {
+                let code = status_c.load(Ordering::Acquire);
+                async move {
+                    (
+                        StatusCode::from_u16(code).unwrap(),
+                        r#"{"error":{"type":"gateway_error"}}"#,
+                    )
+                }
+            }),
+        );
+        let l_stat = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stat_port = l_stat.local_addr().unwrap().port();
+        tokio::spawn(async move { let _ = axum::serve(l_stat, status_app).await; });
+
+        let e429 = fetch_hub_model_ids_with_base(&format!("http://127.0.0.1:{stat_port}"), &both)
+            .await
+            .expect_err("429 should propagate without falling back to relay");
+        assert_eq!(e429.status, 429);
+        assert!(e429.transient);
+
+        status_code.store(403, Ordering::Release);
+        let e403 = fetch_hub_model_ids_with_base(&format!("http://127.0.0.1:{stat_port}"), &both)
+            .await
+            .expect_err("403 should propagate as definitive");
+        assert_eq!(e403.status, 403);
+        assert!(!e403.transient);
+
+        mark_direct_reachable();
     }
 }

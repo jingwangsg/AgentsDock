@@ -947,3 +947,64 @@ class GeminiHubDirectKeyCacheTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sync_calls, 1)
         self.assertTrue(sync_finished.is_set())
 
+    async def test_expired_direct_cooldown_on_airgapped_host_waits_for_rotated_relay(self):
+        relay1 = await self.start_relay()
+        issue1 = AsyncMock(return_value={
+            "accessToken": "relay-old",
+            "port": 44201,
+            "supportsAntigravity": True,
+            "directKey": "nvapi-airgapped-key",
+        })
+        forward1 = asyncio.create_task(auth.forward_requests(relay1, "d" * 64, issue1))
+        try:
+            await wait_until(lambda: self.path.is_socket(), 5)
+            with patch.object(server, "HUB_PROVIDER_INSTALL", self.install):
+                r1 = await asyncio.to_thread(server.resolve_hub_gemini_route, require_antigravity=True)
+            self.assertEqual(r1["relay"], ("http://127.0.0.1:44201", "relay-old"))
+        finally:
+            await self.end_relay(relay1)
+            await asyncio.wait_for(forward1, 3)
+
+        # Direct failed previously and the 300s probe cooldown already expired:
+        # direct_in_cooldown() is False, while direct_last_unreachable() stays True.
+        server.gemini_gateway.mark_direct_unreachable(0.0)
+        self.assertFalse(server.gemini_gateway.direct_in_cooldown())
+        self.assertTrue(server.gemini_gateway.direct_last_unreachable())
+
+        # Start rotated relay #2 whose first Gemini grant takes longer than the cached 4s fast-path
+        # timeout (0.2s in test, grant takes 0.6s). Must wait for relay #2 instead of falling back
+        # to dead direct_key-only.
+        async def slow_first_grant(_backend, _previous, _refresh):
+            await asyncio.sleep(0.6)
+            return {
+                "accessToken": "relay-rotated",
+                "port": 44202,
+                "supportsAntigravity": True,
+                "directKey": "nvapi-airgapped-key",
+            }
+
+        relay2 = await self.start_relay()
+        forward2 = asyncio.create_task(auth.forward_requests(relay2, "d" * 64, slow_first_grant))
+        try:
+            await wait_until(lambda: self.path.is_socket(), 5)
+            with patch.object(server, "HUB_PROVIDER_INSTALL", self.install), \
+                    patch.object(server, "GEMINI_HUB_CACHED_REQUEST_TIMEOUT_SECONDS", 0.2):
+                r2 = await asyncio.to_thread(server.resolve_hub_gemini_route, require_antigravity=True)
+            self.assertEqual(r2["relay"], ("http://127.0.0.1:44202", "relay-rotated"))
+        finally:
+            await self.end_relay(relay2)
+            await asyncio.wait_for(forward2, 3)
+
+        # When the relay disconnects while direct was last unreachable, fail closed with HubTransportError.
+        with patch.object(server, "HUB_PROVIDER_INSTALL", self.install):
+            with self.assertRaises(auth.HubTransportError):
+                await asyncio.to_thread(server.resolve_hub_gemini_route, require_antigravity=True)
+
+        # Once direct succeeds again, offline direct-key fallback is re-enabled.
+        server.gemini_gateway.mark_direct_reachable()
+        with patch.object(server, "HUB_PROVIDER_INSTALL", self.install):
+            offline = await asyncio.to_thread(server.resolve_hub_gemini_route, require_antigravity=True)
+        self.assertEqual(offline["direct_key"], "nvapi-airgapped-key")
+        self.assertIsNone(offline["relay"])
+
+

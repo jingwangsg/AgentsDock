@@ -52,6 +52,7 @@ RELAY_PRE_RESPONSE_ERRORS = (
 )
 _direct_state_lock = Lock()
 _direct_unreachable_until = 0.0
+_direct_last_unreachable = False
 
 
 def direct_in_cooldown() -> bool:
@@ -59,18 +60,25 @@ def direct_in_cooldown() -> bool:
         return time.monotonic() < _direct_unreachable_until
 
 
+def direct_last_unreachable() -> bool:
+    with _direct_state_lock:
+        return _direct_last_unreachable
+
+
 def mark_direct_unreachable(cooldown: float = DIRECT_UNREACHABLE_COOLDOWN_SECONDS) -> None:
     deadline = time.monotonic() + max(0.0, float(cooldown))
     with _direct_state_lock:
-        global _direct_unreachable_until
+        global _direct_unreachable_until, _direct_last_unreachable
+        _direct_last_unreachable = True
         if deadline > _direct_unreachable_until:
             _direct_unreachable_until = deadline
 
 
 def mark_direct_reachable() -> None:
     with _direct_state_lock:
-        global _direct_unreachable_until
+        global _direct_unreachable_until, _direct_last_unreachable
         _direct_unreachable_until = 0.0
+        _direct_last_unreachable = False
 
 
 def _upstream_routes(*, direct_key: str = "", relay: tuple[str, str] | None = None) -> list[tuple[str, str, str]]:
@@ -185,7 +193,14 @@ def models_with_fallback(*, direct_key: str = "", relay: tuple[str, str] | None 
         try:
             result = models(base, token)
         except GatewayError as exc:
-            last_error = exc
+            if not (
+                kind == "direct"
+                and exc.unreachable
+                and last_error is not None
+                and not last_error.unreachable
+                and not last_error.retryable
+            ):
+                last_error = exc
             has_fallback = index + 1 < len(routes)
             if kind == "direct":
                 if exc.unreachable:
