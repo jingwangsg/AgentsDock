@@ -166,7 +166,7 @@ fn validate_search_query(q: &str) -> Result<String, Response> {
     Ok(trimmed.to_string())
 }
 
-fn is_session_searchable(s: &Session) -> bool {
+pub(crate) fn is_session_searchable(s: &Session) -> bool {
     !s.archived
         && !s.extra.get("_fork_initializing").and_then(|v| v.as_bool()).unwrap_or(false)
         && !s.extra.get("_group_chat_internal").and_then(|v| v.as_bool()).unwrap_or(false)
@@ -360,13 +360,24 @@ async fn search_chats_route(
         }
         let title = if s.title.trim().is_empty() { "Untitled".to_string() } else { s.title.clone() };
         let folder = s.folder.clone().unwrap_or_default();
-        let pid = s.provider_session_id.clone().unwrap_or_default();
+        let pid_opt = s.effective_provider_session_id().map(str::to_string);
+        let pid = pid_opt.as_deref().unwrap_or("");
         let hay = format!("{}\n{}\n{}\n{}", title, folder, s.id, pid).to_ascii_lowercase();
         if !norm_q.is_empty() && !hay.contains(&norm_q) {
             continue;
         }
         let t_low = title.to_ascii_lowercase();
-        let rank = if norm_q.is_empty() || t_low.starts_with(&norm_q) { 0 } else if t_low.contains(&norm_q) { 1 } else { 2 };
+        let exact_id = !norm_q.is_empty()
+            && (s.id.eq_ignore_ascii_case(&norm_q) || (!pid.is_empty() && pid.eq_ignore_ascii_case(&norm_q)));
+        let rank = if norm_q.is_empty() || exact_id {
+            0
+        } else if t_low.starts_with(&norm_q) {
+            1
+        } else if t_low.contains(&norm_q) {
+            2
+        } else {
+            3
+        };
         let handoff_ok = matches!(s.backend, Backend::Claude | Backend::Codex | Backend::Cursor | Backend::Gemini);
         candidates.push((
             (rank, -s.sort_order, t_low),
@@ -376,7 +387,7 @@ async fn search_chats_route(
                 "folder": s.folder,
                 "cwd": s.cwd,
                 "backend": s.backend.as_str(),
-                "provider_session_id": s.provider_session_id,
+                "provider_session_id": pid_opt,
                 "cross_chat_handoff_supported": handoff_ok,
                 "updated_at": s.updated_at,
             }),
@@ -742,5 +753,79 @@ mod tests {
         assert!(md.text().await.unwrap().contains("Quantum latency fixed"));
         let html = client.get(format!("{}/api/sessions/{}/export?format=html", base, s1.id)).send().await.unwrap();
         assert_eq!(html.headers().get("content-type").unwrap(), "text/html; charset=utf-8");
+    }
+
+    #[tokio::test]
+    async fn chats_search_exposes_and_ranks_legacy_extra_provider_session_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("se_chats.sqlite3");
+        let target_uuid = "4c841ea8-d82d-4fc3-bff0-4f6f3168602d";
+
+        // Simulate already-migrated v2 DB rows where `provider_session_id` is None and only
+        // legacy backend keys exist in `extra` (as produced by earlier legacy imports).
+        let legacy_cases = [
+            ("sess_00000000000000c1", "Claude worker", Backend::Claude, "claude_session_id", target_uuid),
+            ("sess_00000000000000c2", "Codex worker", Backend::Codex, "codex_thread_id", "019a3f2c-7b1e-7c43-9a51-0d6e8f2b4c11"),
+            ("sess_00000000000000c3", "Gemini worker", Backend::Gemini, "gemini_session_id", "0b1c2d3e-4f50-4617-8293-a4b5c6d7e8f9"),
+            ("sess_00000000000000c4", "Cursor worker", Backend::Cursor, "cursor_session_id", "c0ffee12-3456-4789-abcd-ef0123456789"),
+            ("sess_00000000000000c5", "OpenCode worker", Backend::OpenCode, "opencode_session_id", "ses_5f1e2d3c4b5a69788796a5b4c3"),
+        ];
+        {
+            let local = agentsdock_core::storage::LocalStore::open(db.to_str().unwrap()).unwrap();
+            for (id, title, backend, key, sid) in legacy_cases {
+                let mut extra = std::collections::BTreeMap::new();
+                extra.insert(key.into(), serde_json::json!(sid));
+                let s = Session {
+                    id: id.into(),
+                    title: title.into(),
+                    folder: Some("Work".into()),
+                    backend,
+                    provider_session_id: None,
+                    extra,
+                    ..Default::default()
+                };
+                local.upsert_session("server", &s).unwrap();
+            }
+        }
+        let store = Arc::new(ServerStore::open(db.to_str().unwrap(), "test".into(), String::new()).unwrap());
+        // A chat whose title quotes the exact session id must rank below the chat that owns the id.
+        let quote = store.create_session(
+            Some("sess_00000000000000c9".into()),
+            format!("Investigate {target_uuid}"),
+            Backend::Claude,
+            Some("Work".into()),
+            None,
+            None,
+            None,
+        ).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = router(store);
+        tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // Unfiltered list (used by hub /api/cross-server/chats) exposes every backend's effective provider_session_id.
+        let all: Value = client.get(format!("{base}/api/chats/search?limit=50")).send().await.unwrap().json().await.unwrap();
+        let by_id: std::collections::HashMap<String, Option<String>> = all["chats"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| (c["id"].as_str().unwrap().to_string(), c["provider_session_id"].as_str().map(str::to_string)))
+            .collect();
+        for (id, _, _, _, sid) in legacy_cases {
+            assert_eq!(by_id.get(id).and_then(|v| v.as_deref()), Some(sid), "missing provider_session_id for {id}");
+        }
+
+        // Exact session id query (case-insensitive) ranks the owning chat ahead of a title quoting it.
+        let exact: Value = client.get(format!("{base}/api/chats/search?q={}", target_uuid.to_uppercase())).send().await.unwrap().json().await.unwrap();
+        let exact_ids: Vec<&str> = exact["chats"].as_array().unwrap().iter().filter_map(|c| c["id"].as_str()).collect();
+        assert_eq!(exact_ids, vec!["sess_00000000000000c1", quote.id.as_str()]);
+
+        // Partial session id query finds the chat too.
+        let partial: Value = client.get(format!("{base}/api/chats/search?q=4c841ea8")).send().await.unwrap().json().await.unwrap();
+        let partial_ids: Vec<&str> = partial["chats"].as_array().unwrap().iter().filter_map(|c| c["id"].as_str()).collect();
+        assert!(partial_ids.contains(&"sess_00000000000000c1"));
     }
 }

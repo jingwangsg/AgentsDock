@@ -462,6 +462,7 @@ export interface Session {
   /** True after provider state exists and changing backend would orphan it. */
   backend_locked?: boolean | null
   session_id?: string | null
+  provider_session_id?: string | null
   claude_session_id?: string | null
   codex_thread_id?: string | null
   codex_thread_status?: CodexThreadStatus | null

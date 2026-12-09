@@ -176,7 +176,7 @@ export function rememberedFolderOrder(folderOrder: string[], sessions: Pick<Sess
  * mobile Session type has no such field, and the server repeats an OpenCode chat's id in `session_id`. Change both.
  */
 export function providerSessionId(session: Session): string | null | undefined {
-  return session.session_id || session.codex_thread_id || session.claude_session_id || session.gemini_session_id || session.cursor_session_id
+  return session.session_id || session.provider_session_id || session.codex_thread_id || session.claude_session_id || session.gemini_session_id || session.cursor_session_id
 }
 
 /**

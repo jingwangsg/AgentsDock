@@ -43,7 +43,7 @@ export function isUntouchedNewChat(session: Session): boolean {
  * Same as providerSessionId in mobile-react/src/lib/session-order.ts, which has no OpenCode field; change both.
  */
 export function providerSessionId(session: Session): string | null | undefined {
-  return session.session_id || session.codex_thread_id || session.claude_session_id || session.gemini_session_id || session.cursor_session_id || session.opencode_session_id
+  return session.session_id || session.provider_session_id || session.codex_thread_id || session.claude_session_id || session.gemini_session_id || session.cursor_session_id || session.opencode_session_id
 }
 
 export function sessionMatchesQuery(session: Session, query: string): boolean {
@@ -58,8 +58,12 @@ export function sessionMatchesQuery(session: Session, query: string): boolean {
     session.effort,
     session.cwd,
     session.session_id,
+    session.provider_session_id,
     session.claude_session_id,
-    session.codex_thread_id
+    session.codex_thread_id,
+    session.gemini_session_id,
+    session.cursor_session_id,
+    session.opencode_session_id
   ].filter(Boolean).join(' ').toLocaleLowerCase().includes(needle)
 }
 

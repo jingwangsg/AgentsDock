@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AgentsDockAPI } from '@shared/ipc'
 import type { GroupChat, GroupChatEvent, PublicServerProfile, Session } from '@shared/types'
@@ -243,7 +243,7 @@ describe('GroupChatPane', () => {
                 group_chats_supported: true,
                 default_cwd: '/Users/dev',
                 chats: [
-                  { id: 'chat-remote', title: 'Remote Claude', folder: 'General', backend: 'claude', cross_chat_handoff_supported: true },
+                  { id: 'chat-remote', title: 'Remote Claude', folder: 'General', backend: 'claude', provider_session_id: '4c841ea8-d82d-4fc3-bff0-4f6f3168602d', cross_chat_handoff_supported: true },
                   { id: 'chat-remote-2', title: 'Build Runner', folder: 'Ops', backend: 'codex', cross_chat_handoff_supported: true }
                 ]
               },
@@ -391,5 +391,31 @@ describe('GroupChatPane', () => {
     expect(groupVisibleForServer(sampleGroup, 'remote-a')).toBe(true)
     expect(groupVisibleForServer(sampleGroup, 'remote-unrelated')).toBe(false)
     expect(groupVisibleForServer({ ...sampleGroup, entry_server_identity: 'remote-unrelated' }, 'remote-unrelated')).toBe(true)
+  })
+
+  it('finds chats by provider session id or chat id in group @ picker and Add agent modal', async () => {
+    render(<GroupChatPane group={sampleGroup} sidebarVisible onSidebarToggle={() => undefined} />)
+    const textarea = screen.getByPlaceholderText(/Type @ to invite/i)
+    const uuid = '4c841ea8-d82d-4fc3-bff0-4f6f3168602d'
+
+    fireEvent.change(textarea, { target: { value: `@${uuid.toUpperCase()}`, selectionStart: uuid.length + 1 } })
+    await waitFor(() => {
+      const options = within(screen.getByRole('listbox')).getAllByRole('option')
+      expect(options.map(option => option.textContent)).toEqual([expect.stringContaining('Remote Claude')])
+    })
+
+    fireEvent.change(textarea, { target: { value: '@4c841ea8', selectionStart: 9 } })
+    await waitFor(() => {
+      const options = within(screen.getByRole('listbox')).getAllByRole('option')
+      expect(options.map(option => option.textContent)).toEqual([expect.stringContaining('Remote Claude')])
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Add agent' }))
+    const modalSearch = await screen.findByPlaceholderText(/Search agents/i)
+    fireEvent.change(modalSearch, { target: { value: uuid } })
+    await waitFor(() => {
+      expect(screen.getAllByText('Remote Claude').length).toBeGreaterThan(0)
+      expect(screen.queryByText('Build Runner')).toBeNull()
+    })
   })
 })

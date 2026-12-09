@@ -16,7 +16,7 @@ import { serverSearchQuery } from '../lib/server-search'
 import { APP_FONT_SCALE_MAX, APP_FONT_SCALE_MIN, APP_FONT_SCALE_STEP, fonts } from '../lib/typography'
 import { TERMINAL_SCROLLBACK_OPTIONS, updateTerminalSettings, useTerminalSettings } from '../lib/terminalSettings'
 import { TERMINAL_FONT_SIZE_MAX, TERMINAL_FONT_SIZE_MIN } from '../terminal/terminalPage'
-import { orderedSessionSections } from '../lib/session-order'
+import { orderedSessionSections, providerSessionId } from '../lib/session-order'
 import { cursorBackendAvailable, cursorBackendUnavailableReason, runtimeCatalogOptions, runtimeEffortAfterModelChange, runtimeSelectionError, selectableChatBackends } from '../lib/runtime-catalog'
 import { chatMentionTrigger, insertChatReference, parseStoredChatReferences, reconcileChatReferences, supportedCrossChatTargetBackends, type ChatMentionTrigger } from '../lib/chat-references'
 import { MAX_SCHEDULED_CHAT_REFERENCES, normalizeScheduledJobChatReferences, scheduledJobChatReferencesForWrite, scheduledJobRouteHintsAvailable } from '../lib/scheduled-job-chat-references'
@@ -534,7 +534,7 @@ export function JobDialog({ visible, session, jobId, onClose }: { visible: boole
       candidate.id !== session.id
       && !candidate.archived
       && targetBackends.includes(candidate.backend)
-      && (!targetQuery || `${candidate.title} ${candidate.folder ?? ''} ${candidate.id}`.toLocaleLowerCase().includes(targetQuery))
+      && (!targetQuery || `${candidate.title} ${candidate.folder ?? ''} ${candidate.id} ${providerSessionId(candidate) ?? ''}`.toLocaleLowerCase().includes(targetQuery))
     )).slice(0, 8)
     : []
   const scheduleError = validateJobSchedule(scheduleKind, { intervalSeconds: Number(interval), cronExpression, rrule, timezone })

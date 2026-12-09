@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { Session } from '../types'
 import { folderIsWithin } from './folders'
-import { orderedSessionSections, rankMentionRows, rememberedFolderOrder, resolveSidebarDrop, sharesFolderOrder, sidebarFolderOrder, sidebarVisibleSessions, unreadCount, type SidebarDropRow } from './session-order'
+import { orderedSessionSections, providerSessionId, rankMentionRows, rememberedFolderOrder, resolveSidebarDrop, sharesFolderOrder, sidebarFolderOrder, sidebarVisibleSessions, unreadCount, type SidebarDropRow } from './session-order'
 
 function session(id: string, folder = 'General'): Session {
   return { id, title: id, folder, backend: 'codex' } as Session
@@ -284,4 +284,9 @@ test('@ picker rows put the chat a complete id names first, above a title that q
   assert.deepEqual(rank(sessionId.toUpperCase()), ['Planner notes', `Investigate ${sessionId}`])
   assert.deepEqual(rank(' sess_00000000000000a3 '), ['Build runner'])
   assert.deepEqual(rank('00a'), chats.map(chat => chat.title))
+})
+
+test('providerSessionId reads provider_session_id when session_id is absent', () => {
+  const uuid = '4c841ea8-d82d-4fc3-bff0-4f6f3168602d'
+  assert.equal(providerSessionId({ id: 's1', title: 'Resumed', backend: 'claude', provider_session_id: uuid }), uuid)
 })

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { Session } from '@shared/types'
-import { digestTargetSections, isUntouchedNewChat, navigableSessions, orderedActiveSessions, rankMentionRows, rankSessionsForSearch, sessionNameMatchRank } from './sessions'
+import { digestTargetSections, isUntouchedNewChat, navigableSessions, orderedActiveSessions, providerSessionId, rankMentionRows, rankSessionsForSearch, sessionMatchesQuery, sessionNameMatchRank } from './sessions'
 
 const session = (id: string, title: string, patch: Partial<Session> = {}): Session => ({
   id,
@@ -119,6 +119,15 @@ describe('@ picker ranking', () => {
     expect(rankChats(sessionId.toUpperCase())).toEqual(['Planner notes', `Investigate ${sessionId}`])
     expect(rankChats(' sess_00000000000000a3 ')).toEqual(['Build runner'])
     expect(rankChats('00a')).toEqual(chats.map(chat => chat.title))
+  })
+
+  it('reads provider_session_id and matches every backend session id field in sessionMatchesQuery', () => {
+    const uuid = '4c841ea8-d82d-4fc3-bff0-4f6f3168602d'
+    expect(providerSessionId(session('s1', 'Rust resumed', { provider_session_id: uuid }))).toBe(uuid)
+    expect(sessionMatchesQuery(session('s1', 'Rust resumed', { provider_session_id: uuid }), uuid.toUpperCase())).toBe(true)
+    expect(sessionMatchesQuery(session('s2', 'Gemini', { backend: 'gemini', gemini_session_id: uuid }), '4c841ea8')).toBe(true)
+    expect(sessionMatchesQuery(session('s3', 'Cursor', { backend: 'cursor', cursor_session_id: uuid }), '4f6f3168602d')).toBe(true)
+    expect(sessionMatchesQuery(session('s4', 'OpenCode', { backend: 'opencode', opencode_session_id: 'ses_abc123' }), 'ses_abc123')).toBe(true)
   })
 })
 

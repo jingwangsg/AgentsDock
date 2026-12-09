@@ -6384,6 +6384,7 @@ describe('Composer', () => {
 
   it('finds a chat by its session id in the @ picker, on this server and on another one', async () => {
     const opened = '7f3e9c1a-4b2d-4e8a-9c1f-2a3b4c5d6e7f'
+    const rustResumed = '4c841ea8-d82d-4fc3-bff0-4f6f3168602d'
     const notOpened = '019a3f2c-7b1e-7c43-9a51-0d6e8f2b4c11'
     const remote = '0b1c2d3e-4f50-4617-8293-a4b5c6d7e8f9'
     const beforeRewind = 'a1b2c3d4-0000-4000-8000-000000000001'
@@ -6406,7 +6407,8 @@ describe('Composer', () => {
         { id: 'chat-2', title: 'Opened here', backend: 'claude', session_id: opened, claude_session_id: opened },
         { id: 'chat-3', title: 'Not opened here', backend: 'codex' },
         { id: 'chat-4', title: `Investigate ${opened}`, backend: 'claude' },
-        { id: 'chat-5', title: 'Rewound elsewhere', backend: 'claude', session_id: beforeRewind, claude_session_id: beforeRewind }
+        { id: 'chat-5', title: 'Rewound elsewhere', backend: 'claude', session_id: beforeRewind, claude_session_id: beforeRewind },
+        { id: 'chat-6', title: 'Resumed via Rust v2', backend: 'claude', provider_session_id: rustResumed }
       ],
       health: { ok: true, capabilities: {
         cross_chat_handoffs_v1: durableComposerCapability(),
@@ -6427,6 +6429,7 @@ describe('Composer', () => {
     // A part of the id: the title that quotes it stays above. The complete id puts its chat first.
     expect(await listed('7f3e9c1a')).toEqual([`Investigate ${opened}`, 'Opened here'])
     expect(await listed(opened.toUpperCase())).toEqual(['Opened here', `Investigate ${opened}`])
+    expect(await listed(rustResumed)).toEqual(['Resumed via Rust v2'])
     expect(await listed('019a3f2c')).toEqual([])
 
     await act(async () => answer({ servers: [

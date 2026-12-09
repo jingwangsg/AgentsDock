@@ -2818,6 +2818,9 @@ fn deserialize_legacy_session(sid: &str, val: &serde_json::Value) -> Session {
         if sess.id.is_empty() {
             sess.id = sid.to_string();
         }
+        if sess.provider_session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none() {
+            sess.provider_session_id = sess.effective_provider_session_id().map(str::to_string);
+        }
         return sess;
     }
 
@@ -2995,6 +2998,9 @@ fn deserialize_legacy_session(sid: &str, val: &serde_json::Value) -> Session {
         if !KNOWN_SESSION_KEYS.contains(&k.as_str()) {
             sess.extra.insert(k.clone(), v.clone());
         }
+    }
+    if sess.provider_session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none() {
+        sess.provider_session_id = sess.effective_provider_session_id().map(str::to_string);
     }
     sess
 }
@@ -3917,7 +3923,6 @@ mod tests {
                 "effort": "high",
                 "pinned": true,
                 "archived": false,
-                "provider_session_id": "thread_legacy_1",
                 "latest_event_seq": 2,
                 "goal": "unparseable_legacy_goal_string",
                 "codex_thread_id": "thread_legacy_1",
@@ -3926,7 +3931,8 @@ mod tests {
             "s2": {
                 "id": "s2",
                 "title": "To Be Deleted",
-                "backend": "claude"
+                "backend": "claude",
+                "claude_session_id": "4c841ea8-d82d-4fc3-bff0-4f6f3168602d"
             }
         });
         std::fs::write(
@@ -4015,6 +4021,8 @@ mod tests {
         assert_eq!(s1.provider_session_id.as_deref(), Some("thread_legacy_1"));
         assert_eq!(s1.latest_event_seq, 2);
         assert_eq!(s1.extra.get("custom_meta").and_then(|v| v.as_str()), Some("keep_me"));
+        let s2 = store.get_session("server", "s2").unwrap().unwrap();
+        assert_eq!(s2.provider_session_id.as_deref(), Some("4c841ea8-d82d-4fc3-bff0-4f6f3168602d"));
 
         // Verify server-identity, jobs, pins, files imported.
         assert_eq!(

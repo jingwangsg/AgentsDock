@@ -504,6 +504,7 @@ export interface Session {
   /** Durable server-side fence set when the first ordinary chat turn is admitted. */
   backend_locked?: boolean | null
   session_id?: string | null
+  provider_session_id?: string | null
   claude_session_id?: string | null
   codex_thread_id?: string | null
   codex_approval_policy?: CodexApprovalPolicy | null

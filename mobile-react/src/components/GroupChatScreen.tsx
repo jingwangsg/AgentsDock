@@ -17,6 +17,7 @@ import {
 } from 'lucide-react-native'
 import { Alert } from '../lib/alert'
 import { formatChatDateTime } from '../lib/format'
+import { providerSessionId, rankMentionRows } from '../lib/session-order'
 import { readyChatBackends } from '../lib/runtime-catalog'
 import { newIdempotencyKey } from '../lib/team-network'
 import { client, useAppStore } from '../store/useAppStore'
@@ -50,6 +51,7 @@ interface MentionOption {
   serverIdentity: string
   serverName: string
   sessionId: string
+  providerSessionId?: string | null
   title: string
   folder: string
   backend: Backend
@@ -152,6 +154,7 @@ export function GroupChatScreen({
               folder: session.folder ?? null,
               cwd: session.cwd ?? null,
               backend: session.backend,
+              provider_session_id: providerSessionId(session) ?? null,
               cross_chat_handoff_supported: true,
               updated_at: session.updated_at ? String(session.updated_at) : null,
             })),
@@ -174,16 +177,27 @@ export function GroupChatScreen({
     return set
   }, [group.members])
 
+  const localProviderIds = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const session of sessions) {
+      const pid = providerSessionId(session)?.trim()
+      if (pid) map.set(session.id, pid)
+    }
+    return map
+  }, [sessions])
+
   const allOptions = useMemo<MentionOption[]>(() => {
     const list: MentionOption[] = []
     for (const server of servers) {
       const supported = server.group_chats_supported !== false
       const serverLabel = server.name?.trim() || (server.server_identity === activeServerIdentity ? '' : server.server_identity.slice(0, 8))
+      const isLocalServer = server.server_identity === activeServerIdentity
       for (const chat of server.chats) {
         list.push({
           serverIdentity: server.server_identity,
           serverName: serverLabel,
           sessionId: chat.id,
+          providerSessionId: chat.provider_session_id ?? (isLocalServer ? localProviderIds.get(chat.id) : null),
           title: chat.title || chat.id,
           folder: chat.folder?.trim() || 'General',
           backend: chat.backend,
@@ -193,14 +207,19 @@ export function GroupChatScreen({
       }
     }
     return list
-  }, [servers, activeServerIdentity, memberSet])
+  }, [servers, activeServerIdentity, localProviderIds, memberSet])
 
   const filteredAtOptions = useMemo(() => {
     if (!atTrigger) return []
-    const q = atTrigger.query.trim().toLowerCase()
-    return allOptions
-      .filter(option => !q || option.title.toLowerCase().includes(q) || option.serverName.toLowerCase().includes(q) || option.folder.toLowerCase().includes(q))
-      .slice(0, 20)
+    const q = atTrigger.query.trim()
+    if (!q) return allOptions.slice(0, 20)
+    return rankMentionRows(
+      allOptions,
+      q,
+      option => [option.title, option.folder, option.serverName],
+      option => [option.sessionId, option.providerSessionId],
+      () => false,
+    ).slice(0, 20)
   }, [allOptions, atTrigger])
 
   const openNewAgentSheet = useCallback((forMention: boolean) => {
@@ -650,7 +669,13 @@ export function GroupChatScreen({
               const supported = server.group_chats_supported !== false
               const label = server.name?.trim() || (server.server_identity === activeServerIdentity ? 'This server' : server.server_identity.slice(0, 8))
               const q = addSearch.trim().toLowerCase()
-              const chats = server.chats.filter(chat => !q || chat.title.toLowerCase().includes(q) || (chat.folder ?? '').toLowerCase().includes(q) || label.toLowerCase().includes(q))
+              const isLocalServer = server.server_identity === activeServerIdentity
+              const chats = server.chats.filter(chat => !q
+                || chat.title.toLowerCase().includes(q)
+                || (chat.folder ?? '').toLowerCase().includes(q)
+                || label.toLowerCase().includes(q)
+                || chat.id.toLowerCase().includes(q)
+                || (chat.provider_session_id ?? (isLocalServer ? localProviderIds.get(chat.id) : '') ?? '').toLowerCase().includes(q))
               if (q && chats.length === 0) return null
               return (
                 <View key={server.server_identity} style={styles.directoryGroup}>

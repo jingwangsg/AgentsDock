@@ -1926,8 +1926,34 @@ impl ServerStore {
         if let Some(pm) = patch.get("permission_mode") {
             sess.permission_mode = pm.as_str().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string);
         }
+        let backend_sid_key = sess.backend.session_id_extra_key();
         if let Some(psid) = patch.get("provider_session_id") {
-            sess.provider_session_id = psid.as_str().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string);
+            let clean = psid
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            sess.provider_session_id = clean.clone();
+            match clean {
+                Some(ref id) => {
+                    if patch.get(backend_sid_key).is_none() {
+                        sess.extra
+                            .insert(backend_sid_key.into(), serde_json::json!(id));
+                    }
+                    if patch.get("session_id").is_none() {
+                        sess.extra
+                            .insert("session_id".into(), serde_json::json!(id));
+                    }
+                }
+                None => {
+                    if patch.get(backend_sid_key).is_none() {
+                        sess.extra.remove(backend_sid_key);
+                    }
+                    if patch.get("session_id").is_none() {
+                        sess.extra.remove("session_id");
+                    }
+                }
+            }
         }
         if let Some(sl) = patch.get("subagent_limit") {
             sess.subagent_limit = if sl.is_null() { None } else { sl.as_u64().map(|n| n as u32) };
@@ -1948,8 +1974,22 @@ impl ServerStore {
                 }
                 if val.is_null() {
                     sess.extra.remove(key);
+                    if key == backend_sid_key && patch.get("provider_session_id").is_none() {
+                        sess.provider_session_id = None;
+                        if patch.get("session_id").is_none() {
+                            sess.extra.remove("session_id");
+                        }
+                    }
                 } else {
                     sess.extra.insert(key.into(), val.clone());
+                    if key == backend_sid_key && patch.get("provider_session_id").is_none() {
+                        if let Some(s) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            sess.provider_session_id = Some(s.to_string());
+                            if patch.get("session_id").is_none() {
+                                sess.extra.insert("session_id".into(), serde_json::json!(s));
+                            }
+                        }
+                    }
                     if matches!(
                         key,
                         "claude_permission_mode" | "cursor_permission_mode" | "gemini_permission_mode"
@@ -4524,5 +4564,36 @@ mod tests {
         assert_eq!(store.health_json().unwrap()["jobs"]["count"], 1);
         store.delete_job(&job.id).unwrap();
         assert_eq!(store.health_json().unwrap()["jobs"]["count"], 0);
+    }
+
+    #[test]
+    fn patch_session_keeps_provider_session_id_and_backend_extra_key_synced() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("sync_psid.sqlite3");
+        let store = ServerStore::open(db.to_str().unwrap(), "Sync".into(), "tok".into()).unwrap();
+        let s = store
+            .create_session(None, "Worker".into(), Backend::Claude, None, None, None, None)
+            .unwrap();
+
+        let updated = store
+            .patch_session(&s.id, &serde_json::json!({ "provider_session_id": "4c841ea8-d82d-4fc3-bff0-4f6f3168602d" }))
+            .unwrap();
+        assert_eq!(updated.provider_session_id.as_deref(), Some("4c841ea8-d82d-4fc3-bff0-4f6f3168602d"));
+        assert_eq!(updated.extra.get("claude_session_id").and_then(|v| v.as_str()), Some("4c841ea8-d82d-4fc3-bff0-4f6f3168602d"));
+        assert_eq!(updated.extra.get("session_id").and_then(|v| v.as_str()), Some("4c841ea8-d82d-4fc3-bff0-4f6f3168602d"));
+
+        let replaced = store
+            .patch_session(&s.id, &serde_json::json!({ "claude_session_id": "7f3e9c1a-4b2d-4e8a-9c1f-2a3b4c5d6e7f" }))
+            .unwrap();
+        assert_eq!(replaced.provider_session_id.as_deref(), Some("7f3e9c1a-4b2d-4e8a-9c1f-2a3b4c5d6e7f"));
+        assert_eq!(replaced.extra.get("session_id").and_then(|v| v.as_str()), Some("7f3e9c1a-4b2d-4e8a-9c1f-2a3b4c5d6e7f"));
+
+        let cleared = store
+            .patch_session(&s.id, &serde_json::json!({ "provider_session_id": serde_json::Value::Null }))
+            .unwrap();
+        assert_eq!(cleared.provider_session_id, None);
+        assert!(cleared.extra.get("claude_session_id").is_none());
+        assert!(cleared.extra.get("session_id").is_none());
+        assert_eq!(cleared.effective_provider_session_id(), None);
     }
 }

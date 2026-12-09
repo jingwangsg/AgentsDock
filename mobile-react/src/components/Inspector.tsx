@@ -55,6 +55,7 @@ export function Inspector({ sessionId, onDigest, onJob, onTerminal, onProcesses,
       pinned: value.pinned,
       archived: value.archived,
       session_id: value.session_id,
+      provider_session_id: value.provider_session_id,
       codex_thread_id: value.codex_thread_id,
       claude_session_id: value.claude_session_id,
       cursor_session_id: value.cursor_session_id,
@@ -111,7 +112,7 @@ export function Inspector({ sessionId, onDigest, onJob, onTerminal, onProcesses,
       && state.selectedSessionId === sessionId
       && !state.workspaceAdopting
   }
-  const providerSessionId = session?.session_id?.trim() || session?.codex_thread_id?.trim() || session?.claude_session_id?.trim() || session?.gemini_session_id?.trim() || session?.cursor_session_id?.trim() || ''
+  const providerSessionId = session?.session_id?.trim() || session?.provider_session_id?.trim() || session?.codex_thread_id?.trim() || session?.claude_session_id?.trim() || session?.gemini_session_id?.trim() || session?.cursor_session_id?.trim() || ''
   const forkDisabled = !connected || running || stopping || admitting
   const conversationTransfer = useFileTransfer(`${activeProfileId ?? 'none'}:${profileGeneration}:${sessionId}`)
   const downloadConversation = () => {

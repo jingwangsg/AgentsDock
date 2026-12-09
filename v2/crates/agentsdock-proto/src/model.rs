@@ -22,6 +22,16 @@ impl Backend {
             Backend::Gemini => "gemini",
         }
     }
+
+    pub fn session_id_extra_key(&self) -> &'static str {
+        match self {
+            Backend::Claude => "claude_session_id",
+            Backend::Codex => "codex_thread_id",
+            Backend::Cursor => "cursor_session_id",
+            Backend::OpenCode => "opencode_session_id",
+            Backend::Gemini => "gemini_session_id",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -302,6 +312,21 @@ pub struct Session {
     pub global_lsn: u64,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl Session {
+    /// Returns the provider's native session/thread ID regardless of whether it was persisted on
+    /// `provider_session_id`, on the backend-specific legacy key (`claude_session_id`,
+    /// `codex_thread_id`, `cursor_session_id`, `gemini_session_id`, `opencode_session_id`), or on
+    /// generic legacy `session_id`.
+    pub fn effective_provider_session_id(&self) -> Option<&str> {
+        fn non_empty(v: Option<&str>) -> Option<&str> {
+            v.map(str::trim).filter(|s| !s.is_empty())
+        }
+        non_empty(self.provider_session_id.as_deref())
+            .or_else(|| non_empty(self.extra.get(self.backend.session_id_extra_key()).and_then(|v| v.as_str())))
+            .or_else(|| non_empty(self.extra.get("session_id").and_then(|v| v.as_str())))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -1326,6 +1351,45 @@ mod tests {
         assert_eq!(sess.claude_pending_interaction_count, 2);
         let sess_json = serde_json::to_value(&sess).unwrap();
         assert!(sess_json.get("emergency_alert").is_none());
+
+        // Session::effective_provider_session_id resolves provider_session_id, backend-specific legacy keys, and session_id.
+        for (backend, key, expected) in [
+            ("claude", "claude_session_id", "4c841ea8-d82d-4fc3-bff0-4f6f3168602d"),
+            ("codex", "codex_thread_id", "019a3f2c-7b1e-7c43-9a51-0d6e8f2b4c11"),
+            ("cursor", "cursor_session_id", "c0ffee12-3456-4789-abcd-ef0123456789"),
+            ("gemini", "gemini_session_id", "0b1c2d3e-4f50-4617-8293-a4b5c6d7e8f9"),
+            ("opencode", "opencode_session_id", "ses_5f1e2d3c4b5a69788796a5b4c3"),
+        ] {
+            let legacy: Session = serde_json::from_value(serde_json::json!({
+                "id": "sess_legacy",
+                "backend": backend,
+                key: format!("  {expected}  "),
+            }))
+            .unwrap();
+            assert_eq!(legacy.effective_provider_session_id(), Some(expected));
+        }
+        let generic: Session = serde_json::from_value(serde_json::json!({
+            "id": "sess_generic",
+            "backend": "claude",
+            "session_id": "4c841ea8-d82d-4fc3-bff0-4f6f3168602d",
+        }))
+        .unwrap();
+        assert_eq!(generic.effective_provider_session_id(), Some("4c841ea8-d82d-4fc3-bff0-4f6f3168602d"));
+        let preferred: Session = serde_json::from_value(serde_json::json!({
+            "id": "sess_pref",
+            "backend": "claude",
+            "provider_session_id": "new-id",
+            "claude_session_id": "old-id",
+        }))
+        .unwrap();
+        assert_eq!(preferred.effective_provider_session_id(), Some("new-id"));
+        let empty: Session = serde_json::from_value(serde_json::json!({
+            "id": "sess_empty",
+            "backend": "claude",
+            "provider_session_id": "   ",
+        }))
+        .unwrap();
+        assert_eq!(empty.effective_provider_session_id(), None);
 
         // RuntimeCatalogSnapshot defaults contain no invalid display slugs.
         let catalog = RuntimeCatalogSnapshot::default();

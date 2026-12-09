@@ -173,6 +173,25 @@ class ChatSearchRecordTests(unittest.IsolatedAsyncioTestCase):
              "sess_00000000000000c6": None},
         )
 
+    async def test_search_query_matches_provider_session_id_and_ranks_exact_match_first(self):
+        target_uuid = "4c841ea8-d82d-4fc3-bff0-4f6f3168602d"
+        with fresh_store() as store:
+            store.sessions["sess_00000000000000d1"] = {
+                "id": "sess_00000000000000d1",
+                "title": f"Investigate {target_uuid}",
+                "backend": "claude",
+            }
+            store.sessions["sess_00000000000000d2"] = {
+                "id": "sess_00000000000000d2",
+                "title": "Target worker",
+                "backend": "claude",
+                "claude_session_id": target_uuid,
+            }
+            exact = (await agent_server.search_chats(q=target_uuid.upper(), limit=20, exclude_session_id=None))["chats"]
+            partial = (await agent_server.search_chats(q="4c841ea8", limit=20, exclude_session_id=None))["chats"]
+        self.assertEqual([c["id"] for c in exact], ["sess_00000000000000d2", "sess_00000000000000d1"])
+        self.assertIn("sess_00000000000000d2", [c["id"] for c in partial])
+
 
 class PairLabelTests(unittest.IsolatedAsyncioTestCase):
     async def test_pair_installs_the_chip_label_on_the_source_side_and_retires_an_older_one(self):

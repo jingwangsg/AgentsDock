@@ -26,6 +26,7 @@ import type {
 import { secureRandomUUID } from '../lib/browser-crypto'
 import { backendLabel, shortRelativeTime } from '../lib/format'
 import { useLocale } from '../lib/i18n'
+import { providerSessionId, rankMentionRows } from '../lib/sessions'
 import { captureWorkspaceScope } from '../lib/workspace-preferences'
 import { collectWorkingDirectoryCandidates, filterWorkingDirectoryCandidates, workingDirectoryCandidateLabel } from '../lib/working-directory-path'
 import { useAppStore } from '../store/app-store'
@@ -43,6 +44,7 @@ interface MentionOption {
   serverIdentity: string
   serverName: string
   sessionId: string
+  providerSessionId?: string | null
   title: string
   folder: string
   backend: Backend
@@ -165,6 +167,7 @@ export function GroupChatPane({
               folder: session.folder ?? null,
               cwd: session.cwd ?? null,
               backend: session.backend,
+              provider_session_id: providerSessionId(session) ?? null,
               cross_chat_handoff_supported: true,
               updated_at: session.updated_at ? String(session.updated_at) : null
             }))
@@ -189,16 +192,27 @@ export function GroupChatPane({
     return set
   }, [group.members])
 
+  const localProviderIds = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const session of sessions) {
+      const pid = providerSessionId(session)?.trim()
+      if (pid) map.set(session.id, pid)
+    }
+    return map
+  }, [sessions])
+
   const allOptions = useMemo<MentionOption[]>(() => {
     const list: MentionOption[] = []
     for (const server of servers) {
       const supported = server.group_chats_supported !== false
       const serverLabel = server.name?.trim() || (server.server_identity === activeServerIdentity ? '' : server.server_identity.slice(0, 8))
+      const isLocalServer = server.server_identity === activeServerIdentity
       for (const chat of server.chats) {
         list.push({
           serverIdentity: server.server_identity,
           serverName: serverLabel,
           sessionId: chat.id,
+          providerSessionId: chat.provider_session_id ?? (isLocalServer ? localProviderIds.get(chat.id) : null),
           title: chat.title || chat.id,
           folder: chat.folder?.trim() || 'General',
           backend: chat.backend,
@@ -208,20 +222,19 @@ export function GroupChatPane({
       }
     }
     return list
-  }, [servers, activeServerIdentity, memberSet])
+  }, [servers, activeServerIdentity, localProviderIds, memberSet])
 
   const filteredAtOptions = useMemo(() => {
     if (!atTrigger) return []
-    const q = atTrigger.query.trim().toLowerCase()
-    const matches = allOptions.filter(option => {
-      if (!q) return true
-      return (
-        option.title.toLowerCase().includes(q)
-        || option.serverName.toLowerCase().includes(q)
-        || option.folder.toLowerCase().includes(q)
-      )
-    })
-    return matches.slice(0, 24)
+    const q = atTrigger.query.trim()
+    if (!q) return allOptions.slice(0, 24)
+    return rankMentionRows(
+      allOptions,
+      q,
+      option => [option.title, option.folder, option.serverName],
+      option => [option.sessionId, option.providerSessionId],
+      () => false
+    ).slice(0, 24)
   }, [allOptions, atTrigger])
 
   const selectableAtOptions = useMemo(
@@ -676,7 +689,13 @@ export function GroupChatPane({
                 const supported = server.group_chats_supported !== false
                 const serverLabel = server.name?.trim() || (server.server_identity === activeServerIdentity ? t('groupChat.thisServer') : server.server_identity.slice(0, 8))
                 const q = addSearch.trim().toLowerCase()
-                const chats = server.chats.filter(chat => !q || chat.title.toLowerCase().includes(q) || (chat.folder ?? '').toLowerCase().includes(q) || serverLabel.toLowerCase().includes(q))
+                const isLocalServer = server.server_identity === activeServerIdentity
+                const chats = server.chats.filter(chat => !q
+                  || chat.title.toLowerCase().includes(q)
+                  || (chat.folder ?? '').toLowerCase().includes(q)
+                  || serverLabel.toLowerCase().includes(q)
+                  || chat.id.toLowerCase().includes(q)
+                  || (chat.provider_session_id ?? (isLocalServer ? localProviderIds.get(chat.id) : '') ?? '').toLowerCase().includes(q))
                 if (q && chats.length === 0) return null
                 return (
                   <div key={server.server_identity} className="group-chat-directory-group">

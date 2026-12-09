@@ -1274,7 +1274,7 @@ fn format_local_cross_server_chat(c: &agentsdock_proto::Session) -> Value {
         "folder": c.folder,
         "cwd": c.cwd,
         "backend": c.backend.as_str(),
-        "provider_session_id": c.provider_session_id,
+        "provider_session_id": c.effective_provider_session_id(),
         "cross_chat_handoff_supported": handoff_ok,
         "updated_at": c.updated_at,
     })
@@ -1290,13 +1290,32 @@ fn format_remote_session_as_chat(c: &Value) -> Option<Value> {
         .get("cross_chat_handoff_supported")
         .and_then(Value::as_bool)
         .unwrap_or_else(|| matches!(backend, "claude" | "codex" | "cursor" | "gemini"));
+    let backend_key = match backend.trim().to_ascii_lowercase().as_str() {
+        "claude" => Some("claude_session_id"),
+        "codex" => Some("codex_thread_id"),
+        "cursor" => Some("cursor_session_id"),
+        "gemini" => Some("gemini_session_id"),
+        "opencode" => Some("opencode_session_id"),
+        _ => None,
+    };
+    let non_empty = |key: &str| {
+        c.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let provider_session_id = non_empty("provider_session_id")
+        .or_else(|| backend_key.and_then(non_empty))
+        .or_else(|| non_empty("session_id"))
+        .map(|s| Value::String(s.to_string()))
+        .unwrap_or(Value::Null);
     Some(json!({
         "id": id,
         "title": c.get("title").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).unwrap_or("Untitled"),
         "folder": c.get("folder").cloned().unwrap_or(Value::Null),
         "cwd": c.get("cwd").cloned().unwrap_or(Value::Null),
         "backend": backend,
-        "provider_session_id": c.get("provider_session_id").cloned().unwrap_or(Value::Null),
+        "provider_session_id": provider_session_id,
         "cross_chat_handoff_supported": handoff_ok,
         "updated_at": c.get("updated_at").cloned().unwrap_or(Value::Null),
     }))
@@ -1315,7 +1334,7 @@ async fn client_list_chats_h(State(s): State<Arc<CrossServerMailService>>, h: He
         .list_sessions()
         .unwrap_or_default()
         .into_iter()
-        .filter(|c| !c.archived)
+        .filter(crate::search_export::is_session_searchable)
         .map(|c| format_local_cross_server_chat(&c))
         .collect();
     let mut servers = vec![json!({
@@ -1773,6 +1792,80 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(60)).await;
         assert!(relay.tick_count() >= 1);
         relay.shutdown();
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn cross_server_chats_exposes_legacy_extra_provider_session_ids() {
+        let tmp = TempDir::new().unwrap();
+        let db = tmp.path().join("cs_sid.sqlite3");
+        {
+            let local = agentsdock_core::storage::LocalStore::open(db.to_str().unwrap()).unwrap();
+            let mut legacy_extra = std::collections::BTreeMap::new();
+            legacy_extra.insert("claude_session_id".into(), json!("4c841ea8-d82d-4fc3-bff0-4f6f3168602d"));
+            local
+                .upsert_session(
+                    "server",
+                    &agentsdock_proto::Session {
+                        id: "sess_00000000000000a1".into(),
+                        title: "Legacy Claude".into(),
+                        folder: Some("Work".into()),
+                        backend: Backend::Claude,
+                        provider_session_id: None,
+                        extra: legacy_extra,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+
+            let mut internal_extra = std::collections::BTreeMap::new();
+            internal_extra.insert("_group_chat_internal".into(), json!(true));
+            local
+                .upsert_session(
+                    "server",
+                    &agentsdock_proto::Session {
+                        id: "sess_00000000000000a2".into(),
+                        title: "Internal".into(),
+                        backend: Backend::Codex,
+                        extra: internal_extra,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+        let store = Arc::new(ServerStore::open(db.to_str().unwrap(), "cs".into(), "admin-tok".into()).unwrap());
+
+        let svc = CrossServerMailService::open(store.clone(), tmp.path().to_path_buf()).unwrap();
+        let app = router_with_service(svc);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
+        let client = reqwest::Client::new();
+
+        let resp: Value = client
+            .get(format!("http://{addr}/api/cross-server/chats"))
+            .header("x-agentsdock-token", "admin-tok")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let local_chats = resp["servers"][0]["chats"].as_array().unwrap();
+        assert_eq!(local_chats.len(), 1);
+        assert_eq!(local_chats[0]["id"], "sess_00000000000000a1");
+        assert_eq!(local_chats[0]["provider_session_id"], "4c841ea8-d82d-4fc3-bff0-4f6f3168602d");
+
+        // Remote payload fallback when only backend-specific session id key is present.
+        let remote_formatted = format_remote_session_as_chat(&json!({
+            "id": "sess_remote_1",
+            "title": "Remote Cursor",
+            "backend": "cursor",
+            "cursor_session_id": "4c841ea8-d82d-4fc3-bff0-4f6f3168602d",
+        }))
+        .unwrap();
+        assert_eq!(remote_formatted["provider_session_id"], "4c841ea8-d82d-4fc3-bff0-4f6f3168602d");
+
         srv.abort();
     }
 }

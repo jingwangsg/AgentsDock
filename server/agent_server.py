@@ -106653,10 +106653,23 @@ async def search_chats(
             continue
         title = str(session.get("title") or "Untitled")
         folder = str(session.get("folder") or "")
-        haystack = f"{title}\n{folder}".casefold()
+        provider_id = session_provider_id(session)
+        haystack = f"{title}\n{folder}\n{session_id}\n{provider_id or ''}".casefold()
         if query and query not in haystack:
             continue
-        match_rank = 0 if title.casefold().startswith(query) else 1 if query in title.casefold() else 2
+        exact_id = bool(query) and (
+            session_id.casefold() == query
+            or (provider_id is not None and provider_id.casefold() == query)
+        )
+        match_rank = (
+            0
+            if (not query or exact_id)
+            else 1
+            if title.casefold().startswith(query)
+            else 2
+            if query in title.casefold()
+            else 3
+        )
         candidates.append((
             (match_rank, -float(session.get("sort_order") or 0), title.casefold()),
             {
@@ -106669,7 +106682,7 @@ async def search_chats(
                 # The @ picker finds a chat by either. List summaries omit provider ids; this record may
                 # carry one: it is read only with this server's or the hub's access token, which already
                 # reads the chat's detail.
-                "provider_session_id": session_provider_id(session),
+                "provider_session_id": provider_id,
                 "cross_chat_handoff_supported": cross_chat_target_backend_supported(
                     str(session.get("backend") or DEFAULT_BACKEND)
                 ),
