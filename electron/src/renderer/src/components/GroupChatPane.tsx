@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { isImeComposingKeyEvent } from '../lib/ime'
 import {
   AlertTriangle,
   ExternalLink,
@@ -390,6 +391,7 @@ export function GroupChatPane({
               onChange={event => setTitleDraft(event.target.value)}
               onBlur={() => void commitTitle()}
               onKeyDown={event => {
+                if (isImeComposingKeyEvent(event)) return
                 if (event.key === 'Enter') void commitTitle()
                 else if (event.key === 'Escape') {
                   setTitleDraft(group.title)
@@ -610,6 +612,7 @@ export function GroupChatPane({
               setAtTrigger(trigger)
             }}
             onKeyDown={event => {
+              if (isImeComposingKeyEvent(event)) return
               if (atTrigger && selectableAtOptions.length > 0) {
                 if (event.key === 'ArrowDown') {
                   event.preventDefault()
@@ -633,7 +636,7 @@ export function GroupChatPane({
                 setAtTrigger(null)
                 return
               }
-              if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+              if (event.key === 'Enter' && !event.shiftKey) {
                 event.preventDefault()
                 void handleSend()
               }

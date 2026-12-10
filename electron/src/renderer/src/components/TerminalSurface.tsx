@@ -11,6 +11,7 @@ import { ImageAddon } from '@xterm/addon-image'
 import { SearchAddon, type ISearchOptions } from '@xterm/addon-search'
 import { Unicode11Addon } from '@xterm/addon-unicode11'
 import { WebLinksAddon } from '@xterm/addon-web-links'
+import { isImeComposingKeyEvent } from '../lib/ime'
 import { WebglAddon } from '@xterm/addon-webgl'
 import '@xterm/xterm/css/xterm.css'
 import type { Surface, TerminalConnectionState } from '@shared/types'
@@ -566,6 +567,7 @@ function TerminalFindBar({ search, focusRequest, inputRef, onClose }: { search: 
       value={query}
       onChange={event => setQuery(event.target.value)}
       onKeyDown={event => {
+        if (isImeComposingKeyEvent(event)) return
         if (event.key === 'Enter') { event.preventDefault(); find(event.shiftKey ? -1 : 1) }
         else if (event.key === 'Escape') { event.preventDefault(); onClose() }
       }}

@@ -3848,6 +3848,93 @@ time.sleep(30)
 
         asyncio.run(main())
 
+    def test_rust_update_all_deploys_shared_home_distinct_hosts_in_parallel_and_serializes_cli_updates(self) -> None:
+        self.enterContext(mock.patch.dict(os.environ, {"AGENTSDOCK_REMOTE_RUST_RELEASE_DIR": str(self.tmp_path / "rust-releases")}))
+        first = make_server(id="111111111111", name="oci-a", ssh_host="oci@host-a", install_dir="/lustre/me/.agentsdock-server-host-a", remote_home="/lustre/me")
+        second = make_server(id="222222222222", name="oci-b", ssh_host="oci@host-b", install_dir="/lustre/me/.agentsdock-server-host-b", remote_home="/lustre/me")
+        same_host = make_server(id="333333333333", name="oci-a-2", ssh_host="oci@host-a", install_dir="/lustre/me/.agentsdock-server-host-a-2", remote_home="/lustre/me")
+        other = make_server(id="444444444444", name="other", ssh_host="host-c", install_dir="/data/me/.agentsdock-server", remote_home="/data/me")
+
+        deploy_barrier = asyncio.Barrier(3)  # first, second, other deploy concurrently despite shared /lustre/me
+        deploy_events: list[tuple[str, str]] = []
+        active_shared_cli = 0
+        max_shared_cli = 0
+
+        async def deploy(job: rs.DeployJob, server_id: str) -> None:
+            deploy_events.append(("start", server_id))
+            if server_id in (first.id, second.id, other.id):
+                await asyncio.wait_for(deploy_barrier.wait(), 30)
+            deploy_events.append(("end", server_id))
+
+        async def cli_update(_manager: rs.RemoteServerManager, server: rs.RemoteServer, backend: str, timeout: float = 0) -> tuple[str, bool]:
+            nonlocal active_shared_cli, max_shared_cli
+            if server.id in (first.id, second.id, same_host.id):
+                active_shared_cli += 1
+                max_shared_cli = max(max_shared_cli, active_shared_cli)
+                await asyncio.sleep(0.03)
+                active_shared_cli -= 1
+            return "1.0", False
+
+        self.stub_deploys(deploy)
+        self.enterContext(mock.patch.object(rs.RemoteServerManager, "update_cli", cli_update))
+
+        async def main() -> None:
+            hub = await self.restarted_hub(hub_hooks(), [first, second, same_host, other])
+            job = hub.jobs["job1"]
+            await asyncio.wait_for(job.task, 30)
+            await hub.stop()
+            assert job.error is None, job.log
+            # Distinct hosts sharing /lustre/me deployed concurrently (barrier passed),
+            # same ssh_host serialized, and shared-$HOME CLI updates never overlapped.
+            same_host_events = [e for e in deploy_events if e[1] in (first.id, same_host.id)]
+            assert same_host_events == [("start", first.id), ("end", first.id), ("start", same_host.id), ("end", same_host.id)], deploy_events
+            assert max_shared_cli == 1
+
+        asyncio.run(main())
+
+    def test_single_redeploy_allows_distinct_hosts_in_parallel_and_blocks_conflicts(self) -> None:
+        self.enterContext(mock.patch.dict(os.environ, {"AGENTSDOCK_REMOTE_RUST_RELEASE_DIR": str(self.tmp_path / "rust-releases")}))
+        first = make_server(id="111111111111", name="oci-a", ssh_host="oci@host-a", install_dir="/lustre/me/.agentsdock-server-host-a", remote_home="/lustre/me")
+        second = make_server(id="222222222222", name="oci-b", ssh_host="oci@host-b", install_dir="/lustre/me/.agentsdock-server-host-b", remote_home="/lustre/me")
+        same_host = make_server(id="333333333333", name="oci-a-2", ssh_host="oci@host-a", install_dir="/lustre/me/.agentsdock-server-host-a-2", remote_home="/lustre/me")
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        both_started = asyncio.Barrier(2)
+
+        async def deploy(job: rs.DeployJob, server_id: str) -> None:
+            entered.set()
+            await asyncio.wait_for(both_started.wait(), 10)
+            await asyncio.wait_for(release.wait(), 10)
+
+        self.stub_deploys(deploy)
+
+        async def main() -> None:
+            hub = self.hub_process(hub_hooks(), [first, second, same_host])
+            await hub.start()
+            try:
+                job_a = hub.start_deploy(None, redeploy_id=first.id, force=True)
+                await asyncio.wait_for(entered.wait(), 10)
+                # Same server id and same ssh_host are rejected with 409.
+                with self.assertRaises(rs.HTTPException) as exc_same_id:
+                    hub.start_deploy(None, redeploy_id=first.id, force=True)
+                assert exc_same_id.exception.status_code == 409
+                with self.assertRaises(rs.HTTPException) as exc_same_host:
+                    hub.start_deploy(None, redeploy_id=same_host.id, force=True)
+                assert exc_same_host.exception.status_code == 409
+                # Update-all is still rejected while a single deploy is running.
+                with self.assertRaises(rs.HTTPException) as exc_update_all:
+                    hub.start_update_all(hub_update_cli=hub_hooks().hub_update_cli, hub_restart=hub_hooks().hub_restart, force=True)
+                assert exc_update_all.exception.status_code == 409
+                # Distinct ssh_host starts in parallel even on shared /lustre/me in Rust mode.
+                job_b = hub.start_deploy(None, redeploy_id=second.id, force=True)
+                release.set()
+                await asyncio.wait_for(asyncio.gather(job_a.task, job_b.task), 10)
+                assert job_a.error is None and job_b.error is None
+            finally:
+                await hub.stop()
+
+        asyncio.run(main())
+
     def test_concurrent_hub_restart_and_update_all_requests_trigger_only_one_kickstart(self) -> None:
         async def main() -> None:
             probing = asyncio.Event()

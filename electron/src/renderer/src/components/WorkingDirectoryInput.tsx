@@ -5,6 +5,7 @@ import { ArrowUp, Check, ChevronRight, Folder, FolderOpen, LoaderCircle, RotateC
 import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
 import type { WorkingDirectoryCompletion, WorkingDirectorySuggestion } from '@shared/types'
 import { parentDirectory } from '../lib/working-directory-path'
+import { isImeComposingKeyEvent } from '../lib/ime'
 
 const COMPLETION_DEBOUNCE_MS = 90
 const BROWSE_RESULT_LIMIT = 50
@@ -162,6 +163,7 @@ export function WorkingDirectoryInput({
     window.requestAnimationFrame(() => inputRef.current?.focus())
   }
   const handleKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
+    if (isImeComposingKeyEvent(event)) return
     if (event.key === 'Enter' && onCommit && (!completionEnabled || !showResults || activeIndex < 0)) {
       event.preventDefault()
       onCommit(value)

@@ -353,10 +353,13 @@ export function ServerManagement({ addRequest = 0, manageRequest = 0 }: { addReq
       noteRow(profile.id, { kind: 'visibility', failed: true, text: cleanIPCError(errorMessage(error)) })
     }
   }
-  const redeploying = Object.values(rowWork).some(work => work.kind === 'redeploy' && work.working)
+  const hubRestarting = Boolean(hub && rowWork[hub.id]?.kind === 'redeploy' && rowWork[hub.id]?.working)
   const redeploy = async (profile: PublicServerProfile, force: boolean) => {
     noteRow(profile.id, { kind: 'redeploy', working: true, text: t('hub.redeploying') })
-    const stop = window.agentsDock.events?.on?.('remote-servers:redeploy-progress', value => noteRow(profile.id, { kind: 'redeploy', working: true, text: value.message }))
+    const stop = window.agentsDock.events?.on?.('remote-servers:redeploy-progress', value => {
+      if (value.profileId && value.profileId !== profile.id) return
+      noteRow(profile.id, { kind: 'redeploy', working: true, text: value.message })
+    })
     try {
       const { redeployed, running, cliFailures } = await window.agentsDock.remoteServers.redeploy(profile.id, force)
       noteRow(profile.id, redeployed
@@ -674,7 +677,7 @@ export function ServerManagement({ addRequest = 0, manageRequest = 0 }: { addReq
                   </>
                   : profile.id === hub?.id
                     ? <button type="button" className="danger-button compact" disabled={updateAllBlocked} onClick={() => void restartHub(profile, true)}>{t('hub.restartAnyway')}</button>
-                    : <button type="button" className="danger-button compact" disabled={updateAllBlocked} onClick={() => void redeploy(profile, true)}>{t('hub.redeployAnyway')}</button>}
+                    : <button type="button" className="danger-button compact" disabled={Boolean(busy) || hubRestarting || work?.working} onClick={() => void redeploy(profile, true)}>{t('hub.redeployAnyway')}</button>}
                 <button type="button" className="quiet-button" onClick={() => noteRow(profile.id, null)}>{t('editor.cancel')}</button>
               </>}
             </div>}
@@ -709,7 +712,7 @@ export function ServerManagement({ addRequest = 0, manageRequest = 0 }: { addReq
               className="icon-button"
               aria-label={t('hub.redeployLabel', { server: profile.name })}
               title={t('hub.redeployTitle')}
-              disabled={Boolean(busy) || redeploying || work?.working}
+              disabled={Boolean(busy) || hubRestarting || work?.working}
               onClick={() => void redeploy(profile, false)}
             >{work?.kind === 'redeploy' && work.working ? <LoaderCircle className="spin" size={12} /> : <RotateCw size={13} />}</button>}
             {profile.id === hub?.id && (!hubDown || restarting) && <button

@@ -1,4 +1,5 @@
 import { t, useLocale } from '../lib/i18n'
+import { isImeComposingKeyEvent } from '../lib/ime'
 import { DownloadProgressBar, usePreviewDownloadProgress } from './DownloadProgressBar'
 import {
   lazy,
@@ -4663,6 +4664,7 @@ function handlePaletteKeyDown(
   openFile: (path: string) => void,
   close: () => void
 ) {
+  if (isImeComposingKeyEvent(event)) return
   if (event.key === 'Escape') {
     event.preventDefault()
     event.stopPropagation()

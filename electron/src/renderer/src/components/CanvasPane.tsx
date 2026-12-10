@@ -2,6 +2,7 @@ import { CANVAS_HOST_MESSAGE_SOURCE, CANVAS_PAGE_MESSAGE_SOURCE, canvasNameFromP
 export { canvasNameFromPath }
 import { t } from '@shared/i18n'
 import type { CanvasCommentMode, CanvasCommentThread, CanvasRecord, CanvasSummary, Session } from '@shared/types'
+import { isImeComposingKeyEvent } from '../lib/ime'
 import { ChevronDown, ChevronUp, Crosshair, Eye, FileCode2, FileDown, MessageSquare, RefreshCw, Search, TableOfContents, X } from 'lucide-react'
 import {
   type KeyboardEvent as ReactKeyboardEvent,
@@ -626,6 +627,7 @@ export function CanvasPane({ session, target, onClose }: { session: Session; tar
           value={findQuery}
           onChange={event => { setFindQuery(event.target.value); runFind(event.target.value) }}
           onKeyDown={event => {
+            if (isImeComposingKeyEvent(event)) return
             if (event.key === 'Enter') { event.preventDefault(); runFind(findQuery, { findNext: true, forward: !event.shiftKey }) }
             else if (event.key === 'Escape') { event.preventDefault(); closeFind() }
           }}

@@ -303,6 +303,7 @@ fn emit_hub_deploy_job_progress(
     state: &DesktopHostState,
     hub_pid: &str,
     progress_event: &str,
+    target_profile_id: Option<&str>,
     entries: &[Value],
     seen_log_len: usize,
     job: &Value,
@@ -315,7 +316,11 @@ fn emit_hub_deploy_job_progress(
 
     if !is_update_all && !is_running_job {
         for entry in entries.iter().skip(seen_log_len) {
-            state.emit(progress_event, entry.clone());
+            let mut payload = entry.clone();
+            if let (Some(pid), Some(obj)) = (target_profile_id, payload.as_object_mut()) {
+                obj.entry("profileId".to_string()).or_insert_with(|| json!(pid));
+            }
+            state.emit(progress_event, payload);
         }
         return;
     }
@@ -427,6 +432,7 @@ async fn poll_hub_deploy_job(
     hub_pid: &str,
     job_id: &str,
     progress_event: &str,
+    target_profile_id: Option<&str>,
 ) -> Result<Value> {
     struct ActiveJobGuard<'a> {
         state: &'a DesktopHostState,
@@ -437,10 +443,15 @@ async fn poll_hub_deploy_job(
             self.state.clear_active_hub_deploy_job(&self.job_id);
         }
     }
-    state.set_active_hub_deploy_job(job_id.to_string());
-    let _guard = ActiveJobGuard {
-        state,
-        job_id: job_id.to_string(),
+    let track_cancel = progress_event != "remote-servers:redeploy-progress";
+    let _guard = if track_cancel {
+        state.set_active_hub_deploy_job(job_id.to_string());
+        Some(ActiveJobGuard {
+            state,
+            job_id: job_id.to_string(),
+        })
+    } else {
+        None
     };
 
     let mut seen_log_len = 0usize;
@@ -456,7 +467,7 @@ async fn poll_hub_deploy_job(
     let overall_timeout = Duration::from_secs(30 * 60);
 
     loop {
-        if state.is_hub_deploy_cancelled() {
+        if track_cancel && state.is_hub_deploy_cancelled() {
             return Err(anyhow!("Remote server deployment job {job_id} was cancelled"));
         }
         if started_at.elapsed() > overall_timeout {
@@ -510,6 +521,7 @@ async fn poll_hub_deploy_job(
             state,
             hub_pid,
             progress_event,
+            target_profile_id,
             &entries,
             seen_log_len,
             &job,
@@ -1683,7 +1695,7 @@ async fn dispatch_servers_and_hub(state: &Arc<DesktopHostState>, channel: &str, 
                 )
                 .await?;
             let job = if let Some(job_id) = started.get("job_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                poll_hub_deploy_job(state, &hub_pid, job_id, "server:setup-progress").await?
+                poll_hub_deploy_job(state, &hub_pid, job_id, "server:setup-progress", None).await?
             } else {
                 started
             };
@@ -1816,7 +1828,7 @@ async fn dispatch_servers_and_hub(state: &Arc<DesktopHostState>, channel: &str, 
             let Some(job_id) = resp.get("job_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
                 return Ok(json!([]));
             };
-            let job = poll_hub_deploy_job(state, &hub_pid, job_id, "server:setup-progress").await?;
+            let job = poll_hub_deploy_job(state, &hub_pid, job_id, "server:setup-progress", None).await?;
             let _ = state.reconcile_hub_remotes().await;
             if let Some(err) = job.get("error").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
                 return Err(anyhow!("{err}"));
@@ -1866,9 +1878,17 @@ async fn dispatch_servers_and_hub(state: &Arc<DesktopHostState>, channel: &str, 
                     HubAuthMode::NativeAdmin,
                 )
                 .await?;
+            let target_pid = arg_str(args, 0);
             let mut cli_failures: Vec<String> = Vec::new();
             if let Some(job_id) = started.get("job_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                let job = poll_hub_deploy_job(state, &hub_pid, job_id, "remote-servers:redeploy-progress").await?;
+                let job = poll_hub_deploy_job(
+                    state,
+                    &hub_pid,
+                    job_id,
+                    "remote-servers:redeploy-progress",
+                    (!target_pid.is_empty()).then_some(target_pid),
+                )
+                .await?;
                 if let Some(err) = job.get("error").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
                     return Err(anyhow!("{err}"));
                 }
@@ -1921,7 +1941,7 @@ async fn dispatch_servers_and_hub(state: &Arc<DesktopHostState>, channel: &str, 
                     "remote-servers:update-all-progress",
                     json!({ "profileId": hub_pid, "step": "restart" }),
                 );
-                let job = poll_hub_deploy_job(state, &hub_pid, job_id, "remote-servers:update-all-progress").await?;
+                let job = poll_hub_deploy_job(state, &hub_pid, job_id, "remote-servers:update-all-progress", None).await?;
                 let job_status = job.get("status").and_then(|v| v.as_str()).unwrap_or("");
                 if let Some(err) = job.get("error").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
                     return Err(anyhow!("{err}"));
@@ -2134,7 +2154,7 @@ async fn dispatch_servers_and_hub(state: &Arc<DesktopHostState>, channel: &str, 
             if state.active_hub_deploy_job_id().as_deref() == Some(job_id.as_str()) {
                 return Ok(Value::Null);
             }
-            let job = poll_hub_deploy_job(state, &hub_pid, &job_id, "remote-servers:running-job-progress").await?;
+            let job = poll_hub_deploy_job(state, &hub_pid, &job_id, "remote-servers:running-job-progress", None).await?;
             let failures = job
                 .get("error")
                 .and_then(|v| v.as_str())

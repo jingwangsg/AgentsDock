@@ -151,15 +151,18 @@ describe('Side chat panel', () => {
     expect(controller.snapshot(scope, session.id).draft).toBe('q'.repeat(40))
   })
 
-  it('sends Enter, preserves Shift+Enter and does not send during IME composition', async () => {
+  it('sends Enter, preserves Shift+Enter and does not send during IME composition or WebKit keyCode 229', async () => {
     ask.mockReturnValue(new Promise(() => undefined))
     render(panel())
     const field = screen.getByLabelText('Side message')
     fireEvent.change(field, { target: { value: 'Why?' } })
     fireEvent.keyDown(field, { key: 'Enter', shiftKey: true })
     fireEvent.keyDown(field, { key: 'Enter', isComposing: true })
+    fireEvent.compositionStart(field)
+    fireEvent.compositionEnd(field)
+    fireEvent.keyDown(field, { key: 'Enter', isComposing: false, keyCode: 229 })
     expect(ask).not.toHaveBeenCalled()
-    fireEvent.keyDown(field, { key: 'Enter' })
+    fireEvent.keyDown(field, { key: 'Enter', isComposing: false, keyCode: 13 })
     expect(ask).toHaveBeenCalledTimes(1)
   })
 

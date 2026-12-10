@@ -12,6 +12,7 @@ import { effectiveFileContentType } from '@shared/file-content-type'
 import { localSessionImportSupported } from '@shared/local-session-import'
 import type { AgentCrossChatRoute, AgentTeamMailRoute, AgentTeamMailRoutesSnapshot, AgentFile, Backend, ChatReference, ChatReferenceAction, ChatSearchTarget, CrossServerChats, Event as AgentEvent, Health, NativeFileRef, NewAgentSettings, ProviderCommand, ProviderCommandSelection, ProviderCommandsSnapshot, QueuedTurn, RuntimeCatalog, Session, TeamReference } from '@shared/types'
 import { teamAllServersAliasAvailable, teamBulletinAliasAvailable, type TeamNetworkServer } from '@shared/team-network'
+import { isImeComposingKeyEvent } from '../lib/ime'
 import { chatBackendChoice, chatBackendSelection, codexCustomProviderAvailable, cursorBackendAvailable, cursorBackendUnavailableReason, runtimeCatalogOptions, runtimeDiagnosticFor, runtimeEffortAfterModelChange, runtimeEffortOptions, runtimeModelLockReason, runtimeSelectionError, selectableChatBackendChoices, selectableChatBackends } from '@shared/runtime-catalog'
 import { trackEvent } from '../lib/analytics'
 import { backendLabel, formatBytes, runtimeLabel } from '../lib/format'
@@ -593,7 +594,7 @@ export const Composer = memo(function Composer({ dropActive = false, sessionId, 
     if (!running || stopping || writeDisabled || !selectedId || !paneFocused) return
     const id = selectedId
     const stopOnEscape = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || event.defaultPrevented || event.repeat || event.isComposing) return
+      if (event.key !== 'Escape' || event.defaultPrevented || event.repeat || isImeComposingKeyEvent(event)) return
       if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return
       if (document.querySelector('[aria-modal="true"]')) return
       // The terminal and the code editor use Esc themselves (vim, search widgets).
@@ -2336,7 +2337,7 @@ export const Composer = memo(function Composer({ dropActive = false, sessionId, 
           }}
           onScroll={event => recordEditorMirrorAlignment(syncComposerEditorMirror(event.currentTarget, editorMirrorRef.current))}
           onKeyDown={event => {
-            if (event.nativeEvent.isComposing) return
+            if (isImeComposingKeyEvent(event)) return
             const projection = projectTeamMessageComposer(draftRef.current)
             const atomicSpans = [
               ...orderedComposerReferenceSpans(referencesRef.current, teamReferencesRef.current),
@@ -4593,7 +4594,7 @@ const QueueShelf = memo(function QueueShelf({
       <small className="queue-agent-edit-note">{t('composer.agentQueue.editNote')}</small>
       <textarea aria-label={t('composer.agentQueue.editMessage')} value={draft} onChange={event => setDraft(event.target.value)}
         disabled={savingEdit} autoFocus onKeyDown={event => {
-          if (!event.nativeEvent.isComposing && event.key === 'Enter' && (event.metaKey || event.ctrlKey)) { event.preventDefault(); void saveEdit(true) }
+          if (!isImeComposingKeyEvent(event) && event.key === 'Enter' && (event.metaKey || event.ctrlKey)) { event.preventDefault(); void saveEdit(true) }
         }} />
     </> : <div className={`composer-editor inline-queue-reference-editor${hasEditingInlineReferences ? ' has-inline-references' : ''}${hasEditingMessageLinks ? ' has-message-links' : ''}`}>
       {(hasEditingInlineReferences || hasEditingMessageLinks) && <ComposerEditorMirror
@@ -4668,7 +4669,7 @@ const QueueShelf = memo(function QueueShelf({
         }}
         onScroll={event => recordEditingMirrorAlignment(syncComposerEditorMirror(event.currentTarget, editorMirrorRef.current))}
         onKeyDown={event => {
-          if (event.nativeEvent.isComposing) return
+          if (isImeComposingKeyEvent(event)) return
           const atomicSpans = [
             ...orderedComposerReferenceSpans(editingReferences, editingTeamReferences),
             ...editingMessageProjection.links.map(link => ({ source_text_start: link.start, source_text_end: link.end }))

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { ArrowDown, ArrowUp, Check, Copy, File as FileIcon, FilePen, Globe, Info, LoaderCircle, MessageSquare, MessageSquareShare, Paperclip, Pencil, RotateCcw, Square, SquareCheck, Terminal, Wrench, X } from 'lucide-react'
 import { effectiveFileContentType } from '@shared/file-content-type'
+import { isImeComposingKeyEvent } from '../lib/ime'
 import { t } from '@shared/i18n'
 import {
   buildSideChatMainAttachment,
@@ -507,13 +508,14 @@ export function SideQuestionPanel({ session, scope, controller, active = true, f
             }
           }}
           onKeyDown={event => {
+            if (isImeComposingKeyEvent(event)) return
             if (event.key === 'Escape' && snapshot.editing) {
               event.preventDefault()
               event.nativeEvent.stopPropagation()
               controller.cancelEditing(scope, session.id)
               return
             }
-            if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+            if (event.key === 'Enter' && !event.shiftKey) {
               event.preventDefault(); send()
             }
           }} />

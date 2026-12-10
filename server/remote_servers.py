@@ -1930,6 +1930,11 @@ class DeployJob:
     # nothing), by remote id and "hub". Its error is these sentences with the servers' names; a client marks
     # its rows from them.
     results: dict[str, list[str]] = field(default_factory=dict)
+    # Concurrency scope: "update-all" and "hub-restart" are exclusive; "deploy" jobs for distinct hosts can run in parallel.
+    kind: str = "deploy"
+    target_server_id: str | None = None
+    target_ssh_host: str = ""
+    target_homes: set[str] = field(default_factory=set)
 
     def progress(self, phase: str, message: str, server: str = "", label: str = "") -> None:
         self.phase = phase
@@ -2306,6 +2311,8 @@ class RemoteServerManager:
         self._antigravity_skills_digests: dict[str, str] = {}
         self._antigravity_skills_unsupported: set[str] = set()
         self._antigravity_skills_locks: dict[str, asyncio.Lock] = {}
+        # Shared-$HOME lock for steps that mutate $HOME/.local or $HOME/.gemini/skills during concurrent deploys.
+        self._home_cli_locks: dict[str, asyncio.Lock] = {}
         # remote_id -> (rejected_token, monotonic deadline); invalidated immediately if the token changes.
         self._auth_mismatch: dict[str, tuple[str, float]] = {}
         http_options: dict[str, Any] = {
@@ -2404,7 +2411,7 @@ class RemoteServerManager:
                         raise ValueError("unexpected fields")
                     targets = raw_targets
                 job = DeployJob(job_id=record["job_id"], phase=record["phase"], done=True, error=record["error"],
-                                log=record["log"], results=record["results"], log_limit=5000)
+                                log=record["log"], results=record["results"], log_limit=5000, kind="update-all")
             except FileNotFoundError:
                 pass
             except Exception as exc:  # noqa: BLE001 - an unreadable record must not keep the hub from starting
@@ -2894,16 +2901,36 @@ class RemoteServerManager:
 
     # -- deploy ---------------------------------------------------------------
 
+    @staticmethod
+    def _target_homes(ssh_host: str, install_dir: str, remote_home: str | None = None) -> set[str]:
+        parent, _, directory = install_dir.rpartition("/")
+        inferred = cluster_home(ssh_host, install_dir) or (
+            parent if directory.startswith(".agentsdock-server-") else None
+        )
+        return {home.rstrip("/") or "/" for home in (remote_home, inferred) if home}
+
+    @asynccontextmanager
+    async def _home_cli_lock(self, homes: set[str]) -> AsyncIterator[None]:
+        locks = [self._home_cli_locks.setdefault(home, asyncio.Lock()) for home in sorted(homes)]
+        async with contextlib.AsyncExitStack() as stack:
+            for lock in locks:
+                await stack.enter_async_context(lock)
+            yield
+
     def start_deploy(self, request: RemoteDeployRequest | None, *, redeploy_id: str | None = None, force: bool = False) -> DeployJob:
-        if self.job_running():
-            raise HTTPException(status_code=409, detail="Another remote deployment is already running.")
         if self.hub_restart_pending():
             raise HTTPException(status_code=409, detail=HUB_RESTART_PENDING)
         if redeploy_id is not None and redeploy_id not in self.servers:
             raise HTTPException(status_code=404, detail="Unknown remote server.")
         if redeploy_id is not None and self.servers[redeploy_id].transport == "loopback":
             raise HTTPException(status_code=400, detail="Loopback reverse-tunnel servers cannot be redeployed over SSH.")
-        if redeploy_id is None and isinstance(request, RemoteDeployRequest):
+        target_host = ""
+        target_homes: set[str] = set()
+        if redeploy_id is not None:
+            existing = self.servers[redeploy_id]
+            target_host = existing.ssh_host
+            target_homes = self._target_homes(existing.ssh_host, existing.install_dir, existing.remote_home)
+        elif isinstance(request, RemoteDeployRequest):
             # A deploy naming a host and directory that already hold a registered server
             # is that server's update: keep its id (clients address it as /api/remote/<id>)
             # instead of registering a second entry and retiring the first.
@@ -2912,9 +2939,31 @@ class RemoteServerManager:
                             if server.ssh_host == request.ssh_host and server.install_dir == install_dir]
             if same_install:
                 redeploy_id = same_install[0].id
+                target_homes = self._target_homes(same_install[0].ssh_host, same_install[0].install_dir, same_install[0].remote_home)
+            else:
+                target_homes = self._target_homes(request.ssh_host, install_dir)
+            target_host = request.ssh_host
+        rust_remote_mode = bool(os.environ.get("AGENTSDOCK_REMOTE_RUST_RELEASE_DIR"))
+        for running in self.jobs.values():
+            if running.task is None or running.task.done():
+                continue
+            if (
+                running.kind != "deploy"
+                or (running.target_server_id is None and not running.target_ssh_host)
+                or (redeploy_id is not None and running.target_server_id == redeploy_id)
+                or (target_host and running.target_ssh_host == target_host)
+                or (not rust_remote_mode and bool(target_homes & running.target_homes))
+            ):
+                raise HTTPException(status_code=409, detail="Another remote deployment is already running.")
         if not shutil.which("ssh") and not Path(ssh_binary()).exists():
             raise HTTPException(status_code=503, detail="ssh is not installed on this server.")
-        job = DeployJob(job_id=secrets.token_hex(8))
+        job = DeployJob(
+            job_id=secrets.token_hex(8),
+            kind="deploy",
+            target_server_id=redeploy_id,
+            target_ssh_host=target_host,
+            target_homes=target_homes,
+        )
         self.jobs[job.job_id] = job
         del_ids = [job_id for job_id, old in list(self.jobs.items()) if old.done][:-20]
         for job_id in del_ids:
@@ -2989,7 +3038,7 @@ class RemoteServerManager:
             if self._stopping:
                 raise HTTPException(status_code=409, detail=HUB_RESTART_PENDING)
             if rust_release_builder.auto_build_enabled() and rust_release_builder.configured_hub_binary() is not None:
-                job = DeployJob(job_id=secrets.token_hex(8))
+                job = DeployJob(job_id=secrets.token_hex(8), kind="hub-restart")
                 self.jobs[job.job_id] = job
                 del_ids = [job_id for job_id, old in list(self.jobs.items()) if old.done][:-20]
                 for job_id in del_ids:
@@ -3091,7 +3140,7 @@ class RemoteServerManager:
         # post-restart resume does not inherit force=True (or join an already-confirmed batch).
         targets = [{"id": server.id, "ssh_host": server.ssh_host, "install_dir": server.install_dir}
                    for server in self.servers.values() if server.transport != "loopback"]
-        job = DeployJob(job_id=secrets.token_hex(8), log_limit=5000)
+        job = DeployJob(job_id=secrets.token_hex(8), log_limit=5000, kind="update-all")
         self.jobs[job.job_id] = job
         job.task = asyncio.create_task(
             self._update_all(job, hub_update_cli, hub_restart, force, hub_first, targets=targets),
@@ -3229,7 +3278,8 @@ class RemoteServerManager:
                 server = self.servers.get(server.id, server)
                 health = await self.probe_health(server)
                 if child.error is None or health is not None:
-                    await self._update_clis(child, lambda backend: self.update_cli(server, backend), gemini=serves_gemini(health or {}))
+                    async with self._home_cli_lock(self._target_homes(server.ssh_host, server.install_dir, server.remote_home)):
+                        await self._update_clis(child, lambda backend: self.update_cli(server, backend), gemini=serves_gemini(health or {}))
                 failures = [*([child.error] if child.error else []), *child.cli_failures]
             except Exception as exc:  # noqa: BLE001 - this server's failure: the next one of its group still gets its turn
                 failures = [str(exc) or exc.__class__.__name__]
@@ -3289,23 +3339,18 @@ class RemoteServerManager:
             if not os.environ.get("AGENTSDOCK_REMOTE_RUST_RELEASE_DIR"):
                 with suppress(Exception):
                     tarball = await asyncio.to_thread(build_source_tarball, self.source_dir)
-            # Remotes that can write the same home run one after another, redeploy and CLI updates both: the
-            # CLIs and their installers work in $HOME/.local, where only a lock inside one server process
-            # keeps two updates apart, and a first install unpacks Node there. Two remotes are taken to
-            # share a home when they are on one ssh host, when their probed canonical remote_home matches,
-            # or when their installs have the same parent directory and that parent is a home: a cluster
-            # home of the target, which the deploy uses as HOME (cluster_home), or the parent of a directory
-            # named like a target's own (.agentsdock-server-<target>, also one kept by a remote that was
-            # moved to another target, or one the probe's search found). A host with installs in two homes
-            # joins both, so the groups are what these links connect. All other remotes run beside each
-            # other: one that fails, cannot be reached or hangs until its own limits delays only the remotes
-            # after it in its own group.
+            # In legacy Python mode, bootstrap unpacks Node into $HOME/.local, so remotes sharing a home
+            # run one after another across both deploy and CLI updates. In Rust remote deploy mode
+            # (AGENTSDOCK_REMOTE_RUST_RELEASE_DIR), remote_rust_bootstrap.py isolates all writes inside each
+            # server's install_dir, so distinct ssh hosts deploy in parallel even on shared NFS/Lustre homes,
+            # while shared-$HOME skill sync and CLI updates serialize via _home_cli_lock.
+            rust_remote_mode = bool(os.environ.get("AGENTSDOCK_REMOTE_RUST_RELEASE_DIR"))
             groups: list[tuple[set[tuple[str, str]], list[RemoteServer]]] = []
             for server in servers:
-                parent, _, directory = server.install_dir.rpartition("/")
-                inferred_home = cluster_home(server.ssh_host, server.install_dir) or (parent if directory.startswith(".agentsdock-server-") else None)
-                homes = {home.rstrip("/") or "/" for home in (server.remote_home, inferred_home) if home}
-                links = {("host", server.ssh_host), *(("home", home) for home in homes)}
+                links: set[tuple[str, str]] = {("host", server.ssh_host)}
+                if not rust_remote_mode:
+                    homes = self._target_homes(server.ssh_host, server.install_dir, server.remote_home)
+                    links |= {("home", home) for home in homes}
                 members = [server]
                 for linked in [group for group in groups if group[0] & links]:
                     groups.remove(linked)
@@ -3589,13 +3634,15 @@ class RemoteServerManager:
             job.server = server
             self._antigravity_skills_digests.pop(server.id, None)
             self._antigravity_skills_unsupported.discard(server.id)
-            await self.sync_antigravity_skills(server, force_probe=True, timeout=30.0)
-            if cli_step:
-                # The server is up: from here a CLI that fails, or a cancel, leaves the deploy successful. The last
-                # line and the job's view state it, as a client keeps only the latest line.
-                with suppress(asyncio.CancelledError):
-                    await self._update_clis(job, lambda backend: self.update_cli(server, backend, DEPLOY_CLI_UPDATE_TIMEOUT),
-                                            gemini=serves_gemini(health))
+            server_homes = self._target_homes(server.ssh_host, server.install_dir, server.remote_home)
+            async with self._home_cli_lock(server_homes):
+                await self.sync_antigravity_skills(server, force_probe=True, timeout=30.0)
+                if cli_step:
+                    # The server is up: from here a CLI that fails, or a cancel, leaves the deploy successful. The last
+                    # line and the job's view state it, as a client keeps only the latest line.
+                    with suppress(asyncio.CancelledError):
+                        await self._update_clis(job, lambda backend: self.update_cli(server, backend, DEPLOY_CLI_UPDATE_TIMEOUT),
+                                                gemini=serves_gemini(health))
             reachable = f"AgentsServer {health.get('version') or ''} is reachable through the hub.".replace("  ", " ")
             job.progress("complete", f"{reachable} {'; '.join(job.cli_failures)}".rstrip())
             if job.cli_failures:

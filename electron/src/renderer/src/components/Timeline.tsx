@@ -11,6 +11,7 @@ import type { CodexThreadStatus, Event as ServerEvent, PinnedItem, SessionSnapsh
 import { isAgentVisibleEvent, reconcileRenderTimelineItems, settleInactiveTimelineItems, type MessageItem, type RenderTimelineItem, type TimelineItem } from '../lib/timeline'
 import { pendingTurnSubmissionAccepted, snapshotNeedsAuthoritativeTail, useAppStore, type PendingTurnSubmission } from '../store/app-store'
 import { TimelineRowView } from './TimelineRows'
+import { isImeComposingKeyEvent } from '../lib/ime'
 import { TimelineMinimap, type TimelineMinimapHandle } from './TimelineMinimap'
 import { cachedTimelineLandmarks, countOlderTimelineLandmarks, hasOlderTimelineContent, mergeTimelineLandmarks, retainTimelineLandmarkSpine, type TimelineNavigatorLandmark } from '../lib/timeline-minimap'
 import { initialTimelineLocation, isLatestTimelineLocation, remountTimelineLocation, shiftedTimelineFirstItemIndex, virtualListGap, type TimelineInitialLocation } from '../lib/timeline-position'
@@ -1303,6 +1304,7 @@ function TimelineSession({ profileId, profileGeneration, serverIdentity, session
         <div className="timeline-search">
           {searchLoading ? <LoaderCircle className="spin" size={14} /> : <Search size={14} />}
           <input autoFocus value={searchQuery} placeholder={t('timeline.ui.searchFullChatHistory')} onChange={event => setSearchQuery(event.target.value)} onKeyDown={event => {
+            if (isImeComposingKeyEvent(event)) return
             if (event.key === 'Enter') { event.preventDefault(); submitSearch(event.shiftKey ? -1 : 1) }
             if (event.key === 'ArrowDown') { event.preventDefault(); moveSearch(1) }
             if (event.key === 'ArrowUp') { event.preventDefault(); moveSearch(-1) }

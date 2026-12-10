@@ -349,6 +349,53 @@ describe('ServerManagement', () => {
     expect(await screen.findByText('Restarted.')).toBeInTheDocument()
   })
 
+  it('redeploys multiple remote servers in parallel and routes progress by profileId', async () => {
+    const resolvers: Record<string, () => void> = {}
+    const redeployProgressListeners: Array<(value: ServerSetupProgress) => void> = []
+    const origOn = window.agentsDock.events!.on
+    window.agentsDock.events!.on = ((name: string, listener: (value: never) => void) => {
+      if (name === 'remote-servers:redeploy-progress') {
+        redeployProgressListeners.push(listener as unknown as (value: ServerSetupProgress) => void)
+        return () => {
+          const idx = redeployProgressListeners.indexOf(listener as unknown as (value: ServerSetupProgress) => void)
+          if (idx >= 0) redeployProgressListeners.splice(idx, 1)
+        }
+      }
+      return origOn(name as never, listener)
+    }) as typeof origOn
+    remoteRedeploy.mockImplementation(
+      (profileId: string) => new Promise(resolve => {
+        resolvers[profileId] = () => resolve({ redeployed: true, running: 0 })
+      })
+    )
+    useAppStore.setState({ profiles: [hub, osmo, gb300], activeProfileId: hub.id })
+    const user = userEvent.setup()
+    render(<ServerManagement />)
+
+    await user.click(screen.getByRole('button', { name: 'Redeploy OSMO' }))
+    // Second remote stays enabled while OSMO redeploys, while Update & redeploy all stays blocked.
+    expect(screen.getByRole('button', { name: 'Redeploy GB300' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Update & redeploy all' })).toBeDisabled()
+
+    await user.click(screen.getByRole('button', { name: 'Redeploy GB300' }))
+    expect(remoteRedeploy).toHaveBeenCalledWith(osmo.id, false)
+    expect(remoteRedeploy).toHaveBeenCalledWith(gb300.id, false)
+
+    act(() => {
+      redeployProgressListeners.forEach(l => l({ phase: 'install', message: 'Installing on OSMO', profileId: osmo.id }))
+      redeployProgressListeners.forEach(l => l({ phase: 'download', message: 'Uploading to GB300', profileId: gb300.id }))
+    })
+    expect(screen.getByText('Installing on OSMO')).toBeInTheDocument()
+    expect(screen.getByText('Uploading to GB300')).toBeInTheDocument()
+
+    act(() => resolvers[osmo.id]())
+    expect(await screen.findByText('Redeployed.')).toBeInTheDocument()
+    // GB300 is still showing its own progress until resolved.
+    expect(screen.getByText('Uploading to GB300')).toBeInTheDocument()
+    act(() => resolvers[gb300.id]())
+    await waitFor(() => expect(screen.getAllByText('Redeployed.')).toHaveLength(2))
+  })
+
   it('updates and redeploys all servers after confirming their running chats, showing each server\'s step', async () => {
     let finish: () => void = () => {}
     const emit = (value: ServerUpdateAllProgress) => act(() => progressListeners.forEach(listener => listener(value)))

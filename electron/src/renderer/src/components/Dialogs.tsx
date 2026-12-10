@@ -11,6 +11,7 @@ import type { AgentFile, AppUpdateStatus, AppUpdateTrack, Backend, BulkImportSes
 import { isHiddenRunChat } from '@shared/chat-visibility'
 import { folderOwnName, folderParent, folderPath, folderPathIn, folderSegments, folderTree } from '@shared/folders'
 import { fuzzyScore } from '@shared/fuzzy'
+import { isImeComposingKeyEvent } from '../lib/ime'
 import { LOCAL_SESSION_IMPORT_HARD_LIST_LIMIT, snapshotImportSupported, localSessionImportBackendFilterSupported, localSessionImportCapability, localSessionImportKey, localSessionImportListLimit, localSessionImportSupported } from '@shared/local-session-import'
 import { DEFAULT_SERVER_URL } from '@shared/server-url'
 import { opencodeBackendAvailable, opencodeBackendUnavailableReason, chatBackendSelection, codexCustomProviderAvailable, cursorBackendAvailable, cursorBackendUnavailableReason, runtimeCatalogOptions, runtimeEffortAfterModelChange, runtimeEffortOptions, runtimeSelectionError, selectableChatBackendChoices, selectableChatBackends, type ChatBackendChoice } from '@shared/runtime-catalog'
@@ -1377,6 +1378,7 @@ export function HandoverChatDialog() {
   }, [customTemplate, loadCustomTemplate, source, supportedTargetBackends])
 
   const handleKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (isImeComposingKeyEvent(event)) return
     if (event.key === 'ArrowDown' && candidates.length) {
       event.preventDefault()
       setSelectedIndex(current => (current + 1) % candidates.length)
@@ -4157,6 +4159,7 @@ export function SearchDialog() {
   }
   return <DialogShell open={open} onOpenChange={value => useAppStore.getState().setModal('search', value)} title={t("ui.Dialogs.SearchDialog.search_chats_02a39c4")} className="command-dialog">
     <label className="command-search">{historySearch.loading || profileSearch.loading ? <LoaderCircle className="spin" size={16} /> : <Search size={16} />}<input ref={searchInputRef} autoFocus role="combobox" aria-autocomplete="list" aria-controls="command-search-results" aria-activedescendant={filtered.length ? `command-search-option-${selectedIndex}` : undefined} aria-expanded={open} value={query} onChange={event => { setQuery(event.target.value); setSelectedResultKey(null) }} onKeyDown={event => {
+      if (isImeComposingKeyEvent(event)) return
       if (!filtered.length) return
       if (event.key === 'ArrowDown') { event.preventDefault(); setSelectedResultKey(filtered[(selectedIndex + 1) % filtered.length].key) }
       else if (event.key === 'ArrowUp') { event.preventDefault(); setSelectedResultKey(filtered[(selectedIndex - 1 + filtered.length) % filtered.length].key) }
@@ -4537,7 +4540,7 @@ function JobPromptEditor({
     }
   }
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.nativeEvent.isComposing) return
+    if (isImeComposingKeyEvent(event)) return
     const atomicEdit = atomicReferenceKeyAction(
       event,
       value,

@@ -262,7 +262,9 @@ export function registerIpc(
   handle('remote-servers:rename', (profileId, name) => service.renameHubRemote(profileId, typeof name === 'string' ? name : ''))
   // Its own progress channel: an add-server deploy's log must not receive a redeploy's lines.
   handleWithEvent('remote-servers:redeploy', (event, profileId, force) => service.redeployHubRemote(profileId, force === true, progress => {
-    if (!event.sender.isDestroyed()) event.sender.send('remote-servers:redeploy-progress', progress)
+    if (!event.sender.isDestroyed()) {
+      event.sender.send('remote-servers:redeploy-progress', typeof profileId === 'string' && !progress.profileId ? { ...progress, profileId } : progress)
+    }
   }))
   handleWithEvent('remote-servers:update-all', (event, force) => service.updateAndRedeployAll(force === true, progress => {
     if (!event.sender.isDestroyed()) event.sender.send('remote-servers:update-all-progress', progress)

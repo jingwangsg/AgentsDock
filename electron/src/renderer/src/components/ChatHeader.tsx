@@ -11,6 +11,7 @@ import { openInZedInput, sshHostAlias } from '@shared/ssh-host-alias'
 import { backendLabel, shortId } from '../lib/format'
 import { providerSessionId } from '../lib/sessions'
 import { useTransientClose } from '../lib/transient-close'
+import { isImeComposingKeyEvent } from '../lib/ime'
 import { useAppStore } from '../store/app-store'
 import { ShortcutTooltip } from './ShortcutTooltip'
 import { ClaudeStatusButton } from './ClaudeControls'
@@ -135,7 +136,7 @@ export function ChatHeader({
             size={Math.max(1, Array.from(title).length)}
             onChange={event => setTitle(event.target.value)}
             onBlur={save}
-            onKeyDown={event => { if (event.key === 'Enter') { event.currentTarget.blur(); save() } }}
+            onKeyDown={event => { if (!isImeComposingKeyEvent(event) && event.key === 'Enter') { event.currentTarget.blur(); save() } }}
           />
           <DropdownMenu.Root>
             <DropdownMenu.Trigger asChild>

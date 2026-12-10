@@ -1893,9 +1893,17 @@ mod tests {
 
         let red_busy = ipc::dispatch_ipc(&state, "remote-servers:redeploy", &[json!(rem_pid), json!(false)]).await.unwrap();
         assert_eq!(red_busy, json!({ "redeployed": false, "running": 1 }));
+        let mut red_rx = state.event_tx.subscribe();
         let red_force = ipc::dispatch_ipc(&state, "remote-servers:redeploy", &[json!(rem_pid), json!(true)]).await.unwrap();
         assert_eq!(red_force["redeployed"], true);
         assert_eq!(red_force["running"], 0);
+        let mut saw_red_progress = false;
+        while let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(80), red_rx.recv()).await {
+            if ev.name == "remote-servers:redeploy-progress" && ev.payload["profileId"] == rem_pid {
+                saw_red_progress = true;
+            }
+        }
+        assert!(saw_red_progress, "expected remote-servers:redeploy-progress tagged with profileId");
 
         let upd_all = ipc::dispatch_ipc(&state, "remote-servers:update-all", &[json!(false)]).await.unwrap();
         assert!(upd_all.is_array());

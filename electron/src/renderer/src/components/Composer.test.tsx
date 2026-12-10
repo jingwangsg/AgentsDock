@@ -5278,6 +5278,36 @@ describe('Composer', () => {
     expect(send).not.toHaveBeenCalled()
   })
 
+  it('does not send on macOS WebKit IME confirming Enter after compositionend', async () => {
+    const send = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(window, 'agentsDock', {
+      configurable: true,
+      value: {
+        preferences: { get: vi.fn().mockResolvedValue(''), set: vi.fn().mockResolvedValue(undefined) },
+        turns: { send }
+      } as unknown as AgentsDockAPI
+    })
+    render(<Composer />)
+    const editor = screen.getByPlaceholderText('Message')
+
+    fireEvent.change(editor, { target: { value: '你好' } })
+    fireEvent.compositionStart(editor)
+    fireEvent.compositionEnd(editor)
+    // WebKit dispatches keydown AFTER compositionend with isComposing=false and keyCode=229.
+    fireEvent.keyDown(editor, { key: 'Enter', isComposing: false, keyCode: 229 })
+    expect(send).not.toHaveBeenCalled()
+
+    // Some third-party macOS IMEs dispatch keyCode=13 immediately after compositionend.
+    fireEvent.compositionStart(editor)
+    fireEvent.compositionEnd(editor)
+    fireEvent.keyDown(editor, { key: 'Enter', isComposing: false, keyCode: 13 })
+    expect(send).not.toHaveBeenCalled()
+
+    // The user's real follow-up Enter submits the message.
+    fireEvent.keyDown(editor, { key: 'Enter', isComposing: false, keyCode: 13 })
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(1))
+  })
+
   it('gives the /chat command precedence and hands its replacement to the existing mention picker', async () => {
     useAppStore.setState({
       sessions: [

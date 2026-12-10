@@ -6,6 +6,7 @@ import { ArrowUp, ChevronRight, ExternalLink, Folder, FolderOpen, LoaderCircle, 
 import { useEffect, useRef, useState } from 'react'
 import type { Session, WorkingDirectoryCompletion } from '@shared/types'
 import { parentDirectory } from '../lib/working-directory-path'
+import { isImeComposingKeyEvent } from '../lib/ime'
 import { useAppStore } from '../store/app-store'
 import { openInZedInput } from '@shared/ssh-host-alias'
 
@@ -162,7 +163,7 @@ export function WorkingDirectoryPopover({ session }: { session: Session }) {
                   }
                 }}
                 onKeyDown={event => {
-                  if (event.key !== 'Enter' || event.nativeEvent.isComposing) return
+                  if (event.key !== 'Enter' || isImeComposingKeyEvent(event)) return
                   event.preventDefault()
                   void chooseTypedPath()
                 }}

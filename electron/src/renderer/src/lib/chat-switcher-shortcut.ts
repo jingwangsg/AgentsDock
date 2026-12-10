@@ -1,4 +1,5 @@
 import type { ShortcutPlatform } from '@shared/shortcuts'
+import { isImeComposingKeyEvent } from './ime'
 
 export type ChatSwitcherShortcutTarget = Pick<Window, 'addEventListener' | 'removeEventListener'>
 
@@ -7,7 +8,7 @@ export function chatSwitcherShortcutPlatform(navigatorLike: Pick<Navigator, 'pla
 }
 
 export function isChatSwitcherShortcut(event: KeyboardEvent, platform: ShortcutPlatform): boolean {
-  if (event.repeat || event.isComposing || event.altKey || event.shiftKey) return false
+  if (event.repeat || isImeComposingKeyEvent(event) || event.altKey || event.shiftKey) return false
   const exactModifier = platform === 'mac'
     ? event.metaKey && !event.ctrlKey
     : event.ctrlKey && !event.metaKey

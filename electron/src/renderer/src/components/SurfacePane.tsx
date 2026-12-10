@@ -8,6 +8,7 @@ import { surfaceSubline, surfaceTitle } from '../lib/surfaces'
 import { useTerminalStatus } from '../lib/terminal-status'
 import { useAppStore } from '../store/app-store'
 import { BrowserSurface } from './BrowserSurface'
+import { isImeComposingKeyEvent } from '../lib/ime'
 import { ShortcutTooltip } from './ShortcutTooltip'
 import { TerminalSurface } from './TerminalSurface'
 
@@ -81,7 +82,7 @@ function SurfacePane({ surface, active, sidebarVisible, onSidebarToggle }: {
             onChange={event => setDraft(event.target.value)}
             onBlur={save}
             onKeyDown={event => {
-              if (event.nativeEvent.isComposing) return
+              if (isImeComposingKeyEvent(event)) return
               if (event.key === 'Enter') {
                 event.currentTarget.blur()
               } else if (event.key === 'Escape') {
