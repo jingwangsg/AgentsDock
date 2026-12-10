@@ -502,6 +502,7 @@ export interface AgentsDockAPI {
     search(sessionId: string, query: string, limit?: number): Promise<TimelineSearchResult[]>
     subscribe(sessionId: string, after: number): Promise<void>
     unsubscribe(sessionId: string): Promise<void>
+    blob?(sha256: string): Promise<{ text: string; truncated: boolean }>
     saveViewState(scope: WorkspaceProfileScope, state: ViewState): Promise<void>
     getViewState(scope: WorkspaceProfileScope, sessionId: string): Promise<ViewState | null>
   }

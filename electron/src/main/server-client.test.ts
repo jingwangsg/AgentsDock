@@ -4723,4 +4723,87 @@ describe('AgentServerClient delegated hub admin controls', () => {
       { method: 'DELETE', path: '/api/admin/remote-servers/delegated-hub', token: 'native-secret', auth: null, body: null }
     ])
   })
+
+  it('learns skeleton_events_v1 from /api/health, sends skeleton=true on sessionPage, and caches blobText', async () => {
+    const sha = 'a'.repeat(64)
+    const seenPaths: string[] = []
+    let blobHits = 0
+
+    await withLocalHTTPServer((req, res) => {
+      const url = req.url ?? ''
+      seenPaths.push(url)
+      if (url === '/api/health') {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({
+          ok: true,
+          version: '2.0.0',
+          api_contract_version: 9,
+          capabilities: {
+            skeleton_events_v1: { available: true, version: 1 }
+          }
+        }))
+        return
+      }
+      if (url.startsWith('/api/sessions/chat-1/runs/run-1/trace')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({
+          events: [{
+            id: 'e-1',
+            seq: 1,
+            session_id: 'chat-1',
+            run_id: 'run-1',
+            type: 'tool_finished',
+            output_blob: { sha256: sha, byte_size: 24_000, head_preview: 'head', tail_preview: 'tail' }
+          }],
+          has_more: false,
+          next_after: null
+        }))
+        return
+      }
+      if (url.startsWith('/api/sessions/chat-1')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({
+          session: { id: 'chat-1', title: 'Skeleton Chat', backend: 'claude' },
+          events: [{
+            id: 'e-1',
+            seq: 1,
+            session_id: 'chat-1',
+            type: 'tool_finished',
+            output_blob: { sha256: sha, byte_size: 24_000, head_preview: 'head', tail_preview: 'tail' }
+          }],
+          queued_turns: [],
+          latest_seq: 1
+        }))
+        return
+      }
+      if (url === `/api/blobs/${sha}`) {
+        blobHits += 1
+        res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' })
+        res.end('full tool output payload')
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    }, async baseURL => {
+      const client = new AgentServerClient(baseURL, 'secret-tok')
+      await client.health()
+      const page = await client.sessionPage('chat-1', { limit: 120, tail: true, visible: true })
+      expect(page.events[0].output_blob?.sha256).toBe(sha)
+      const sessionReq = seenPaths.find(p => p.startsWith('/api/sessions/chat-1?'))
+      expect(sessionReq).toContain('skeleton=true')
+
+      const trace = await client.runTrace('chat-1', 'run-1', 0, 0, 160)
+      expect(trace.events[0].output_blob?.sha256).toBe(sha)
+      const traceReq = seenPaths.find(p => p.startsWith('/api/sessions/chat-1/runs/run-1/trace'))
+      expect(traceReq).toContain('skeleton=true')
+
+      const first = await client.blobText(sha)
+      const second = await client.blobText(sha)
+      expect(first).toEqual({ text: 'full tool output payload', truncated: false })
+      expect(second).toEqual(first)
+      expect(blobHits).toBe(1)
+
+      await expect(client.blobText('not-a-valid-sha')).rejects.toThrow(/Invalid blob digest/)
+    })
+  })
 })

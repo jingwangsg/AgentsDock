@@ -343,6 +343,8 @@ export interface SessionPageOptions {
   pageMode?: 'semantic'
   /** A warming read for the cache, not an open: the server starts nothing an open would (session_prefetch_v1). */
   prefetch?: boolean
+  /** Request skeleton tool outputs (`output_blob`) instead of rehydrating oversized outputs (`skeleton_events_v1`). */
+  skeleton?: boolean
 }
 
 const ADK2_QUIC_BACKOFF_INITIAL_MS = 5_000
@@ -353,6 +355,8 @@ interface ClientConfiguration {
   baseURL: string
   token: string
   websocketSubprotocolAuth: boolean
+  /** Learned from /api/health (`skeleton_events_v1`): enables skeleton=true event pages & WS streams. */
+  skeletonEventsSupported: boolean
   adk2QuicAddr: string | null
   adk2CertFingerprint: string | null
   adk2ServerInstanceId: string | null
@@ -408,6 +412,8 @@ export class AgentServerClient {
   private configuration: ClientConfiguration
   /** The last tagged answer per path (getRevalidated), least recently used first. */
   private readonly revalidated = new Map<string, { etag: string; body: string }>()
+  /** Bounded LRU cache for immutable on-demand `/api/blobs/:sha256` text payloads. */
+  private readonly blobCache = new Map<string, { text: string; truncated: boolean }>()
   private readonly uploadTimeoutMs: number | null
   private readonly uploadStallTimeoutMs: number
   private readonly uploadResponseTimeoutMs: number
@@ -424,6 +430,8 @@ export class AgentServerClient {
   configure(baseURL: string, token: string): void {
     const previous = this.configuration
     this.configuration = createConfiguration(baseURL, token)
+    this.revalidated.clear()
+    this.blobCache.clear()
     cancelConfiguration(previous)
   }
 
@@ -498,6 +506,9 @@ export class AgentServerClient {
     if (this.configuration === configuration) {
       configuration.websocketSubprotocolAuth = (
         health.capabilities?.websocket_auth_v1?.available === true
+      )
+      configuration.skeletonEventsSupported = (
+        health.capabilities?.skeleton_events_v1?.available === true
       )
       const adk2Cap = (health.capabilities as Record<string, { available?: boolean; quic_port?: number; cert_fingerprint_sha256?: string | null } | undefined> | undefined)?.adk2_quic_v1
       const qport = adk2Cap?.available ? (adk2Cap.quic_port ?? (health as unknown as { quic_port?: number }).quic_port) : undefined
@@ -1471,6 +1482,9 @@ export class AgentServerClient {
     query.set('visible', String(options.visible ?? true))
     if (options.compact !== undefined) query.set('compact', String(options.compact))
     if (options.prefetch) query.set('prefetch', 'true')
+    if ((options.skeleton ?? configuration.skeletonEventsSupported) === true) {
+      query.set('skeleton', 'true')
+    }
     const response = await this.get<SessionResponse>(
       `/api/sessions/${encodeURIComponent(sessionId)}?${query}`,
       configuration,
@@ -1543,14 +1557,16 @@ export class AgentServerClient {
     afterSeq = 0,
     limit = 160
   ): Promise<TimelineTracePage> {
+    const configuration = this.configuration
     const params = new URLSearchParams()
     const normalizedAnchor = Math.max(0, Math.floor(anchorSeq))
     if (normalizedAnchor > 0) params.set('anchor_seq', String(normalizedAnchor))
     params.set('after_seq', String(Math.max(0, Math.floor(afterSeq))))
     params.set('limit', String(limit))
+    if (configuration.skeletonEventsSupported) params.set('skeleton', 'true')
     const response = await this.get<TimelineTracePage>(
       `/api/sessions/${encodeURIComponent(sessionId)}/runs/${encodeURIComponent(runId)}/trace?${params}`,
-      this.configuration,
+      configuration,
       TIMELINE_REQUEST_TIMEOUT_MS
     )
     return {
@@ -1561,6 +1577,51 @@ export class AgentServerClient {
 
   async codeDiff(sessionId: string, runId: string): Promise<string> {
     return this.requestText(`/api/sessions/${encodeURIComponent(sessionId)}/diffs/${encodeURIComponent(runId)}`)
+  }
+
+  async blobText(sha256: string, maxBytes = 512 * 1024): Promise<{ text: string; truncated: boolean }> {
+    const normalized = sha256.trim().toLowerCase()
+    if (!/^[0-9a-f]{64}$/u.test(normalized)) {
+      throw new Error('Invalid blob digest')
+    }
+    const cached = this.blobCache.get(normalized)
+    if (cached) {
+      this.blobCache.delete(normalized)
+      this.blobCache.set(normalized, cached)
+      return cached
+    }
+    const configuration = this.configuration
+    const headers = new Headers({ Accept: 'text/plain' })
+    this.applyAuth(headers, configuration)
+    const response = await fetch(configurationURL(configuration, `/api/blobs/${normalized}`), {
+      headers,
+      redirect: 'manual',
+      signal: combineAbortSignals(configuration.abortController.signal, this.timeoutSignal(TIMELINE_REQUEST_TIMEOUT_MS))
+    })
+    if (response.type === 'opaqueredirect' || response.status >= 300 && response.status < 400) {
+      throw new Error('AgentsServer redirected a blob request unexpectedly.')
+    }
+    if (!response.ok) await throwServerError(response)
+    const contentLengthHeader = response.headers.get('content-length')
+    const contentLength = contentLengthHeader && /^\d+$/u.test(contentLengthHeader) ? Number(contentLengthHeader) : null
+    if (contentLength != null && contentLength > maxBytes * 4) {
+      try { await response.body?.cancel() } catch { /* ignore */ }
+      return { text: '', truncated: true }
+    }
+    const raw = await response.text()
+    const result = {
+      text: raw.length > maxBytes ? raw.slice(0, maxBytes) : raw,
+      truncated: raw.length > maxBytes
+    }
+    if (this.configuration === configuration) {
+      this.blobCache.delete(normalized)
+      this.blobCache.set(normalized, result)
+      if (this.blobCache.size > 64) {
+        const oldest = this.blobCache.keys().next().value
+        if (oldest !== undefined) this.blobCache.delete(oldest)
+      }
+    }
+    return result
   }
 
   async searchTimeline(sessionId: string, query: string, limit = 40): Promise<TimelineSearchResult[]> {
@@ -2846,6 +2907,9 @@ export class AgentServerClient {
         const url = new URL(endpoint)
         url.searchParams.set('after', String(lastSeq))
         url.searchParams.set('visible', 'true')
+        if (configuration.skeletonEventsSupported) {
+          url.searchParams.set('skeleton', 'true')
+        }
         if (onReasoningStream) {
           url.searchParams.set('reasoning_stream', 'true')
           url.searchParams.set('reasoning_text', 'true')
@@ -3667,6 +3731,7 @@ function createConfiguration(baseURL: string, token: string): ClientConfiguratio
     baseURL: normalizeServerURL(baseURL),
     token,
     websocketSubprotocolAuth: false,
+    skeletonEventsSupported: false,
     adk2QuicAddr: null,
     adk2CertFingerprint: null,
     adk2ServerInstanceId: null,

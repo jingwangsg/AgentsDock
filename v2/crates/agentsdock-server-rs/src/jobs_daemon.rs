@@ -2100,7 +2100,14 @@ struct JobRunsQuery { before_seq: Option<i64>, #[serde(default = "default_runs_l
 fn default_runs_limit() -> usize { 20 }
 
 #[derive(Deserialize)]
-struct RunTraceQuery { #[serde(default)] after_seq: i64, #[serde(default = "default_trace_limit")] limit: usize }
+struct RunTraceQuery {
+    #[serde(default)]
+    after_seq: i64,
+    #[serde(default = "default_trace_limit")]
+    limit: usize,
+    #[serde(default)]
+    skeleton: bool,
+}
 fn default_trace_limit() -> usize { 160 }
 
 pub fn router(store: Arc<ServerStore>) -> Router { let sd = default_state_dir(&store); router_with_state_dir(store, sd) }
@@ -2423,9 +2430,8 @@ async fn get_run_trace_route(State(st): State<Arc<JobsStore>>, Path((session_id,
     if let Err(r) = check_auth(&st.store, &headers) { return r; }
     if st.store.get_session(&session_id).ok().flatten().is_none() { return json_error(StatusCode::NOT_FOUND, "session not found"); }
     let limit = q.limit.clamp(1, 1000);
-    let run_events: Vec<Event> = load_all_events_asc(&st.store, &session_id).unwrap_or_default().into_iter()
+    let run_events: Vec<Event> = st.store.load_events_range_asc(&session_id, None, q.skeleton).unwrap_or_default().into_iter()
         .filter(|ev| ev.run_id.as_deref() == Some(run_id.as_str()))
-        .map(|ev| client_safe_event(&ev))
         .collect();
     let events: Vec<Event> = crate::http_compat::sanitize_session_events_for_read(run_events).into_iter()
         .filter(|ev| ev.seq > q.after_seq)

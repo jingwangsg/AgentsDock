@@ -926,4 +926,24 @@ final class WebViewBridgeContractTests: XCTestCase {
         XCTAssertTrue(mainSrc.contains("!navigationResponse.canShowMIMEType"))
         XCTAssertTrue(mainSrc.contains("panel.canCreateDirectories = true"))
     }
+
+    func testTimelineBlobBridgeInvokesTimelineBlobIpc() throws {
+        let ctx = try makePreloadContext()
+        let ok = ctx.evaluateScript("""
+            (function() {
+              if (typeof window.agentsDock.timeline.blob !== 'function') return false;
+              let captured = null;
+              globalThis.fetch = function(url, init) {
+                captured = JSON.parse(init.body);
+                return Promise.resolve({
+                  ok: true,
+                  json: function() { return Promise.resolve({ ok: true, result: { text: 'full', truncated: false } }); }
+                });
+              };
+              window.agentsDock.timeline.blob('a'.repeat(64));
+              return captured && captured.channel === 'timeline:blob' && captured.args[0] === 'a'.repeat(64);
+            })()
+        """)
+        XCTAssertEqual(ok?.toBool(), true)
+    }
 }

@@ -5,7 +5,7 @@ import { legacyOutgoingDeliveryStatus, outgoingDeliveryStatus } from '../lib/cro
 import { timelineCount, timelineEventLabel, timelineStatusLabel } from '../lib/timeline-labels'
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type ClipboardEvent } from 'react'
 import { AlertTriangle, Archive, Bot, Check, ChevronRight, Clock3, Code2, Copy, FileText, History, LoaderCircle, MessageSquareShare, Pencil, Pin, RotateCcw, Siren, Sparkles, Square, TerminalSquare, Wrench, X } from 'lucide-react'
-import { compactToolOutputPreview } from '@shared/event-compaction'
+import { compactToolOutputPreview, formatBlobByteSize, formatOutputBlobPreview, validOutputBlob } from '@shared/event-compaction'
 import { readableToolInput, readableValue } from '../lib/tool-input'
 import { agentFileBelongsToSession } from '@shared/session-files'
 import { isImportedProviderInterruption } from '@shared/provider-origin'
@@ -1604,15 +1604,51 @@ function traceToolStatus(entry: TraceToolEntry): { label: string; tone: string }
 
 function ToolEvent({ entry, nativeCodex = false, active = false, runLive = false }: { entry: TraceToolEntry; nativeCodex?: boolean; active?: boolean; runLive?: boolean }) {
   useLocale()
+  const profileGeneration = useAppStore(state => state.profileGeneration)
   const [open, setOpen] = useState(false)
+  const [loadedBlob, setLoadedBlob] = useState<{ generation: number; sha256: string; text: string; truncated: boolean } | null>(null)
+  const [loadingBlob, setLoadingBlob] = useState(false)
+  const [blobError, setBlobError] = useState<string | null>(null)
   const detailsId = useId()
   const event = entry.started ?? entry.finished!
   const name = entry.started?.tool?.name || entry.finished?.tool?.name || t('timeline.ui.tool')
   const status = traceToolStatus(entry)
   const input = open ? traceToolInput(entry) : ''
   const rawOutput = entry.finished?.output || entry.finished?.message || ''
-  const output = open && rawOutput ? compactToolOutputPreview(readableToolOutput(rawOutput)) : ''
-  const hasDetails = traceToolHasInput(entry) || Boolean(rawOutput)
+  const candidateBlob = validOutputBlob(entry.finished?.output_blob)
+  const outputBlob = candidateBlob && (!rawOutput || entry.finished?.output_truncated === true) ? candidateBlob : null
+  const activeLoadedBlob = outputBlob && loadedBlob?.generation === profileGeneration && loadedBlob.sha256 === outputBlob.sha256
+    ? loadedBlob
+    : null
+  const previewOutput = open
+    ? outputBlob
+      ? formatOutputBlobPreview(outputBlob)
+      : rawOutput
+        ? compactToolOutputPreview(readableToolOutput(rawOutput))
+        : ''
+    : ''
+  const output = activeLoadedBlob
+    ? (activeLoadedBlob.truncated ? `${activeLoadedBlob.text}\n… (output truncated)` : activeLoadedBlob.text)
+    : previewOutput
+  const hasDetails = traceToolHasInput(entry) || Boolean(rawOutput) || Boolean(outputBlob)
+  const canLoadFullBlob = Boolean(outputBlob && !activeLoadedBlob && typeof window.agentsDock?.timeline?.blob === 'function')
+  const loadFullBlob = async () => {
+    if (!outputBlob || loadingBlob || typeof window.agentsDock?.timeline?.blob !== 'function') return
+    const requestedGeneration = profileGeneration
+    const requestedSha = outputBlob.sha256
+    setLoadingBlob(true)
+    setBlobError(null)
+    try {
+      const result = await window.agentsDock.timeline.blob(requestedSha)
+      if (useAppStore.getState().profileGeneration !== requestedGeneration) return
+      setLoadedBlob({ generation: requestedGeneration, sha256: requestedSha, text: result.text, truncated: result.truncated })
+    } catch (error) {
+      if (useAppStore.getState().profileGeneration !== requestedGeneration) return
+      setBlobError(errorMessage(error))
+    } finally {
+      setLoadingBlob(false)
+    }
+  }
   const nativeLabel = !entry.finished && runLive ? t('timeline.ui.running')
     : !entry.finished ? t('timeline.ui.stopped')
     : status.tone === 'success' ? t('timeline.activity.ran') : status.label
@@ -1632,7 +1668,16 @@ function ToolEvent({ entry, nativeCodex = false, active = false, runLive = false
         : <div className={`tool-event-toggle${nativeCodex ? ' codex-activity-line' : ''}${active ? ' is-active' : ''}`}>{headline}</div>}
       {open && hasDetails && <div id={detailsId} className="tool-event-body">
         {input && <section><small>{t('timeline.ui.input')}<ToolTextCopyButton text={input} /></small><pre>{input}</pre></section>}
-        {output && <section><small>{t('timeline.ui.result')}<ToolTextCopyButton text={output} /></small><pre>{output}</pre></section>}
+        {(output || outputBlob) && <section>
+          <small>{t('timeline.ui.result')}<ToolTextCopyButton text={output} /></small>
+          {output && <pre>{output}</pre>}
+          {canLoadFullBlob && outputBlob && <div className="trace-detail-actions">
+            <button type="button" disabled={loadingBlob} onClick={() => void loadFullBlob()}>
+              {loadingBlob ? 'Loading full output…' : `Load full output (${formatBlobByteSize(outputBlob.byte_size)})`}
+            </button>
+          </div>}
+          {blobError && <p className="tool-event-blob-error" role="alert">{blobError}</p>}
+        </section>}
       </div>}
     </div>
   </li>

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -135,6 +135,40 @@ pub struct ProfileRuntime {
     pub runtime_catalog: Option<Value>,
     pub folder_order: Vec<String>,
     pub shared_folder_order: bool,
+    pub skeleton_events_supported: bool,
+    pub session_prefetch_supported: bool,
+    pub quic_consecutive_failures: u32,
+    pub quic_backoff_until: Option<Instant>,
+    pub last_bootstrap_at: Option<Instant>,
+    pub last_bootstrap_gen: u64,
+    pub last_remotes_reconciled_at: Option<Instant>,
+}
+
+struct LiveSessionStream {
+    profile_id: String,
+    profile_gen: u64,
+    abort: tokio::task::AbortHandle,
+    foreground: Arc<AtomicBool>,
+    connected: Arc<AtomicBool>,
+    latest_seq: Arc<AtomicU64>,
+    history_revision: Arc<AtomicU64>,
+    parked_order: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+struct WarmedChatMeta {
+    caught_up_at: Option<Instant>,
+    stalled_at_seq: Option<u64>,
+}
+
+pub(crate) struct InteractiveOpGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for InteractiveOpGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -201,7 +235,11 @@ pub struct DesktopHostState {
     language_pref: RwLock<String>,
     selected_session_id: RwLock<Option<String>>,
     canvas_runtime_cache: RwLock<HashMap<String, (String, String)>>,
-    timeline_cache: RwLock<HashMap<(String, String), Value>>,
+    cache_tick: AtomicU64,
+    timeline_cache: RwLock<HashMap<(String, String), (u64, Value)>>,
+    etag_cache: Mutex<HashMap<String, (String, Value, u64)>>,
+    blob_cache: Mutex<HashMap<(String, String), (Value, u64)>>,
+    files_refreshed_at: Mutex<HashMap<(String, String), Instant>>,
     canvas_cache: RwLock<HashMap<(String, String, String), Value>>,
     staged_files: RwLock<HashMap<String, PathBuf>>,
     admitted_upload_paths: RwLock<HashSet<PathBuf>>,
@@ -213,8 +251,11 @@ pub struct DesktopHostState {
     ports: Mutex<HashMap<String, ActivePortTunnel>>,
     hub_ws_abort: Mutex<Option<tokio::task::AbortHandle>>,
     runtime_retry_abort: Mutex<Option<tokio::task::AbortHandle>>,
-    session_ws_aborts: Mutex<HashMap<String, tokio::task::AbortHandle>>,
+    chat_warmer_abort: Mutex<Option<tokio::task::AbortHandle>>,
+    session_streams: Mutex<HashMap<String, LiveSessionStream>>,
     group_ws_aborts: Mutex<HashMap<String, tokio::task::AbortHandle>>,
+    interactive_ops_in_flight: Arc<AtomicUsize>,
+    warmed_chats: Mutex<HashMap<(String, String), WarmedChatMeta>>,
     power_suspended_tx: watch::Sender<bool>,
 }
 
@@ -346,7 +387,11 @@ impl DesktopHostState {
             language_pref: RwLock::new(language_pref),
             selected_session_id: RwLock::new(None),
             canvas_runtime_cache: RwLock::new(HashMap::new()),
+            cache_tick: AtomicU64::new(1),
             timeline_cache: RwLock::new(HashMap::new()),
+            etag_cache: Mutex::new(HashMap::new()),
+            blob_cache: Mutex::new(HashMap::new()),
+            files_refreshed_at: Mutex::new(HashMap::new()),
             canvas_cache: RwLock::new(HashMap::new()),
             staged_files: RwLock::new(HashMap::new()),
             admitted_upload_paths: RwLock::new(HashSet::new()),
@@ -358,8 +403,11 @@ impl DesktopHostState {
             ports: Mutex::new(HashMap::new()),
             hub_ws_abort: Mutex::new(None),
             runtime_retry_abort: Mutex::new(None),
-            session_ws_aborts: Mutex::new(HashMap::new()),
+            chat_warmer_abort: Mutex::new(None),
+            session_streams: Mutex::new(HashMap::new()),
             group_ws_aborts: Mutex::new(HashMap::new()),
+            interactive_ops_in_flight: Arc::new(AtomicUsize::new(0)),
+            warmed_chats: Mutex::new(HashMap::new()),
             power_suspended_tx,
         });
         state.persist_profiles();
@@ -381,6 +429,66 @@ impl DesktopHostState {
         if suspended {
             self.quic_client.close_all_quic();
             self.browser_proxy.suspend_quic();
+            // Abort parked background timeline streams immediately on sleep so no idle sockets linger.
+            let mut streams = self.session_streams.lock();
+            streams.retain(|_, s| {
+                if !s.foreground.load(Ordering::SeqCst) {
+                    s.abort.abort();
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+    }
+
+    pub(crate) fn begin_interactive_op(&self) -> InteractiveOpGuard {
+        self.interactive_ops_in_flight.fetch_add(1, Ordering::SeqCst);
+        InteractiveOpGuard {
+            counter: Arc::clone(&self.interactive_ops_in_flight),
+        }
+    }
+
+    pub fn profile_supports_skeleton(&self, profile_id: &str) -> bool {
+        self.runtimes
+            .read()
+            .get(profile_id)
+            .is_some_and(|r| r.skeleton_events_supported)
+    }
+
+    pub fn profile_supports_prefetch(&self, profile_id: &str) -> bool {
+        self.runtimes
+            .read()
+            .get(profile_id)
+            .is_some_and(|r| r.session_prefetch_supported)
+    }
+
+    fn timeline_cache_scope(&self, profile_id: &str) -> String {
+        self.profile_by_id(profile_id)
+            .and_then(|p| p.server_identity)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| profile_id.to_string())
+    }
+
+    fn clear_profile_http_caches(&self, profile_id: &str) {
+        let prefix = format!("{profile_id}|");
+        self.etag_cache.lock().retain(|k, _| !k.starts_with(&prefix));
+        self.blob_cache.lock().retain(|(pid, _), _| pid != profile_id);
+        self.files_refreshed_at.lock().retain(|(pid, _), _| pid != profile_id);
+        self.warmed_chats.lock().retain(|(pid, _), _| pid != profile_id);
+    }
+
+    fn purge_profile_caches(&self, profile_id: &str, scope_override: Option<&str>) {
+        let scope = scope_override
+            .map(String::from)
+            .unwrap_or_else(|| self.timeline_cache_scope(profile_id));
+        self.timeline_cache.write().retain(|(pid, _), _| pid != profile_id);
+        self.clear_profile_http_caches(profile_id);
+        let store = self.local_store.lock();
+        let _ = store.delete_pref_prefix(&scope, "timeline_snap:");
+        if scope != profile_id {
+            let _ = store.delete_pref_prefix(profile_id, "timeline_snap:");
         }
     }
 
@@ -779,8 +887,17 @@ impl DesktopHostState {
                 rt.cert_fingerprint_sha256 = None;
                 rt.last_connection_error = None;
                 rt.health = None;
+                rt.skeleton_events_supported = false;
+                rt.session_prefetch_supported = false;
+                rt.quic_consecutive_failures = 0;
+                rt.quic_backoff_until = None;
+                rt.last_bootstrap_at = None;
+                rt.last_remotes_reconciled_at = None;
                 rt.connection_state = "connecting".to_string();
             }
+        }
+        if connection_changed {
+            self.clear_profile_http_caches(&target_id);
         }
         if switch_to {
             self.profile_generation.fetch_add(1, Ordering::SeqCst);
@@ -800,8 +917,11 @@ impl DesktopHostState {
         if let Some(old) = self.hub_ws_abort.lock().take() {
             old.abort();
         }
-        for (_, h) in self.session_ws_aborts.lock().drain() {
-            h.abort();
+        if let Some(old) = self.chat_warmer_abort.lock().take() {
+            old.abort();
+        }
+        for (_, s) in self.session_streams.lock().drain() {
+            s.abort.abort();
         }
         for (_, h) in self.group_ws_aborts.lock().drain() {
             h.abort();
@@ -830,6 +950,7 @@ impl DesktopHostState {
     }
 
     pub fn remove_profile(&self, profile_id: &str) -> Result<bool> {
+        let removed_scope = self.timeline_cache_scope(profile_id);
         let removed = {
             let mut store = self.profile_store.write();
             if profile_id == store.active_id() {
@@ -847,6 +968,7 @@ impl DesktopHostState {
         };
         if removed {
             self.runtimes.write().remove(profile_id);
+            self.purge_profile_caches(profile_id, Some(&removed_scope));
             self.persist_profiles();
             self.emit_profiles_snapshot();
         }
@@ -1094,127 +1216,318 @@ impl DesktopHostState {
     }
 
     pub fn get_cached_timeline(&self, profile_id: &str, session_id: &str) -> Option<Value> {
-        self.timeline_cache
-            .read()
-            .get(&(profile_id.to_string(), session_id.to_string()))
-            .cloned()
+        let key = (profile_id.to_string(), session_id.to_string());
+        let hit = self.timeline_cache.read().get(&key).map(|(_, v)| v.clone());
+        if let Some(hit) = hit {
+            let tick = self.cache_tick.fetch_add(1, Ordering::Relaxed);
+            if let Some(slot) = self.timeline_cache.write().get_mut(&key) {
+                slot.0 = tick;
+            }
+            return Some(hit);
+        }
+        // Disk fallback via LocalStore SQLite WAL so chat opens paint immediately after restarts.
+        let scope = self.timeline_cache_scope(profile_id);
+        let pref_key = format!("timeline_snap:{session_id}");
+        let raw = {
+            let store = self.local_store.lock();
+            store
+                .get_pref(&scope, &pref_key)
+                .ok()
+                .flatten()
+                .or_else(|| {
+                    if scope != profile_id {
+                        store.get_pref(profile_id, &pref_key).ok().flatten()
+                    } else {
+                        None
+                    }
+                })
+        }?;
+        let mut parsed: Value = serde_json::from_str(&raw).ok()?;
+        if let Some(obj) = parsed.as_object_mut() {
+            obj.insert("historyVerified".to_string(), Value::Bool(false));
+        }
+        self.insert_ram_timeline_cache(key, parsed.clone());
+        Some(parsed)
+    }
+
+    fn insert_ram_timeline_cache(&self, key: (String, String), snap: Value) {
+        const MAX_RAM_TIMELINES: usize = 64;
+        let tick = self.cache_tick.fetch_add(1, Ordering::Relaxed);
+        let mut cache = self.timeline_cache.write();
+        if !cache.contains_key(&key) && cache.len() >= MAX_RAM_TIMELINES {
+            if let Some(oldest_key) = cache
+                .iter()
+                .min_by_key(|(_, (t, _))| *t)
+                .map(|(k, _)| k.clone())
+            {
+                cache.remove(&oldest_key);
+            }
+        }
+        cache.insert(key, (tick, snap));
+    }
+
+    fn persist_timeline_to_disk(&self, profile_id: &str, session_id: &str, snap: &Value) {
+        const PERSISTED_TIMELINE_EVENTS: usize = 200;
+        let mut to_store = snap.clone();
+        if let Some(obj) = to_store.as_object_mut() {
+            obj.insert("historyVerified".to_string(), Value::Bool(false));
+            let trimmed_first_seq = if let Some(events) = obj.get_mut("events").and_then(|v| v.as_array_mut()) {
+                if events.len() > PERSISTED_TIMELINE_EVENTS {
+                    let drop_n = events.len() - PERSISTED_TIMELINE_EVENTS;
+                    events.drain(0..drop_n);
+                    Some(events.first().and_then(|e| e.get("seq")).cloned())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(first_seq_opt) = trimmed_first_seq {
+                obj.insert("has_more".to_string(), Value::Bool(true));
+                obj.insert("hasMoreEvents".to_string(), Value::Bool(true));
+                if let Some(first_seq) = first_seq_opt {
+                    obj.insert("nextTimelineBefore".to_string(), first_seq);
+                }
+            }
+        }
+        let Ok(serialized) = serde_json::to_string(&to_store) else {
+            return;
+        };
+        let scope = self.timeline_cache_scope(profile_id);
+        let pref_key = format!("timeline_snap:{session_id}");
+        let _ = self.local_store.lock().set_pref(&scope, &pref_key, &serialized);
     }
 
     pub fn set_cached_timeline(&self, profile_id: &str, session_id: &str, mut snap: Value) {
+        compact_timeline_events_in_value(&mut snap);
         if let Some(obj) = snap.as_object_mut() {
             // load-bearing: cached copy is marked unverified until timeline:subscribe or timeline:open reconciles with the server.
             obj.insert("historyVerified".to_string(), Value::Bool(false));
         }
-        self.timeline_cache
-            .write()
-            .insert((profile_id.to_string(), session_id.to_string()), snap);
+        self.persist_timeline_to_disk(profile_id, session_id, &snap);
+        self.insert_ram_timeline_cache((profile_id.to_string(), session_id.to_string()), snap);
+    }
+
+    pub fn append_cached_timeline_event(
+        &self,
+        profile_id: &str,
+        session_id: &str,
+        event: &Value,
+        flush_disk: bool,
+    ) {
+        const MAX_CACHED_EVENTS: usize = 500;
+        let key = (profile_id.to_string(), session_id.to_string());
+        // Hydrate from SQLite if not yet in RAM so live WS updates never leave disk stale.
+        if !self.timeline_cache.read().contains_key(&key) {
+            let _ = self.get_cached_timeline(profile_id, session_id);
+        }
+        let mut ev = event.clone();
+        compact_tool_output_event(&mut ev);
+        let snap_for_disk = {
+            let tick = self.cache_tick.fetch_add(1, Ordering::Relaxed);
+            let mut cache = self.timeline_cache.write();
+            let Some((slot_tick, existing)) = cache.get_mut(&key) else {
+                return;
+            };
+            *slot_tick = tick;
+            let Some(existing_obj) = existing.as_object_mut() else {
+                return;
+            };
+            let ev_end_seq = ev
+                .get("merged_through_seq")
+                .and_then(|v| v.as_u64())
+                .into_iter()
+                .chain(ev.get("seq").and_then(|v| v.as_u64()))
+                .max();
+            if let Some(end_seq) = ev_end_seq {
+                let prev = existing_obj.get("latest_seq").and_then(|v| v.as_u64()).unwrap_or(0);
+                existing_obj.insert("latest_seq".to_string(), json!(prev.max(end_seq)));
+                existing_obj.insert("queuedAsOfSeq".to_string(), json!(prev.max(end_seq)));
+            }
+            if let Some(seq) = ev.get("seq").and_then(|v| v.as_u64()) {
+                let trimmed_first_seq = {
+                    let events = existing_obj
+                        .entry("events".to_string())
+                        .or_insert_with(|| Value::Array(Vec::new()));
+                    if let Some(arr) = events.as_array_mut() {
+                        if let Some(pos) = arr.iter().position(|e| e.get("seq").and_then(|v| v.as_u64()) == Some(seq)) {
+                            let prev_end = arr[pos]
+                                .get("merged_through_seq")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(seq)
+                                .max(seq);
+                            let next_end = ev_end_seq.unwrap_or(seq).max(seq);
+                            if next_end >= prev_end {
+                                arr[pos] = ev;
+                            }
+                        } else {
+                            let insert_at = arr
+                                .iter()
+                                .rposition(|e| e.get("seq").and_then(|v| v.as_u64()).is_some_and(|s| s < seq))
+                                .map(|idx| idx + 1)
+                                .unwrap_or(0);
+                            arr.insert(insert_at, ev);
+                        }
+                        if arr.len() > MAX_CACHED_EVENTS {
+                            let drop_count = arr.len() - MAX_CACHED_EVENTS;
+                            arr.drain(0..drop_count);
+                            Some(arr.first().and_then(|e| e.get("seq")).cloned())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some(first_seq_opt) = trimmed_first_seq {
+                    existing_obj.insert("has_more".to_string(), Value::Bool(true));
+                    existing_obj.insert("hasMoreEvents".to_string(), Value::Bool(true));
+                    if let Some(first_seq) = first_seq_opt {
+                        existing_obj.insert("nextTimelineBefore".to_string(), first_seq);
+                    }
+                }
+            }
+            existing_obj.insert("cachedAt".to_string(), json!(chrono::Utc::now().timestamp_millis()));
+            flush_disk.then(|| existing.clone())
+        };
+        if let Some(snap) = snap_for_disk {
+            self.persist_timeline_to_disk(profile_id, session_id, &snap);
+        }
+    }
+
+    pub fn flush_cached_timeline_to_disk(&self, profile_id: &str, session_id: &str) {
+        let key = (profile_id.to_string(), session_id.to_string());
+        let snap = self.timeline_cache.read().get(&key).map(|(_, v)| v.clone());
+        if let Some(s) = snap {
+            self.persist_timeline_to_disk(profile_id, session_id, &s);
+        }
     }
 
     pub fn merge_cached_timeline(&self, profile_id: &str, session_id: &str, after: u64, delta_snap: &Value) {
         const MAX_CACHED_EVENTS: usize = 500;
         let key = (profile_id.to_string(), session_id.to_string());
-        let mut cache = self.timeline_cache.write();
-        let Some(existing) = cache.get_mut(&key) else {
-            return;
-        };
-        let existing_end_seq = existing
-            .get("latest_seq")
-            .and_then(|v| v.as_u64())
-            .into_iter()
-            .chain(
-                existing
-                    .get("events")
-                    .and_then(|v| v.as_array())
-                    .and_then(|a| json_events_max_end_seq(a)),
-            )
-            .max()
-            .unwrap_or(0);
-        // load-bearing: never splice a forward delta onto a cache entry whose tail stopped
-        // before `after` (for example after live WS events advanced only renderer memory),
-        // or a subsequent `timeline:cached` read would serve a silent hole in history.
-        if existing_end_seq < after {
-            cache.remove(&key);
-            return;
+        if !self.timeline_cache.read().contains_key(&key) {
+            let _ = self.get_cached_timeline(profile_id, session_id);
         }
-        let Some(existing_obj) = existing.as_object_mut() else {
-            return;
-        };
-        let Some(delta_obj) = delta_snap.as_object() else {
-            return;
-        };
-
-        if let Some(sess) = delta_obj.get("session") {
-            if !sess.is_null() {
-                existing_obj.insert("session".to_string(), sess.clone());
+        let persisted = {
+            let tick = self.cache_tick.fetch_add(1, Ordering::Relaxed);
+            let mut cache = self.timeline_cache.write();
+            let Some((slot_tick, existing)) = cache.get_mut(&key) else {
+                return;
+            };
+            *slot_tick = tick;
+            let existing_end_seq = existing
+                .get("latest_seq")
+                .and_then(|v| v.as_u64())
+                .into_iter()
+                .chain(
+                    existing
+                        .get("events")
+                        .and_then(|v| v.as_array())
+                        .and_then(|a| json_events_max_end_seq(a)),
+                )
+                .max()
+                .unwrap_or(0);
+            // load-bearing: never splice a forward delta onto a cache entry whose tail stopped
+            // before `after` (which would leave a silent hole in history).
+            if existing_end_seq < after {
+                cache.remove(&key);
+                drop(cache);
+                let scope = self.timeline_cache_scope(profile_id);
+                let _ = self.local_store.lock().delete_pref(&scope, &format!("timeline_snap:{session_id}"));
+                return;
             }
-        }
-        if let Some(qt) = delta_obj.get("queuedTurns").or_else(|| delta_obj.get("queued_turns")) {
-            existing_obj.insert("queuedTurns".to_string(), qt.clone());
-        }
-        if let Some(as_of) = delta_obj.get("queuedAsOfSeq") {
-            existing_obj.insert("queuedAsOfSeq".to_string(), as_of.clone());
-        }
-        if let Some(total) = delta_obj.get("eventsTotal") {
-            if !total.is_null() {
-                existing_obj.insert("eventsTotal".to_string(), total.clone());
-            }
-        }
-        if let Some(latest) = delta_obj.get("latest_seq").and_then(|v| v.as_u64()) {
-            let prev = existing_obj.get("latest_seq").and_then(|v| v.as_u64()).unwrap_or(0);
-            existing_obj.insert("latest_seq".to_string(), json!(prev.max(latest)));
-        }
+            let Some(existing_obj) = existing.as_object_mut() else {
+                return;
+            };
+            let Some(delta_obj) = delta_snap.as_object() else {
+                return;
+            };
 
-        if let Some(new_events) = delta_obj.get("events").and_then(|v| v.as_array()) {
-            if !new_events.is_empty() {
-                let mut by_seq: std::collections::BTreeMap<u64, Value> = std::collections::BTreeMap::new();
-                let mut no_seq: Vec<Value> = Vec::new();
-                if let Some(prev_events) = existing_obj.get("events").and_then(|v| v.as_array()) {
-                    for ev in prev_events {
-                        if let Some(seq) = ev.get("seq").and_then(|v| v.as_u64()) {
-                            by_seq.insert(seq, ev.clone());
-                        } else {
-                            no_seq.push(ev.clone());
-                        }
-                    }
+            if let Some(sess) = delta_obj.get("session") {
+                if !sess.is_null() {
+                    existing_obj.insert("session".to_string(), sess.clone());
                 }
-                for ev in new_events {
-                    if let Some(seq) = ev.get("seq").and_then(|v| v.as_u64()) {
-                        let replace = match by_seq.get(&seq) {
-                            Some(prev) => {
-                                let prev_end = prev.get("merged_through_seq").and_then(|v| v.as_u64()).unwrap_or(seq).max(seq);
-                                let next_end = ev.get("merged_through_seq").and_then(|v| v.as_u64()).unwrap_or(seq).max(seq);
-                                next_end >= prev_end
+            }
+            if let Some(qt) = delta_obj.get("queuedTurns").or_else(|| delta_obj.get("queued_turns")) {
+                existing_obj.insert("queuedTurns".to_string(), qt.clone());
+            }
+            if let Some(as_of) = delta_obj.get("queuedAsOfSeq") {
+                existing_obj.insert("queuedAsOfSeq".to_string(), as_of.clone());
+            }
+            if let Some(total) = delta_obj.get("eventsTotal") {
+                if !total.is_null() {
+                    existing_obj.insert("eventsTotal".to_string(), total.clone());
+                }
+            }
+            if let Some(latest) = delta_obj.get("latest_seq").and_then(|v| v.as_u64()) {
+                let prev = existing_obj.get("latest_seq").and_then(|v| v.as_u64()).unwrap_or(0);
+                existing_obj.insert("latest_seq".to_string(), json!(prev.max(latest)));
+            }
+
+            if let Some(new_events) = delta_obj.get("events").and_then(|v| v.as_array()) {
+                if !new_events.is_empty() {
+                    let mut by_seq: std::collections::BTreeMap<u64, Value> = std::collections::BTreeMap::new();
+                    let mut no_seq: Vec<Value> = Vec::new();
+                    if let Some(prev_events) = existing_obj.get("events").and_then(|v| v.as_array()) {
+                        for ev in prev_events {
+                            if let Some(seq) = ev.get("seq").and_then(|v| v.as_u64()) {
+                                by_seq.insert(seq, ev.clone());
+                            } else {
+                                no_seq.push(ev.clone());
                             }
-                            None => true,
-                        };
-                        if replace {
-                            by_seq.insert(seq, ev.clone());
                         }
-                    } else {
-                        no_seq.push(ev.clone());
                     }
-                }
-                let mut merged: Vec<Value> = by_seq.into_values().collect();
-                merged.extend(no_seq);
-                if merged.len() > MAX_CACHED_EVENTS {
-                    let drop_count = merged.len() - MAX_CACHED_EVENTS;
-                    merged.drain(0..drop_count);
-                    existing_obj.insert("has_more".to_string(), Value::Bool(true));
-                    existing_obj.insert("hasMoreEvents".to_string(), Value::Bool(true));
-                    if let Some(first_seq) = merged.first().and_then(|e| e.get("seq")).cloned() {
-                        existing_obj.insert("nextTimelineBefore".to_string(), first_seq);
+                    for raw_ev in new_events {
+                        let mut ev = raw_ev.clone();
+                        compact_tool_output_event(&mut ev);
+                        if let Some(seq) = ev.get("seq").and_then(|v| v.as_u64()) {
+                            let replace = match by_seq.get(&seq) {
+                                Some(prev) => {
+                                    let prev_end = prev.get("merged_through_seq").and_then(|v| v.as_u64()).unwrap_or(seq).max(seq);
+                                    let next_end = ev.get("merged_through_seq").and_then(|v| v.as_u64()).unwrap_or(seq).max(seq);
+                                    next_end >= prev_end
+                                }
+                                None => true,
+                            };
+                            if replace {
+                                by_seq.insert(seq, ev);
+                            }
+                        } else {
+                            no_seq.push(ev);
+                        }
                     }
+                    let mut merged: Vec<Value> = by_seq.into_values().collect();
+                    merged.extend(no_seq);
+                    if merged.len() > MAX_CACHED_EVENTS {
+                        let drop_count = merged.len() - MAX_CACHED_EVENTS;
+                        merged.drain(0..drop_count);
+                        existing_obj.insert("has_more".to_string(), Value::Bool(true));
+                        existing_obj.insert("hasMoreEvents".to_string(), Value::Bool(true));
+                        if let Some(first_seq) = merged.first().and_then(|e| e.get("seq")).cloned() {
+                            existing_obj.insert("nextTimelineBefore".to_string(), first_seq);
+                        }
+                    }
+                    existing_obj.insert("events".to_string(), Value::Array(merged));
                 }
-                existing_obj.insert("events".to_string(), Value::Array(merged));
             }
-        }
-        existing_obj.insert("cachedAt".to_string(), json!(chrono::Utc::now().timestamp_millis()));
+            existing_obj.insert("cachedAt".to_string(), json!(chrono::Utc::now().timestamp_millis()));
+            existing.clone()
+        };
+        self.persist_timeline_to_disk(profile_id, session_id, &persisted);
     }
 
     pub fn invalidate_cached_timeline(&self, profile_id: &str, session_id: &str) {
         self.timeline_cache
             .write()
             .remove(&(profile_id.to_string(), session_id.to_string()));
+        let scope = self.timeline_cache_scope(profile_id);
+        let pref_key = format!("timeline_snap:{session_id}");
+        let store = self.local_store.lock();
+        let _ = store.delete_pref(&scope, &pref_key);
+        if scope != profile_id {
+            let _ = store.delete_pref(profile_id, &pref_key);
+        }
     }
 
     pub fn get_cached_canvas(&self, profile_id: &str, session_id: &str, name: &str) -> Option<Value> {
@@ -1495,6 +1808,238 @@ impl DesktopHostState {
         Ok(parsed)
     }
 
+    /// ETag-revalidated GET returning cached JSON with 0 wire body bytes on HTTP 304
+    /// (aligned with mobile `AgentServerClient.getRevalidated`).
+    pub async fn hub_json_revalidated(
+        &self,
+        profile_override: Option<&str>,
+        path: &str,
+        auth_mode: HubAuthMode,
+    ) -> Result<Value> {
+        const MAX_ETAG_ENTRIES: usize = 64;
+        let profile = match profile_override {
+            Some(pid) => self
+                .profile_by_id(pid)
+                .ok_or_else(|| anyhow!("Unknown profile {pid}"))?,
+            None => self.active_profile()?,
+        };
+        let url = format!("{}{}", profile.server_url.trim_end_matches('/'), path);
+        let cache_key = format!("{}|{}", profile.id, url);
+        let held_etag = {
+            let mut map = self.etag_cache.lock();
+            if let Some((etag, _, tick)) = map.get_mut(&cache_key) {
+                *tick = self.cache_tick.fetch_add(1, Ordering::Relaxed);
+                Some(etag.clone())
+            } else {
+                None
+            }
+        };
+
+        let send_once = |inm: Option<&str>| {
+            let mut req = self.http.get(&url);
+            if !profile.access_token.trim().is_empty() {
+                match auth_mode {
+                    HubAuthMode::Bearer => {
+                        req = req.header("Authorization", format!("Bearer {}", profile.access_token.trim()));
+                    }
+                    HubAuthMode::NativeAdmin => {
+                        req = req.header("X-AgentsDock-Token", profile.access_token.trim());
+                    }
+                }
+            }
+            if let Some(tag) = inm {
+                req = req.header("If-None-Match", tag);
+            }
+            req.send()
+        };
+
+        let mut resp = send_once(held_etag.as_deref())
+            .await
+            .with_context(|| format!("HTTP request failed: {url}"))?;
+        if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
+            if let Some(cached) = {
+                let mut map = self.etag_cache.lock();
+                map.get_mut(&cache_key).map(|(_, val, tick)| {
+                    *tick = self.cache_tick.fetch_add(1, Ordering::Relaxed);
+                    val.clone()
+                })
+            } {
+                return Ok(cached);
+            }
+            // Cache entry was concurrently evicted; retry once unconditionally.
+            if held_etag.is_some() {
+                self.etag_cache.lock().remove(&cache_key);
+                resp = send_once(None)
+                    .await
+                    .with_context(|| format!("HTTP request failed: {url}"))?;
+            }
+        }
+        let status = resp.status();
+        let etag = resp
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let text = resp.text().await.unwrap_or_default();
+        let parsed = if text.trim().is_empty() || status == reqwest::StatusCode::NO_CONTENT {
+            Value::Null
+        } else {
+            serde_json::from_str::<Value>(&text).unwrap_or_else(|_| Value::String(text))
+        };
+        if !status.is_success() {
+            return Err(anyhow!("{}", Self::format_hub_error(status.as_u16(), &parsed)));
+        }
+        if let Some(tag) = etag {
+            let tick = self.cache_tick.fetch_add(1, Ordering::Relaxed);
+            let mut map = self.etag_cache.lock();
+            if !map.contains_key(&cache_key) && map.len() >= MAX_ETAG_ENTRIES {
+                if let Some(oldest) = map.iter().min_by_key(|(_, (_, _, t))| *t).map(|(k, _)| k.clone()) {
+                    map.remove(&oldest);
+                }
+            }
+            map.insert(cache_key, (tag, parsed.clone(), tick));
+        }
+        Ok(parsed)
+    }
+
+    /// Fetches an on-demand compacted tool-output blob via `GET /api/blobs/:sha256` with
+    /// gzip preservation, 512 KiB output cap, and 64-entry LRU cache (mobile parity).
+    pub async fn fetch_blob_text(&self, sha256: &str) -> Result<Value> {
+        const MAX_BLOB_TEXT_BYTES: usize = 512 * 1024;
+        const MAX_BLOB_CACHE_ENTRIES: usize = 64;
+        let normalized = sha256.trim().to_ascii_lowercase();
+        if !agentsdock_core::sync::is_valid_sha256_hex(&normalized) {
+            return Err(anyhow!("Invalid blob digest"));
+        }
+        let profile = self.active_profile()?;
+        let cache_key = (profile.id.clone(), normalized.clone());
+        if let Some(cached) = {
+            let mut map = self.blob_cache.lock();
+            map.get_mut(&cache_key).map(|(val, tick)| {
+                *tick = self.cache_tick.fetch_add(1, Ordering::Relaxed);
+                val.clone()
+            })
+        } {
+            return Ok(cached);
+        }
+        let url = format!("{}/api/blobs/{normalized}", profile.server_url.trim_end_matches('/'));
+        let mut req = self.http.get(&url).header("Accept", "text/plain");
+        if !profile.access_token.trim().is_empty() {
+            req = req.header("Authorization", format!("Bearer {}", profile.access_token.trim()));
+        }
+        let resp = req.send().await.with_context(|| format!("Blob fetch failed: {url}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            let parsed = serde_json::from_str::<Value>(&text).unwrap_or_else(|_| Value::String(text));
+            return Err(anyhow!("{}", Self::format_hub_error(status.as_u16(), &parsed)));
+        }
+        let content_len = resp
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<usize>().ok());
+        if content_len.is_some_and(|len| len > MAX_BLOB_TEXT_BYTES * 4) {
+            return Ok(json!({ "text": "", "truncated": true }));
+        }
+        let raw = resp.text().await.unwrap_or_default();
+        let (text, truncated) = if raw.len() > MAX_BLOB_TEXT_BYTES {
+            let mut end = MAX_BLOB_TEXT_BYTES;
+            while end > 0 && !raw.is_char_boundary(end) {
+                end -= 1;
+            }
+            (raw[..end].to_string(), true)
+        } else {
+            (raw, false)
+        };
+        let result = json!({ "text": text, "truncated": truncated });
+        {
+            let tick = self.cache_tick.fetch_add(1, Ordering::Relaxed);
+            let mut map = self.blob_cache.lock();
+            if !map.contains_key(&cache_key) && map.len() >= MAX_BLOB_CACHE_ENTRIES {
+                if let Some(oldest) = map.iter().min_by_key(|(_, (_, t))| *t).map(|(k, _)| k.clone()) {
+                    map.remove(&oldest);
+                }
+            }
+            map.insert(cache_key, (result.clone(), tick));
+        }
+        Ok(result)
+    }
+
+    /// Background ETag-revalidated `/files` hydration triggered when `timeline:open` used `skeleton=true`
+    /// (which omits inline `files` from `GET /api/sessions/:id`).
+    pub fn spawn_background_files_refresh(
+        self: &Arc<Self>,
+        profile_id: String,
+        profile_gen: u64,
+        session_id: String,
+    ) {
+        const FILES_REFRESH_TTL: Duration = Duration::from_secs(30);
+        let key = (profile_id.clone(), session_id.clone());
+        {
+            let mut map = self.files_refreshed_at.lock();
+            if map.get(&key).is_some_and(|t| t.elapsed() < FILES_REFRESH_TTL) {
+                return;
+            }
+            map.insert(key, Instant::now());
+        }
+        let state = Arc::clone(self);
+        tokio::spawn(async move {
+            let path = format!("/api/sessions/{}/files?offset=0&limit=60", pct_encode(&session_id));
+            let Ok(resp) = state
+                .hub_json_revalidated(Some(&profile_id), &path, HubAuthMode::Bearer)
+                .await
+            else {
+                return;
+            };
+            if state.profile_generation() != profile_gen || state.active_profile_id() != profile_id {
+                return;
+            }
+            let files = resp.get("files").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            let total = resp
+                .get("total")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+                .unwrap_or(files.len());
+            if files.is_empty() && total == 0 {
+                return;
+            }
+            let changed = {
+                let mut cache = state.timeline_cache.write();
+                if let Some((_, snap)) = cache.get_mut(&(profile_id.clone(), session_id.clone())) {
+                    if let Some(obj) = snap.as_object_mut() {
+                        let prev = obj.get("files").cloned().unwrap_or(Value::Null);
+                        let next_val = Value::Array(files.clone());
+                        let diff = prev != next_val || obj.get("filesTotal").and_then(|v| v.as_u64()) != Some(total as u64);
+                        obj.insert("files".to_string(), next_val);
+                        obj.insert("filesTotal".to_string(), json!(total));
+                        diff
+                    } else {
+                        true
+                    }
+                } else {
+                    true
+                }
+            };
+            if changed {
+                let ident = state.profile_by_id(&profile_id).and_then(|p| p.server_identity);
+                state.emit(
+                    "server:files",
+                    json!({
+                        "profileId": profile_id,
+                        "profileGeneration": profile_gen,
+                        "serverIdentity": ident,
+                        "sessionId": session_id,
+                        "files": files,
+                        "total": total,
+                    }),
+                );
+            }
+        });
+    }
+
     pub async fn hub_text(
         &self,
         profile_override: Option<&str>,
@@ -1653,9 +2198,69 @@ impl DesktopHostState {
     /// Sync the active profile via ADK2 QUIC (falling back to HTTP `/api/sessions?summary=true`)
     /// and populate `ProfileBootstrapPayload` matching `electron/src/shared/types.ts`.
     pub async fn bootstrap_active(self: &Arc<Self>) -> Result<Value> {
+        self.bootstrap_active_with_options(false).await
+    }
+
+    pub async fn bootstrap_active_with_options(
+        self: &Arc<Self>,
+        allow_recent_coalesce: bool,
+    ) -> Result<Value> {
+        const BOOTSTRAP_COALESCE_WINDOW: Duration = Duration::from_millis(2500);
+        const REMOTES_RECONCILE_TTL: Duration = Duration::from_secs(15);
+        const QUIC_BACKOFF_INITIAL_SECS: u64 = 30;
+        const QUIC_BACKOFF_MAX_SECS: u64 = 300;
+
         let mut profile = self.active_profile()?;
         let pid = profile.id.clone();
         let gen = self.profile_generation();
+
+        // Coalesce the renderer's immediate post-bootstrap/post-switch `servers:refresh`
+        // call when a healthy bootstrap for this exact `(profile_id, generation)` just completed,
+        // avoiding a 2x network round-trip storm and hub WS teardown/reconnect.
+        if allow_recent_coalesce {
+            let cached_boot = {
+                let rts = self.runtimes.read();
+                rts.get(&pid).and_then(|rt| {
+                    let recent = rt.last_bootstrap_gen == gen
+                        && rt.health.is_some()
+                        && rt.last_bootstrap_at.is_some_and(|t| t.elapsed() < BOOTSTRAP_COALESCE_WINDOW);
+                    if !recent {
+                        return None;
+                    }
+                    Some((
+                        rt.health.clone(),
+                        rt.sessions.clone(),
+                        rt.jobs.clone(),
+                        rt.runtime_catalog.clone(),
+                        rt.folder_order.clone(),
+                        rt.shared_folder_order,
+                    ))
+                })
+            };
+            if let Some((health, sessions, jobs, runtime_catalog, folder_order, shared_folder_order)) = cached_boot {
+                let collapsed = self.get_scoped_preference(&pid, "collapsedFolders", json!([]));
+                let selected = self.selected_session_id.read().clone();
+                return Ok(json!({
+                    "storageFull": false,
+                    "settings": self.public_settings(),
+                    "mailHints": Value::Null,
+                    "health": health,
+                    "sessions": sessions,
+                    "jobs": jobs,
+                    "runtimeCatalog": runtime_catalog,
+                    "selectedSessionId": selected,
+                    "folderOrder": folder_order,
+                    "sharedFolderOrder": shared_folder_order,
+                    "collapsedFolders": collapsed,
+                    "archivedCollapsed": true,
+                    "activeProfileId": pid,
+                    "profiles": self.public_profiles(),
+                    "profileGeneration": gen,
+                }));
+            }
+        }
+
+        let _interactive_guard = self.begin_interactive_op();
 
         // 1. Fetch live /api/health (preserving HTTP 401/403 vs unreachable errors for UI status).
         // For a local loopback Hub (non-mirror, non-remote proxy), if the saved token is rejected
@@ -1717,6 +2322,9 @@ impl DesktopHostState {
         let mut cert_fp: Option<String> = None;
         let mut server_version: Option<String> = None;
         let mut server_identity = profile.server_identity.clone();
+        let mut skeleton_events_supported = false;
+        let mut session_prefetch_supported = false;
+        let is_remote_proxy = profile.server_url.contains("/api/remote/");
 
         if let Some(ref h) = health {
             server_version = h
@@ -1731,81 +2339,190 @@ impl DesktopHostState {
                     p.server_identity = Some(id.to_string());
                 }
             }
-            if let Some(q) = h.get("capabilities").and_then(|c| c.get("adk2_quic_v1")) {
-                let qport = q.get("quic_port").or_else(|| q.get("port")).and_then(|v| v.as_u64());
-                let fp = q.get("cert_fingerprint_sha256").and_then(|v| v.as_str()).map(String::from);
-                if let Some(port) = qport {
-                    let host = extract_host(&profile.server_url);
-                    let quic_host = if host == "::1" || host == "[::1]" { "127.0.0.1" } else { host.as_str() };
-                    quic_addr = Some(format!("{quic_host}:{port}"));
+            let caps = h.get("capabilities");
+            skeleton_events_supported = caps
+                .and_then(|c| c.get("skeleton_events_v1"))
+                .and_then(|s| s.get("available"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            session_prefetch_supported = caps
+                .and_then(|c| c.get("session_prefetch_v1"))
+                .and_then(|s| s.get("available"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            // load-bearing: Hub-proxied `/api/remote/*` profiles must stay on HTTP/WS through
+            // the hub instead of dialing the hub host's QUIC UDP port with the remote's cert.
+            if !is_remote_proxy {
+                if let Some(q) = caps.and_then(|c| c.get("adk2_quic_v1")) {
+                    let available = q.get("available").and_then(|v| v.as_bool()).unwrap_or(true);
+                    let qport = q
+                        .get("quic_port")
+                        .or_else(|| q.get("port"))
+                        .and_then(|v| v.as_u64())
+                        .filter(|&p| p > 0 && p <= 65535);
+                    let fp = q
+                        .get("cert_fingerprint_sha256")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from);
+                    if available {
+                        if let Some(port) = qport {
+                            let host = extract_host(&profile.server_url);
+                            let quic_host = if host == "::1" || host == "[::1]" || host == "localhost" {
+                                "127.0.0.1"
+                            } else {
+                                host.as_str()
+                            };
+                            if !quic_host.is_empty() {
+                                quic_addr = Some(format!("{quic_host}:{port}"));
+                            }
+                        }
+                        cert_fp = fp;
+                    }
                 }
-                cert_fp = fp;
             }
         }
 
-        // 2. Fetch sessions via ADK2 QUIC first (fast binary + Zstd!), fallback to HTTP summary
-        let mut sessions_json: Vec<Value> = Vec::new();
-        let mut synced_lsn = 0u64;
-        if let (Some(qaddr), Some(fp)) = (quic_addr.as_deref(), cert_fp.as_deref()) {
-            let core_profile = ServerProfile {
-                id: pid.clone(),
-                name: profile.name.clone(),
-                server_url: profile.server_url.clone(),
-                quic_addr: Some(qaddr.to_string()),
-                cert_fingerprint_sha256: Some(fp.to_string()),
-                access_token: profile.access_token.clone(),
-                server_identity: server_identity.clone(),
-                ssh_host: profile.ssh_host.clone(),
-                hidden: profile.hidden,
-                preferred_transport: TransportKind::Adk2Quic,
-                bandwidth_mode: BandwidthMode::Auto,
+        let (prev_sessions, prev_lsn, quic_in_backoff, prev_quic_failures, should_reconcile_remotes) = {
+            let rts = self.runtimes.read();
+            let rt = rts.get(&pid);
+            let prev_sessions = rt.map(|r| r.sessions.clone()).unwrap_or_default();
+            let prev_lsn = if prev_sessions.is_empty() {
+                0
+            } else {
+                rt.map(|r| r.server_global_lsn).unwrap_or(0)
             };
-            if let Ok(qsock) = qaddr.parse::<std::net::SocketAddr>() {
-                if let Ok(delta) = self.quic_client.sync_quic_delta(&core_profile, qsock, 0, Vec::new()).await {
-                    synced_lsn = delta.server_global_lsn;
-                    let store = self.local_store.lock();
-                    for raw in delta.session_upserts_json {
-                        if let Ok(v) = serde_json::from_slice::<Value>(&raw) {
+            let in_backoff = rt
+                .and_then(|r| r.quic_backoff_until)
+                .is_some_and(|until| Instant::now() < until);
+            let failures = rt.map(|r| r.quic_consecutive_failures).unwrap_or(0);
+            let hub_pid = self.hub_profile().map(|h| h.id);
+            let last_rem = hub_pid
+                .as_deref()
+                .and_then(|hid| rts.get(hid))
+                .and_then(|r| r.last_remotes_reconciled_at);
+            let reconcile = health.is_some()
+                && last_rem.is_none_or(|t| t.elapsed() >= REMOTES_RECONCILE_TTL);
+            (prev_sessions, prev_lsn, in_backoff, failures, reconcile)
+        };
+
+        // 2. Concurrently fetch sessions (ADK2 QUIC delta or ETag-revalidated HTTP summary),
+        //    jobs, folder order, runtime catalog, and (when due) hub remote registry.
+        let sessions_fut = async {
+            let mut sessions_json: Vec<Value> = Vec::new();
+            let mut synced_lsn = prev_lsn;
+            let mut quic_failed = false;
+            let mut quic_succeeded = false;
+
+            if !quic_in_backoff {
+                if let (Some(qaddr), Some(fp)) = (quic_addr.as_deref(), cert_fp.as_deref()) {
+                    let core_profile = ServerProfile {
+                        id: pid.clone(),
+                        name: profile.name.clone(),
+                        server_url: profile.server_url.clone(),
+                        quic_addr: Some(qaddr.to_string()),
+                        cert_fingerprint_sha256: Some(fp.to_string()),
+                        access_token: profile.access_token.clone(),
+                        server_identity: server_identity.clone(),
+                        ssh_host: profile.ssh_host.clone(),
+                        hidden: profile.hidden,
+                        preferred_transport: TransportKind::Adk2Quic,
+                        bandwidth_mode: BandwidthMode::Auto,
+                    };
+                    match self
+                        .quic_client
+                        .sync_quic_delta_any_addr(&core_profile, qaddr, prev_lsn, Vec::new())
+                        .await
+                    {
+                        Ok((_addr, delta)) => {
+                            quic_succeeded = true;
+                            synced_lsn = delta.server_global_lsn;
+                            let mut by_id: HashMap<String, Value> = if prev_lsn > 0 {
+                                prev_sessions
+                                    .iter()
+                                    .filter_map(|s| {
+                                        s.get("id")
+                                            .and_then(|v| v.as_str())
+                                            .map(|id| (id.to_string(), s.clone()))
+                                    })
+                                    .collect()
+                            } else {
+                                HashMap::new()
+                            };
+                            for del_id in &delta.session_deletes {
+                                by_id.remove(del_id);
+                            }
+                            let store = self.local_store.lock();
+                            for raw in delta.session_upserts_json {
+                                if let Ok(v) = serde_json::from_slice::<Value>(&raw) {
+                                    if let Ok(s) = serde_json::from_value::<Session>(v.clone()) {
+                                        let _ = store.upsert_session(&pid, &s);
+                                    }
+                                    if let Some(id) = v.get("id").and_then(|x| x.as_str()) {
+                                        by_id.insert(id.to_string(), v);
+                                    } else {
+                                        sessions_json.push(v);
+                                    }
+                                }
+                            }
+                            sessions_json.extend(by_id.into_values());
+                            sessions_json.sort_by(|a, b| {
+                                let bu = b.get("updated_at").and_then(|v| v.as_str()).unwrap_or("");
+                                let au = a.get("updated_at").and_then(|v| v.as_str()).unwrap_or("");
+                                bu.cmp(au)
+                            });
+                        }
+                        Err(_) => {
+                            quic_failed = true;
+                        }
+                    }
+                }
+            }
+            if !quic_succeeded {
+                if let Ok(resp) = self
+                    .hub_json_revalidated(Some(&pid), "/api/sessions?summary=true", HubAuthMode::Bearer)
+                    .await
+                {
+                    if let Some(arr) = resp.get("sessions").and_then(|v| v.as_array()) {
+                        sessions_json = arr.clone();
+                        let store = self.local_store.lock();
+                        for v in arr {
                             if let Ok(s) = serde_json::from_value::<Session>(v.clone()) {
                                 let _ = store.upsert_session(&pid, &s);
                             }
-                            sessions_json.push(v);
                         }
                     }
-                }
-            }
-        }
-        if sessions_json.is_empty() {
-            if let Ok(resp) = self
-                .hub_json(Some(&pid), reqwest::Method::GET, "/api/sessions?summary=true", None, HubAuthMode::Bearer)
-                .await
-            {
-                if let Some(arr) = resp.get("sessions").and_then(|v| v.as_array()) {
-                    sessions_json = arr.clone();
+                } else {
+                    // Offline fallback: read from local SQLite WAL cache
                     let store = self.local_store.lock();
-                    for v in arr {
-                        if let Ok(s) = serde_json::from_value::<Session>(v.clone()) {
-                            let _ = store.upsert_session(&pid, &s);
-                        }
+                    if let Ok(cached) = store.list_sessions(&pid) {
+                        sessions_json = cached
+                            .into_iter()
+                            .filter_map(|s| serde_json::to_value(s).ok())
+                            .collect();
                     }
                 }
-            } else {
-                // Offline fallback: read from local SQLite WAL cache
-                let store = self.local_store.lock();
-                if let Ok(cached) = store.list_sessions(&pid) {
-                    sessions_json = cached
-                        .into_iter()
-                        .filter_map(|s| serde_json::to_value(s).ok())
-                        .collect();
+            }
+            (sessions_json, synced_lsn, quic_succeeded, quic_failed)
+        };
+
+        let remotes_fut = async {
+            if should_reconcile_remotes {
+                let _ = self.reconcile_hub_remotes().await;
+                if let Some(hub) = self.hub_profile() {
+                    let mut rts = self.runtimes.write();
+                    rts.entry(hub.id).or_default().last_remotes_reconciled_at = Some(Instant::now());
                 }
             }
-        }
+        };
 
-        // 3. Concurrently fetch jobs, folder order, and runtime catalog
-        let (jobs_res, folder_res, catalog_res) = tokio::join!(
-            self.hub_json(Some(&pid), reqwest::Method::GET, "/api/jobs", None, HubAuthMode::Bearer),
-            self.hub_json(Some(&pid), reqwest::Method::GET, "/api/folders/order", None, HubAuthMode::Bearer),
-            self.hub_json(Some(&pid), reqwest::Method::GET, "/api/runtime/catalog", None, HubAuthMode::Bearer),
+        let ((sessions_json, synced_lsn, quic_succeeded, quic_failed), jobs_res, folder_res, catalog_res, _) = tokio::join!(
+            sessions_fut,
+            self.hub_json_revalidated(Some(&pid), "/api/jobs", HubAuthMode::Bearer),
+            self.hub_json_revalidated(Some(&pid), "/api/folders/order", HubAuthMode::Bearer),
+            self.hub_json_revalidated(Some(&pid), "/api/runtime/catalog", HubAuthMode::Bearer),
+            remotes_fut,
         );
 
         let jobs = jobs_res
@@ -1844,6 +2561,18 @@ impl DesktopHostState {
             rt.health = health.clone();
             rt.quic_addr = quic_addr;
             rt.cert_fingerprint_sha256 = cert_fp;
+            rt.skeleton_events_supported = skeleton_events_supported;
+            rt.session_prefetch_supported = session_prefetch_supported;
+            if quic_succeeded {
+                rt.quic_consecutive_failures = 0;
+                rt.quic_backoff_until = None;
+            } else if quic_failed {
+                let next_failures = prev_quic_failures.saturating_add(1);
+                let shift = next_failures.saturating_sub(1).min(4);
+                let secs = (QUIC_BACKOFF_INITIAL_SECS << shift).min(QUIC_BACKOFF_MAX_SECS);
+                rt.quic_consecutive_failures = next_failures;
+                rt.quic_backoff_until = Some(Instant::now() + Duration::from_secs(secs));
+            }
             rt.server_global_lsn = synced_lsn;
             rt.cached_unread_count = unread_count;
             rt.sessions = sessions_json.clone();
@@ -1851,13 +2580,10 @@ impl DesktopHostState {
             rt.runtime_catalog = runtime_catalog.clone();
             rt.folder_order = folder_order.clone();
             rt.shared_folder_order = shared_folder_order;
+            rt.last_bootstrap_at = Some(Instant::now());
+            rt.last_bootstrap_gen = gen;
         }
         self.persist_profiles();
-        if health.is_some() {
-            // Reconcile the active hub's remote server registry (essential on startup and in
-            // mirror mode so the mirrored Mac's remotes appear automatically in the server list).
-            let _ = self.reconcile_hub_remotes().await;
-        }
 
         // Emit connection & profiles events so the renderer flips straight to live online state.
         let mut conn_payload = json!({
@@ -1875,6 +2601,9 @@ impl DesktopHostState {
         self.emit_profiles_snapshot();
         self.spawn_hub_event_stream();
         self.schedule_single_degraded_runtime_recheck(&pid, gen, server_identity.clone(), health.is_some(), runtime_catalog.as_ref());
+        if health.is_some() && session_prefetch_supported {
+            self.spawn_chat_warmer();
+        }
 
         let collapsed = self.get_scoped_preference(&pid, "collapsedFolders", json!([]));
         let selected = self.selected_session_id.read().clone();
@@ -2119,12 +2848,57 @@ impl DesktopHostState {
                             was_connected = true;
                             opened_at = Instant::now();
                             let _ = ws_state_tx.send_replace(WsLinkState::Connected);
+                            const SESSIONS_COALESCE_MS: u64 = 80;
+                            let mut sessions_dirty = false;
+                            let mut sessions_flush_at: Option<tokio::time::Instant> = None;
+                            let flush_sessions = |state_ws: &Arc<DesktopHostState>, pid: &str, gen: u64| {
+                                let ident = state_ws.profile_by_id(pid).and_then(|p| p.server_identity);
+                                let snapshot = {
+                                    let rts = state_ws.runtimes.read();
+                                    rts.get(pid).map(|r| r.sessions.clone()).unwrap_or_default()
+                                };
+                                state_ws.emit(
+                                    "server:sessions",
+                                    json!({
+                                        "profileId": pid,
+                                        "profileGeneration": gen,
+                                        "serverIdentity": ident,
+                                        "sessions": snapshot,
+                                    }),
+                                );
+                            };
                             loop {
                                 let msg_res = tokio::select! {
-                                    _ = ws_power_rx.wait_for(|&s| s) => break,
+                                    _ = ws_power_rx.wait_for(|&s| s) => {
+                                        if sessions_dirty {
+                                            flush_sessions(&state_ws, &pid, gen);
+                                        }
+                                        break;
+                                    }
+                                    _ = async {
+                                        if let Some(deadline) = sessions_flush_at {
+                                            tokio::time::sleep_until(deadline).await;
+                                        } else {
+                                            std::future::pending::<()>().await;
+                                        }
+                                    } => {
+                                        sessions_flush_at = None;
+                                        if sessions_dirty {
+                                            sessions_dirty = false;
+                                            if state_ws.profile_generation() == gen && state_ws.active_profile_id() == pid {
+                                                flush_sessions(&state_ws, &pid, gen);
+                                            }
+                                        }
+                                        continue;
+                                    }
                                     next = ws.next() => match next {
                                         Some(m) => m,
-                                        None => break,
+                                        None => {
+                                            if sessions_dirty && state_ws.profile_generation() == gen && state_ws.active_profile_id() == pid {
+                                                flush_sessions(&state_ws, &pid, gen);
+                                            }
+                                            break;
+                                        }
                                     }
                                 };
                                 if state_ws.profile_generation() != gen || state_ws.active_profile_id() != pid {
@@ -2136,7 +2910,12 @@ impl DesktopHostState {
                                         continue;
                                     }
                                     Ok(WsMessage::Pong(_)) | Ok(WsMessage::Binary(_)) => continue,
-                                    Ok(WsMessage::Close(_)) | Err(_) => break,
+                                    Ok(WsMessage::Close(_)) | Err(_) => {
+                                        if sessions_dirty && state_ws.profile_generation() == gen && state_ws.active_profile_id() == pid {
+                                            flush_sessions(&state_ws, &pid, gen);
+                                        }
+                                        break;
+                                    }
                                     Ok(WsMessage::Text(t)) => t,
                                     _ => continue,
                                 };
@@ -2147,38 +2926,50 @@ impl DesktopHostState {
                                     "session_summary" => {
                                         if let Some(sess) = val.get("session").cloned() {
                                             let sid = sess.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                                            let updated_sessions = {
+                                            let changed = {
                                                 let mut rts = state_ws.runtimes.write();
                                                 let rt = rts.entry(pid.clone()).or_default();
+                                                let mut diff = false;
                                                 if !sid.is_empty() {
                                                     if let Some(slot) = rt.sessions.iter_mut().find(|s| s.get("id").and_then(|v| v.as_str()) == Some(sid.as_str())) {
-                                                        *slot = sess.clone();
+                                                        if *slot != sess {
+                                                            *slot = sess.clone();
+                                                            diff = true;
+                                                        }
                                                     } else {
                                                         rt.sessions.insert(0, sess.clone());
+                                                        diff = true;
                                                     }
                                                 }
-                                                rt.cached_unread_count = rt
-                                                    .sessions
-                                                    .iter()
-                                                    .filter(|s| s.get("unread_count").and_then(|u| u.as_u64()).unwrap_or(0) > 0)
-                                                    .count();
-                                                rt.sessions.clone()
+                                                if diff {
+                                                    rt.cached_unread_count = rt
+                                                        .sessions
+                                                        .iter()
+                                                        .filter(|s| s.get("unread_count").and_then(|u| u.as_u64()).unwrap_or(0) > 0)
+                                                        .count();
+                                                }
+                                                diff
                                             };
-                                            state_ws.emit(
-                                                "server:sessions",
-                                                json!({
-                                                    "profileId": pid,
-                                                    "profileGeneration": gen,
-                                                    "serverIdentity": ident,
-                                                    "sessions": updated_sessions,
-                                                }),
-                                            );
+                                            if changed {
+                                                if let Ok(parsed) = serde_json::from_value::<Session>(sess) {
+                                                    let _ = state_ws.local_store.lock().upsert_session(&pid, &parsed);
+                                                }
+                                                sessions_dirty = true;
+                                                if sessions_flush_at.is_none() {
+                                                    sessions_flush_at = Some(
+                                                        tokio::time::Instant::now()
+                                                            + Duration::from_millis(SESSIONS_COALESCE_MS),
+                                                    );
+                                                }
+                                            }
                                         }
                                     }
                                     "session_deleted" => {
                                         let del_id = val.get("session_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
                                         if !del_id.is_empty() {
-                                            let updated_sessions = {
+                                            state_ws.unsubscribe_session_ws(&del_id);
+                                            state_ws.invalidate_cached_timeline(&pid, &del_id);
+                                            {
                                                 let mut rts = state_ws.runtimes.write();
                                                 let rt = rts.entry(pid.clone()).or_default();
                                                 rt.sessions.retain(|s| s.get("id").and_then(|v| v.as_str()) != Some(del_id.as_str()));
@@ -2187,59 +2978,56 @@ impl DesktopHostState {
                                                     .iter()
                                                     .filter(|s| s.get("unread_count").and_then(|u| u.as_u64()).unwrap_or(0) > 0)
                                                     .count();
-                                                rt.sessions.clone()
-                                            };
-                                            state_ws.emit(
-                                                "server:sessions",
-                                                json!({
-                                                    "profileId": pid,
-                                                    "profileGeneration": gen,
-                                                    "serverIdentity": ident,
-                                                    "sessions": updated_sessions,
-                                                }),
-                                            );
+                                            }
+                                            sessions_dirty = false;
+                                            sessions_flush_at = None;
+                                            flush_sessions(&state_ws, &pid, gen);
                                         } else if let Ok(resp) = state_ws
-                                            .hub_json(Some(&pid), reqwest::Method::GET, "/api/sessions?summary=true", None, HubAuthMode::Bearer)
+                                            .hub_json_revalidated(Some(&pid), "/api/sessions?summary=true", HubAuthMode::Bearer)
                                             .await
                                         {
                                             if let Some(arr) = resp.get("sessions").and_then(|v| v.as_array()) {
-                                                {
+                                                let changed = {
                                                     let mut rts = state_ws.runtimes.write();
                                                     let rt = rts.entry(pid.clone()).or_default();
-                                                    rt.sessions = arr.clone();
+                                                    let diff = rt.sessions != *arr;
+                                                    if diff {
+                                                        rt.sessions = arr.clone();
+                                                    }
+                                                    diff
+                                                };
+                                                if changed {
+                                                    sessions_dirty = false;
+                                                    sessions_flush_at = None;
+                                                    flush_sessions(&state_ws, &pid, gen);
                                                 }
-                                                state_ws.emit(
-                                                    "server:sessions",
-                                                    json!({
-                                                        "profileId": pid,
-                                                        "profileGeneration": gen,
-                                                        "serverIdentity": ident,
-                                                        "sessions": arr,
-                                                    }),
-                                                );
                                             }
                                         }
                                     }
                                     "session_updated" | "session_created" | "sessions_changed" => {
                                         if let Ok(resp) = state_ws
-                                            .hub_json(Some(&pid), reqwest::Method::GET, "/api/sessions?summary=true", None, HubAuthMode::Bearer)
+                                            .hub_json_revalidated(Some(&pid), "/api/sessions?summary=true", HubAuthMode::Bearer)
                                             .await
                                         {
                                             if let Some(arr) = resp.get("sessions").and_then(|v| v.as_array()) {
-                                                {
+                                                let changed = {
                                                     let mut rts = state_ws.runtimes.write();
                                                     let rt = rts.entry(pid.clone()).or_default();
-                                                    rt.sessions = arr.clone();
+                                                    let diff = rt.sessions != *arr;
+                                                    if diff {
+                                                        rt.sessions = arr.clone();
+                                                    }
+                                                    diff
+                                                };
+                                                if changed {
+                                                    sessions_dirty = true;
+                                                    if sessions_flush_at.is_none() {
+                                                        sessions_flush_at = Some(
+                                                            tokio::time::Instant::now()
+                                                                + Duration::from_millis(SESSIONS_COALESCE_MS),
+                                                        );
+                                                    }
                                                 }
-                                                state_ws.emit(
-                                                    "server:sessions",
-                                                    json!({
-                                                        "profileId": pid,
-                                                        "profileGeneration": gen,
-                                                        "serverIdentity": ident,
-                                                        "sessions": arr,
-                                                    }),
-                                                );
                                             }
                                         }
                                     }
@@ -2271,7 +3059,7 @@ impl DesktopHostState {
                                     }
                                     "jobs_changed" => {
                                         if let Ok(resp) = state_ws
-                                            .hub_json(Some(&pid), reqwest::Method::GET, "/api/jobs", None, HubAuthMode::Bearer)
+                                            .hub_json_revalidated(Some(&pid), "/api/jobs", HubAuthMode::Bearer)
                                             .await
                                         {
                                             if let Some(arr) = resp.get("jobs").and_then(|v| v.as_array()) {
@@ -2429,6 +3217,7 @@ impl DesktopHostState {
         sid: &str,
         after: u64,
     ) -> Result<ReconciledTimeline> {
+        let _interactive_guard = self.begin_interactive_op();
         let cached_before = self.get_cached_timeline(pid, sid);
         let cached_history_rev = cached_before
             .as_ref()
@@ -2456,9 +3245,15 @@ impl DesktopHostState {
         let known_overflow = after > 0
             && known_latest_seq.is_some_and(|latest| latest > after && latest - after > TIMELINE_DELTA_LIMIT);
 
+        let skeleton_q = if self.profile_supports_skeleton(pid) {
+            "&skeleton=true"
+        } else {
+            ""
+        };
+
         let mut is_replace = after == 0 || known_rewind || known_overflow;
         let tail_path = format!(
-            "/api/sessions/{}?limit={TIMELINE_TAIL_LIMIT}&tail=true&visible=true",
+            "/api/sessions/{}?limit={TIMELINE_TAIL_LIMIT}&tail=true&visible=true{skeleton_q}",
             pct_encode(sid)
         );
         let mut snap = if is_replace {
@@ -2466,7 +3261,7 @@ impl DesktopHostState {
                 .await?
         } else {
             let delta_path = format!(
-                "/api/sessions/{}?after={after}&limit={TIMELINE_DELTA_LIMIT}&tail=false&visible=true",
+                "/api/sessions/{}?after={after}&limit={TIMELINE_DELTA_LIMIT}&tail=false&visible=true{skeleton_q}",
                 pct_encode(sid)
             );
             self.hub_json(Some(pid), reqwest::Method::GET, &delta_path, None, HubAuthMode::Bearer)
@@ -2535,76 +3330,100 @@ impl DesktopHostState {
     }
 
     pub fn subscribe_session_timeline(self: &Arc<Self>, session_id: String, after: Option<u64>) {
-        self.spawn_session_timeline_stream(session_id, after, true);
-    }
+        // Fast path (aligned with mobile `warmTimelineStreams`): if this chat already has a
+        // healthy parked live stream on the current profile generation and no rewind/overflow
+        // occurred, promote it back to foreground synchronously with zero `Syncing` flash.
+        let pid = self.active_profile_id();
+        let gen = self.profile_generation();
+        let requested_after = after.unwrap_or(0);
+        let (known_latest_seq, known_history_rev) = self
+            .runtimes
+            .read()
+            .get(&pid)
+            .and_then(|rt| {
+                rt.sessions
+                    .iter()
+                    .find(|s| s.get("id").and_then(|v| v.as_str()) == Some(session_id.as_str()))
+                    .map(|s| {
+                        (
+                            s.get("latest_event_seq").and_then(|v| v.as_u64()),
+                            s.get("history_revision").and_then(|v| v.as_u64()).unwrap_or(0),
+                        )
+                    })
+            })
+            .unwrap_or((None, 0));
 
-    fn spawn_session_timeline_stream(
-        self: &Arc<Self>,
-        session_id: String,
-        after: Option<u64>,
-        reconcile_initial: bool,
-    ) {
-        self.unsubscribe_session_ws(&session_id);
-        let state = Arc::clone(self);
-        let sid = session_id.clone();
-        let handle = tokio::spawn(async move {
-            let Ok(initial_profile) = state.active_profile() else { return };
-            let pid = initial_profile.id.clone();
-            let gen = state.profile_generation();
-            let mut last_seq = after.unwrap_or(0);
-            let mut active_session = state
-                .get_runtime_health(&pid)
-                .and_then(|h| {
-                    h.get("active")
-                        .or_else(|| h.get("active_sessions"))
+        let promoted_seq = {
+            let mut streams = self.session_streams.lock();
+            if let Some(entry) = streams.get_mut(&session_id) {
+                let parked_seq = entry.latest_seq.load(Ordering::SeqCst);
+                let parked_rev = entry.history_revision.load(Ordering::SeqCst);
+                let can_promote = entry.profile_id == pid
+                    && entry.profile_gen == gen
+                    && entry.connected.load(Ordering::SeqCst)
+                    && !self.is_power_suspended()
+                    && (known_history_rev == 0 || known_history_rev <= parked_rev)
+                    && known_latest_seq.is_none_or(|latest| latest <= parked_seq.saturating_add(PARALLEL_STREAM_MAX_KNOWN_LAG));
+                if can_promote {
+                    entry.foreground.store(true, Ordering::SeqCst);
+                    Some(parked_seq)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        if let Some(parked_seq) = promoted_seq {
+            let ident = self.profile_by_id(&pid).and_then(|p| p.server_identity);
+            // Push any events the parked stream cached after the renderer's cursor so the UI jumps
+            // straight to latest with zero `syncing` flash.
+            if parked_seq > requested_after {
+                if let Some(mut cached) = self.get_cached_timeline(&pid, &session_id) {
+                    if let Some(obj) = cached.as_object_mut() {
+                        obj.insert("historyVerified".to_string(), Value::Bool(true));
+                    }
+                    self.emit(
+                        "server:timeline",
+                        json!({
+                            "profileId": pid,
+                            "profileGeneration": gen,
+                            "serverIdentity": ident,
+                            "sessionId": session_id,
+                            "snapshot": cached,
+                            "source": "server",
+                            "mode": "merge",
+                            "authoritative": false,
+                        }),
+                    );
+                }
+            }
+            self.emit(
+                "server:sync",
+                json!({
+                    "profileId": pid,
+                    "profileGeneration": gen,
+                    "serverIdentity": ident,
+                    "sessionId": session_id,
+                    "state": "live",
+                }),
+            );
+            // Quietly reconcile queues/history revision in the background without flashing Syncing.
+            let state = Arc::clone(self);
+            let sid = session_id;
+            let sync_after = parked_seq.max(requested_after);
+            tokio::spawn(async move {
+                if let Ok(reconciled) = state.reconcile_timeline_http(&pid, &sid, sync_after).await {
+                    if state.profile_generation() != gen || state.active_profile_id() != pid {
+                        return;
+                    }
+                    let has_delta_events = reconciled
+                        .snapshot
+                        .get("events")
                         .and_then(|v| v.as_array())
-                        .map(|arr| arr.iter().any(|x| x.as_str() == Some(sid.as_str())))
-                })
-                .unwrap_or(false);
-            let mut backoff_ms = 250u64;
-            let mut power_rx = state.power_suspended_tx.subscribe();
-            let mut needs_http_reconcile = reconcile_initial;
-            let mut first_attempt = true;
-
-            loop {
-                if state.profile_generation() != gen || state.active_profile_id() != pid {
-                    break;
-                }
-                if *power_rx.borrow() {
-                    if power_rx.wait_for(|&s| !s).await.is_err() {
-                        break;
-                    }
-                    backoff_ms = 250;
-                    needs_http_reconcile = true;
-                    continue;
-                }
-                let Some(profile) = state.profile_by_id(&pid) else { break };
-                let ident = profile.server_identity.clone();
-
-                // Reconcile cached/reconnecting timelines through one HTTP delta/tail before
-                // dialing the event socket so stale chats jump straight to latest instead of
-                // visibly streaming historical tool calls one frame at a time.
-                if needs_http_reconcile {
-                    if first_attempt {
-                        state.emit(
-                            "server:sync",
-                            json!({
-                                "profileId": pid,
-                                "profileGeneration": gen,
-                                "serverIdentity": ident,
-                                "sessionId": sid,
-                                "state": "syncing",
-                            }),
-                        );
-                    }
-                    if let Ok(reconciled) = state.reconcile_timeline_http(&pid, &sid, last_seq).await {
-                        if state.profile_generation() != gen || state.active_profile_id() != pid {
-                            break;
-                        }
-                        last_seq = reconciled.latest_seq;
-                        if let Some(running) = reconciled.running {
-                            active_session = running;
-                        }
+                        .is_some_and(|a| !a.is_empty());
+                    if reconciled.authoritative || has_delta_events {
                         state.emit(
                             "server:timeline",
                             json!({
@@ -2619,15 +3438,81 @@ impl DesktopHostState {
                             }),
                         );
                     }
+                    if reconciled.authoritative {
+                        // History diverged or overflowed mid-background; restart stream at reconciled cursor.
+                        state.spawn_session_timeline_stream(sid, Some(reconciled.latest_seq), false);
+                    }
                 }
-                first_attempt = false;
+            });
+            return;
+        }
 
+        self.spawn_session_timeline_stream(session_id, after, true);
+    }
+
+    fn spawn_session_timeline_stream(
+        self: &Arc<Self>,
+        session_id: String,
+        after: Option<u64>,
+        reconcile_initial: bool,
+    ) {
+        self.unsubscribe_session_ws(&session_id);
+        let Ok(initial_profile) = self.active_profile() else { return };
+        let pid = initial_profile.id.clone();
+        let gen = self.profile_generation();
+        let initial_history_rev = self
+            .get_cached_timeline(&pid, &session_id)
+            .and_then(|c| c.get("session").and_then(|s| s.get("history_revision")).and_then(|v| v.as_u64()))
+            .or_else(|| {
+                self.runtimes.read().get(&pid).and_then(|rt| {
+                    rt.sessions
+                        .iter()
+                        .find(|s| s.get("id").and_then(|v| v.as_str()) == Some(session_id.as_str()))
+                        .and_then(|s| s.get("history_revision"))
+                        .and_then(|v| v.as_u64())
+                })
+            })
+            .unwrap_or(0);
+
+        let foreground = Arc::new(AtomicBool::new(true));
+        let connected = Arc::new(AtomicBool::new(false));
+        let latest_seq_shared = Arc::new(AtomicU64::new(after.unwrap_or(0)));
+        let history_rev_shared = Arc::new(AtomicU64::new(initial_history_rev));
+
+        let fg_task = Arc::clone(&foreground);
+        let conn_task = Arc::clone(&connected);
+        let seq_task = Arc::clone(&latest_seq_shared);
+        let rev_task = Arc::clone(&history_rev_shared);
+
+        let state = Arc::clone(self);
+        let sid = session_id.clone();
+        let pid_task = pid.clone();
+        let handle = tokio::spawn(async move {
+            let pid = pid_task;
+            let mut last_seq = after.unwrap_or(0);
+            let mut active_session = state
+                .get_runtime_health(&pid)
+                .and_then(|h| {
+                    h.get("active")
+                        .or_else(|| h.get("active_sessions"))
+                        .and_then(|v| v.as_array())
+                        .map(|arr| arr.iter().any(|x| x.as_str() == Some(sid.as_str())))
+                })
+                .unwrap_or(false);
+            let mut backoff_ms = 250u64;
+            let mut power_rx = state.power_suspended_tx.subscribe();
+            let mut needs_http_reconcile = reconcile_initial;
+            let mut first_attempt = true;
+            let mut pending_disk_events = 0usize;
+
+            let build_ws_req = |profile: &StoredProfile, cursor: u64, skeleton: bool| {
+                let skel_q = if skeleton { "&skeleton=true" } else { "" };
                 let path = format!(
-                    "/api/sessions/{}/events?after={last_seq}&visible=true&reasoning_stream=true&reasoning_text=true",
+                    "/api/sessions/{}/events?after={cursor}&visible=true{skel_q}&reasoning_stream=true&reasoning_text=true",
                     pct_encode(&sid)
                 );
                 let ws_url = http_to_ws_url(&profile.server_url, &path, &profile.access_token);
-                let Ok(mut req) = ws_url.into_client_request() else { break };
+                let mut req = ws_url.into_client_request().ok()?;
                 let proto_header = ws_protocol_header(&["agentsdock-events-v1"], &profile.access_token);
                 if let Ok(hv) = HeaderValue::from_str(&proto_header) {
                     req.headers_mut().insert("Sec-WebSocket-Protocol", hv);
@@ -2637,10 +3522,36 @@ impl DesktopHostState {
                         req.headers_mut().insert("Authorization", hv);
                     }
                 }
+                Some(req)
+            };
 
-                match tokio_tungstenite::connect_async(req).await {
-                    Ok((mut ws, _)) => {
-                        let opened_at = Instant::now();
+            loop {
+                if state.profile_generation() != gen || state.active_profile_id() != pid {
+                    break;
+                }
+                if *power_rx.borrow() {
+                    conn_task.store(false, Ordering::SeqCst);
+                    if !fg_task.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if power_rx.wait_for(|&s| !s).await.is_err() {
+                        break;
+                    }
+                    backoff_ms = 250;
+                    needs_http_reconcile = true;
+                    continue;
+                }
+                let Some(profile) = state.profile_by_id(&pid) else { break };
+                let ident = profile.server_identity.clone();
+                let use_skeleton = state.profile_supports_skeleton(&pid);
+
+                // Caught-up cached chats start WS handshake in parallel with the HTTP delta
+                // (cutting reopen latency from RTT(HTTP)+RTT(WS) to max(HTTP, WS), aligned with
+                // mobile `startParallelStream`). Stale chats reconcile in one shot first so
+                // historical tool calls jump straight to latest without streaming frame-by-frame.
+                let mut preconnected_ws = None;
+                if needs_http_reconcile {
+                    if first_attempt && fg_task.load(Ordering::SeqCst) {
                         state.emit(
                             "server:sync",
                             json!({
@@ -2648,9 +3559,116 @@ impl DesktopHostState {
                                 "profileGeneration": gen,
                                 "serverIdentity": ident,
                                 "sessionId": sid,
-                                "state": "live",
+                                "state": "syncing",
                             }),
                         );
+                    }
+                    let (known_latest_seq, known_history_rev) = state
+                        .runtimes
+                        .read()
+                        .get(&pid)
+                        .and_then(|rt| {
+                            rt.sessions
+                                .iter()
+                                .find(|s| s.get("id").and_then(|v| v.as_str()) == Some(sid.as_str()))
+                                .map(|s| {
+                                    (
+                                        s.get("latest_event_seq").and_then(|v| v.as_u64()),
+                                        s.get("history_revision").and_then(|v| v.as_u64()).unwrap_or(0),
+                                    )
+                                })
+                        })
+                        .unwrap_or((None, 0));
+                    let cached_rev = rev_task.load(Ordering::SeqCst);
+                    let can_parallel = first_attempt
+                        && last_seq > 0
+                        && known_latest_seq.is_some_and(|latest| {
+                            latest >= last_seq && latest - last_seq <= PARALLEL_STREAM_MAX_KNOWN_LAG
+                        })
+                        && (known_history_rev == 0 || known_history_rev <= cached_rev);
+
+                    let reconciled_res = if can_parallel {
+                        if let Some(ws_req) = build_ws_req(&profile, last_seq, use_skeleton) {
+                            let (rec, ws_res) = tokio::join!(
+                                state.reconcile_timeline_http(&pid, &sid, last_seq),
+                                tokio_tungstenite::connect_async(ws_req),
+                            );
+                            if let Ok((ws, _)) = ws_res {
+                                preconnected_ws = Some(ws);
+                            }
+                            rec
+                        } else {
+                            state.reconcile_timeline_http(&pid, &sid, last_seq).await
+                        }
+                    } else {
+                        state.reconcile_timeline_http(&pid, &sid, last_seq).await
+                    };
+
+                    if let Ok(reconciled) = reconciled_res {
+                        if state.profile_generation() != gen || state.active_profile_id() != pid {
+                            break;
+                        }
+                        if reconciled.authoritative {
+                            // History diverged or overflowed; discard any speculative parallel WS.
+                            preconnected_ws = None;
+                        }
+                        last_seq = reconciled.latest_seq;
+                        seq_task.store(last_seq, Ordering::SeqCst);
+                        if let Some(rev) = reconciled
+                            .snapshot
+                            .get("session")
+                            .and_then(|s| s.get("history_revision"))
+                            .and_then(|v| v.as_u64())
+                        {
+                            rev_task.store(rev, Ordering::SeqCst);
+                        }
+                        if let Some(running) = reconciled.running {
+                            active_session = running;
+                        }
+                        if fg_task.load(Ordering::SeqCst) {
+                            state.emit(
+                                "server:timeline",
+                                json!({
+                                    "profileId": pid,
+                                    "profileGeneration": gen,
+                                    "serverIdentity": ident,
+                                    "sessionId": sid,
+                                    "snapshot": reconciled.snapshot,
+                                    "source": "server",
+                                    "mode": reconciled.mode,
+                                    "authoritative": reconciled.authoritative,
+                                }),
+                            );
+                        }
+                    }
+                }
+                first_attempt = false;
+
+                let ws_connect_res = if let Some(ws) = preconnected_ws.take() {
+                    Ok(ws)
+                } else {
+                    let Some(req) = build_ws_req(&profile, last_seq, use_skeleton) else {
+                        break;
+                    };
+                    tokio_tungstenite::connect_async(req).await.map(|(ws, _)| ws)
+                };
+
+                match ws_connect_res {
+                    Ok(mut ws) => {
+                        let opened_at = Instant::now();
+                        conn_task.store(true, Ordering::SeqCst);
+                        if fg_task.load(Ordering::SeqCst) {
+                            state.emit(
+                                "server:sync",
+                                json!({
+                                    "profileId": pid,
+                                    "profileGeneration": gen,
+                                    "serverIdentity": ident,
+                                    "sessionId": sid,
+                                    "state": "live",
+                                }),
+                            );
+                        }
                         loop {
                             let msg_res = tokio::select! {
                                 _ = power_rx.wait_for(|&s| s) => break,
@@ -2671,102 +3689,114 @@ impl DesktopHostState {
                             };
                             let Ok(val) = serde_json::from_str::<Value>(&txt) else { continue };
                             let pkt_type = val.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                            let is_fg = fg_task.load(Ordering::SeqCst);
                             match pkt_type {
                                 "reasoning_summary_stream" => {
-                                    state.emit(
-                                        "server:reasoning-stream",
-                                        json!({
-                                            "profileId": pid,
-                                            "profileGeneration": gen,
-                                            "serverIdentity": ident,
-                                            "sessionId": sid,
-                                            "snapshot": val,
-                                        }),
-                                    );
+                                    if is_fg {
+                                        state.emit(
+                                            "server:reasoning-stream",
+                                            json!({
+                                                "profileId": pid,
+                                                "profileGeneration": gen,
+                                                "serverIdentity": ident,
+                                                "sessionId": sid,
+                                                "snapshot": val,
+                                            }),
+                                        );
+                                    }
                                 }
                                 "provider_runtime_changed" => {
-                                    state.emit(
-                                        "server:provider-runtime",
-                                        json!({
-                                            "profileId": pid,
-                                            "profileGeneration": gen,
-                                            "serverIdentity": ident,
-                                            "event": val,
-                                        }),
-                                    );
+                                    if is_fg {
+                                        state.emit(
+                                            "server:provider-runtime",
+                                            json!({
+                                                "profileId": pid,
+                                                "profileGeneration": gen,
+                                                "serverIdentity": ident,
+                                                "event": val,
+                                            }),
+                                        );
+                                    }
                                 }
                                 "side_chat_updated" => {
-                                    state.emit(
-                                        "side-chat:changed",
-                                        json!({
-                                            "profileId": pid,
-                                            "profileGeneration": gen,
-                                            "serverIdentity": ident,
-                                            "sessionId": sid,
-                                            "revision": val.get("revision").cloned().unwrap_or(json!(0)),
-                                        }),
-                                    );
+                                    if is_fg {
+                                        state.emit(
+                                            "side-chat:changed",
+                                            json!({
+                                                "profileId": pid,
+                                                "profileGeneration": gen,
+                                                "serverIdentity": ident,
+                                                "sessionId": sid,
+                                                "revision": val.get("revision").cloned().unwrap_or(json!(0)),
+                                            }),
+                                        );
+                                    }
                                 }
                                 "provider_usage_changed" => {
-                                    state.emit(
-                                        "provider-usage:changed",
-                                        json!({
-                                            "profileId": pid,
-                                            "profileGeneration": gen,
-                                            "serverIdentity": ident,
-                                            "sessionId": sid,
-                                            "backend": val.get("backend").cloned().unwrap_or(Value::Null),
-                                        }),
-                                    );
+                                    if is_fg {
+                                        state.emit(
+                                            "provider-usage:changed",
+                                            json!({
+                                                "profileId": pid,
+                                                "profileGeneration": gen,
+                                                "serverIdentity": ident,
+                                                "sessionId": sid,
+                                                "backend": val.get("backend").cloned().unwrap_or(Value::Null),
+                                            }),
+                                        );
+                                    }
                                 }
                                 "canvas_comments_updated" => {
-                                    state.emit(
-                                        "canvas-comments:changed",
-                                        json!({
-                                            "profileId": pid,
-                                            "profileGeneration": gen,
-                                            "serverIdentity": ident,
-                                            "sessionId": sid,
-                                        }),
-                                    );
+                                    if is_fg {
+                                        state.emit(
+                                            "canvas-comments:changed",
+                                            json!({
+                                                "profileId": pid,
+                                                "profileGeneration": gen,
+                                                "serverIdentity": ident,
+                                                "sessionId": sid,
+                                            }),
+                                        );
+                                    }
                                 }
                                 "timeline_pins_changed" => {
-                                    let pins_resp = state
-                                        .hub_json(
-                                            Some(&pid),
-                                            reqwest::Method::GET,
-                                            &format!("/api/sessions/{}/pins", pct_encode(&sid)),
-                                            None,
-                                            HubAuthMode::Bearer,
-                                        )
-                                        .await
-                                        .ok();
-                                    let pins = pins_resp
-                                        .as_ref()
-                                        .and_then(|r| r.get("pins"))
-                                        .or_else(|| val.get("pins"))
-                                        .cloned()
-                                        .unwrap_or_else(|| json!([]));
-                                    let rev = pins_resp
-                                        .as_ref()
-                                        .and_then(|r| r.get("revision"))
-                                        .or_else(|| val.get("revision"))
-                                        .cloned()
-                                        .unwrap_or(json!(0));
-                                    state.emit(
-                                        "server:pins",
-                                        json!({
-                                            "profileId": pid,
-                                            "profileGeneration": gen,
-                                            "serverIdentity": ident,
-                                            "sessionId": sid,
-                                            "pins": pins,
-                                            "revision": rev,
-                                        }),
-                                    );
+                                    if is_fg {
+                                        let pins_resp = state
+                                            .hub_json_revalidated(
+                                                Some(&pid),
+                                                &format!("/api/sessions/{}/pins", pct_encode(&sid)),
+                                                HubAuthMode::Bearer,
+                                            )
+                                            .await
+                                            .ok();
+                                        let pins = pins_resp
+                                            .as_ref()
+                                            .and_then(|r| r.get("pins"))
+                                            .or_else(|| val.get("pins"))
+                                            .cloned()
+                                            .unwrap_or_else(|| json!([]));
+                                        let rev = pins_resp
+                                            .as_ref()
+                                            .and_then(|r| r.get("revision"))
+                                            .or_else(|| val.get("revision"))
+                                            .cloned()
+                                            .unwrap_or(json!(0));
+                                        state.emit(
+                                            "server:pins",
+                                            json!({
+                                                "profileId": pid,
+                                                "profileGeneration": gen,
+                                                "serverIdentity": ident,
+                                                "sessionId": sid,
+                                                "pins": pins,
+                                                "revision": rev,
+                                            }),
+                                        );
+                                    }
                                 }
                                 _ if val.get("seq").is_some() || pkt_type == "event" => {
-                                    let ev = val.get("event").cloned().unwrap_or(val);
+                                    let mut ev = val.get("event").cloned().unwrap_or(val);
+                                    compact_tool_output_event(&mut ev);
                                     let ev_end_seq = ev
                                         .get("merged_through_seq")
                                         .and_then(|s| s.as_u64())
@@ -2774,36 +3804,68 @@ impl DesktopHostState {
                                         .chain(ev.get("seq").and_then(|s| s.as_u64()))
                                         .max();
                                     if let Some(seq) = ev_end_seq {
-                                        if seq > last_seq {
-                                            last_seq = seq;
+                                        if seq <= last_seq {
+                                            continue;
                                         }
+                                        last_seq = seq;
+                                        seq_task.store(last_seq, Ordering::SeqCst);
                                     }
                                     let ev_type = ev.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                                    let mut flush_now = false;
                                     match ev_type {
                                         "turn_started" => active_session = true,
-                                        "turn_finished" | "turn_stopped" | "error" => active_session = false,
-                                        "history_rewound" => state.invalidate_cached_timeline(&pid, &sid),
+                                        "turn_finished" | "turn_stopped" | "error" => {
+                                            active_session = false;
+                                            flush_now = true;
+                                        }
+                                        "history_rewound" => {
+                                            state.invalidate_cached_timeline(&pid, &sid);
+                                            if let Some(rev) = ev.get("history_revision").and_then(|v| v.as_u64()) {
+                                                rev_task.store(rev, Ordering::SeqCst);
+                                            }
+                                        }
                                         _ => {}
                                     }
-                                    let active_run_id = if active_session {
-                                        ev.get("run_id").and_then(|v| v.as_str()).map(String::from)
-                                    } else {
-                                        None
-                                    };
-                                    state.emit(
-                                        "server:event",
-                                        json!({
-                                            "profileId": pid,
-                                            "profileGeneration": gen,
-                                            "serverIdentity": ident,
-                                            "activeSession": active_session,
-                                            "activeRunId": active_run_id,
-                                            "event": ev,
-                                        }),
-                                    );
+                                    if ev_type != "history_rewound" {
+                                        pending_disk_events += 1;
+                                        if pending_disk_events >= 16 {
+                                            flush_now = true;
+                                        }
+                                        state.append_cached_timeline_event(&pid, &sid, &ev, flush_now);
+                                        if flush_now {
+                                            pending_disk_events = 0;
+                                        }
+                                    }
+                                    if is_fg {
+                                        let active_run_id = if active_session {
+                                            ev.get("run_id").and_then(|v| v.as_str()).map(String::from)
+                                        } else {
+                                            None
+                                        };
+                                        state.emit(
+                                            "server:event",
+                                            json!({
+                                                "profileId": pid,
+                                                "profileGeneration": gen,
+                                                "serverIdentity": ident,
+                                                "activeSession": active_session,
+                                                "activeRunId": active_run_id,
+                                                "event": ev,
+                                            }),
+                                        );
+                                    }
                                 }
                                 _ => {}
                             }
+                        }
+                        conn_task.store(false, Ordering::SeqCst);
+                        if pending_disk_events > 0 {
+                            state.flush_cached_timeline_to_disk(&pid, &sid);
+                            pending_disk_events = 0;
+                        }
+                        // Parked streams exit cleanly on disconnect instead of reconnecting in the background.
+                        if !fg_task.load(Ordering::SeqCst) {
+                            break;
                         }
                         needs_http_reconcile = true;
                         if opened_at.elapsed() >= Duration::from_secs(10) {
@@ -2827,6 +3889,10 @@ impl DesktopHostState {
                         );
                     }
                     Err(_) => {
+                        conn_task.store(false, Ordering::SeqCst);
+                        if !fg_task.load(Ordering::SeqCst) {
+                            break;
+                        }
                         needs_http_reconcile = true;
                         if state.profile_generation() != gen || state.active_profile_id() != pid {
                             break;
@@ -2856,16 +3922,331 @@ impl DesktopHostState {
                     }
                 }
             }
+            // Remove self from registry if this exact task is still registered.
+            let mut streams = state.session_streams.lock();
+            if streams
+                .get(&sid)
+                .is_some_and(|e| Arc::ptr_eq(&e.foreground, &fg_task))
+            {
+                streams.remove(&sid);
+            }
         });
-        self.session_ws_aborts
-            .lock()
-            .insert(session_id, handle.abort_handle());
+        self.session_streams.lock().insert(
+            session_id,
+            LiveSessionStream {
+                profile_id: pid,
+                profile_gen: gen,
+                abort: handle.abort_handle(),
+                foreground,
+                connected,
+                latest_seq: latest_seq_shared,
+                history_revision: history_rev_shared,
+                parked_order: 0,
+            },
+        );
+    }
+
+    /// Parks a healthy connected session WS so switching back to this chat is instant with zero
+    /// `Syncing` flash (matching mobile `warmTimelineStreams`, capped at 4 parked LRU entries).
+    /// Unconnected streams or streams during power suspend are aborted immediately.
+    pub fn park_or_unsubscribe_session_ws(&self, session_id: &str) {
+        const WARM_TIMELINE_STREAM_LIMIT: usize = 4;
+        let pid = self.active_profile_id();
+        self.flush_cached_timeline_to_disk(&pid, session_id);
+        let mut streams = self.session_streams.lock();
+        let should_park = streams
+            .get(session_id)
+            .is_some_and(|e| e.connected.load(Ordering::SeqCst) && !self.is_power_suspended());
+        if !should_park {
+            if let Some(old) = streams.remove(session_id) {
+                old.abort.abort();
+            }
+            return;
+        }
+        let order = self.cache_tick.fetch_add(1, Ordering::Relaxed);
+        if let Some(entry) = streams.get_mut(session_id) {
+            entry.foreground.store(false, Ordering::SeqCst);
+            entry.parked_order = order;
+        }
+        // Evict oldest parked stream(s) if over cap.
+        while streams.values().filter(|e| !e.foreground.load(Ordering::SeqCst)).count()
+            > WARM_TIMELINE_STREAM_LIMIT
+        {
+            if let Some(evict_id) = streams
+                .iter()
+                .filter(|(_, e)| !e.foreground.load(Ordering::SeqCst))
+                .min_by_key(|(_, e)| e.parked_order)
+                .map(|(k, _)| k.clone())
+            {
+                if let Some(old) = streams.remove(&evict_id) {
+                    old.abort.abort();
+                }
+            } else {
+                break;
+            }
+        }
     }
 
     pub fn unsubscribe_session_ws(&self, session_id: &str) {
-        if let Some(h) = self.session_ws_aborts.lock().remove(session_id) {
-            h.abort();
+        if let Some(s) = self.session_streams.lock().remove(session_id) {
+            s.abort.abort();
         }
+    }
+
+    /// Background chat warmer (aligned with mobile `warmChat` / Electron `chat-warming.ts`):
+    /// quietly brings up to 30 recent chats into RAM + SQLite cache using `prefetch=true` (and
+    /// `skeleton=true` when supported) under an adaptive leaky-bucket byte budget, pausing while
+    /// interactive requests are in flight or macOS is asleep.
+    pub fn spawn_chat_warmer(self: &Arc<Self>) {
+        if let Some(old) = self.chat_warmer_abort.lock().take() {
+            old.abort();
+        }
+        let Ok(profile) = self.active_profile() else { return };
+        let pid = profile.id.clone();
+        let gen = self.profile_generation();
+        if !self.profile_supports_prefetch(&pid) {
+            return;
+        }
+        let host = extract_host(&profile.server_url).to_ascii_lowercase();
+        let is_direct_loopback = matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]")
+            && !profile.server_url.contains("/api/remote/")
+            && self.mirror_hub_url().is_none();
+        let (page_limit, base_pause_ms, slow_ms, max_pause_ms, bytes_per_min): (u64, u64, u64, u64, f64) =
+            if is_direct_loopback {
+                (40, 1_500, 2_000, 60_000, 1_000_000.0)
+            } else {
+                (20, 5_000, 2_000, 120_000, 128_000.0)
+            };
+
+        let state = Arc::clone(self);
+        let handle = tokio::spawn(async move {
+            const WARM_CHAT_LIMIT: usize = 30;
+            const WARM_CHAT_COOLDOWN: Duration = Duration::from_secs(60);
+            let mut power_rx = state.power_suspended_tx.subscribe();
+            let mut pause_ms = base_pause_ms;
+            let mut bucket_level = 0.0f64;
+            let mut bucket_at = Instant::now();
+
+            // Let initial open / selection complete before starting background warming.
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(1_500)) => {}
+                res = power_rx.changed() => {
+                    if res.is_err() { return; }
+                }
+            }
+
+            loop {
+                if state.profile_generation() != gen || state.active_profile_id() != pid {
+                    break;
+                }
+                if *power_rx.borrow() {
+                    if power_rx.wait_for(|&s| !s).await.is_err() {
+                        break;
+                    }
+                    pause_ms = base_pause_ms;
+                    continue;
+                }
+                if state.interactive_ops_in_flight.load(Ordering::SeqCst) > 0 {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    continue;
+                }
+                if !state.profile_supports_prefetch(&pid) {
+                    break;
+                }
+
+                // Drain leaky byte budget.
+                let now = Instant::now();
+                let elapsed_ms = now.saturating_duration_since(bucket_at).as_secs_f64() * 1000.0;
+                let undrained = (bucket_level - elapsed_ms * bytes_per_min / 60_000.0).max(0.0);
+                if undrained > bytes_per_min {
+                    let wait_ms = ((undrained - bytes_per_min) * 60_000.0 / bytes_per_min).ceil() as u64;
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(wait_ms.min(60_000))) => {}
+                        res = power_rx.changed() => { if res.is_err() { break; } }
+                    }
+                    continue;
+                }
+
+                // Pick top recent non-archived chats not currently open/parked with a live stream.
+                let selected_id = state.selected_session_id.read().clone();
+                let active_stream_ids: HashSet<String> = state.session_streams.lock().keys().cloned().collect();
+                let mut candidates: Vec<(String, u64, String, bool, bool)> = {
+                    let rts = state.runtimes.read();
+                    rts.get(&pid)
+                        .map(|rt| {
+                            rt.sessions
+                                .iter()
+                                .filter_map(|s| {
+                                    let sid = s.get("id").and_then(|v| v.as_str())?;
+                                    if selected_id.as_deref() == Some(sid) || active_stream_ids.contains(sid) {
+                                        return None;
+                                    }
+                                    if s.get("archived").and_then(|v| v.as_bool()).unwrap_or(false)
+                                        || s.get("scheduled_job_run").and_then(|v| v.as_bool()).unwrap_or(false)
+                                    {
+                                        return None;
+                                    }
+                                    let latest = s.get("latest_event_seq").and_then(|v| v.as_u64()).unwrap_or(0);
+                                    if latest == 0 {
+                                        return None;
+                                    }
+                                    let latest_at = s
+                                        .get("latest_event_at")
+                                        .or_else(|| s.get("updated_at"))
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("")
+                                        .to_string();
+                                    let pinned = s.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false);
+                                    let unread = s.get("unread_count").and_then(|v| v.as_u64()).unwrap_or(0) > 0;
+                                    Some((sid.to_string(), latest, latest_at, pinned, unread))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                candidates.sort_by(|a, b| {
+                    b.2.cmp(&a.2)
+                        .then_with(|| b.3.cmp(&a.3))
+                        .then_with(|| b.4.cmp(&a.4))
+                });
+                candidates.truncate(WARM_CHAT_LIMIT);
+
+                let mut warmed_one = false;
+                let mut soonest_cooldown: Option<Duration> = None;
+                for (sid, listed_seq, _, _, _) in candidates {
+                    if state.profile_generation() != gen
+                        || state.active_profile_id() != pid
+                        || state.interactive_ops_in_flight.load(Ordering::SeqCst) > 0
+                    {
+                        break;
+                    }
+                    let meta = state.warmed_chats.lock().get(&(pid.clone(), sid.clone())).cloned();
+                    if meta.as_ref().and_then(|m| m.stalled_at_seq) == Some(listed_seq) {
+                        continue;
+                    }
+                    let cached = state.get_cached_timeline(&pid, &sid);
+                    let cached_seq = cached
+                        .as_ref()
+                        .and_then(|c| {
+                            c.get("latest_seq")
+                                .and_then(|v| v.as_u64())
+                                .into_iter()
+                                .chain(
+                                    c.get("events")
+                                        .and_then(|v| v.as_array())
+                                        .and_then(|a| json_events_max_end_seq(a)),
+                                )
+                                .max()
+                        })
+                        .unwrap_or(0);
+                    if listed_seq <= cached_seq {
+                        continue;
+                    }
+                    if let Some(caught_up) = meta.as_ref().and_then(|m| m.caught_up_at) {
+                        if let Some(rem) = WARM_CHAT_COOLDOWN.checked_sub(caught_up.elapsed()) {
+                            soonest_cooldown = Some(match soonest_cooldown {
+                                Some(prev) => prev.min(rem),
+                                None => rem,
+                            });
+                            continue;
+                        }
+                    }
+
+                    let skeleton_q = if state.profile_supports_skeleton(&pid) {
+                        "&skeleton=true"
+                    } else {
+                        ""
+                    };
+                    let is_tail = cached_seq == 0 || listed_seq.saturating_sub(cached_seq) > TIMELINE_DELTA_LIMIT;
+                    let path = if is_tail {
+                        format!(
+                            "/api/sessions/{}?limit={page_limit}&tail=true&visible=true&prefetch=true{skeleton_q}",
+                            pct_encode(&sid)
+                        )
+                    } else {
+                        format!(
+                            "/api/sessions/{}?after={cached_seq}&limit={page_limit}&tail=false&visible=true&prefetch=true{skeleton_q}",
+                            pct_encode(&sid)
+                        )
+                    };
+                    let started = Instant::now();
+                    match state
+                        .hub_json(Some(&pid), reqwest::Method::GET, &path, None, HubAuthMode::Bearer)
+                        .await
+                    {
+                        Ok(mut page) => {
+                            let elapsed = started.elapsed().as_millis() as u64;
+                            let bytes = serde_json::to_vec(&page).map(|b| b.len()).unwrap_or(0) as f64;
+                            let done = Instant::now();
+                            let drain_ms = done.saturating_duration_since(bucket_at).as_secs_f64() * 1000.0;
+                            bucket_level = (bucket_level - drain_ms * bytes_per_min / 60_000.0).max(0.0) + bytes;
+                            bucket_at = done;
+                            pause_ms = if elapsed >= slow_ms {
+                                (pause_ms.max(base_pause_ms) * 2).min(max_pause_ms)
+                            } else {
+                                base_pause_ms
+                            };
+                            if state.profile_generation() != gen || state.active_profile_id() != pid {
+                                break;
+                            }
+                            let reached_seq = normalize_timeline_snapshot(&mut page, cached.as_ref(), is_tail);
+                            if is_tail {
+                                state.set_cached_timeline(&pid, &sid, page.clone());
+                            } else {
+                                state.merge_cached_timeline(&pid, &sid, cached_seq, &page);
+                            }
+                            let ident = state.profile_by_id(&pid).and_then(|p| p.server_identity);
+                            state.emit(
+                                "server:timeline",
+                                json!({
+                                    "profileId": pid,
+                                    "profileGeneration": gen,
+                                    "serverIdentity": ident,
+                                    "sessionId": sid,
+                                    "snapshot": page,
+                                    "source": "server",
+                                    "mode": if is_tail { "replace" } else { "merge" },
+                                    "authoritative": false,
+                                    "warmed": { "after": cached_seq },
+                                }),
+                            );
+                            let mut wmap = state.warmed_chats.lock();
+                            let entry = wmap.entry((pid.clone(), sid.clone())).or_default();
+                            if reached_seq >= listed_seq {
+                                entry.caught_up_at = Some(done);
+                                entry.stalled_at_seq = None;
+                            } else if reached_seq <= cached_seq {
+                                entry.stalled_at_seq = Some(listed_seq);
+                            }
+                        }
+                        Err(_) => {
+                            pause_ms = (pause_ms.max(base_pause_ms) * 2).min(max_pause_ms);
+                            state
+                                .warmed_chats
+                                .lock()
+                                .entry((pid.clone(), sid.clone()))
+                                .or_default()
+                                .stalled_at_seq = Some(listed_seq);
+                        }
+                    }
+                    warmed_one = true;
+                    break;
+                }
+
+                let sleep_dur = if warmed_one {
+                    Duration::from_millis(pause_ms)
+                } else {
+                    soonest_cooldown.unwrap_or(Duration::from_secs(15))
+                };
+                tokio::select! {
+                    _ = tokio::time::sleep(sleep_dur) => {}
+                    res = power_rx.changed() => {
+                        if res.is_err() { break; }
+                    }
+                }
+            }
+        });
+        *self.chat_warmer_abort.lock() = Some(handle.abort_handle());
     }
 
     pub fn subscribe_group_ws(
@@ -3805,6 +5186,7 @@ impl DesktopHostState {
             }
         }
         for p in &removed_profiles {
+            self.purge_profile_caches(&p.id, p.server_identity.as_deref());
             if let Some(alias) = managed_ssh_alias(p) {
                 if !kept_aliases.contains(&alias) {
                     remove_managed_ssh_host_file(&alias);
@@ -4198,8 +5580,11 @@ impl DesktopHostState {
         if let Some(h) = self.hub_ws_abort.lock().take() {
             h.abort();
         }
-        for (_, h) in self.session_ws_aborts.lock().drain() {
+        if let Some(h) = self.chat_warmer_abort.lock().take() {
             h.abort();
+        }
+        for (_, s) in self.session_streams.lock().drain() {
+            s.abort.abort();
         }
         for (_, h) in self.group_ws_aborts.lock().drain() {
             h.abort();
@@ -5131,6 +6516,58 @@ fn extract_content_disposition_filename(header_val: &str) -> Option<String> {
 
 pub(crate) const TIMELINE_TAIL_LIMIT: u64 = 120;
 pub(crate) const TIMELINE_DELTA_LIMIT: u64 = 480;
+const PARALLEL_STREAM_MAX_KNOWN_LAG: u64 = 20;
+const TOOL_OUTPUT_PREVIEW_CHARS: usize = 12_000;
+
+fn has_timeline_change_signal(output: &str) -> bool {
+    output.contains("diff --git ")
+        || output.contains("*** Begin Patch")
+        || output.contains("\n@@ ")
+        || output.starts_with("@@ ")
+}
+
+/// Compacts oversized raw `tool_finished.output` strings from legacy/non-skeleton servers
+/// (matching `electron/src/shared/event-compaction.ts`) so huge outputs never choke WKWebView.
+pub(crate) fn compact_tool_output_event(ev: &mut Value) {
+    let Some(obj) = ev.as_object_mut() else {
+        return;
+    };
+    if obj.get("type").and_then(|v| v.as_str()) != Some("tool_finished") {
+        return;
+    }
+    if obj.get("output_blob").is_some_and(|v| v.is_object()) {
+        return;
+    }
+    let Some(raw) = obj.get("output").and_then(|v| v.as_str()) else {
+        return;
+    };
+    if raw.len() <= TOOL_OUTPUT_PREVIEW_CHARS || has_timeline_change_signal(raw) {
+        return;
+    }
+    let char_count = raw.chars().count();
+    if char_count <= TOOL_OUTPUT_PREVIEW_CHARS {
+        return;
+    }
+    let prefix: String = raw.chars().take(TOOL_OUTPUT_PREVIEW_CHARS).collect();
+    if raw[prefix.len()..].starts_with("\n\n[AgentsDock omitted ") {
+        return;
+    }
+    let omitted = char_count - TOOL_OUTPUT_PREVIEW_CHARS;
+    obj.insert(
+        "output".to_string(),
+        Value::String(format!(
+            "{prefix}\n\n[AgentsDock omitted {omitted} characters from this tool output]"
+        )),
+    );
+}
+
+pub(crate) fn compact_timeline_events_in_value(val: &mut Value) {
+    if let Some(arr) = val.get_mut("events").and_then(|v| v.as_array_mut()) {
+        for ev in arr.iter_mut() {
+            compact_tool_output_event(ev);
+        }
+    }
+}
 
 struct ReconciledTimeline {
     snapshot: Value,
@@ -5165,6 +6602,7 @@ pub(crate) fn normalize_timeline_snapshot(
     cached_before: Option<&Value>,
     is_replace: bool,
 ) -> u64 {
+    compact_timeline_events_in_value(snap);
     let latest_seq = snap
         .get("latest_seq")
         .and_then(|v| v.as_u64())

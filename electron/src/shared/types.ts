@@ -1329,6 +1329,14 @@ export interface TraceCounts {
   open_tool_ids?: string[]
 }
 
+export interface EventOutputBlob {
+  sha256: string
+  byte_size: number
+  head_preview: string
+  tail_preview: string
+  mime_type?: string | null
+}
+
 export interface Event extends SharedChatAttribution {
   seq: number
   id: string
@@ -1456,6 +1464,7 @@ export interface Event extends SharedChatAttribution {
   unacknowledged_emergency_count?: number | null
   error?: JsonValue
   output?: string | null
+  output_blob?: EventOutputBlob | null
   output_chars?: number | null
   output_truncated?: boolean | null
   raw?: string | null
@@ -2273,6 +2282,8 @@ export interface HealthCapabilities {
   cross_server_mail_v1?: ServerCapability
   /** GET /api/sessions/{id} takes prefetch=true: a background read that starts nothing an open would. */
   session_prefetch_v1?: { available: boolean; version: number }
+  /** GET /api/sessions/{id}?skeleton=true and /events?skeleton=true return output_blob previews expandable via /api/blobs/:sha256. */
+  skeleton_events_v1?: { available: boolean; version?: number }
   /** A browser tab's port tunnel takes a host (`?host=`): the server resolves and dials it instead of its loopback. */
   browser_tunnel_hosts_v1?: { available: boolean }
   /** Combined atomic workspace checkpoint restore + session rewind in one POST /api/sessions/:id/rewind call. */

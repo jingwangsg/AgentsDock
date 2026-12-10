@@ -2,8 +2,9 @@
 //! and `electron/src/preload/index.ts`.
 
 use crate::state::{
-    base64_decode, derive_has_more, json_events_max_end_seq, normalize_timeline_snapshot,
-    normalize_url, pct_encode, read_token_file, DesktopHostState, HubAuthMode, TIMELINE_TAIL_LIMIT,
+    base64_decode, compact_timeline_events_in_value, derive_has_more, json_events_max_end_seq,
+    normalize_timeline_snapshot, normalize_url, pct_encode, read_token_file, DesktopHostState,
+    HubAuthMode, TIMELINE_TAIL_LIMIT,
 };
 use anyhow::{anyhow, Result};
 use reqwest::Method;
@@ -200,6 +201,7 @@ fn build_query(pairs: &[(&str, Option<String>)]) -> String {
 }
 
 fn normalize_timeline_page(mut page: Value) -> Value {
+    compact_timeline_events_in_value(&mut page);
     if let Some(obj) = page.as_object_mut() {
         let has_more = derive_has_more(obj);
         obj.insert("has_more".to_string(), Value::Bool(has_more));
@@ -1022,7 +1024,7 @@ async fn dispatch_servers_and_hub(state: &Arc<DesktopHostState>, channel: &str, 
             let _ = state.switch_profile(arg_str(args, 0))?;
             state.bootstrap_active().await
         }
-        "servers:refresh" => state.bootstrap_active().await,
+        "servers:refresh" => state.bootstrap_active_with_options(true).await,
         "servers:restart-status" => {
             let pid = scope_profile_id(args, 0);
             state.hub_json(pid, Method::GET, "/api/admin/restart", None, HubAuthMode::NativeAdmin).await
@@ -2150,7 +2152,9 @@ async fn dispatch_sessions_and_workspace(state: &Arc<DesktopHostState>, channel:
         // ── Sessions ────────────────────────────────────────────────────────────────────────
         "sessions:list" => {
             let pid = state.active_profile_id();
-            let resp = state.hub_json(None, Method::GET, "/api/sessions?summary=true", None, HubAuthMode::Bearer).await?;
+            let resp = state
+                .hub_json_revalidated(None, "/api/sessions?summary=true", HubAuthMode::Bearer)
+                .await?;
             let sessions = resp.get("sessions").cloned().unwrap_or_else(|| json!([]));
             if let Some(arr) = sessions.as_array() {
                 state.set_runtime_sessions(&pid, arr.clone());
@@ -2572,14 +2576,18 @@ async fn dispatch_sessions_and_workspace(state: &Arc<DesktopHostState>, channel:
             Ok(state.get_cached_timeline(&pid, sid).unwrap_or(Value::Null))
         }
         "timeline:open" => {
+            let _interactive = state.begin_interactive_op();
             let sid = arg_str(args, 0);
             let pid = state.active_profile_id();
+            let gen = state.profile_generation();
             state.set_selected_session(Some(sid.to_string()));
+            let use_skeleton = state.profile_supports_skeleton(&pid);
+            let skeleton_q = if use_skeleton { "&skeleton=true" } else { "" };
             let mut snap = state
                 .hub_json(
                     None,
                     Method::GET,
-                    &format!("/api/sessions/{}?limit={TIMELINE_TAIL_LIMIT}&tail=true&visible=true", pct_encode(sid)),
+                    &format!("/api/sessions/{}?limit={TIMELINE_TAIL_LIMIT}&tail=true&visible=true{skeleton_q}", pct_encode(sid)),
                     None,
                     HubAuthMode::Bearer,
                 )
@@ -2589,15 +2597,23 @@ async fn dispatch_sessions_and_workspace(state: &Arc<DesktopHostState>, channel:
             // load-bearing: Electron renderer's `app-store.ts` assumes `timeline:open` activates
             // the live session event stream (needed for `history_rewound` & live turn updates).
             state.subscribe_session_ws(sid.to_string(), Some(latest_seq));
+            if use_skeleton {
+                // `skeleton=true` omits inline `files` on GET /api/sessions/:id; hydrate asynchronously
+                // via ETag-revalidated `/files` just like mobile and Electron `refreshTimelineFiles`.
+                state.spawn_background_files_refresh(pid, gen, sid.to_string());
+            }
             Ok(snap)
         }
         "timeline:older" | "timeline:historical-older" => {
+            let _interactive = state.begin_interactive_op();
             let sid = arg_str(args, 0);
+            let pid = state.active_profile_id();
             let q = build_query(&[
                 ("before", arg_u64(args, 1).map(|n| n.to_string())),
                 ("limit", Some(arg_u64(args, 2).unwrap_or(120).to_string())),
                 ("tail", Some("true".to_string())),
                 ("visible", Some("true".to_string())),
+                ("skeleton", state.profile_supports_skeleton(&pid).then(|| "true".to_string())),
             ]);
             let page = state
                 .hub_json(None, Method::GET, &format!("/api/sessions/{}{q}", pct_encode(sid)), None, HubAuthMode::Bearer)
@@ -2605,17 +2621,20 @@ async fn dispatch_sessions_and_workspace(state: &Arc<DesktopHostState>, channel:
             Ok(normalize_timeline_page(page))
         }
         "timeline:around" => {
+            let _interactive = state.begin_interactive_op();
             let sid = arg_str(args, 0);
+            let pid = state.active_profile_id();
+            let skeleton_q = if state.profile_supports_skeleton(&pid) { "&skeleton=true" } else { "" };
             let anchor_seq = arg_u64(args, 1).unwrap_or(0);
             let bounded_limit = arg_u64(args, 2).unwrap_or(120).clamp(40, 400);
             let older_limit = bounded_limit / 2;
             let newer_limit = bounded_limit - older_limit;
             let older_path = format!(
-                "/api/sessions/{}?before={anchor_seq}&limit={older_limit}&tail=true&visible=true",
+                "/api/sessions/{}?before={anchor_seq}&limit={older_limit}&tail=true&visible=true{skeleton_q}",
                 pct_encode(sid)
             );
             let newer_path = format!(
-                "/api/sessions/{}?after={}&limit={newer_limit}&tail=false&visible=true",
+                "/api/sessions/{}?after={}&limit={newer_limit}&tail=false&visible=true{skeleton_q}",
                 pct_encode(sid),
                 anchor_seq.saturating_sub(1)
             );
@@ -2623,8 +2642,10 @@ async fn dispatch_sessions_and_workspace(state: &Arc<DesktopHostState>, channel:
                 state.hub_json(None, Method::GET, &older_path, None, HubAuthMode::Bearer),
                 state.hub_json(None, Method::GET, &newer_path, None, HubAuthMode::Bearer),
             );
-            let older = older_res?;
-            let newer = newer_res?;
+            let mut older = older_res?;
+            let mut newer = newer_res?;
+            compact_timeline_events_in_value(&mut older);
+            compact_timeline_events_in_value(&mut newer);
 
             let mut by_seq: BTreeMap<u64, Value> = BTreeMap::new();
             let mut no_seq: Vec<Value> = Vec::new();
@@ -2686,6 +2707,7 @@ async fn dispatch_sessions_and_workspace(state: &Arc<DesktopHostState>, channel:
         "timeline:trace" => {
             let sid = arg_str(args, 0);
             let run_id = arg_str(args, 1);
+            let pid = state.active_profile_id();
             let anchor_seq = arg_u64(args, 2).filter(|&n| n > 0);
             let after_seq = arg_u64(args, 3).unwrap_or(0);
             let limit = arg_u64(args, 4).unwrap_or(160);
@@ -2693,6 +2715,7 @@ async fn dispatch_sessions_and_workspace(state: &Arc<DesktopHostState>, channel:
                 ("anchor_seq", anchor_seq.map(|n| n.to_string())),
                 ("after_seq", Some(after_seq.to_string())),
                 ("limit", Some(limit.to_string())),
+                ("skeleton", state.profile_supports_skeleton(&pid).then(|| "true".to_string())),
             ]);
             let mut resp = state
                 .hub_json(
@@ -2703,6 +2726,7 @@ async fn dispatch_sessions_and_workspace(state: &Arc<DesktopHostState>, channel:
                     HubAuthMode::Bearer,
                 )
                 .await?;
+            compact_timeline_events_in_value(&mut resp);
             if let Some(obj) = resp.as_object_mut() {
                 if !obj.contains_key("next_after") || obj.get("next_after").is_some_and(|v| v.is_null()) {
                     let synthesized = obj
@@ -2729,6 +2753,7 @@ async fn dispatch_sessions_and_workspace(state: &Arc<DesktopHostState>, channel:
             let resp = state.hub_json(None, Method::GET, &format!("/api/sessions/{}/search{q}", pct_encode(sid)), None, HubAuthMode::Bearer).await?;
             Ok(resp.get("results").cloned().unwrap_or_else(|| json!([])))
         }
+        "timeline:blob" => state.fetch_blob_text(arg_str(args, 0)).await,
         "timeline:subscribe" => {
             let sid = arg_str(args, 0).to_string();
             let after = arg_u64(args, 1);
@@ -2737,7 +2762,7 @@ async fn dispatch_sessions_and_workspace(state: &Arc<DesktopHostState>, channel:
             Ok(json!(true))
         }
         "timeline:unsubscribe" => {
-            state.unsubscribe_session_ws(arg_str(args, 0));
+            state.park_or_unsubscribe_session_ws(arg_str(args, 0));
             Ok(json!(true))
         }
         "timeline:view-state:get" => {
@@ -2924,7 +2949,7 @@ async fn dispatch_sessions_and_workspace(state: &Arc<DesktopHostState>, channel:
         "pins:list" => {
             let pid = scope_profile_id(args, 0);
             let resp = state
-                .hub_json(pid, Method::GET, &format!("/api/sessions/{}/pins", pct_encode(arg_str(args, 1))), None, HubAuthMode::Bearer)
+                .hub_json_revalidated(pid, &format!("/api/sessions/{}/pins", pct_encode(arg_str(args, 1))), HubAuthMode::Bearer)
                 .await?;
             Ok(resp.get("pins").cloned().unwrap_or_else(|| json!([])))
         }
@@ -3418,7 +3443,7 @@ async fn dispatch_sessions_and_workspace(state: &Arc<DesktopHostState>, channel:
                 ("limit", arg_u64(args, 2).map(|n| n.to_string())),
                 ("content_prefix", arg_opt_str(args, 3).map(String::from)),
             ]);
-            state.hub_json(None, Method::GET, &format!("/api/sessions/{}/files{q}", pct_encode(arg_str(args, 0))), None, HubAuthMode::Bearer).await
+            state.hub_json_revalidated(None, &format!("/api/sessions/{}/files{q}", pct_encode(arg_str(args, 0))), HubAuthMode::Bearer).await
         }
         "files:event" => {
             let (status, parsed) = state
@@ -3768,7 +3793,7 @@ async fn dispatch_providers_and_collab(state: &Arc<DesktopHostState>, channel: &
         }
 
         "jobs:list" => {
-            let resp = state.hub_json(None, Method::GET, "/api/jobs", None, HubAuthMode::Bearer).await?;
+            let resp = state.hub_json_revalidated(None, "/api/jobs", HubAuthMode::Bearer).await?;
             Ok(resp.get("jobs").cloned().unwrap_or_else(|| json!([])))
         }
         "jobs:runs" => {

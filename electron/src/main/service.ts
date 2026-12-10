@@ -4309,6 +4309,10 @@ export class AppService {
     return this.withScope(client => client.codeDiff(sessionId, runId))
   }
 
+  async blobText(sha256: string): Promise<{ text: string; truncated: boolean }> {
+    return this.withScope(client => client.blobText(sha256))
+  }
+
   async searchTimeline(sessionId: string, query: string, limit = 40): Promise<TimelineSearchResult[]> {
     const clean = query.trim()
     if (clean.length < 2) return []

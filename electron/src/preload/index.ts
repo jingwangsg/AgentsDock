@@ -271,6 +271,7 @@ const api: AgentsDockAPI = {
     search: (sessionId, query, limit) => ipcRenderer.invoke('timeline:search', sessionId, query, limit),
     subscribe: (sessionId, after) => ipcRenderer.invoke('timeline:subscribe', sessionId, after),
     unsubscribe: sessionId => ipcRenderer.invoke('timeline:unsubscribe', sessionId),
+    blob: sha256 => ipcRenderer.invoke('timeline:blob', sha256),
     saveViewState: (scope, state) => ipcRenderer.invoke('timeline:view-state:save', scope, state),
     getViewState: (scope, sessionId) => ipcRenderer.invoke('timeline:view-state:get', scope, sessionId)
   },

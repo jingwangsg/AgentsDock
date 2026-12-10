@@ -359,6 +359,7 @@ export function registerIpc(
   handle('timeline:search', (sessionId, query, limit) => service.searchTimeline(sessionId, query, limit))
   handle('timeline:subscribe', (sessionId, after) => service.subscribeTimeline(sessionId, after))
   handle('timeline:unsubscribe', sessionId => service.unsubscribeTimeline(sessionId))
+  handle('timeline:blob', sha256 => service.blobText(sha256))
   handle('timeline:view-state:get', (scope, sessionId) => service.viewState(scope, sessionId))
   handle('timeline:view-state:save', (scope, state) => service.saveViewState(scope, state))
   handle('diffs:get', (sessionId, runId) => service.codeDiff(sessionId, runId))

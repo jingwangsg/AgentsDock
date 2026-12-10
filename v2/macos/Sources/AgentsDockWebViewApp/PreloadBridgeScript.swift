@@ -689,6 +689,7 @@ enum PreloadBridgeScript {
               search: (sessionId, query, limit) => invoke('timeline:search', sessionId, query, limit),
               subscribe: (sessionId, after) => invoke('timeline:subscribe', sessionId, after),
               unsubscribe: sessionId => invoke('timeline:unsubscribe', sessionId),
+              blob: sha256 => invoke('timeline:blob', sha256),
               saveViewState: (scope, state) => invoke('timeline:view-state:save', scope, state),
               getViewState: (scope, sessionId) => invoke('timeline:view-state:get', scope, sessionId),
             },
