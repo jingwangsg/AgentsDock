@@ -1,5 +1,20 @@
 # Public development log
 
+## 2026-12-10 — Fix Android file download URI encoding on collision renames and special filenames
+
+- **Root causes (`mobile-react/src/lib/native-file-transfer.ts`):**
+  - When a downloaded file collided with an existing file in the chosen folder, `save()` called `file.rename(name)` with a numbered suffix containing a space (for example `"report (1).pdf"`). In `expo-file-system` on Android (`FileSystemPath.kt`), `rename()` appends the new name via `Uri.withAppendedPath` without percent-encoding spaces, so the subsequent `file.copy(directory, { overwrite: false })` constructed `JavaFile(uri)` -> `java.net.URI.create(...)` and threw `IllegalArgumentException: Illegal character in path`.
+  - Constructing the staged temporary file via `new File(directory, filename)` left RFC-2396 path-excluded characters (`[`, `]`, `^`) unencoded in `file://` URIs, which also rejected downloads on Android before copy/share.
+- **Changes:**
+  - Added `encodedChildFile(directory, filename)` in `mobile-react/src/lib/native-file-transfer.ts` to construct staged `file://` URIs as a single percent-encoded URI string (`encodeURIComponent(filename)`), avoiding `Paths.join` partial encoding while remaining valid for both Android `java.net.URI` and iOS `Foundation.URL`.
+  - Replaced `file.rename(name)` in `save()` with `encodedChildFile(stagingDirectory, name)` + `await current.move(next)` so collision retries keep strictly RFC-2396-valid `file://` URIs across repeated attempts.
+  - Updated `mobile-react/tests/file-transfer-mocks.tsx` to enforce RFC-2396 `file://` URI validation (mirroring Android `JavaFile(URI.create(...))`) and added regression coverage in `mobile-react/tests/file-transfer-actions.test.tsx` for numbered collision moves and special filenames (spaces, CJK, `[` `]`, `^`, `#`, `%`) across download and share flows.
+- **Verification:**
+  - Source commit: `43bf3d85` (merged into local `main`).
+  - Automated suites: `mobile-react` `tsc --noEmit` (0 errors), `node scripts/run-file-transfer-tests.mjs` (all behavioral transfer tests pass; collision test confirmed failing before fix with `Illegal character in path`), and `node scripts/run-history-tests.mjs src/lib/file-transfer.test.ts` (`19/19`).
+  - Real-app Android verification: built an isolated `sideloadRelease` arm64-v8a APK from the branch (`app-sideload-release.apk`, confirmed `encodedChildFile` in compiled Hermes bundle) and exercised it on an Android API 35 arm64 emulator (`-no-snapshot-save`) connected over loopback `adb reverse` to a disposable local `agentsdock-server-rs` instance. Verified first download and collision download through the real Android SAF folder picker (`genrec_hypotheses_and_experiments.pdf` -> `genrec_hypotheses_and_experiments (1).pdf`), multi-collision downloads of a special-character filename (`[v2]`, `^1`, `#2`, `%20`, spaces, CJK -> `(1)` and `(2)` with byte-exact SHA-256 matches and visible `Saved ... to the selected folder.` notices), and the native Android share sheet (`com.android.intentresolver`) resolving the decoded filename cleanly.
+  - Remaining boundaries and availability: source only on local `main`; no server update is required (mobile client fix only); physical Android device and iOS runtime were not exercised in this pass (iOS `FileSystemPath.swift` `URL` and `move` paths verified by code review and shared tests). Rebuild and install the mobile app to pick up the fix.
+
 ## 2026-12-10 — Align desktop Mirror Mode compression, skeleton blobs, caching, and warm reopen with mobile
 
 - **Root causes (`v2/crates/agentsdock-desktop-host/src/state.rs`, `ipc.rs`, `v2/crates/agentsdock-server-rs/src/jobs_daemon.rs`, `electron/src/main/server-client.ts`, `electron/src/renderer/src/components/TimelineRows.tsx`):**
