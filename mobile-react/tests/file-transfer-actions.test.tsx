@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import { act, create, type ReactTestInstance } from 'react-test-renderer'
 import { MediaGrid } from '../src/components/MediaGrid'
 import { ChatOutputsPanel } from '../src/components/ChatOutputsPanel'
+import { DeferredLoadBoundary } from '../src/components/DeferredLoadBoundary'
+import { AbsoluteFileViewerModal } from '../src/components/file-viewer/AbsoluteFileViewerModal'
 import { ArtifactFileViewerModal } from '../src/components/file-viewer/ArtifactFileViewerModal'
 import { WorkspaceFileViewerModal } from '../src/components/file-viewer/WorkspaceFileViewerModal'
 import { FileViewerContext } from '../src/components/file-viewer/FileViewerContext'
@@ -515,6 +517,157 @@ Platform.OS = 'ios'
     subscription.remove()
   }
   console.log('PASS published .canvas.tsx artifacts open Canvas rendering and titled archives surface their extension')
+}
+
+// Validation revocation and primary/second-address client replacement must never throw
+// AgentServerClientUnvalidatedError or AgentServerClientDisposedError synchronously in render
+// (which previously tripped DeferredLoadBoundary -> "File viewer unavailable").
+{
+  const makeGuardedClient = (baseURL: string, entries = [workspaceEntry]) => {
+    const state = { validated: true, disposed: false }
+    const assertValid = () => {
+      if (state.disposed) throw new Error('Agent server client has been disposed')
+      if (!state.validated) throw new Error('Agent server client has not passed server identity validation')
+    }
+    const clientStub = setTestClient({
+      fileURL: (session: string, id: string) => { assertValid(); return `${baseURL}/api/sessions/${encodeURIComponent(session)}/files/${encodeURIComponent(id)}` },
+      workspaceDownloadURL: (session: string, path: string) => { assertValid(); return `${baseURL}/api/sessions/${encodeURIComponent(session)}/workspace/download?path=${encodeURIComponent(path)}` },
+      workspacePreviewURL: (session: string, path: string) => { assertValid(); return `${baseURL}/api/sessions/${encodeURIComponent(session)}/workspace/preview?path=${encodeURIComponent(path)}` },
+      workspaceAbsolutePreviewURL: (session: string, path: string) => { assertValid(); return `${baseURL}/api/sessions/${encodeURIComponent(session)}/workspace/absolute-preview?path=${encodeURIComponent(path)}` },
+      workspaceAbsoluteDownloadURL: (session: string, path: string) => { assertValid(); return `${baseURL}/api/sessions/${encodeURIComponent(session)}/workspace/absolute-download?path=${encodeURIComponent(path)}` },
+      authHeaders: () => { assertValid(); return { Authorization: 'Bearer synthetic-test-token' } },
+      workspaceInfo: async () => { assertValid(); return { root: '/server/workspace', name: 'Workspace', read_only: false, capability_version: 5, absolute_file_transfers: true, max_text_file_bytes: 1000, max_preview_file_bytes: 10_000_000, preview_media_types: ['image/*', 'application/pdf'] } as WorkspaceInfo },
+      workspaceEntries: async () => { assertValid(); return { entries, total: entries.length, has_more: false, path: '', offset: 0, limit: 500 } },
+    })
+    Object.defineProperties(clientStub, {
+      isValidated: { configurable: true, get: () => !state.disposed && state.validated },
+      isDisposed: { configurable: true, get: () => state.disposed },
+    })
+    return { state, clientStub }
+  }
+  const fallbackNode = <text>File viewer unavailable</text>
+
+  // 1. WorkspaceFileViewerModal: open text file stays preserved when validation is revoked,
+  // and keeps stable loadText identity across a primary/second-address client swap.
+  reset()
+  const wsPrimary = makeGuardedClient('https://primary.invalid')
+  await act(async () => {
+    renderer = create(
+      <DeferredLoadBoundary resetKey="ws-text" fallback={fallbackNode}>
+        <WorkspaceFileViewerModal request={{ kind: 'workspace', sessionId: 'session-a' }} modalInsets={insets} onClose={() => {}} />
+      </DeferredLoadBoundary>,
+    )
+  })
+  await flush()
+  await click(label('Open file report.txt'))
+  await flush()
+  const initialLoadText = previewProps.loadText
+  assert.equal(previewProps.headers?.Authorization, 'Bearer synthetic-test-token')
+
+  // Revoke validation (401 / offline / backgrounding a second address): must NOT crash into boundary.
+  wsPrimary.state.validated = false
+  await act(async () => {
+    useAppStore.setState(state => ({ connected: false, validationRevision: state.validationRevision + 1 }))
+  })
+  await flush()
+  assert.doesNotMatch(rendered(), /File viewer unavailable/, 'WorkspaceFileViewerModal text view must not trip DeferredLoadBoundary when unvalidated')
+  assert.match(rendered(), /Server offline\. Your open file and unsaved edits are preserved\./)
+  assert.equal(previewProps.headers, undefined)
+  await assert.rejects(() => previewProps.loadText!(1000), /Reconnect this server/)
+
+  // Swap client (moveActiveConnection) without changing profileGeneration: old client disposed, new client active.
+  wsPrimary.state.disposed = true
+  makeGuardedClient('https://secondary.invalid')
+  await act(async () => {
+    useAppStore.setState(state => ({ connected: true, validationRevision: state.validationRevision + 1 }))
+  })
+  await flush()
+  assert.doesNotMatch(rendered(), /File viewer unavailable/, 'WorkspaceFileViewerModal must survive client swap without crashing')
+  assert.equal(previewProps.loadText, initialLoadText, 'loadText stays referentially stable so FilePreview does not wipe unsaved edits')
+  assert.equal(previewProps.headers?.Authorization, 'Bearer synthetic-test-token')
+  await close()
+
+  // 2. WorkspaceFileViewerModal: open image degrades cleanly instead of crashing when unvalidated.
+  reset()
+  const imageEntry = { name: 'photo.png', path: 'folder/photo.png', kind: 'file' as const, size: 100 }
+  const wsImg = makeGuardedClient('https://primary.invalid', [imageEntry])
+  await act(async () => {
+    renderer = create(
+      <DeferredLoadBoundary resetKey="ws-img" fallback={fallbackNode}>
+        <WorkspaceFileViewerModal request={{ kind: 'workspace', sessionId: 'session-a' }} modalInsets={insets} onClose={() => {}} />
+      </DeferredLoadBoundary>,
+    )
+  })
+  await flush()
+  await click(label('Open file photo.png'))
+  await flush()
+  assert.match(previewProps.previewURL ?? '', /\/workspace\/preview\?path=folder%2Fphoto\.png/)
+  wsImg.state.validated = false
+  await act(async () => {
+    useAppStore.setState(state => ({ connected: false, validationRevision: state.validationRevision + 1 }))
+  })
+  await flush()
+  assert.doesNotMatch(rendered(), /File viewer unavailable/, 'WorkspaceFileViewerModal image view must not trip DeferredLoadBoundary when unvalidated')
+  assert.match(rendered(), /Server unavailable/)
+  await close()
+
+  // 3. AbsoluteFileViewerModal: loaded text & image files survive validation revocation without crashing.
+  for (const path of ['/outside/notes.md', '/outside/photo.png']) {
+    reset()
+    const absClient = makeGuardedClient('https://primary.invalid')
+    await act(async () => {
+      renderer = create(
+        <DeferredLoadBoundary resetKey={`abs-${path}`} fallback={fallbackNode}>
+          <AbsoluteFileViewerModal request={{ kind: 'absolute', sessionId: 'session-a', path }} modalInsets={insets} onClose={() => {}} />
+        </DeferredLoadBoundary>,
+      )
+    })
+    await flush()
+    absClient.state.validated = false
+    await act(async () => {
+      useAppStore.setState(state => ({ connected: false, validationRevision: state.validationRevision + 1 }))
+    })
+    await flush()
+    assert.doesNotMatch(rendered(), /File viewer unavailable/, `AbsoluteFileViewerModal (${path}) must not trip DeferredLoadBoundary when unvalidated`)
+    if (path.endsWith('.png')) assert.match(rendered(), /Server unavailable/)
+    else assert.equal(previewProps.headers, undefined)
+    await close()
+  }
+
+  // 4. ArtifactFileViewerModal: reacts immediately to validationRevision bumps (even while connected=true)
+  // and picks up a replacement client without calling the disposed client.
+  reset()
+  const artPrimary = makeGuardedClient('https://primary.invalid')
+  const artImage: AgentFile = { id: 'art_img', session_id: 'session-a', filename: 'chart.png', content_type: 'image/png', size: 100 }
+  await act(async () => {
+    renderer = create(
+      <DeferredLoadBoundary resetKey="art-img" fallback={fallbackNode}>
+        <ArtifactFileViewerModal request={{ kind: 'artifacts', sessionId: 'session-a', files: [artImage], initialId: artImage.id, ownerKey: 'test' }} modalInsets={insets} onClose={() => {}} />
+      </DeferredLoadBoundary>,
+    )
+  })
+  await flush()
+  assert.match(previewProps.previewURL ?? '', /^https:\/\/primary\.invalid\//)
+  // Revoke validation while connected remains true (e.g. addressOpen flipped false): must degrade cleanly.
+  artPrimary.state.validated = false
+  await act(async () => {
+    useAppStore.setState(state => ({ validationRevision: state.validationRevision + 1 }))
+  })
+  await flush()
+  assert.doesNotMatch(rendered(), /File viewer unavailable/, 'ArtifactFileViewerModal must not trip DeferredLoadBoundary on validation revocation')
+  assert.match(rendered(), /Server unavailable/)
+  // Replace client (moveActiveConnection) while disposing the old client: must render from the new client.
+  artPrimary.state.disposed = true
+  makeGuardedClient('https://secondary.invalid')
+  await act(async () => {
+    useAppStore.setState(state => ({ validationRevision: state.validationRevision + 1 }))
+  })
+  await flush()
+  assert.doesNotMatch(rendered(), /File viewer unavailable/, 'ArtifactFileViewerModal must recover cleanly on client swap')
+  assert.match(previewProps.previewURL ?? '', /^https:\/\/secondary\.invalid\//)
+  await close()
+
+  console.log('PASS file viewers handle validation revocation and client replacement without tripping DeferredLoadBoundary')
 }
 
 console.log('All rendered file transfer behavioral tests passed')

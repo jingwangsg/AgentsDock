@@ -11,6 +11,7 @@ import {
   fileViewerCacheKey,
   inferredMobileFileContentType,
   joinWorkspacePath,
+  mobileFileViewerKind,
   mobileFileViewerLayout,
   mobileFileViewerPaneVisibility,
   parentWorkspacePath,
@@ -49,6 +50,8 @@ interface WorkspaceConnectionScope {
 export function WorkspaceFileViewerModal({ request, modalInsets, onClose }: { request: WorkspaceFileViewerRequest; modalInsets: FullscreenSafeAreaInsets; onClose: () => void }) {
   const activeProfileId = useAppStore(state => state.activeProfileId)
   const profileGeneration = useAppStore(state => state.profileGeneration)
+  // load-bearing: subscribe so validation revocation and primary/second-address client swaps re-render with the live client.
+  useAppStore(state => state.validationRevision)
   const selectedSessionId = useAppStore(state => state.selectedSessionId)
   const connected = useAppStore(state => state.connected)
   const connecting = useAppStore(state => state.connecting)
@@ -605,21 +608,25 @@ function ScopedWorkspaceFileViewer({ request, connection, modalPadding, connecti
     dismissAppKeyboard()
     void Clipboard.setStringAsync(selected.path)
   }, [selected])
+  const connectionRef = useRef(connection)
+  connectionRef.current = connection
   const loadSelectedText = useCallback(async (limit: number, options?: FilePreviewLoadOptions): Promise<LoadedFileText> => {
+    const currentConnection = connectionRef.current
     const currentSelected = selectedRef.current
     if (!currentSelected) throw new Error('No file is selected.')
+    if (!workspaceConnectionIsCurrent(currentConnection)) throw new Error('Reconnect this server to open this file.')
     if (typeof currentSelected.size === 'number' && Number.isFinite(currentSelected.size) && currentSelected.size >= 0 && currentSelected.size > limit) throw new Error(`This file exceeds the ${formatBytes(limit)} mobile editing limit.`)
     const path = currentSelected.path
-    const file = await connection.client.workspaceFile(request.sessionId, path, {
+    const file = await currentConnection.client.workspaceFile(request.sessionId, path, {
       signal: options?.signal,
       onProgress: options?.onProgress,
       expectedBytes: currentSelected.size,
       label: `Opening ${currentSelected.name}…`,
     })
-    if (!workspaceConnectionIdentityIsCurrent(connection)) throw new Error('The active server changed while opening this file.')
+    if (!workspaceConnectionIdentityIsCurrent(currentConnection)) throw new Error('The active server changed while opening this file.')
     if (selectedRef.current?.path !== path) throw new Error('Another file was selected while this file was loading.')
     return validatedWorkspaceText(file, path, limit)
-  }, [connection, request.sessionId])
+  }, [request.sessionId])
   const saveSelectedText = useCallback(async (content: string, expectedRevision: string): Promise<LoadedFileText> => {
     const currentSelected = selectedRef.current
     if (!currentSelected) throw new Error('No file is selected.')
@@ -648,10 +655,12 @@ function ScopedWorkspaceFileViewer({ request, connection, modalPadding, connecti
     }
   }, [setViewerDirty])
   const loadSelectedPDF = useCallback(async (options?: FilePreviewLoadOptions): Promise<string> => {
+    const currentConnection = connectionRef.current
     if (!selected) throw new Error('No file is selected.')
+    if (!workspaceConnectionIsCurrent(currentConnection)) throw new Error('Reconnect this server to preview this PDF.')
     const dir = new Directory(Paths.cache, 'agentsdock-preview-cache')
     dir.create({ idempotent: true, intermediates: true })
-    const destination = new ExpoFile(dir, `workspace-preview-${scopedWorkspaceCacheKey(connection, request.sessionId, selected)}.pdf`)
+    const destination = new ExpoFile(dir, `workspace-preview-${scopedWorkspaceCacheKey(currentConnection, request.sessionId, selected)}.pdf`)
     try { if (destination.exists) destination.delete() } catch { /* ignore */ }
     const expected = typeof selected.size === 'number' && selected.size > 0 ? selected.size : null
     const speed = createDownloadSpeedTracker()
@@ -659,14 +668,14 @@ function ScopedWorkspaceFileViewer({ request, connection, modalPadding, connecti
     const label = `Opening ${selected.name}…`
     options?.onProgress?.({ loadedBytes: 0, totalBytes: expected, bytesPerSecond: null, label })
     const downloaded = await readFileWithRetry(() => ExpoFile.downloadFileAsync(
-      revisionedWorkspaceURL(connection.client.workspacePreviewURL(request.sessionId, selected.path), selected.revision),
+      revisionedWorkspaceURL(currentConnection.client.workspacePreviewURL(request.sessionId, selected.path), selected.revision),
       destination,
       {
-        headers: connection.client.authHeaders(),
+        headers: currentConnection.client.authHeaders(),
         signal: options?.signal,
         idempotent: true,
         onProgress: progress => {
-          if (options?.signal?.aborted || !workspaceConnectionIsCurrent(connection)) return
+          if (options?.signal?.aborted || !workspaceConnectionIsCurrent(currentConnection)) return
           const loadedBytes = Math.max(0, Number.isFinite(progress.bytesWritten) ? progress.bytesWritten : 0)
           const totalBytes = progress.totalBytes > 0 ? progress.totalBytes : expected
           options?.onProgress?.({ loadedBytes, totalBytes, bytesPerSecond: speed.sample(loadedBytes), label })
@@ -679,12 +688,12 @@ function ScopedWorkspaceFileViewer({ request, connection, modalPadding, connecti
         options?.onProgress?.({ loadedBytes: 0, totalBytes: expected, bytesPerSecond: null, label: 'The connection dropped. Retrying…' })
       },
     })
-    if (!workspaceConnectionIsCurrent(connection)) {
+    if (!workspaceConnectionIsCurrent(currentConnection)) {
       try { if (downloaded.exists) downloaded.delete() } catch { /* ignore */ }
       throw new Error('The active server changed while opening this PDF.')
     }
     return downloaded.uri
-  }, [connection, request.sessionId, selected])
+  }, [request.sessionId, selected])
 
   const browser = <WorkspaceBrowser
     layout={layout}
@@ -707,6 +716,8 @@ function ScopedWorkspaceFileViewer({ request, connection, modalPadding, connecti
     onMore={showEntryWorkspaceActions}
     onLoadMore={() => void loadDirectory(directory, entries.length)}
   />
+  const selectedKind = selected ? mobileFileViewerKind(selected.name, inferredMobileFileContentType(selected.name)) : null
+  const previewConnectionReady = connectionAvailable && connection.client.isValidated
   const preview = selected
     ? !infoResolved
       ? infoError
@@ -716,23 +727,25 @@ function ScopedWorkspaceFileViewer({ request, connection, modalPadding, connecti
             <Pressable accessibilityRole="button" accessibilityLabel="Retry file access" onPress={() => setInfoRevision(value => value + 1)} style={[styles.previewRetry, { backgroundColor: colors.raised }]}><RefreshCw size={16} color={colors.blue} /><Text style={{ color: colors.blue, fontWeight: '700' }}>Retry</Text></Pressable>
           </View>
         : <View style={styles.previewLoading}><ActivityIndicator color={colors.blue} /><Text style={{ color: colors.muted }}>Checking file access…</Text></View>
-      : <WorkspacePreview
-          previewRevision={previewRevision}
-          entry={selected}
-          layout={layout}
-          previewURL={workspacePreviewAllowed(info, selected)
-            ? revisionedWorkspaceURL(connection.client.workspacePreviewURL(request.sessionId, selected.path), selected.revision)
-            : undefined}
-          headers={connection.client.authHeaders()}
-          loadText={loadSelectedText}
-          saveText={info && !info.read_only && info.capability_version >= 2 ? saveSelectedText : undefined}
-          maxEditableBytes={Math.min(info?.max_text_file_bytes ?? Number.MAX_SAFE_INTEGER, layout === 'pad' ? 8 * 1024 * 1024 : 2 * 1024 * 1024)}
-          onDirtyChange={setViewerDirty}
-          onEditControllerChange={setEditController}
-          onTextSaved={handleTextSaved}
-          loadLocalPreview={workspacePreviewAllowed(info, selected) ? loadSelectedPDF : undefined}
-          onDownload={downloadSelected}
-        />
+      : selectedKind === 'image' && workspacePreviewAllowed(info, selected) && !previewConnectionReady
+        ? <EmptyState title={reconnecting ? 'Verifying file access…' : 'Server unavailable'} body="Reconnect this server to preview this image." />
+        : <WorkspacePreview
+            previewRevision={previewRevision}
+            entry={selected}
+            layout={layout}
+            previewURL={selectedKind === 'image' && previewConnectionReady && workspacePreviewAllowed(info, selected)
+              ? revisionedWorkspaceURL(connection.client.workspacePreviewURL(request.sessionId, selected.path), selected.revision)
+              : undefined}
+            headers={previewConnectionReady ? connection.client.authHeaders() : undefined}
+            loadText={loadSelectedText}
+            saveText={info && !info.read_only && info.capability_version >= 2 ? saveSelectedText : undefined}
+            maxEditableBytes={Math.min(info?.max_text_file_bytes ?? Number.MAX_SAFE_INTEGER, layout === 'pad' ? 8 * 1024 * 1024 : 2 * 1024 * 1024)}
+            onDirtyChange={setViewerDirty}
+            onEditControllerChange={setEditController}
+            onTextSaved={handleTextSaved}
+            loadLocalPreview={workspacePreviewAllowed(info, selected) ? loadSelectedPDF : undefined}
+            onDownload={downloadSelected}
+          />
     : <EmptyState title="Select a file" body="Choose a workspace file to preview it without leaving the chat." />
 
   return <View onAccessibilityEscape={onClose} style={[styles.root, { backgroundColor: colors.background }, modalPadding]}>
@@ -857,7 +870,7 @@ function WorkspacePreview({ entry, layout, previewRevision, previewURL, headers,
   layout: 'phone' | 'pad'
   previewRevision: number
   previewURL?: string
-  headers: Record<string, string>
+  headers?: Record<string, string>
   loadText: (limit: number, options?: FilePreviewLoadOptions) => Promise<LoadedFileText>
   saveText?: (content: string, expectedRevision: string) => Promise<LoadedFileText>
   maxEditableBytes: number

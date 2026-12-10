@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import * as Clipboard from 'expo-clipboard'
 import { Directory, File, Paths } from 'expo-file-system'
 import { Modal, Platform, Pressable, StyleSheet, View, useWindowDimensions } from 'react-native'
@@ -29,20 +29,25 @@ export function AbsoluteFileViewerModal({ request, modalInsets, onClose }: { req
   const colors = usePalette()
   const activeProfileId = useAppStore(state => state.activeProfileId)
   const profileGeneration = useAppStore(state => state.profileGeneration)
+  // load-bearing: subscribe so validation revocation and primary/second-address client swaps re-render with the live client.
+  useAppStore(state => state.validationRevision)
   const selectedSessionId = useAppStore(state => state.selectedSessionId)
   const connected = useAppStore(state => state.connected)
   const connecting = useAppStore(state => state.connecting)
   const switchingProfileId = useAppStore(state => state.switchingProfileId)
   const connection = client
+  const connectionRef = useRef(connection)
+  connectionRef.current = connection
   const { width, height } = useWindowDimensions()
   const layout = mobileFileViewerLayout(width, height)
   const modalPadding = fullscreenModalPadding(modalInsets, Platform.OS)
   const sessionCurrent = selectedSessionId === request.sessionId
   const connectionAvailable = connected && !connecting && !switchingProfileId && connection.isValidated
-  const isCurrent = useCallback(() => (
-    capturedConnectionIsCurrent(connection, activeProfileId, profileGeneration)
+  const connectionIsCurrent = useCallback((candidate: typeof client) => (
+    capturedConnectionIsCurrent(candidate, activeProfileId, profileGeneration)
       && useAppStore.getState().selectedSessionId === request.sessionId
-  ), [activeProfileId, connection, profileGeneration, request.sessionId])
+  ), [activeProfileId, profileGeneration, request.sessionId])
+  const isCurrent = useCallback(() => connectionIsCurrent(connection), [connection, connectionIsCurrent])
   const name = request.path.split('/').at(-1) || request.path
   const contentType = inferredMobileFileContentType(name)
   const kind = mobileFileViewerKind(name, contentType)
@@ -67,36 +72,42 @@ export function AbsoluteFileViewerModal({ request, modalInsets, onClose }: { req
 
   const readsAvailable = Boolean(info && info.capability_version >= ABSOLUTE_READS_CAPABILITY_VERSION)
   const transfersAvailable = Boolean(info?.absolute_file_transfers)
-  const previewURL = info && transfersAvailable && workspacePreviewAllowed(info, { name })
+  const previewConnectionReady = connectionAvailable && connection.isValidated
+  const imagePreviewAllowed = Boolean(info && transfersAvailable && kind === 'image' && workspacePreviewAllowed(info, { name }))
+  const previewURL = imagePreviewAllowed && previewConnectionReady
     ? connection.workspaceAbsolutePreviewURL(request.sessionId, request.path)
     : undefined
   const loadText = useCallback(async (limit: number, options?: FilePreviewLoadOptions): Promise<LoadedFileText> => {
-    const file = await connection.workspaceAbsoluteFile(request.sessionId, request.path, {
+    const activeClient = connectionRef.current
+    if (!connectionIsCurrent(activeClient)) throw new Error('Reconnect this server to open this file.')
+    const file = await activeClient.workspaceAbsoluteFile(request.sessionId, request.path, {
       signal: options?.signal,
       onProgress: options?.onProgress,
       label: `Opening ${name}…`,
     })
-    if (!isCurrent()) throw new Error('The active server or chat changed while opening this file.')
+    if (!connectionIsCurrent(activeClient)) throw new Error('The active server or chat changed while opening this file.')
     return validatedAbsoluteText(file, request.path, limit)
-  }, [connection, isCurrent, name, request.path, request.sessionId])
+  }, [connectionIsCurrent, name, request.path, request.sessionId])
   const loadLocalPDF = useCallback(async (options?: FilePreviewLoadOptions): Promise<string> => {
+    const activeClient = connectionRef.current
+    if (!connectionIsCurrent(activeClient)) throw new Error('Reconnect this server to preview this PDF.')
     const dir = new Directory(Paths.cache, 'agentsdock-preview-cache')
     dir.create({ idempotent: true, intermediates: true })
-    const destination = new File(dir, `absolute-preview-${fileViewerCacheKey(connection.workspaceAbsoluteDownloadURL(request.sessionId, request.path))}.pdf`)
+    const destination = new File(dir, `absolute-preview-${fileViewerCacheKey(activeClient.workspaceAbsoluteDownloadURL(request.sessionId, request.path))}.pdf`)
     try { if (destination.exists) destination.delete() } catch { /* ignore */ }
     const speed = createDownloadSpeedTracker()
     speed.reset(0)
     const label = `Opening ${name}…`
     options?.onProgress?.({ loadedBytes: 0, totalBytes: null, bytesPerSecond: null, label })
     const downloaded = await readFileWithRetry(() => File.downloadFileAsync(
-      connection.workspaceAbsolutePreviewURL(request.sessionId, request.path),
+      activeClient.workspaceAbsolutePreviewURL(request.sessionId, request.path),
       destination,
       {
-        headers: connection.authHeaders(),
+        headers: activeClient.authHeaders(),
         signal: options?.signal,
         idempotent: true,
         onProgress: progress => {
-          if (options?.signal?.aborted || !isCurrent()) return
+          if (options?.signal?.aborted || !connectionIsCurrent(activeClient)) return
           const loadedBytes = Math.max(0, Number.isFinite(progress.bytesWritten) ? progress.bytesWritten : 0)
           const totalBytes = progress.totalBytes > 0 ? progress.totalBytes : null
           options?.onProgress?.({ loadedBytes, totalBytes, bytesPerSecond: speed.sample(loadedBytes), label })
@@ -109,12 +120,12 @@ export function AbsoluteFileViewerModal({ request, modalInsets, onClose }: { req
         options?.onProgress?.({ loadedBytes: 0, totalBytes: null, bytesPerSecond: null, label: 'The connection dropped. Retrying…' })
       },
     })
-    if (!isCurrent()) {
+    if (!connectionIsCurrent(activeClient)) {
       try { if (downloaded.exists) downloaded.delete() } catch { /* ignore */ }
       throw new Error('The active server or chat changed while opening this PDF.')
     }
     return downloaded.uri
-  }, [connection, isCurrent, name, request.path, request.sessionId])
+  }, [connectionIsCurrent, name, request.path, request.sessionId])
   const transfer = useCallback((action: FileTransferAction) => {
     dismissAppKeyboard()
     if (!transfersAvailable) {
@@ -139,6 +150,7 @@ export function AbsoluteFileViewerModal({ request, modalInsets, onClose }: { req
     </View>
   } else if (!info) body = <View style={styles.centered}><ActivityIndicator color={colors.blue} /><Text style={{ color: colors.muted }}>Checking file access…</Text></View>
   else if (!readsAvailable) body = <EmptyState title="Update AgentsServer" body="This server cannot open files outside the chat’s working directory." />
+  else if (imagePreviewAllowed && !previewConnectionReady) body = <EmptyState title={connecting || Boolean(switchingProfileId) ? 'Verifying file access…' : 'Server unavailable'} body="Reconnect this server to preview this image." />
   else {
     body = <FilePreview
       key={`${request.path}:${infoRevision}`}
@@ -147,7 +159,7 @@ export function AbsoluteFileViewerModal({ request, modalInsets, onClose }: { req
       contentType={contentType}
       layout={layout}
       previewURL={previewURL}
-      headers={connection.authHeaders()}
+      headers={previewConnectionReady ? connection.authHeaders() : undefined}
       loadText={loadText}
       loadLocalPreview={kind === 'pdf' && transfersAvailable ? loadLocalPDF : undefined}
       onDownload={() => transfer('download')}

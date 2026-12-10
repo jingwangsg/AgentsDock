@@ -42,11 +42,24 @@ export function ArtifactVideoPlayer({ file, layout, connection, registerPause, o
   onDownload: () => void
   onClose: () => void
 }) {
-  const remoteSource = useMemo<ArtifactPlatformVideoSource>(() => ({
-    uri: connection.client.fileURL(connection.sessionId, file.id),
-    headers: connection.client.authHeaders(),
-    contentType: 'progressive',
-  }), [connection, file.id])
+  const [retryCount, setRetryCount] = useState(0)
+  const remoteSource = useMemo<ArtifactPlatformVideoSource | null>(() => {
+    if (!connection.client.isValidated) return null
+    return {
+      uri: connection.client.fileURL(connection.sessionId, file.id),
+      headers: connection.client.authHeaders(),
+      contentType: 'progressive',
+    }
+  }, [connection, file.id, retryCount])
+
+  if (!remoteSource) {
+    return <VideoLoadProblem
+      message="Reconnect this server to play this video."
+      onRetry={() => setRetryCount(value => value + 1)}
+      onDownload={onDownload}
+      onClose={onClose}
+    />
+  }
 
   if (Platform.OS !== 'ios') {
     return <ArtifactPlatformVideoPlayer

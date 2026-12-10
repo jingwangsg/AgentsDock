@@ -58,6 +58,8 @@ interface ArtifactConnectionScope {
 export function ArtifactFileViewerModal({ request, modalInsets, onClose }: { request: ArtifactFileViewerRequest; modalInsets: FullscreenSafeAreaInsets; onClose: () => void }) {
   const activeProfileId = useAppStore(state => state.activeProfileId)
   const profileGeneration = useAppStore(state => state.profileGeneration)
+  // load-bearing: subscribe so validation revocation and primary/second-address client swaps re-render with the live client.
+  useAppStore(state => state.validationRevision)
   const serverURL = useAppStore(state => state.serverURL)
   const serverIdentity = useAppStore(state => state.profiles.find(value => value.id === activeProfileId)?.serverIdentity ?? null)
   const selectedSessionId = useAppStore(state => state.selectedSessionId)
@@ -467,11 +469,15 @@ function ArtifactPreview({ file, kind, layout, connection, workspacePath, worksp
   onDownload: () => void
   onClose: () => void
 }) {
+  const connectionReady = connection.client.isValidated
   const automaticPreviewAllowed = artifactAutomaticPreviewAllowed(file, kind, layout)
-  const artifactURL = connection.client.fileURL(connection.sessionId, file.id)
-  const liveImageURL = useMemo(() => automaticPreviewAllowed && workspacePath && kind === 'image' && workspaceMediaPreviewAllowed(workspaceInfo, file, kind)
+  const artifactURL = connectionReady ? connection.client.fileURL(connection.sessionId, file.id) : null
+  const liveImageURL = useMemo(() => connectionReady && automaticPreviewAllowed && workspacePath && kind === 'image' && workspaceMediaPreviewAllowed(workspaceInfo, file, kind)
     ? `${connection.client.workspacePreviewURL(connection.sessionId, workspacePath)}&opened=${Date.now()}`
-    : null, [automaticPreviewAllowed, connection, file, kind, workspaceInfo, workspacePath])
+    : null, [automaticPreviewAllowed, connection, connectionReady, file, kind, workspaceInfo, workspacePath])
+  if (!connectionReady || !artifactURL) {
+    return <EmptyState title="Server unavailable" body="Reconnect this server to preview chat files." />
+  }
   if (kind === 'video') {
     return <ArtifactVideoPlayer
       file={file}
