@@ -157,10 +157,23 @@ pub fn invalidate_catalog_cache() {
 }
 
 pub fn record_runtime_success(backend: &str) {
-    RUNTIME_STATUS.write().insert(backend.trim().to_ascii_lowercase(), RuntimeErrorState {
+    let key = backend.trim().to_ascii_lowercase();
+    RUNTIME_STATUS.write().insert(key.clone(), RuntimeErrorState {
         status_override: Some("ready".into()), last_error: None, last_error_at: None,
     });
-    *CATALOG_CACHE.write() = None;
+    let already_ready = CATALOG_CACHE.read().as_ref().is_some_and(|(_, payload, _)| {
+        payload
+            .get("backends")
+            .and_then(|b| b.get(&key))
+            .and_then(|entry| entry.get("diagnostic"))
+            .is_some_and(|diag| {
+                diag.get("status").and_then(|v| v.as_str()) == Some("ready")
+                    && diag.get("last_error").is_none_or(|v| v.is_null())
+            })
+    });
+    if !already_ready {
+        *CATALOG_CACHE.write() = None;
+    }
 }
 
 pub fn record_runtime_failure(backend: &str, error: &str, spawn_failure: bool, auth_failure: Option<bool>) {
@@ -1187,20 +1200,25 @@ pub fn spawn_background_prewarm() {
 }
 
 pub fn cached_backend_diagnostic(backend: &str) -> Option<Value> {
-    if hub_socket_changed_since_cache() {
+    let socket_changed = hub_socket_changed_since_cache();
+    if socket_changed {
+        // load-bearing: keep serving the warm diagnostic while the background refresh probes
+        // the rotated Hub auth socket so `/api/health` never flashes a false "Not checked"
+        // banner on live remote chats during SSH relay reconnects.
         trigger_background_refresh();
-        return None;
     }
     let guard = CATALOG_CACHE.read();
     if let Some((at, payload, _)) = guard.as_ref() {
-        if catalog_is_degraded(payload) && at.elapsed() >= CATALOG_DEGRADED_CACHE_TTL {
+        if !socket_changed && catalog_is_degraded(payload) && at.elapsed() >= CATALOG_DEGRADED_CACHE_TTL {
             trigger_background_refresh();
         }
         return payload.get("backends")?.get(backend)?.get("diagnostic").cloned();
     }
     drop(guard);
     #[cfg(not(test))]
-    trigger_background_refresh();
+    if !socket_changed {
+        trigger_background_refresh();
+    }
     if backend == "gemini" {
         return LAST_READY_GEMINI_CATALOG
             .read()
@@ -1568,5 +1586,43 @@ printf 'gemini-4-neon-high\tGemini 4 Neon (High)\n'
 
         invalidate_catalog_cache();
         assert!(LAST_READY_GEMINI_CATALOG.read().is_none());
+    }
+
+    #[test]
+    fn cached_diagnostic_survives_hub_socket_rotation_and_warm_ready_success() {
+        invalidate_catalog_cache();
+        let healthy = json!({
+            "generated_at": "2026-12-10T10:00:00Z",
+            "backends": {
+                "gemini": {
+                    "available": true,
+                    "diagnostic": {
+                        "backend": "gemini",
+                        "status": "ready",
+                        "available": true,
+                        "installed": true,
+                        "authenticated": true,
+                        "message": "Signed in through the hub.",
+                        "checked_at": "2026-12-10T10:00:00Z"
+                    }
+                }
+            }
+        });
+        let bytes = axum::body::Bytes::from(serde_json::to_vec(&healthy).unwrap());
+        // Simulate a stale cached socket signature (different from any live Hub auth socket).
+        *CATALOG_HUB_SOCKET_SIG.write() = Some((999_999_999, 123_456_789));
+        *CATALOG_CACHE.write() = Some((Instant::now(), healthy.clone(), bytes));
+        let diag = cached_backend_diagnostic("gemini")
+            .expect("warm ready diagnostic must remain served during socket rotation refresh");
+        assert_eq!(diag["status"], "ready");
+
+        // Completing a healthy Gemini turn must not wipe an already-ready catalog cache.
+        record_runtime_success("gemini");
+        assert!(CATALOG_CACHE.read().is_some(), "warm ready catalog should stay populated after clean turn");
+        let diag_after = cached_backend_diagnostic("gemini").expect("ready diagnostic still cached");
+        assert_eq!(diag_after["status"], "ready");
+
+        invalidate_catalog_cache();
+        *CATALOG_HUB_SOCKET_SIG.write() = None;
     }
 }

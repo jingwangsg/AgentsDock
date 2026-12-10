@@ -91,3 +91,56 @@ test('a ready Antigravity CLI showing a chat timeout renders Latest chat error w
   assert.doesNotMatch(rendered, /\bReady\b/)
   assert.doesNotMatch(rendered, /\bRecheck\b/)
 })
+
+test('a live Antigravity chat hides passive Not checked notices and ignores shallow unknown health over ready catalog', async () => {
+  // 1) Even with no catalog yet, an actively running Antigravity chat never flashes "Not checked".
+  resetComponentStore({
+    health: {
+      ok: true,
+      capabilities: { gemini_backend: { available: true, version: 1 } },
+      runtimes: {
+        gemini: {
+          backend: 'gemini',
+          status: 'unknown',
+          available: false,
+          installed: true,
+          message: 'Antigravity CLI is installed; checking Hub provider login.',
+          checked_at: '2026-12-10T13:25:00Z',
+        },
+      },
+    },
+    runtime: null,
+    activeSessionIds: new Set(['s1']),
+    snapshots: { s1: { events: [] } },
+    refreshRuntime: async () => {},
+  } as never)
+  await act(async () => { tree = create(<RuntimeHealthNotice backend="gemini" sessionId="s1" />) })
+  assert.equal(tree!.toJSON(), null)
+
+  // 2) A newer shallow health "unknown" snapshot must never override a verified "ready" catalog diagnostic.
+  await act(async () => {
+    useAppStore.setState({
+      activeSessionIds: new Set(),
+      runtime: {
+        backends: {
+          gemini: {
+            available: true,
+            default_model: 'gemini-4-neon',
+            models: [{ value: 'gemini-4-neon', label: 'Gemini 4 Neon' }],
+            efforts: [],
+            diagnostic: {
+              backend: 'gemini',
+              status: 'ready',
+              available: true,
+              installed: true,
+              authenticated: true,
+              message: 'Signed in through the hub.',
+              checked_at: '2026-12-10T13:00:00Z',
+            },
+          },
+        },
+      },
+    } as never)
+  })
+  assert.equal(tree!.toJSON(), null)
+})

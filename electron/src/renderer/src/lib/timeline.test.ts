@@ -4257,4 +4257,41 @@ describe('legacy persisted reasoning_delta and reasoning_done', () => {
     expect(normalized[0]).toMatchObject({ id: 'event-2', type: 'reasoning_summary', text: 'Authoritative' })
     expect(normalized[1]).toMatchObject({ id: 'event-4', type: 'reasoning_summary', phase: 'summary', text: '**Bold** `code`' })
   })
+
+  it('hides persisted recovered transient Antigravity 502 bubbles while keeping permanent errors visible', () => {
+    const liveEvents = [
+      event(1, 'turn_started', { backend: 'gemini', run_id: 'r-live-502', prompt: 'Generate report' }),
+      event(2, 'reasoning_summary', { backend: 'gemini', run_id: 'r-live-502', phase: 'summary', text: '**Building Interactive HTML**' }),
+      event(3, 'assistant_text', {
+        backend: 'gemini',
+        run_id: 'r-live-502',
+        delta: true,
+        item_id: 'gemini-text-2',
+        text: '\n⚠️ agent executor error: generating and executing: Error 502, Message: NVIDIA Inference Hub is unavailable., Status: , Details: []'
+      }),
+      event(4, 'reasoning_summary', { backend: 'gemini', run_id: 'r-live-502', phase: 'summary', text: '**Generating Interactive Report**' })
+    ]
+    const liveRendered = renderTimelineItems(projectTimeline(liveEvents, [], { backend: 'gemini' }))
+    expect(liveRendered.filter(row => row.kind === 'message' && row.role === 'assistant')).toHaveLength(0)
+    const progress = liveRendered.filter(row => row.kind === 'progress')
+    expect(progress).toHaveLength(1)
+    expect(progress[0].kind === 'progress' && progress[0].active).toBe(true)
+    expect(progress[0].kind === 'progress' && progress[0].events).toHaveLength(2)
+
+    const permEvents = [
+      event(1, 'turn_started', { backend: 'gemini', run_id: 'r-perm-400', prompt: 'Bad request' }),
+      event(2, 'assistant_text', {
+        backend: 'gemini',
+        run_id: 'r-perm-400',
+        delta: true,
+        item_id: 'gemini-text-1',
+        text: '⚠ agent executor error: generating and executing: Error 400, Message: NVIDIA Inference Hub rejected the Gemini request.'
+      }),
+      event(3, 'turn_finished', { backend: 'gemini', run_id: 'r-perm-400', result_text: '' })
+    ]
+    const permRendered = renderTimelineItems(projectTimeline(permEvents, [], { backend: 'gemini' }))
+    const permMessages = permRendered.filter(row => row.kind === 'message' && row.role === 'assistant')
+    expect(permMessages).toHaveLength(1)
+    expect(permMessages[0].kind === 'message' && permMessages[0].event.text).toContain('Error 400')
+  })
 })

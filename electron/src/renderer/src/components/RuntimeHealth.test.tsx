@@ -762,4 +762,31 @@ describe('10-second sustained failure delay across all models', () => {
     act(() => { vi.advanceTimersByTime(1) })
     expect(screen.getByText('Server B Codex error.')).toBeInTheDocument()
   })
+
+  it('suppresses passive Not checked notices while a Gemini chat is actively running', () => {
+    vi.useFakeTimers()
+    useAppStore.setState({
+      activeProfileId: 'profile-a',
+      profileGeneration: 1,
+      activeSessionIds: new Set(['gemini-live']),
+      health: {
+        ok: true,
+        capabilities: { gemini_backend: { available: true, version: 1 } },
+        runtimes: {
+          gemini: {
+            backend: 'gemini',
+            status: 'unknown',
+            available: false,
+            installed: true,
+            message: 'Antigravity CLI is installed; checking Hub provider login.',
+          },
+        },
+      },
+      runtimeCatalog: null,
+      snapshots: {},
+    })
+    const { container } = render(<RuntimeHealthNotice backend="gemini" sessionId="gemini-live" />)
+    act(() => { vi.advanceTimersByTime(RUNTIME_WARNING_DELAY_MS * 3) })
+    expect(container).toBeEmptyDOMElement()
+  })
 })

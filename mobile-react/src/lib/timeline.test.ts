@@ -2133,3 +2133,40 @@ console.log('timeline projection regressions passed')
     `truncated Codex delta replay must reconcile with turn_finished snapshot, got ${JSON.stringify(truncatedRows.map(rowText))}`,
   )
 }
+
+{
+  // Recovered transient Antigravity 502 warning banners persisted in history must not split reasoning traces
+  // into a fake Assistant message, while permanent Error 400 and ordinary `⚠` prose remain visible.
+  const gemini = { backend: 'gemini' as const, run_id: 'gemini-502-live' }
+  const liveRows = projectTimeline([
+    event(1, 'turn_started', { ...gemini, prompt: 'Generate report' }),
+    event(2, 'reasoning_summary', { ...gemini, phase: 'summary', text: '**Building Interactive HTML**' }),
+    event(3, 'assistant_text', {
+      ...gemini,
+      delta: true,
+      item_id: 'gemini-text-2',
+      text: '\n⚠️ agent executor error: generating and executing: Error 502, Message: NVIDIA Inference Hub is unavailable., Status: , Details: []',
+    }),
+    event(4, 'reasoning_summary', { ...gemini, phase: 'summary', text: '**Generating Interactive Report**' }),
+  ], [], 'gemini')
+  const assistantRows = liveRows.filter(row => row.kind === 'message' && row.role === 'assistant')
+  const traceRows = liveRows.filter(row => row.kind === 'trace')
+  assert(assistantRows.length === 0, `recovered transient 502 banner must not render as an assistant bubble, got ${assistantRows.length}`)
+  assert(traceRows.length === 1 && traceRows[0].active === true && traceRows[0].events.length === 2,
+    `reasoning before and after recovered 502 must stay in one live trace, got ${traceRows.length} trace(s)`)
+
+  const permanentRows = projectTimeline([
+    event(1, 'turn_started', { ...gemini, run_id: 'gemini-400', prompt: 'Bad request' }),
+    event(2, 'assistant_text', {
+      ...gemini,
+      run_id: 'gemini-400',
+      delta: true,
+      item_id: 'gemini-text-1',
+      text: '⚠ agent executor error: generating and executing: Error 400, Message: NVIDIA Inference Hub rejected the Gemini request.',
+    }),
+    event(3, 'turn_finished', { ...gemini, run_id: 'gemini-400', result_text: '' }),
+  ], [], 'gemini')
+  const permanentAssistant = permanentRows.filter(row => row.kind === 'message' && row.role === 'assistant')
+  assert(permanentAssistant.length === 1 && rowText(permanentAssistant[0]).includes('Error 400'),
+    'permanent Error 400 banner must remain visible')
+}

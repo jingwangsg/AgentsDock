@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { AlertTriangle, CircleCheck, CircleHelp, CircleX, RefreshCw, Skull } from 'lucide-react-native'
 import { Pressable, StyleSheet, View } from 'react-native'
 import type { Backend, Event, RuntimeDiagnostic } from '../types'
@@ -10,10 +10,13 @@ import { client, useAppStore } from '../store/useAppStore'
 import { usePalette } from '../theme'
 import { Text, TextInput } from './AppText'
 
+export const RUNTIME_UNKNOWN_WARNING_DELAY_MS = 10_000
+
 export function RuntimeHealthNotice({ backend, sessionId }: { backend: Backend; sessionId: string }) {
   const health = useAppStore(state => state.health)
   const runtime = useAppStore(state => state.runtime)
   const events = useAppStore(state => state.snapshots[sessionId]?.events)
+  const isRunning = useAppStore(state => state.activeSessionIds?.has(sessionId) ?? false)
   const refresh = useAppStore(state => state.refreshRuntime)
   const diagnostic = runtimeDiagnosticFor(health, runtime, backend)
   const chatError = latestChatRunError(events, backend)
@@ -24,6 +27,17 @@ export function RuntimeHealthNotice({ backend, sessionId }: { backend: Backend; 
     && (((diagnostic.status === 'unknown' || diagnostic.status === 'unauthenticated') && !diagnostic.oauth_token_configured)
       || /authentication_(?:failed|error)|failed to authenticate|not authenticated/i.test(chatError))
   const unavailable = backend === 'gemini' ? runtimeSelectionError(health, runtime, backend) : backend === 'cursor' && !cursorBackendAvailable(health, runtime) ? cursorBackendUnavailableReason(health, runtime) : null
+  const passiveUnknown = !chatError && !unavailable && !tokenNeeded && diagnostic?.status === 'unknown'
+  const [unknownRevealed, setUnknownRevealed] = useState(false)
+  useEffect(() => {
+    if (!passiveUnknown || isRunning) {
+      setUnknownRevealed(false)
+      return
+    }
+    const timer = setTimeout(() => setUnknownRevealed(true), RUNTIME_UNKNOWN_WARNING_DELAY_MS)
+    return () => clearTimeout(timer)
+  }, [passiveUnknown, isRunning, backend, sessionId])
+  if (passiveUnknown && (isRunning || !unknownRevealed)) return null
   const providerNeedsAttention = unavailable || Boolean(diagnostic && diagnostic.status !== 'ready')
   if (!chatError && !providerNeedsAttention && !tokenNeeded) return null
   return <>

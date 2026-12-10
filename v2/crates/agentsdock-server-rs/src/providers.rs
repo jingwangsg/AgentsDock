@@ -285,11 +285,26 @@ pub fn runtime_diagnostic_for(backend: &str, checked_at: &str) -> serde_json::Va
 
     // On Hub-authenticated remotes, provider credentials live on the Hub rather than
     // local disk; before the catalog probe finishes, report "unknown" rather than a
-    // false "unauthenticated" error.
+    // false "unauthenticated" error — unless a live turn already proved the provider ready.
     if available_bin
         && matches!(backend, "gemini" | "codex" | "cursor")
         && crate::hub_provider_auth::hub_provider_install().is_some()
     {
+        if err_state.status_override.as_deref() == Some("ready") {
+            return serde_json::json!({
+                "backend": backend,
+                "status": "ready",
+                "available": true,
+                "installed": true,
+                "authenticated": true,
+                "version": version,
+                "message": format!("{label} is installed and ready."),
+                "action": serde_json::Value::Null,
+                "checked_at": checked_at,
+                "last_error": err_state.last_error,
+                "last_error_at": err_state.last_error_at,
+            });
+        }
         return serde_json::json!({
             "backend": backend,
             "status": "unknown",
@@ -2898,7 +2913,7 @@ fn spawn_provider_turn_inner(
                                     if record_watchdog {
                                         watchdog.record_activity(std::time::Instant::now());
                                     }
-                                    for ev in batch_events {
+                                    for mut ev in batch_events {
                                         if ev.event_type == "assistant_text" || ev.event_type == "assistant_message" {
                                             if let Some(ref t) = ev.text {
                                                 if !attempt_text_acc.is_empty()
@@ -2908,6 +2923,22 @@ fn spawn_provider_turn_inner(
                                                     attempt_text_acc.push('\n');
                                                 }
                                                 attempt_text_acc.push_str(t);
+                                            }
+                                            if backend == Backend::Gemini {
+                                                if let Some(ref t) = ev.text {
+                                                    let total_lines = t.lines().count();
+                                                    let filtered: Vec<&str> = t
+                                                        .lines()
+                                                        .filter(|line| gemini_transient_error_label(line, true).is_none())
+                                                        .collect();
+                                                    if filtered.len() != total_lines {
+                                                        let joined = filtered.join("\n");
+                                                        if joined.trim().is_empty() {
+                                                            continue;
+                                                        }
+                                                        ev.text = Some(joined);
+                                                    }
+                                                }
                                             }
                                             if backend != Backend::Gemini
                                                 || ev.text.as_deref().and_then(|t| gemini_transient_error_label(t, true)).is_none()

@@ -67,6 +67,7 @@ export interface ProgressItem {
   throughSeq?: number
   startedAt?: string
   finishedAt?: string
+  failedAt?: string
   stoppedAt?: string
   /** Explicit terminal arrival, including stops with no assistant output. */
   terminalSeq?: number
@@ -109,6 +110,7 @@ export interface TurnItem {
   files: AgentFile[]
   startedAt?: string
   finishedAt?: string
+  failedAt?: string
   stoppedAt?: string
   /** Presentation boundary only; never changes provider/run ownership. */
   terminalSeq?: number
@@ -765,6 +767,7 @@ export class TimelineProjector {
         if (existingTurn) {
           const finished = this.writableTurn(existingTurn)
           finished.finishedAt = event.ts
+          finished.failedAt ||= event.ts
           finished.terminalSeq = event.seq
           this.assistantByTurn.delete(finished.key)
           if (this.activeTurn?.id === finished.id) this.activeTurn = null
@@ -780,6 +783,10 @@ export class TimelineProjector {
         const seen = this.errorMessagesByRun.get(runId) ?? new Set<string>()
         if (normalizedError) seen.add(normalizedError)
         this.errorMessagesByRun.set(runId, seen)
+        const existingTurn = this.turnByRun.get(runId)
+        if (existingTurn && !existingTurn.failedAt) {
+          this.writableTurn(existingTurn).failedAt = event.ts
+        }
       }
       this.addItem({ kind: 'system', id: `event:${event.id}`, key: `event:${event.id}`, seq: event.seq, event })
       return
@@ -2225,10 +2232,17 @@ function renderTimelineItem(item: TimelineItem): RenderTimelineItem[] {
       })
     }
   }
-  const finalAssistantEvents = item.assistant.filter(event => !isPublicCommentary(event))
+  const assistantEvents = item.backend === 'gemini'
+    ? stripRecoveredGeminiTransientBanners(
+      item.assistant,
+      item.trace,
+      Boolean((item.finishedAt && !item.stoppedAt) || item.failedAt),
+    )
+    : item.assistant
+  const finalAssistantEvents = assistantEvents.filter(event => !isPublicCommentary(event))
   const sourceEvents = deduplicateEvents([
     ...item.trace,
-    ...item.assistant.filter(isPublicCommentary)
+    ...assistantEvents.filter(isPublicCommentary)
   ])
   // An earlier answer is not evidence that later work is finished. Native
   // goals and reconstructed provider history can both continue in one run.
@@ -2330,6 +2344,72 @@ export function activityEventSequence(event: Event, finals: Event[] = []): numbe
   return event.seq
 }
 
+const GEMINI_EXECUTOR_ERROR_LINE = /^\s*⚠\ufe0f?\s*agent executor error:\s*(.+)$/i
+const GEMINI_TRANSIENT_BANNER_LINE = /^\s*⚠\ufe0f?\s*(there was a network issue connecting to the server,?\s*please try again\.?|our servers are experiencing high traffic right now,?\s*please try again(?: in a minute)?\.?|limit of concurrent requests reached(?:\s*\(\d+\))?,?\s*try again later\.?|temporary network error[^.\n]*\.?\s*please try again\.?|(?:model|service)(?:\s+is)?\s+(?:currently\s+|temporarily\s+)?(?:unavailable|overloaded)(?:[^.\n]{0,80}\.?)?|error\s*(?:429|500|502|503|504)\b.+|generating and executing:\s*.+)\s*$/i
+const GEMINI_PERMANENT_ERROR = /\b(?:error\s*(?:400|401|403|404|422)|budget_exceeded|budget\b.*exhausted|authentication required|invalid_argument|permission_denied|unauthenticated|expected (?:pending )?tool step|not found in map|request would have ended on a model turn|exceeds the output limit|invalid conversation id|invalid antigravity|rejected the gemini request|requires a valid hub credential|cannot access the requested inference hub model)\b/i
+const GEMINI_TRANSIENT_ERROR = /\b(?:error\s*(?:429|500|502|503|504)|502 bad gateway|503 service unavailable|504 gateway timeout|429 too many requests|500 internal server error|nvidia inference hub is unavailable|rate limit|overloaded|service unavailable|bad gateway|gateway timeout|internal server error|temporarily unavailable|unavailable|deadline[_ ]exceeded|resource_exhausted|too many requests|timed out|timeout|network issue|temporary network error|high traffic|concurrent requests|closed its connection|connection reset|connection closed|broken pipe|stream closed|socket hang up|eof)\b/i
+
+function isTransientGeminiWarningBannerLine(line: string): boolean {
+  const trimmed = line.trim()
+  if (!trimmed.startsWith('⚠')) return false
+  const match = GEMINI_EXECUTOR_ERROR_LINE.exec(trimmed) ?? GEMINI_TRANSIENT_BANNER_LINE.exec(trimmed)
+  if (!match) return false
+  const detail = match[1].trim()
+  return Boolean(detail) && !GEMINI_PERMANENT_ERROR.test(detail) && GEMINI_TRANSIENT_ERROR.test(detail)
+}
+
+function stripRecoveredGeminiTransientBanners(
+  assistant: Event[],
+  trace: Event[],
+  turnSettledOrFailed: boolean,
+): Event[] {
+  if (!assistant.some(event => event.type === 'assistant_text' && Boolean(event.text?.includes('⚠')))) {
+    return assistant
+  }
+  let latestActivitySeq = -1
+  for (const event of trace) {
+    if (
+      event.type === 'reasoning_summary'
+      || event.type === 'reasoning_text'
+      || event.type === 'reasoning_delta'
+      || event.type === 'tool_started'
+      || event.type === 'tool_finished'
+    ) {
+      latestActivitySeq = Math.max(latestActivitySeq, eventEndSeq(event))
+    }
+  }
+  for (const event of assistant) {
+    if (event.type !== 'assistant_text') {
+      latestActivitySeq = Math.max(latestActivitySeq, eventEndSeq(event))
+      continue
+    }
+    const text = event.text ?? ''
+    if (!text.includes('⚠') || text.split('\n').some(line => line.trim() && !isTransientGeminiWarningBannerLine(line))) {
+      latestActivitySeq = Math.max(latestActivitySeq, eventEndSeq(event))
+    }
+  }
+  const filtered: Event[] = []
+  for (const event of assistant) {
+    if (event.type !== 'assistant_text' || !event.text?.includes('⚠')) {
+      filtered.push(event)
+      continue
+    }
+    if (!turnSettledOrFailed && latestActivitySeq <= eventEndSeq(event)) {
+      filtered.push(event)
+      continue
+    }
+    const lines = event.text.split('\n')
+    const kept = lines.filter(line => !isTransientGeminiWarningBannerLine(line))
+    if (kept.length === lines.length) {
+      filtered.push(event)
+      continue
+    }
+    const remaining = kept.join('\n').trim()
+    if (remaining) filtered.push({ ...event, text: remaining })
+  }
+  return filtered
+}
+
 function runPresentationSegments(events: Event[], finals: Event[], orderingFinalEvents?: Event[]): { events: Event[]; finals: Event[]; after?: Event }[] {
   const orderedEvents = orderingFinalEvents
     ? [...events].sort((left, right) => activityEventSequence(left, orderingFinalEvents) - activityEventSequence(right, orderingFinalEvents) || left.seq - right.seq)
@@ -2418,7 +2498,7 @@ function timelineItemEqual(a: TimelineItem, b: TimelineItem): boolean {
   }
   if (a.kind === 'turn' && b.kind === 'turn') {
     return a.user === b.user && a.startedAt === b.startedAt && a.finishedAt === b.finishedAt &&
-      a.stoppedAt === b.stoppedAt && a.terminalSeq === b.terminalSeq &&
+      a.failedAt === b.failedAt && a.stoppedAt === b.stoppedAt && a.terminalSeq === b.terminalSeq &&
       a.afterSeq === b.afterSeq && a.throughSeq === b.throughSeq &&
       a.providerThreadId === b.providerThreadId && a.backend === b.backend &&
       a.purpose === b.purpose && sameReferences(a.assistant, b.assistant) &&

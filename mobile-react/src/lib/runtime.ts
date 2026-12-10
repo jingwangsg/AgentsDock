@@ -9,6 +9,9 @@ export function runtimeDiagnosticFor(
   const fromCatalog = catalog?.backends?.[backend]?.diagnostic ?? null
   if (!fromHealth) return fromCatalog
   if (!fromCatalog) return fromHealth
+  // A shallow unprobed /api/health "unknown" snapshot must never override a concrete catalog verdict.
+  if (fromHealth.status === 'unknown' && fromCatalog.status !== 'unknown') return fromCatalog
+  if (fromCatalog.status === 'unknown' && fromHealth.status === 'ready') return fromHealth
   const healthTime = Date.parse(fromHealth.checked_at ?? '')
   const catalogTime = Date.parse(fromCatalog.checked_at ?? '')
   return Number.isFinite(catalogTime) && (!Number.isFinite(healthTime) || catalogTime > healthTime) ? fromCatalog : fromHealth

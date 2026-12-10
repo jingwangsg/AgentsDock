@@ -77758,7 +77758,10 @@ async def run_gemini(
         consecutive_retries = 0
         while True:
             block_offset = turn.block
-            turn = gemini_agent_client.AcpTurn(secrets=tuple(base_protected))
+            turn = gemini_agent_client.AcpTurn(
+                secrets=tuple(base_protected),
+                suppress_line=lambda line: gemini_transient_error_label(line, require_executor_prefix=True) is not None,
+            )
             turn.block = block_offset
             result = {}
             attempt_tool_finished = False
@@ -78042,7 +78045,7 @@ async def run_gemini(
                     attempt_failure = "The model declined to answer."
                 elif not stopped:
                     await flush_turn_events()
-                    retry_reason = gemini_transient_error_label("".join(turn.parts), require_executor_prefix=True)
+                    retry_reason = gemini_transient_error_label(turn.raw_text, require_executor_prefix=True)
             except asyncio.CancelledError:
                 stopped = True
                 raise

@@ -303,6 +303,10 @@ class GeminiSelfRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(finished[0]["is_error"])
         self.assertIn("Recovered cleanly.", finished[0]["result_text"])
         self.assertNotIn("agent executor error", finished[0]["result_text"])
+        assistant_texts = [e.get("text", "") for e in self.captured_events if e["type"] == "assistant_text"]
+        self.assertTrue(any("Waiting for benchmark." in t for t in assistant_texts))
+        self.assertTrue(any("Recovered cleanly." in t for t in assistant_texts))
+        self.assertFalse(any("agent executor error" in t for t in assistant_texts))
         self.assertFalse([e for e in self.captured_events if e["type"] == "error"])
         notices = [e for e in self.captured_events if e["type"] == "reasoning_summary" and e.get("phase") == "commentary"]
         self.assertEqual(len(notices), 1)
@@ -326,6 +330,8 @@ class GeminiSelfRecoveryTests(unittest.IsolatedAsyncioTestCase):
         await self._run_turn("permanent_400", "Bad request")
         self.assertEqual(len(self._calls("session/resume")), 0)
         self.assertEqual(len(self._calls("session/prompt")), 1)
+        assistant_texts = [e.get("text", "") for e in self.captured_events if e["type"] == "assistant_text"]
+        self.assertTrue(any("Error 400" in t for t in assistant_texts))
 
     async def test_retry_exhaustion_fails_cleanly_after_bounded_retries(self):
         await self._run_turn("always_502_no_progress", "Outage test")
@@ -334,6 +340,8 @@ class GeminiSelfRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(finished[0]["is_error"])
         self.assertIn("2 retries in a row made no progress", finished[0]["message"])
         self.assertEqual(len(self._calls("session/prompt")), 3)
+        assistant_texts = [e.get("text", "") for e in self.captured_events if e["type"] == "assistant_text"]
+        self.assertFalse(any("agent executor error" in t for t in assistant_texts))
 
     async def test_network_issue_banner_auto_recovers_and_bounds_no_progress_retries(self):
         await self._run_turn("network_issue_then_ok", "Implement hybrid engine")
@@ -342,6 +350,8 @@ class GeminiSelfRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(finished[0]["is_error"])
         self.assertIn("Continued after network blip.", finished[0]["result_text"])
         self.assertNotIn("network issue connecting to the server", finished[0]["result_text"])
+        assistant_texts = [e.get("text", "") for e in self.captured_events if e["type"] == "assistant_text"]
+        self.assertFalse(any("network issue connecting to the server" in t for t in assistant_texts))
         notices = [e for e in self.captured_events if e["type"] == "reasoning_summary" and e.get("phase") == "commentary"]
         self.assertEqual(len(notices), 1)
         self.assertIn("network issue", notices[0]["text"])

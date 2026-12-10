@@ -2204,11 +2204,18 @@ struct AcpTurnProjector {
     secrets: Vec<String>,
     block: usize,
     text_open: bool,
+    text_part_block: Option<usize>,
     thought_id: Option<String>,
     thought_after_seq: Option<i64>,
     thought_buf: String,
     text_suffix: String,
     thought_suffix: String,
+    at_line_start: bool,
+    pending_leading_ws: String,
+    pending_warning_line: Option<String>,
+    emitted_visible_in_block: bool,
+    suppressed_in_block: bool,
+    need_newline_after_suppress: bool,
     total_output_bytes: usize,
     goal_status: Option<&'static str>,
     calls: HashMap<String, serde_json::Value>,
@@ -2227,11 +2234,18 @@ impl AcpTurnProjector {
             secrets: secrets.into_iter().filter(|s| !s.is_empty()).collect(),
             block: block_offset,
             text_open: false,
+            text_part_block: None,
             thought_id: None,
             thought_after_seq: None,
             thought_buf: String::new(),
             text_suffix: String::new(),
             thought_suffix: String::new(),
+            at_line_start: true,
+            pending_leading_ws: String::new(),
+            pending_warning_line: None,
+            emitted_visible_in_block: false,
+            suppressed_in_block: false,
+            need_newline_after_suppress: false,
             total_output_bytes: 0,
             goal_status: None,
             calls: HashMap::new(),
@@ -2296,18 +2310,29 @@ impl AcpTurnProjector {
         combined
     }
 
-    fn emit_text_event(&mut self, clean: String) -> Event {
+    fn record_attempt_text(&mut self, raw: &str) {
+        if raw.is_empty() {
+            return;
+        }
         if !self.attempt_text_acc.is_empty()
             && !self.attempt_text_acc.ends_with('\n')
-            && clean.trim_start().starts_with('⚠')
+            && raw.trim_start().starts_with('⚠')
         {
             self.attempt_text_acc.push('\n');
         }
-        self.attempt_text_acc.push_str(&clean);
-        if let Some(last) = self.parts.last_mut() {
-            last.push_str(&clean);
+        self.attempt_text_acc.push_str(raw);
+    }
+
+    fn emit_visible_text_event(&mut self, clean: String) -> Event {
+        if self.text_part_block == Some(self.block) {
+            if let Some(last) = self.parts.last_mut() {
+                last.push_str(&clean);
+            } else {
+                self.parts.push(clean.clone());
+            }
         } else {
             self.parts.push(clean.clone());
+            self.text_part_block = Some(self.block);
         }
         let item_id = format!("gemini-text-{}", self.block);
         Event {
@@ -2321,13 +2346,135 @@ impl AcpTurnProjector {
         }
     }
 
+    fn finish_warning_line(&mut self, ws: &str, line: &str, had_newline: bool, emit_buf: &mut String) {
+        self.record_attempt_text(ws);
+        self.record_attempt_text(line);
+        // load-bearing: agy acp emits transient cascade failures (HTTP 502/503/504/429,
+        // network/high-traffic banners) as `agent_message_chunk` text before either self-retrying
+        // or returning so AgentsServer retries with `"go on"`. Recording the raw line in
+        // `attempt_text_acc` preserves retry detection while omitting transient banners from
+        // user-facing `assistant_text` bubbles. Permanent errors (400/422) and ordinary `⚠` prose
+        // still stream normally.
+        if gemini_transient_error_label(line, true).is_some() {
+            if had_newline {
+                self.record_attempt_text("\n");
+            }
+            self.suppressed_in_block = true;
+            if had_newline || ws.contains('\n') {
+                self.need_newline_after_suppress = true;
+            }
+            return;
+        }
+        if self.need_newline_after_suppress && self.emitted_visible_in_block && !ws.contains('\n') {
+            emit_buf.push('\n');
+        }
+        self.need_newline_after_suppress = false;
+        emit_buf.push_str(ws);
+        emit_buf.push_str(line);
+        self.emitted_visible_in_block = true;
+        if had_newline {
+            self.pending_leading_ws.push('\n');
+        }
+    }
+
+    /// Filter sanitized assistant text chunks so transient `⚠` warning banners never leak as
+    /// `assistant_text` bubbles, while non-warning text streams immediately with zero line delay.
+    fn consume_text_for_emit(&mut self, input: &str, end: bool) -> Vec<Event> {
+        let mut emit_buf = String::new();
+        let mut rest = input;
+        while !rest.is_empty() {
+            if let Some(ref mut warning) = self.pending_warning_line {
+                if let Some(nl) = rest.find('\n') {
+                    warning.push_str(&rest[..nl]);
+                    let line = self.pending_warning_line.take().unwrap();
+                    let ws = std::mem::take(&mut self.pending_leading_ws);
+                    self.finish_warning_line(&ws, &line, true, &mut emit_buf);
+                    rest = &rest[nl + 1..];
+                    self.at_line_start = true;
+                } else {
+                    warning.push_str(rest);
+                    rest = "";
+                }
+                continue;
+            }
+            if self.at_line_start {
+                let mut non_ws = None;
+                for (idx, ch) in rest.char_indices() {
+                    if !matches!(ch, ' ' | '\t' | '\r' | '\n') {
+                        non_ws = Some((idx, ch));
+                        break;
+                    }
+                }
+                let Some((idx, ch)) = non_ws else {
+                    self.pending_leading_ws.push_str(rest);
+                    rest = "";
+                    continue;
+                };
+                self.pending_leading_ws.push_str(&rest[..idx]);
+                rest = &rest[idx..];
+                if ch == '⚠' {
+                    self.pending_warning_line = Some(String::new());
+                    continue;
+                }
+                let ws = std::mem::take(&mut self.pending_leading_ws);
+                if self.need_newline_after_suppress && self.emitted_visible_in_block && !ws.contains('\n') {
+                    emit_buf.push('\n');
+                }
+                self.need_newline_after_suppress = false;
+                if !ws.is_empty() {
+                    self.record_attempt_text(&ws);
+                    emit_buf.push_str(&ws);
+                }
+                self.at_line_start = false;
+            }
+            if let Some(nl) = rest.find('\n') {
+                let seg = &rest[..nl];
+                if !seg.is_empty() {
+                    self.record_attempt_text(seg);
+                    emit_buf.push_str(seg);
+                    self.emitted_visible_in_block = true;
+                }
+                self.pending_leading_ws.push('\n');
+                self.at_line_start = true;
+                rest = &rest[nl + 1..];
+            } else {
+                self.record_attempt_text(rest);
+                emit_buf.push_str(rest);
+                self.emitted_visible_in_block = true;
+                rest = "";
+            }
+        }
+        if end {
+            if let Some(line) = self.pending_warning_line.take() {
+                let ws = std::mem::take(&mut self.pending_leading_ws);
+                self.finish_warning_line(&ws, &line, false, &mut emit_buf);
+            } else if !self.pending_leading_ws.is_empty() {
+                let ws = std::mem::take(&mut self.pending_leading_ws);
+                self.record_attempt_text(&ws);
+                if self.emitted_visible_in_block || !self.suppressed_in_block {
+                    emit_buf.push_str(&ws);
+                }
+            }
+        }
+        if emit_buf.is_empty() {
+            Vec::new()
+        } else {
+            vec![self.emit_visible_text_event(emit_buf)]
+        }
+    }
+
     fn flush(&mut self, keep_partial_thought: bool) -> Vec<Event> {
         let mut out = Vec::new();
         let rest_text = self.release(true, "", true);
-        if !rest_text.is_empty() {
-            out.push(self.emit_text_event(rest_text));
+        if !rest_text.is_empty() || self.pending_warning_line.is_some() || !self.pending_leading_ws.is_empty() {
+            out.extend(self.consume_text_for_emit(&rest_text, true));
         }
         self.text_open = false;
+        self.text_part_block = None;
+        self.at_line_start = true;
+        self.emitted_visible_in_block = false;
+        self.suppressed_in_block = false;
+        self.need_newline_after_suppress = false;
         if let Some(tid) = self.thought_id.take() {
             let after_seq = self.thought_after_seq.take();
             let rest_thought = self.release(false, "", true);
@@ -2459,11 +2606,10 @@ impl AcpTurnProjector {
                 if !self.text_open {
                     self.block += 1;
                     self.text_open = true;
-                    self.parts.push(String::new());
                 }
                 let clean = self.release(true, text, false);
                 if !clean.is_empty() {
-                    out.push(self.emit_text_event(clean));
+                    out.extend(self.consume_text_for_emit(&clean, false));
                 }
                 Ok(out)
             }
@@ -4715,6 +4861,9 @@ pub async fn run_gemini_acp_turn(
         return;
     }
 
+    if !last_attempt_had_error {
+        crate::runtime_catalog::record_runtime_success("gemini");
+    }
     if inject_provider_instructions && !last_attempt_had_error && current_resume.is_some() {
         if let Some(ref hash) = instruction_hash {
             let _ = store.patch_session(
@@ -5768,6 +5917,16 @@ for raw in sys.stdin:
             finished.result_text.as_deref(),
             Some("PONG leak=[redacted]"),
             "gateway token must be redacted from assistant output"
+        );
+        let assistant_texts: Vec<&str> = events
+            .iter()
+            .filter(|e| e.event_type == "assistant_text")
+            .filter_map(|e| e.text.as_deref())
+            .collect();
+        assert_eq!(
+            assistant_texts,
+            vec!["PONG leak=[redacted]"],
+            "transient high-traffic banner must never be persisted as an assistant_text event"
         );
         let trace = std::fs::read_to_string(&trace_file).unwrap();
         assert!(trace.contains(r#""method": "authenticate""#));
@@ -6930,5 +7089,113 @@ for raw in sys.stdin:
         assert!(!e403.transient);
 
         mark_direct_reachable();
+    }
+
+    #[test]
+    fn projector_suppresses_transient_warning_banners_while_keeping_retry_signal_and_permanent_errors() {
+        // 1) Pure transient 502 banner (split across chunks) between two reasoning blocks emits
+        // zero assistant_text events while still populating attempt_text_acc for auto-retry.
+        let mut proj = AcpTurnProjector::new("r_502".into(), Vec::new(), 0);
+        let mut emitted_text_events = Vec::new();
+        for chunk in [
+            "\n⚠",
+            " agent executor error: generating and executing: ",
+            "Error 502, Message: NVIDIA Inference Hub is unavailable., Status: , Details: []",
+        ] {
+            let evs = proj
+                .handle_update(
+                    &serde_json::json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": chunk }
+                    }),
+                    10,
+                )
+                .unwrap();
+            emitted_text_events.extend(evs.into_iter().filter(|e| e.event_type == "assistant_text"));
+        }
+        // Next thought chunk flushes the text block.
+        let thought_evs = proj
+            .handle_update(
+                &serde_json::json!({
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": { "type": "text", "text": "Retrying step" }
+                }),
+                11,
+            )
+            .unwrap();
+        emitted_text_events.extend(thought_evs.into_iter().filter(|e| e.event_type == "assistant_text"));
+        assert!(emitted_text_events.is_empty(), "transient 502 must not emit assistant_text");
+        assert!(proj.parts.is_empty(), "transient 502 must not pollute parts");
+        assert_eq!(
+            gemini_transient_error_label(&proj.attempt_text_acc, true),
+            Some("NVIDIA Inference Hub unavailability (HTTP 502)"),
+            "attempt_text_acc must keep the raw banner so retry logic still triggers"
+        );
+
+        // 2) Progress text followed by transient 502 banner keeps only the progress text.
+        let mut proj2 = AcpTurnProjector::new("r_mix".into(), Vec::new(), 0);
+        let mut out2 = Vec::new();
+        for chunk in [
+            "Waiting for benchmark.\n",
+            "\n⚠ agent executor error: generating and executing: Error 502, Message: NVIDIA Inference Hub is unavailable., Status: , Details: []",
+        ] {
+            out2.extend(
+                proj2
+                    .handle_update(
+                        &serde_json::json!({
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": chunk }
+                        }),
+                        20,
+                    )
+                    .unwrap(),
+            );
+        }
+        out2.extend(proj2.flush(false));
+        let text2: String = out2.into_iter().filter_map(|e| e.text).collect();
+        assert_eq!(text2, "Waiting for benchmark.");
+        assert_eq!(
+            gemini_transient_error_label(&proj2.attempt_text_acc, true),
+            Some("NVIDIA Inference Hub unavailability (HTTP 502)")
+        );
+
+        // 3) Mid-block transient banner between two normal lines preserves newline separation.
+        let mut proj3 = AcpTurnProjector::new("r_mid".into(), Vec::new(), 0);
+        let mut out3 = proj3
+            .handle_update(
+                &serde_json::json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {
+                        "type": "text",
+                        "text": "First line\n⚠ There was a network issue connecting to the server, please try again.\nSecond line"
+                    }
+                }),
+                30,
+            )
+            .unwrap();
+        out3.extend(proj3.flush(false));
+        let text3: String = out3.into_iter().filter_map(|e| e.text).collect();
+        assert_eq!(text3, "First line\nSecond line");
+
+        // 4) Permanent Error 400 and ordinary `⚠` prose STILL emit normally.
+        let mut proj4 = AcpTurnProjector::new("r_perm".into(), Vec::new(), 0);
+        let mut out4 = proj4
+            .handle_update(
+                &serde_json::json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {
+                        "type": "text",
+                        "text": "⚠ Note: check CI.\n⚠ agent executor error: generating and executing: Error 400, Message: NVIDIA Inference Hub rejected the Gemini request."
+                    }
+                }),
+                40,
+            )
+            .unwrap();
+        out4.extend(proj4.flush(false));
+        let text4: String = out4.into_iter().filter_map(|e| e.text).collect();
+        assert_eq!(
+            text4,
+            "⚠ Note: check CI.\n⚠ agent executor error: generating and executing: Error 400, Message: NVIDIA Inference Hub rejected the Gemini request."
+        );
     }
 }

@@ -144,6 +144,7 @@ function RuntimeStatus({
   const chatError = useAppStore(state => (
     compact && sessionId ? latestChatRunError(state.snapshots[sessionId]?.events, backend) : ''
   ))
+  const isRunning = useAppStore(state => Boolean(compact && sessionId && state.activeSessionIds?.has(sessionId)))
   const customCatalog = useAppStore(state => state.sessions.find(session => session.id === sessionId)?.codex_provider_catalog)
   const diagnostic = runtimeDiagnosticFor(health, catalog, backend, codexProvider, customCatalog)
   const optionalUnavailable = backend === 'gemini' && Boolean(runtimeSelectionError(health, catalog, backend)) || backend === 'cursor' && !cursorBackendAvailable(health, catalog) || backend === 'opencode' && !opencodeBackendAvailable(health, catalog)
@@ -156,8 +157,9 @@ function RuntimeStatus({
   // alongside an actual error from this chat's latest run.
   const passiveClaudeAuth = backend === 'claude'
     && (diagnostic?.status === 'unknown' || diagnostic?.status === 'unauthenticated')
+  const passiveUnknownWhileRunning = compact && isRunning && !chatError && !optionalUnavailable && diagnostic?.status === 'unknown'
   const providerNeedsAttention = compact
-    ? optionalUnavailable || Boolean(diagnostic && diagnostic.status !== 'ready' && (!passiveClaudeAuth || chatError))
+    ? optionalUnavailable || Boolean(diagnostic && diagnostic.status !== 'ready' && !passiveUnknownWhileRunning && (!passiveClaudeAuth || chatError))
     : optionalUnavailable || runtimeDiagnosticNeedsAttention(diagnostic)
   // Claude authenticates only with the server's CLAUDE_CODE_OAUTH_TOKEN, so a
   // missing token or an auth failure in this chat both need a new token. Older

@@ -520,6 +520,43 @@ describe('runtime diagnostics', () => {
     expect(runtimeDiagnosticFor(health, catalog, 'codex')?.status).toBe('unauthenticated')
   })
 
+  it('does not let a newer shallow health unknown override a verified ready catalog diagnostic', () => {
+    const health = {
+      ok: true,
+      runtimes: {
+        gemini: {
+          backend: 'gemini',
+          status: 'unknown',
+          available: false,
+          installed: true,
+          message: 'Antigravity CLI is installed; checking Hub provider login.',
+          checked_at: '2026-12-10T13:25:00Z',
+        },
+      },
+    } as Health
+    const catalog: RuntimeCatalog = {
+      ...validCatalog,
+      backends: {
+        ...validCatalog.backends,
+        gemini: {
+          available: true,
+          models: [{ value: 'gemini-4-neon', label: 'Gemini 4 Neon' }],
+          efforts: [],
+          diagnostic: {
+            backend: 'gemini',
+            status: 'ready',
+            available: true,
+            installed: true,
+            authenticated: true,
+            message: 'Signed in through the hub.',
+            checked_at: '2026-12-10T13:00:00Z',
+          },
+        },
+      },
+    }
+    expect(runtimeDiagnosticFor(health, catalog, 'gemini')?.status).toBe('ready')
+  })
+
   it('surfaces a failed run without claiming the CLI is unavailable', () => {
     const diagnostic = { ...ready('2026-07-14T10:00:00Z'), last_error: 'Latest provider run failed.' }
     expect(runtimeDiagnosticNeedsAttention(diagnostic)).toBe(true)

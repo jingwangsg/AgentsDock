@@ -222,20 +222,28 @@ def strip_goal_markers(text):
 class AcpTurn:
     """Project one prompt's session updates as AgentsServer events, in the order the CLI sent them."""
 
-    def __init__(self, secrets=()):
+    def __init__(self, secrets=(), suppress_line=None):
         self.secrets = tuple(secret for secret in secrets if secret)
+        self.suppress_line = suppress_line
         self.goal_status = None  # "achieved" or "cleared" once the answer holds a goal marker.
         self.calls = {}  # The tools that started and have not finished.
         self.seen = set()
         self.kinds = {}
         self.changed = set()  # The files the turn's edits touched, as ACP locates them whatever the tool's arguments.
         self.parts = []  # The text of each native text item.
+        self.raw_text = ""  # All sanitized text chunks, including suppressed transient warning banners.
         self.text_block = None
         self.block = 0
         self.thought = None
         self.text_open = False
         self.suffix = {}
         self.size = 0
+        self._at_line_start = True
+        self._pending_ws = ""
+        self._pending_warning = None
+        self._emitted_in_block = False
+        self._suppressed_in_block = False
+        self._need_newline_after_suppress = False
 
     def redact(self, value):
         text = json.dumps(value, ensure_ascii=False)
@@ -266,6 +274,13 @@ class AcpTurn:
                 self.suffix[stream], text = text[-tail:], text[:-tail]
         return text
 
+    def _record_raw_text(self, text):
+        if not text:
+            return
+        if self.raw_text and not self.raw_text.endswith("\n") and text.lstrip().startswith("⚠"):
+            self.raw_text += "\n"
+        self.raw_text += text
+
     def text_event(self, text):
         if self.text_block == self.block:
             self.parts[-1] += text
@@ -274,12 +289,112 @@ class AcpTurn:
             self.text_block = self.block
         return ("assistant_text", {"text": text, "delta": True, "item_id": f"gemini-text-{self.block}"})
 
+    def _finish_warning_line(self, ws, line, had_newline, emit_chunks):
+        self._record_raw_text(ws)
+        self._record_raw_text(line)
+        if self.suppress_line is not None and self.suppress_line(line):
+            if had_newline:
+                self._record_raw_text("\n")
+            self._suppressed_in_block = True
+            if had_newline or "\n" in ws:
+                self._need_newline_after_suppress = True
+            return
+        if self._need_newline_after_suppress and self._emitted_in_block and "\n" not in ws:
+            emit_chunks.append("\n")
+        self._need_newline_after_suppress = False
+        emit_chunks.append(ws)
+        emit_chunks.append(line)
+        self._emitted_in_block = True
+        if had_newline:
+            self._pending_ws += "\n"
+
+    def _consume_text_for_emit(self, text, *, end=False):
+        if self.suppress_line is None:
+            if not text:
+                return []
+            self._record_raw_text(text)
+            return [self.text_event(text)]
+        emit_chunks = []
+        rest = text
+        while rest:
+            if self._pending_warning is not None:
+                nl = rest.find("\n")
+                if nl >= 0:
+                    line = self._pending_warning + rest[:nl]
+                    self._pending_warning = None
+                    ws = self._pending_ws
+                    self._pending_ws = ""
+                    self._finish_warning_line(ws, line, True, emit_chunks)
+                    rest = rest[nl + 1:]
+                    self._at_line_start = True
+                else:
+                    self._pending_warning += rest
+                    rest = ""
+                continue
+            if self._at_line_start:
+                idx = 0
+                while idx < len(rest) and rest[idx] in (" ", "\t", "\r", "\n"):
+                    idx += 1
+                if idx == len(rest):
+                    self._pending_ws += rest
+                    rest = ""
+                    continue
+                self._pending_ws += rest[:idx]
+                rest = rest[idx:]
+                if rest[0] == "⚠":
+                    self._pending_warning = ""
+                    continue
+                ws = self._pending_ws
+                self._pending_ws = ""
+                if self._need_newline_after_suppress and self._emitted_in_block and "\n" not in ws:
+                    emit_chunks.append("\n")
+                self._need_newline_after_suppress = False
+                if ws:
+                    self._record_raw_text(ws)
+                    emit_chunks.append(ws)
+                self._at_line_start = False
+            nl = rest.find("\n")
+            if nl >= 0:
+                seg = rest[:nl]
+                if seg:
+                    self._record_raw_text(seg)
+                    emit_chunks.append(seg)
+                    self._emitted_in_block = True
+                self._pending_ws += "\n"
+                self._at_line_start = True
+                rest = rest[nl + 1:]
+            else:
+                self._record_raw_text(rest)
+                emit_chunks.append(rest)
+                self._emitted_in_block = True
+                rest = ""
+        if end:
+            if self._pending_warning is not None:
+                line = self._pending_warning
+                self._pending_warning = None
+                ws = self._pending_ws
+                self._pending_ws = ""
+                self._finish_warning_line(ws, line, False, emit_chunks)
+            elif self._pending_ws:
+                ws = self._pending_ws
+                self._pending_ws = ""
+                self._record_raw_text(ws)
+                if self._emitted_in_block or not self._suppressed_in_block:
+                    emit_chunks.append(ws)
+        emitted = "".join(emit_chunks)
+        return [self.text_event(emitted)] if emitted else []
+
     def flush(self):
         """End the open text or thought: what it held back, then the thought itself."""
         events = []
-        if rest := self.release("text", end=True):
-            events.append(self.text_event(rest))
+        rest = self.release("text", end=True)
+        if rest or self._pending_warning is not None or self._pending_ws:
+            events.extend(self._consume_text_for_emit(rest, end=True))
         self.text_open = False
+        self._at_line_start = True
+        self._emitted_in_block = False
+        self._suppressed_in_block = False
+        self._need_newline_after_suppress = False
         if self.thought is not None:
             if rest := self.release("thought", end=True):
                 events.append(("reasoning_delta", {"item_id": self.thought, "delta": rest}))
@@ -309,7 +424,7 @@ class AcpTurn:
                 self.block += 1
                 self.text_open = True
             delta = self.release("text", text)
-            return events + ([self.text_event(delta)] if delta else [])
+            return events + (self._consume_text_for_emit(delta) if delta else [])
         if kind not in ("tool_call", "tool_call_update"):
             # Plans, usage, commands, modes and options change nothing in the transcript.
             return []

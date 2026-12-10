@@ -960,13 +960,20 @@ export function projectTimeline(events: Event[], knownFiles: AgentFile[], backen
       }
     }
     const normalizedTrace = normalizeTraceReasoningEvents(item.trace)
-    if (item.assistant.some(event => event.delta === true)) {
+    const assistantEvents = turnBackend === 'gemini'
+      ? stripRecoveredGeminiTransientBanners(
+        item.assistant,
+        normalizedTrace,
+        Boolean((item.finishedAt && !item.stoppedAt) || item.failedAt),
+      )
+      : item.assistant
+    if (assistantEvents.some(event => event.delta === true)) {
       // Each native text item is a message, with the activity before it as its trace. As on the Mac, a message ends
       // its trace only when activity follows it: what comes after the answer alone, such as the turn's code diff,
       // joins the trace before the answer.
       const segments: Array<{ trace: Event[]; messages: Event[]; after?: Event }> = [{ trace: [], messages: [] }]
       let after: Event[] = []
-      for (const event of [...item.assistant, ...normalizedTrace].sort((a, b) => activityEventSequence(a) - activityEventSequence(b) || a.seq - b.seq)) {
+      for (const event of [...assistantEvents, ...normalizedTrace].sort((a, b) => activityEventSequence(a) - activityEventSequence(b) || a.seq - b.seq)) {
         const segment = segments.at(-1)!
         if (event.type === 'assistant_text') {
           segment.trace.push(...after)
@@ -1011,29 +1018,29 @@ export function projectTimeline(events: Event[], knownFiles: AgentFile[], backen
       if (mediaRow) rows.push(mediaRow)
       continue
     }
-    const traceActive = !item.finishedAt && item.assistant.length === 0
+    const traceActive = !item.finishedAt && assistantEvents.length === 0
     // Commentary is public assistant progress while a turn is active. Private
     // reasoning stays in the trace, and commentary returns to the settled
     // trace after completion unless it was promoted into durable output.
     // A durable summary sits where its first streamed section appeared.
     const traceEvents = [...omitTerminalClaudeFinalCommentary(
       traceActive ? normalizedTrace.filter(event => event.phase !== 'commentary') : normalizedTrace,
-      item.assistant,
+      assistantEvents,
     )].sort((left, right) => activityEventSequence(left) - activityEventSequence(right) || left.seq - right.seq)
-    const assistantRow: MessageRow | null = item.assistant.length ? {
+    const assistantRow: MessageRow | null = assistantEvents.length ? {
       kind: 'message',
       key: `${item.key}:assistant`,
       // Keep the row's identity anchor stable while streamed/final packets
       // arrive. Its live-edge placement uses displaySeq separately below.
-      seq: item.assistant[0].seq,
+      seq: assistantEvents[0].seq,
       role: 'assistant',
-      events: item.assistant,
+      events: assistantEvents,
       files: [],
     } : null
     // Commentary promoted by a stop was the live progress below the turn's
     // trace. It stays there, so the stop moves no row that was on screen.
     const belowTrace = Boolean(item.stoppedAt) && traceHasContent(traceEvents)
-      && item.assistant.every(event => event.type === 'reasoning_summary')
+      && assistantEvents.every(event => event.type === 'reasoning_summary')
     if (assistantRow && !belowTrace) {
       rows.push(assistantRow)
       if (
@@ -1044,7 +1051,7 @@ export function projectTimeline(events: Event[], knownFiles: AgentFile[], backen
         completedAssistantRows.push({
           row: assistantRow,
           mediaRow,
-          displaySeq: Math.max(item.assistant.at(-1)!.seq, item.finishedSeq ?? 0),
+          displaySeq: Math.max(assistantEvents.at(-1)!.seq, item.finishedSeq ?? 0),
         })
       }
     }
@@ -1093,6 +1100,72 @@ export function projectTimeline(events: Event[], knownFiles: AgentFile[], backen
   // it after lifecycle markers and already-positioned completed answers mirrors
   // Mac without allowing a successor's progress to reshuffle older rows.
   return liveProgress ? [...orderedRows, liveProgress] : orderedRows
+}
+
+const GEMINI_EXECUTOR_ERROR_LINE = /^\s*⚠\ufe0f?\s*agent executor error:\s*(.+)$/i
+const GEMINI_TRANSIENT_BANNER_LINE = /^\s*⚠\ufe0f?\s*(there was a network issue connecting to the server,?\s*please try again\.?|our servers are experiencing high traffic right now,?\s*please try again(?: in a minute)?\.?|limit of concurrent requests reached(?:\s*\(\d+\))?,?\s*try again later\.?|temporary network error[^.\n]*\.?\s*please try again\.?|(?:model|service)(?:\s+is)?\s+(?:currently\s+|temporarily\s+)?(?:unavailable|overloaded)(?:[^.\n]{0,80}\.?)?|error\s*(?:429|500|502|503|504)\b.+|generating and executing:\s*.+)\s*$/i
+const GEMINI_PERMANENT_ERROR = /\b(?:error\s*(?:400|401|403|404|422)|budget_exceeded|budget\b.*exhausted|authentication required|invalid_argument|permission_denied|unauthenticated|expected (?:pending )?tool step|not found in map|request would have ended on a model turn|exceeds the output limit|invalid conversation id|invalid antigravity|rejected the gemini request|requires a valid hub credential|cannot access the requested inference hub model)\b/i
+const GEMINI_TRANSIENT_ERROR = /\b(?:error\s*(?:429|500|502|503|504)|502 bad gateway|503 service unavailable|504 gateway timeout|429 too many requests|500 internal server error|nvidia inference hub is unavailable|rate limit|overloaded|service unavailable|bad gateway|gateway timeout|internal server error|temporarily unavailable|unavailable|deadline[_ ]exceeded|resource_exhausted|too many requests|timed out|timeout|network issue|temporary network error|high traffic|concurrent requests|closed its connection|connection reset|connection closed|broken pipe|stream closed|socket hang up|eof)\b/i
+
+function isTransientGeminiWarningBannerLine(line: string): boolean {
+  const trimmed = line.trim()
+  if (!trimmed.startsWith('⚠')) return false
+  const match = GEMINI_EXECUTOR_ERROR_LINE.exec(trimmed) ?? GEMINI_TRANSIENT_BANNER_LINE.exec(trimmed)
+  if (!match) return false
+  const detail = match[1].trim()
+  return Boolean(detail) && !GEMINI_PERMANENT_ERROR.test(detail) && GEMINI_TRANSIENT_ERROR.test(detail)
+}
+
+function stripRecoveredGeminiTransientBanners(
+  assistant: Event[],
+  trace: Event[],
+  turnSettledOrFailed: boolean,
+): Event[] {
+  if (!assistant.some(event => event.type === 'assistant_text' && Boolean(event.text?.includes('⚠')))) {
+    return assistant
+  }
+  let latestActivitySeq = -1
+  for (const event of trace) {
+    if (
+      event.type === 'reasoning_summary'
+      || event.type === 'reasoning_text'
+      || event.type === 'reasoning_delta'
+      || event.type === 'tool_started'
+      || event.type === 'tool_finished'
+    ) {
+      latestActivitySeq = Math.max(latestActivitySeq, eventEndSeq(event))
+    }
+  }
+  for (const event of assistant) {
+    if (event.type !== 'assistant_text') {
+      latestActivitySeq = Math.max(latestActivitySeq, eventEndSeq(event))
+      continue
+    }
+    const text = event.text ?? ''
+    if (!text.includes('⚠') || text.split('\n').some(line => line.trim() && !isTransientGeminiWarningBannerLine(line))) {
+      latestActivitySeq = Math.max(latestActivitySeq, eventEndSeq(event))
+    }
+  }
+  const filtered: Event[] = []
+  for (const event of assistant) {
+    if (event.type !== 'assistant_text' || !event.text?.includes('⚠')) {
+      filtered.push(event)
+      continue
+    }
+    if (!turnSettledOrFailed && latestActivitySeq <= eventEndSeq(event)) {
+      filtered.push(event)
+      continue
+    }
+    const lines = event.text.split('\n')
+    const kept = lines.filter(line => !isTransientGeminiWarningBannerLine(line))
+    if (kept.length === lines.length) {
+      filtered.push(event)
+      continue
+    }
+    const remaining = kept.join('\n').trim()
+    if (remaining) filtered.push({ ...event, text: remaining })
+  }
+  return filtered
 }
 
 function jobOccurrenceIdentity(event: Event): string {
