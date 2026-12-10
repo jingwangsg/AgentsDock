@@ -16,7 +16,35 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="agentsdock-pkg-test-") as scratch:
         root = Path(scratch)
         subprocess.run(["pkgutil", "--expand-full", str(pkg), str(root / "expanded")], check=True)
-        app = root / "expanded/Payload/AgentsDock.app"
+        expanded = root / "expanded"
+        package_info = (expanded / "PackageInfo").read_text(encoding="utf-8")
+        if "<relocate>" in package_info:
+            raise RuntimeError("PackageInfo must disable bundle relocation (<relocate> found)")
+        preinstall = expanded / "Scripts/preinstall"
+        if not preinstall.is_file() or not os.access(preinstall, os.X_OK):
+            raise RuntimeError(f"Missing executable preinstall script at {preinstall}")
+        bom_lines = subprocess.check_output(["lsbom", str(expanded / "Bom")], text=True).splitlines()
+        seen_exec = False
+        for line in bom_lines:
+            parts = line.split("\t")
+            if len(parts) < 2:
+                continue
+            rel, mode_str = parts[0], parts[1]
+            mode = int(mode_str, 8)
+            file_type = mode & 0o170000
+            if mode == 0:
+                raise RuntimeError(f"Invalid zero mode in BOM for {rel}")
+            if file_type == 0o040000 and (mode & 0o555) != 0o555:
+                raise RuntimeError(f"Non-traversable directory mode {mode_str} in BOM for {rel}")
+            if file_type == 0o100000 and (mode & 0o444) != 0o444:
+                raise RuntimeError(f"Non-world-readable file mode {mode_str} in BOM for {rel}")
+            if rel == "./AgentsDock.app/Contents/MacOS/AgentsDock":
+                seen_exec = True
+                if (mode & 0o555) != 0o555:
+                    raise RuntimeError(f"Non-executable app binary mode {mode_str} in BOM")
+        if not seen_exec:
+            raise RuntimeError("Missing ./AgentsDock.app/Contents/MacOS/AgentsDock in BOM")
+        app = expanded / "Payload/AgentsDock.app"
         subprocess.run(["codesign", "--verify", "--deep", "--strict", str(app)], check=True)
         binary = app / "Contents/MacOS/AgentsDock"
         seed_legacy_state(root / "sample", 2, 4)
