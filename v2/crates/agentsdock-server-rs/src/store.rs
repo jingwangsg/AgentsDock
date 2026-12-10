@@ -3131,7 +3131,7 @@ impl ServerStore {
     }
 
     pub fn stop_active_run(&self, session_id: &str) -> bool {
-        let (stopped, has_completion) = {
+        let (stopped, has_completion, removed_run_id) = {
             let mut runs = self.active_runs.lock();
             if let Some(entry) = runs.get_mut(session_id) {
                 if entry.done_rx.is_some() {
@@ -3139,22 +3139,30 @@ impl ServerStore {
                     if let Some(tx) = entry.cancel_tx.take() {
                         let _ = tx.send(());
                     }
-                    (true, true)
+                    (true, true, None)
                 } else {
-                    if let Some(removed) = runs.remove(session_id) {
+                    let rid = runs.remove(session_id).map(|removed| {
                         if let Some(tx) = removed.cancel_tx {
                             let _ = tx.send(());
                         }
-                    }
-                    (true, false)
+                        removed.run_id
+                    });
+                    (true, false, rid)
                 }
             } else {
-                (false, false)
+                (false, false, None)
             }
         };
         let _ = self.record_manual_stop_fence(session_id);
         if !has_completion {
             let _ = self.set_session_running(session_id, false);
+            if let Some(rid) = removed_run_id {
+                if let Some(queue) = self.queue_owner.read().upgrade() {
+                    if let Some(mb) = queue.mailbox() {
+                        mb.complete_wake(session_id, &rid);
+                    }
+                }
+            }
         }
         stopped
     }
@@ -3237,6 +3245,13 @@ impl ServerStore {
             None => {
                 if !self.active_runs.lock().contains_key(session_id) {
                     let _ = self.set_session_running(session_id, false);
+                }
+                if let Some(rid) = interrupted_run_id.as_deref() {
+                    if let Some(queue) = self.queue_owner.read().upgrade() {
+                        if let Some(mb) = queue.mailbox() {
+                            mb.complete_wake(session_id, rid);
+                        }
+                    }
                 }
                 StopActiveRunOutcome {
                     stopped: true,

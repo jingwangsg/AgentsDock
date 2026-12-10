@@ -10,6 +10,7 @@ use crate::auth_middleware::ApiError;
 use crate::store::ServerStore;
 use crate::surfaces_folders::{check_auth, default_state_dir, load_all_events_asc};
 use crate::unified_db::UnifiedMetaDb;
+use agentsdock_core::storage::EventPageFilter;
 use agentsdock_proto::{Backend, Event};
 use anyhow::Result;
 use axum::extract::{Path, Query, Request, State};
@@ -337,6 +338,7 @@ pub struct CrossChatMailbox {
     new_chat_dedup: Mutex<HashMap<(String, String, String), Value>>,
     pub wake_notify: Arc<Notify>,
     wake_launcher: RwLock<Option<MailboxWakeLauncher>>,
+    launching_wakes: Mutex<HashSet<(String, String)>>,
     cross_server_mail: RwLock<Option<Arc<crate::cross_server_mail::CrossServerMailService>>>,
 }
 
@@ -380,6 +382,7 @@ impl CrossChatMailbox {
             new_chat_dedup: Mutex::new(HashMap::new()),
             wake_notify: Arc::new(Notify::new()),
             wake_launcher: RwLock::new(None),
+            launching_wakes: Mutex::new(HashSet::new()),
             cross_server_mail: RwLock::new(None),
         }))
     }
@@ -574,7 +577,8 @@ impl CrossChatMailbox {
                  VALUES (?1,0,0,?2,?3,'reserved',?4) \
                  ON CONFLICT(target_session_id) DO UPDATE SET \
                    through_seq=MAX(through_seq, excluded.through_seq), \
-                   state=CASE WHEN state='admitted' THEN state WHEN excluded.through_seq > suppressed_seq THEN 'reserved' ELSE state END, \
+                   state=CASE WHEN state='admitted' THEN state WHEN excluded.through_seq > MAX(last_attempt_seq, suppressed_seq) THEN 'reserved' ELSE state END, \
+                   failure_status=CASE WHEN state='admitted' THEN failure_status WHEN excluded.through_seq > MAX(last_attempt_seq, suppressed_seq) THEN NULL ELSE failure_status END, \
                    updated_at=excluded.updated_at",
                 params![target_sid, seq, new_id("mailwake", 32), now],
             );
@@ -648,6 +652,15 @@ impl CrossChatMailbox {
         });
     }
 
+    fn is_launching_wake(&self, target_sid: &str, run_id: Option<&str>) -> bool {
+        let Some(rid) = run_id else {
+            return false;
+        };
+        self.launching_wakes
+            .lock()
+            .contains(&(target_sid.to_string(), rid.to_string()))
+    }
+
     pub fn suppress_wakes_for_stop(&self, target_sid: &str) {
         let now = Utc::now().to_rfc3339();
         self.db.write(|conn| {
@@ -659,14 +672,28 @@ impl CrossChatMailbox {
                     |r| r.get(0),
                 )
                 .unwrap_or(0);
+            let clear_stale_admitted = conn
+                .query_row(
+                    "SELECT state, run_id FROM chat_mailbox_wakes WHERE target_session_id=?1",
+                    [target_sid],
+                    |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)),
+                )
+                .optional()
+                .unwrap_or(None)
+                .is_some_and(|(st, rid)| {
+                    st.as_deref() == Some("admitted")
+                        && !rid.as_deref().is_some_and(|r| self.store.is_run_active(target_sid, r))
+                        && !self.is_launching_wake(target_sid, rid.as_deref())
+                });
             let _ = conn.execute(
                 "INSERT INTO chat_mailbox_wakes (target_session_id,last_attempt_seq,suppressed_seq,through_seq,claim_id,state,run_id,updated_at) \
                  VALUES (?1,0,?2,?2,NULL,NULL,NULL,?3) \
                  ON CONFLICT(target_session_id) DO UPDATE SET \
                    suppressed_seq=MAX(suppressed_seq, excluded.suppressed_seq), \
-                   state=CASE WHEN state='reserved' THEN NULL ELSE state END, \
+                   state=CASE WHEN state='reserved' OR (?4 != 0 AND state='admitted') THEN NULL ELSE state END, \
+                   run_id=CASE WHEN state='reserved' OR (?4 != 0 AND state='admitted') THEN NULL ELSE run_id END, \
                    updated_at=excluded.updated_at",
-                params![target_sid, max_seq, now],
+                params![target_sid, max_seq, now, i64::from(clear_stale_admitted)],
             );
         });
     }
@@ -689,24 +716,51 @@ impl CrossChatMailbox {
             if run_id.as_deref().is_some_and(|rid| self.store.is_run_active(&sid, rid)) {
                 continue;
             }
-            let has_unread = self.db.write(|conn| {
-                let active_pairs = self.active_pair_ids_for_session(conn, &sid);
-                let suppressed: i64 = conn
+            // Distinguish legacy Python/completed `'admitted'` wake rows from interrupted/crashed
+            // wakes: completed runs only re-wake for newer unread mail (`> last_attempt_seq`),
+            // while interrupted/crashed wakes retry unread mail above `suppressed_seq`.
+            let run_completed_cleanly = run_id.as_deref().is_some_and(|rid| {
+                self.store
+                    .load_events_page_filtered(&sid, 0, None, 256, true, true, EventPageFilter::Compact)
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|ev| {
+                        ev.run_id.as_deref() == Some(rid)
+                            && (ev.event_type == "turn_finished"
+                                || (ev.event_type == "turn_stopped"
+                                    && ev.recovered_after_restart != Some(true)))
+                    })
+            });
+            let (changed, has_unread) = self.db.write(|conn| {
+                let current: Option<(Option<String>, Option<String>, i64, i64)> = conn
                     .query_row(
-                        "SELECT suppressed_seq FROM chat_mailbox_wakes WHERE target_session_id=?1",
+                        "SELECT state, run_id, last_attempt_seq, suppressed_seq FROM chat_mailbox_wakes WHERE target_session_id=?1",
                         [&sid],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                     )
-                    .unwrap_or(0);
+                    .optional()
+                    .unwrap_or(None);
+                let Some((cur_state, cur_run_id, cur_last_attempt, suppressed)) = current else {
+                    return (false, false);
+                };
+                if cur_state.as_deref() != Some("admitted") || cur_run_id != run_id {
+                    return (false, false);
+                }
+                let active_pairs = self.active_pair_ids_for_session(conn, &sid);
+                let cutoff = if run_completed_cleanly {
+                    cur_last_attempt.max(suppressed)
+                } else {
+                    suppressed
+                };
                 let mut stmt = match conn.prepare(
                     "SELECT mailbox_seq, pair_id FROM chat_mailbox_messages \
                      WHERE target_session_id=?1 AND excluded_at IS NULL AND read_at IS NULL AND mailbox_seq>?2",
                 ) {
                     Ok(s) => s,
-                    Err(_) => return false,
+                    Err(_) => return (false, false),
                 };
                 let max_eligible: Option<i64> = stmt
-                    .query_map(params![&sid, suppressed], |r| {
+                    .query_map(params![&sid, cutoff], |r| {
                         Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
                     })
                     .ok()
@@ -718,20 +772,36 @@ impl CrossChatMailbox {
                     })
                     .flatten();
                 if let Some(seq) = max_eligible {
-                    let _ = conn.execute(
-                        "UPDATE chat_mailbox_wakes SET state='reserved', run_id=NULL, through_seq=MAX(through_seq, ?1), updated_at=?2 WHERE target_session_id=?3",
-                        params![seq, now, &sid],
-                    );
-                    true
+                    let next_last_attempt = if run_completed_cleanly {
+                        cur_last_attempt
+                    } else {
+                        cur_last_attempt.min(seq.saturating_sub(1)).max(0)
+                    };
+                    let updated = conn
+                        .execute(
+                            "UPDATE chat_mailbox_wakes \
+                             SET state='reserved', run_id=NULL, failure_status=NULL, \
+                                 through_seq=MAX(through_seq, ?1), last_attempt_seq=?2, updated_at=?3 \
+                             WHERE target_session_id=?4 AND state='admitted' AND run_id IS ?5",
+                            params![seq, next_last_attempt, now, &sid, run_id.as_deref()],
+                        )
+                        .unwrap_or(0);
+                    (updated > 0, updated > 0)
                 } else {
-                    let _ = conn.execute(
-                        "UPDATE chat_mailbox_wakes SET state=NULL, run_id=NULL, updated_at=?1 WHERE target_session_id=?2",
-                        params![now, &sid],
-                    );
-                    false
+                    let updated = conn
+                        .execute(
+                            "UPDATE chat_mailbox_wakes \
+                             SET state=NULL, run_id=NULL, failure_status=NULL, updated_at=?1 \
+                             WHERE target_session_id=?2 AND state='admitted' AND run_id IS ?3",
+                            params![now, &sid, run_id.as_deref()],
+                        )
+                        .unwrap_or(0);
+                    (updated > 0, false)
                 }
             });
-            recovered += 1;
+            if changed {
+                recovered += 1;
+            }
             if has_unread {
                 self.wake_notify.notify_one();
             }
@@ -1791,13 +1861,14 @@ impl CrossChatMailbox {
                 params![env_id, source_sid, target_sid, pair_id, now, reply_to],
             ).map_err(db_err)?;
             let seq = conn.last_insert_rowid();
-            // Durable coalesced wake reservation for target session (only waking when seq > suppressed_seq).
+            // Durable coalesced wake reservation for target session (only waking when seq > max(last_attempt_seq, suppressed_seq)).
             let _ = conn.execute(
                 "INSERT INTO chat_mailbox_wakes (target_session_id,last_attempt_seq,suppressed_seq,through_seq,claim_id,state,updated_at) \
                  VALUES (?1,0,0,?2,?3,'reserved',?4) \
                  ON CONFLICT(target_session_id) DO UPDATE SET \
                    through_seq=MAX(through_seq,excluded.through_seq), \
-                   state=CASE WHEN state='admitted' THEN state WHEN excluded.through_seq > suppressed_seq THEN 'reserved' ELSE state END, \
+                   state=CASE WHEN state='admitted' THEN state WHEN excluded.through_seq > MAX(last_attempt_seq, suppressed_seq) THEN 'reserved' ELSE state END, \
+                   failure_status=CASE WHEN state='admitted' THEN failure_status WHEN excluded.through_seq > MAX(last_attempt_seq, suppressed_seq) THEN NULL ELSE failure_status END, \
                    updated_at=excluded.updated_at",
                 params![target_sid, seq, new_id("mailwake", 32), now],
             );
@@ -1975,7 +2046,8 @@ impl CrossChatMailbox {
                      VALUES (?1,0,0,?2,?3,'reserved',?4) \
                      ON CONFLICT(target_session_id) DO UPDATE SET \
                        through_seq=MAX(through_seq,excluded.through_seq), \
-                       state=CASE WHEN state='admitted' THEN state WHEN excluded.through_seq > suppressed_seq THEN 'reserved' ELSE state END, \
+                       state=CASE WHEN state='admitted' THEN state WHEN excluded.through_seq > MAX(last_attempt_seq, suppressed_seq) THEN 'reserved' ELSE state END, \
+                       failure_status=CASE WHEN state='admitted' THEN failure_status WHEN excluded.through_seq > MAX(last_attempt_seq, suppressed_seq) THEN NULL ELSE failure_status END, \
                        updated_at=excluded.updated_at",
                     params![target_sid, seq, new_id("mailwake", 32), now],
                 );
@@ -2148,6 +2220,106 @@ impl CrossChatMailbox {
         );
     }
 
+    fn list_wake_candidates(&self, limit: i64) -> Vec<(String, i64, bool, Option<String>)> {
+        self.db.read(|conn| {
+            let Ok(mut stmt) = conn.prepare(
+                "SELECT target_session_id, through_seq, state='admitted', run_id \
+                 FROM chat_mailbox_wakes \
+                 WHERE state='reserved' \
+                    OR (state='admitted' AND through_seq > MAX(last_attempt_seq, suppressed_seq)) \
+                 ORDER BY updated_at ASC LIMIT ?1",
+            ) else {
+                return Vec::new();
+            };
+            stmt.query_map([limit.clamp(1, 64)], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, bool>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            })
+            .ok()
+            .map(|rows| rows.filter_map(Result::ok).collect())
+            .unwrap_or_default()
+        })
+    }
+
+    /// Reconciles a stale `'admitted'` wake row at runtime once the target session is proven idle
+    /// and the prior `run_id` is no longer active (e.g. legacy Python `'admitted'` row or missed
+    /// `complete_wake`), returning the updated `through_seq` if new unread mail merits a wake.
+    fn reconcile_stale_admitted_wake(&self, target_sid: &str, stale_run_id: Option<&str>) -> Option<i64> {
+        if self.store.is_session_running(target_sid)
+            || self.store.is_session_rewinding(target_sid)
+            || stale_run_id.is_some_and(|rid| self.store.is_run_active(target_sid, rid))
+            || self.is_launching_wake(target_sid, stale_run_id)
+        {
+            return None;
+        }
+        if let Some(queue) = self.store.queue_owner.read().upgrade() {
+            if queue.has_any_queued_turn_or_fence(target_sid) {
+                return None;
+            }
+        }
+        let now = Utc::now().to_rfc3339();
+        self.db.write(|conn| {
+            let current: Option<(Option<String>, Option<String>, i64, i64)> = conn
+                .query_row(
+                    "SELECT state, run_id, last_attempt_seq, suppressed_seq FROM chat_mailbox_wakes WHERE target_session_id=?1",
+                    [target_sid],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()
+                .unwrap_or(None);
+            let Some((cur_state, cur_run_id, last_attempt, suppressed)) = current else {
+                return None;
+            };
+            if cur_state.as_deref() != Some("admitted") || cur_run_id.as_deref() != stale_run_id {
+                return None;
+            }
+            let active_pairs = self.active_pair_ids_for_session(conn, target_sid);
+            let cutoff = last_attempt.max(suppressed);
+            let Ok(mut stmt) = conn.prepare(
+                "SELECT mailbox_seq, pair_id FROM chat_mailbox_messages \
+                 WHERE target_session_id=?1 AND excluded_at IS NULL AND read_at IS NULL AND mailbox_seq>?2",
+            ) else {
+                return None;
+            };
+            let max_eligible = stmt
+                .query_map(params![target_sid, cutoff], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                })
+                .ok()
+                .map(|rs| {
+                    rs.filter_map(Result::ok)
+                        .filter(|(_, pid)| active_pairs.contains(pid))
+                        .map(|(seq, _)| seq)
+                        .max()
+                })
+                .flatten();
+            if let Some(seq) = max_eligible {
+                let updated = conn
+                    .execute(
+                        "UPDATE chat_mailbox_wakes \
+                         SET state='reserved', run_id=NULL, failure_status=NULL, \
+                             through_seq=MAX(through_seq, ?1), updated_at=?2 \
+                         WHERE target_session_id=?3 AND state='admitted' AND run_id IS ?4",
+                        params![seq, now, target_sid, stale_run_id],
+                    )
+                    .unwrap_or(0);
+                (updated > 0).then_some(seq)
+            } else {
+                let _ = conn.execute(
+                    "UPDATE chat_mailbox_wakes \
+                     SET state=NULL, run_id=NULL, failure_status=NULL, updated_at=?1 \
+                     WHERE target_session_id=?2 AND state='admitted' AND run_id IS ?3",
+                    params![now, target_sid, stale_run_id],
+                );
+                None
+            }
+        })
+    }
+
     pub fn list_reserved_wakes(&self, limit: i64) -> Vec<(String, i64)> {
         self.db.read(|conn| {
             let Ok(mut stmt) = conn.prepare(
@@ -2195,37 +2367,40 @@ impl CrossChatMailbox {
         }
     }
 
+    /// Returns `(total_unread_active, max_seq_above_cutoff)` where `cutoff = max(last_attempt_seq, suppressed_seq)`.
+    /// A new wake requires `max_seq_above_cutoff > 0`, while the wake prompt reports `total_unread_active`.
     fn count_eligible_unread_for_wake(&self, target_sid: &str) -> (i64, i64) {
         self.db.read(|conn| {
             let active_pairs = self.active_pair_ids_for_session(conn, target_sid);
-            let suppressed: i64 = conn
+            let (last_attempt, suppressed): (i64, i64) = conn
                 .query_row(
-                    "SELECT suppressed_seq FROM chat_mailbox_wakes WHERE target_session_id=?1",
+                    "SELECT last_attempt_seq, suppressed_seq FROM chat_mailbox_wakes WHERE target_session_id=?1",
                     [target_sid],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
-                .unwrap_or(0);
+                .unwrap_or((0, 0));
+            let cutoff = last_attempt.max(suppressed);
             let Ok(mut stmt) = conn.prepare(
                 "SELECT mailbox_seq, pair_id FROM chat_mailbox_messages \
-                 WHERE target_session_id=?1 AND excluded_at IS NULL AND read_at IS NULL AND mailbox_seq>?2",
+                 WHERE target_session_id=?1 AND excluded_at IS NULL AND read_at IS NULL",
             ) else {
                 return (0, 0);
             };
-            let mut count = 0i64;
-            let mut max_seq = 0i64;
-            if let Ok(rows) = stmt.query_map(params![target_sid, suppressed], |r| {
+            let mut total_unread = 0i64;
+            let mut max_new_seq = 0i64;
+            if let Ok(rows) = stmt.query_map([target_sid], |r| {
                 Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
             }) {
                 for (seq, pid) in rows.flatten() {
                     if active_pairs.contains(&pid) {
-                        count += 1;
-                        if seq > max_seq {
-                            max_seq = seq;
+                        total_unread += 1;
+                        if seq > cutoff && seq > max_new_seq {
+                            max_new_seq = seq;
                         }
                     }
                 }
             }
-            (count, max_seq)
+            (total_unread, max_new_seq)
         })
     }
 
@@ -2273,13 +2448,28 @@ impl CrossChatMailbox {
             }
         }
         let (unread_count, eligible_max_seq) = self.count_eligible_unread_for_wake(target_sid);
-        if unread_count <= 0 {
+        if unread_count <= 0 || eligible_max_seq <= 0 {
             self.clear_reserved_wake(target_sid);
             return false;
         }
         let eff_through = through_seq.max(eligible_max_seq);
         let run_id = format!("run_{}", &Uuid::new_v4().simple().to_string()[..12]);
-        let Ok(Some(_claim)) = self.claim_coalesced_wake(target_sid, &run_id) else {
+        struct LaunchingWakeGuard<'a> {
+            set: &'a Mutex<HashSet<(String, String)>>,
+            key: (String, String),
+        }
+        impl Drop for LaunchingWakeGuard<'_> {
+            fn drop(&mut self) {
+                self.set.lock().remove(&self.key);
+            }
+        }
+        let launch_key = (target_sid.to_string(), run_id.clone());
+        self.launching_wakes.lock().insert(launch_key.clone());
+        let _launching_guard = LaunchingWakeGuard {
+            set: &self.launching_wakes,
+            key: launch_key,
+        };
+        let Ok(Some(_claim)) = self.claim_coalesced_wake_through(target_sid, &run_id, eff_through) else {
             return false;
         };
         let prompt = format!(
@@ -2332,6 +2522,10 @@ impl CrossChatMailbox {
                                     if !still_admitted {
                                         return;
                                     }
+                                    // Run is no longer active yet the wake row remained admitted
+                                    // (e.g. missed broadcast or non-registered launcher exit):
+                                    // break out to run `complete_wake` instead of spinning forever.
+                                    break;
                                 }
                             }
                         }
@@ -2347,14 +2541,40 @@ impl CrossChatMailbox {
         }
     }
 
-    /// Processes all coalesced `'reserved'` mailbox wakes whose target sessions are idle.
+    fn dispatch_wake_candidate(
+        self: &Arc<Self>,
+        launcher: &MailboxWakeLauncher,
+        target_sid: &str,
+        through_seq: i64,
+        is_admitted: bool,
+        run_id: Option<&str>,
+    ) -> bool {
+        let effective_through = if is_admitted {
+            let Some(seq) = self.reconcile_stale_admitted_wake(target_sid, run_id) else {
+                return false;
+            };
+            through_seq.max(seq)
+        } else {
+            through_seq
+        };
+        self.try_dispatch_single_wake(launcher, target_sid, effective_through)
+    }
+
+    /// Processes all coalesced `'reserved'` mailbox wakes (and stale idle `'admitted'` wakes
+    /// with newer unread mail) whose target sessions are idle.
     pub fn process_pending_wakes_once(self: &Arc<Self>) -> usize {
         let Some(launcher) = self.wake_launcher.read().clone() else {
             return 0;
         };
         let mut dispatched = 0usize;
-        for (target_sid, through_seq) in self.list_reserved_wakes(32) {
-            if self.try_dispatch_single_wake(&launcher, &target_sid, through_seq) {
+        for (target_sid, through_seq, is_admitted, run_id) in self.list_wake_candidates(32) {
+            if self.dispatch_wake_candidate(
+                &launcher,
+                &target_sid,
+                through_seq,
+                is_admitted,
+                run_id.as_deref(),
+            ) {
                 dispatched += 1;
             }
         }
@@ -2367,19 +2587,31 @@ impl CrossChatMailbox {
         let Some(launcher) = self.wake_launcher.read().clone() else {
             return 0;
         };
-        let reserved = self.list_reserved_wakes(32);
+        let candidates = self.list_wake_candidates(32);
         let mut dispatched = 0usize;
-        for (target_sid, through_seq) in reserved {
+        for (target_sid, through_seq, is_admitted, run_id) in candidates {
             let queue = self.store.queue_owner.read().upgrade();
             if let Some(q) = queue {
                 let Ok(lock) = q.admission_lock(&target_sid) else {
                     continue;
                 };
                 let _guard = lock.lock().await;
-                if self.try_dispatch_single_wake(&launcher, &target_sid, through_seq) {
+                if self.dispatch_wake_candidate(
+                    &launcher,
+                    &target_sid,
+                    through_seq,
+                    is_admitted,
+                    run_id.as_deref(),
+                ) {
                     dispatched += 1;
                 }
-            } else if self.try_dispatch_single_wake(&launcher, &target_sid, through_seq) {
+            } else if self.dispatch_wake_candidate(
+                &launcher,
+                &target_sid,
+                through_seq,
+                is_admitted,
+                run_id.as_deref(),
+            ) {
                 dispatched += 1;
             }
         }
@@ -2416,29 +2648,41 @@ impl CrossChatMailbox {
 
     /// Durable coalesced `chat_mailbox_wake` claim/admit + failure-status wake leg recording.
     pub fn claim_coalesced_wake(&self, target_sid: &str, run_id: &str) -> Result<Option<Value>, ApiError> {
+        self.claim_coalesced_wake_through(target_sid, run_id, 0)
+    }
+
+    fn claim_coalesced_wake_through(
+        &self,
+        target_sid: &str,
+        run_id: &str,
+        min_through_seq: i64,
+    ) -> Result<Option<Value>, ApiError> {
         self.db.write(|conn| {
             let row = conn
                 .query_row(
-                    "SELECT through_seq, state, claim_id FROM chat_mailbox_wakes WHERE target_session_id=?1",
+                    "SELECT through_seq, state FROM chat_mailbox_wakes WHERE target_session_id=?1",
                     [target_sid],
-                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?)),
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?)),
                 )
                 .optional()
                 .map_err(db_err)?;
-            let Some((through_seq, state, claim_id)) = row else { return Ok(None); };
+            let Some((through_seq, state)) = row else { return Ok(None); };
             if state.as_deref() == Some("admitted") { return Ok(None); }
+            let eff_through = through_seq.max(min_through_seq);
             let now = Utc::now().to_rfc3339();
-            let cid = claim_id
-                .filter(|c| c.starts_with("mailwake_") && c.len() == 41)
-                .unwrap_or_else(|| new_id("mailwake", 32));
+            let cid = new_id("mailwake", 32);
             let _ = conn.execute(
-                "UPDATE chat_mailbox_wakes SET state='admitted', run_id=?1, last_attempt_seq=?2, claim_id=?3, updated_at=?4 WHERE target_session_id=?5",
-                params![run_id, through_seq, cid, now, target_sid],
+                "UPDATE chat_mailbox_wakes \
+                 SET state='admitted', run_id=?1, through_seq=MAX(through_seq, ?2), \
+                     last_attempt_seq=MAX(last_attempt_seq, ?2), claim_id=?3, \
+                     failure_status=NULL, updated_at=?4 \
+                 WHERE target_session_id=?5",
+                params![run_id, eff_through, cid, now, target_sid],
             );
             Ok(Some(json!({
                 "target_session_id": target_sid,
                 "claim_id": cid,
-                "through_seq": through_seq,
+                "through_seq": eff_through,
                 "run_id": run_id,
                 "purpose": "chat_mailbox_wake",
             })))
@@ -5185,5 +5429,305 @@ mod tests {
         assert!(mb.list_reserved_wakes(10).iter().any(|(sid, _)| sid == &s2.id));
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn stale_admitted_wake_heals_at_runtime_without_restart_and_respects_active_runs() {
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(
+            ServerStore::open(
+                tmp.path().join("mb_stale.sqlite3").to_str().unwrap(),
+                "remote_eval".into(),
+                "tok".into(),
+            )
+            .unwrap(),
+        );
+        let reg = Arc::new(AgentAuthorityRegistry::new(store.server_identity(), tmp.path()));
+        let mb = CrossChatMailbox::open(store.clone(), reg, tmp.path().to_path_buf()).unwrap();
+        let cs = crate::cross_server_mail::CrossServerMailService::from_store(store.clone()).unwrap();
+        mb.set_cross_server_mail(cs.clone());
+        cs.set_mailbox(mb.clone());
+        let queue = Arc::new(crate::queue_ops::QueueCoordinator::new(
+            store.clone(),
+            tmp.path().to_path_buf(),
+        ));
+        queue.set_mailbox(mb.clone());
+        queue.set_cross_server_mail(cs.clone());
+        *store.queue_owner.write() = Arc::downgrade(&queue);
+
+        let target = store
+            .create_session(Some("sess_mecha".into()), "Mechanistic".into(), Backend::Cursor, None, None, None, None)
+            .unwrap();
+        let pair_id = "pair_cross_mecha";
+        let peer_srv = "1de9e3fb463a35eaaeb2f9f1";
+        let peer_sid = "sess_stage3";
+        cs.install_route(
+            "route_remote1",
+            pair_id,
+            &target.id,
+            peer_srv,
+            "oci_posttrain_512g",
+            peer_sid,
+            "Stage 3 1128",
+            false,
+        )
+        .unwrap();
+
+        // Seed an earlier message + stale `'admitted'` wake row pointing to a dead run (exact production state).
+        let seq1 = mb
+            .record_cross_server_inbox_message(
+                "handoff_old_1",
+                pair_id,
+                peer_srv,
+                "oci_posttrain_512g",
+                peer_sid,
+                "Stage 3 1128",
+                &target.id,
+                "earlier dispatch",
+            )
+            .unwrap();
+        let first_claim = mb.claim_coalesced_wake(&target.id, "run_dead_from_dec7").unwrap().unwrap();
+        let old_claim_id = first_claim["claim_id"].as_str().unwrap().to_string();
+
+        // Track launched wake runs.
+        let launched: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let launched_cl = Arc::clone(&launched);
+        mb.set_wake_launcher(Arc::new(move |_st, sid, rid, prompt| {
+            launched_cl.lock().push((sid, format!("{rid}:{prompt}")));
+            Ok(())
+        }));
+
+        // New cross-server DM arrives (`seq2 > seq1`) while `chat_mailbox_wakes` is wedged on stale `'admitted'`.
+        let seq2 = mb
+            .record_cross_server_inbox_message(
+                "handoff_test_2",
+                pair_id,
+                peer_srv,
+                "oci_posttrain_512g",
+                peer_sid,
+                "Stage 3 1128",
+                &target.id,
+                "test",
+            )
+            .unwrap();
+        assert!(seq2 > seq1);
+
+        // Runtime wake processor must self-heal without a server restart and dispatch exactly once.
+        assert_eq!(mb.process_pending_wakes_once_async().await, 1);
+        assert_eq!(launched.lock().len(), 1);
+        let new_claim_id: String = mb.db.read(|conn| {
+            conn.query_row(
+                "SELECT claim_id FROM chat_mailbox_wakes WHERE target_session_id=?1",
+                [&target.id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        });
+        assert_ne!(new_claim_id, old_claim_id, "each wake attempt must mint a distinct mailwake_ id");
+
+        // Second sweep with no newer mail must NOT double-wake even though the message is still unread.
+        assert_eq!(mb.process_pending_wakes_once_async().await, 0);
+        assert_eq!(launched.lock().len(), 1);
+
+        // When a real active run owns the admitted wake, new mail must NOT interrupt or double-launch it.
+        let active_rid: String = mb.db.read(|conn| {
+            conn.query_row(
+                "SELECT run_id FROM chat_mailbox_wakes WHERE target_session_id=?1",
+                [&target.id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        });
+        let (cancel_tx, _cancel_rx) = tokio::sync::oneshot::channel();
+        store.register_active_run(&target.id, &active_rid, cancel_tx);
+        let _seq3 = mb
+            .record_cross_server_inbox_message(
+                "handoff_while_busy_3",
+                pair_id,
+                peer_srv,
+                "oci_posttrain_512g",
+                peer_sid,
+                "Stage 3 1128",
+                &target.id,
+                "arrived while busy",
+            )
+            .unwrap();
+        assert_eq!(mb.process_pending_wakes_once_async().await, 0, "active wake run must not be interrupted");
+        assert_eq!(launched.lock().len(), 1);
+
+        // Once the active run finishes, `finish_active_run -> complete_wake` reserves the newer mail and dispatches it.
+        store.finish_active_run(&target.id, &active_rid);
+        assert_eq!(mb.process_pending_wakes_once_async().await, 1);
+        assert_eq!(launched.lock().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn recover_wakes_on_startup_distinguishes_completed_vs_crashed_admitted_wakes() {
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(
+            ServerStore::open(
+                tmp.path().join("mb_recover.sqlite3").to_str().unwrap(),
+                "rec".into(),
+                "tok".into(),
+            )
+            .unwrap(),
+        );
+        let reg = Arc::new(AgentAuthorityRegistry::new(store.server_identity(), tmp.path()));
+        let mb = CrossChatMailbox::open(store.clone(), reg, tmp.path().to_path_buf()).unwrap();
+
+        let src = store.create_session(Some("src".into()), "Src".into(), Backend::Codex, None, None, None, None).unwrap();
+        let done_idle = store.create_session(Some("done_idle".into()), "Done Idle".into(), Backend::Codex, None, None, None, None).unwrap();
+        let done_newer = store.create_session(Some("done_newer".into()), "Done Newer".into(), Backend::Codex, None, None, None, None).unwrap();
+        let crashed = store.create_session(Some("crashed".into()), "Crashed".into(), Backend::Cursor, None, None, None, None).unwrap();
+
+        let r_a = mb.create_route(&src.id, &done_idle.id, "a", vec!["instruction".into()], false).unwrap();
+        let r_b = mb.create_route(&src.id, &done_newer.id, "b", vec!["instruction".into()], false).unwrap();
+        let r_c = mb.create_route(&src.id, &crashed.id, "c", vec!["instruction".into()], false).unwrap();
+
+        // A: legacy completed `'admitted'` wake (`turn_finished` exists), unread seq 1, NO newer mail -> clear, do NOT re-wake.
+        let _ = mb.store_mailbox_envelope(&src.id, &done_idle.id, r_a["pair_id"].as_str().unwrap(), "r0", "old unread", None).unwrap();
+        let _ = mb.claim_coalesced_wake(&done_idle.id, "run_done_a").unwrap().unwrap();
+        store.append_event(&done_idle.id, Event { event_type: "turn_finished".into(), run_id: Some("run_done_a".into()), ..Default::default() }, 4096).unwrap();
+
+        // B: legacy completed `'admitted'` wake (`turn_finished` exists), WITH newer unread mail -> reserve & dispatch.
+        let _ = mb.store_mailbox_envelope(&src.id, &done_newer.id, r_b["pair_id"].as_str().unwrap(), "r0", "old", None).unwrap();
+        let _ = mb.claim_coalesced_wake(&done_newer.id, "run_done_b").unwrap().unwrap();
+        store.append_event(&done_newer.id, Event { event_type: "turn_finished".into(), run_id: Some("run_done_b".into()), ..Default::default() }, 4096).unwrap();
+        let _ = mb.store_mailbox_envelope(&src.id, &done_newer.id, r_b["pair_id"].as_str().unwrap(), "r1", "newer after done", None).unwrap();
+
+        // C: restart-interrupted `'admitted'` wake (`recovered_after_restart: true`) -> reserve, roll back last_attempt_seq, & dispatch!
+        let _ = mb.store_mailbox_envelope(&src.id, &crashed.id, r_c["pair_id"].as_str().unwrap(), "r0", "interrupted msg", None).unwrap();
+        let _ = mb.claim_coalesced_wake(&crashed.id, "run_crashed_c").unwrap().unwrap();
+        store.append_event(&crashed.id, Event {
+            event_type: "turn_stopped".into(),
+            run_id: Some("run_crashed_c".into()),
+            recovered_after_restart: Some(true),
+            ..Default::default()
+        }, 4096).unwrap();
+
+        assert_eq!(mb.recover_wakes_on_startup(), 3);
+        let reserved: HashSet<String> = mb.list_reserved_wakes(10).into_iter().map(|(sid, _)| sid).collect();
+        assert!(!reserved.contains(&done_idle.id), "completed wake with no newer mail must not spuriously re-wake");
+        assert!(reserved.contains(&done_newer.id), "completed wake with newer unread mail must reserve");
+        assert!(reserved.contains(&crashed.id), "restart-interrupted wake must reserve for retry");
+
+        let woken: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let woken_cl = Arc::clone(&woken);
+        mb.set_wake_launcher(Arc::new(move |_st, sid, _rid, _p| {
+            woken_cl.lock().push(sid);
+            Ok(())
+        }));
+        assert_eq!(mb.process_pending_wakes_once_async().await, 2);
+        let woke_set: HashSet<String> = woken.lock().iter().cloned().collect();
+        assert_eq!(woke_set, HashSet::from([done_newer.id.clone(), crashed.id.clone()]));
+    }
+
+    #[tokio::test]
+    async fn stop_unwedges_non_completion_wake_and_stale_admitted_row_and_allows_future_mail() {
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(
+            ServerStore::open(
+                tmp.path().join("mb_stop.sqlite3").to_str().unwrap(),
+                "stp".into(),
+                "tok".into(),
+            )
+            .unwrap(),
+        );
+        let reg = Arc::new(AgentAuthorityRegistry::new(store.server_identity(), tmp.path()));
+        let mb = CrossChatMailbox::open(store.clone(), reg, tmp.path().to_path_buf()).unwrap();
+        let queue = Arc::new(crate::queue_ops::QueueCoordinator::new(
+            store.clone(),
+            tmp.path().to_path_buf(),
+        ));
+        queue.set_mailbox(mb.clone());
+        *store.queue_owner.write() = Arc::downgrade(&queue);
+
+        let src = store.create_session(Some("src".into()), "Src".into(), Backend::Claude, None, None, None, None).unwrap();
+        let dst = store.create_session(Some("dst".into()), "Dst".into(), Backend::Claude, None, None, None, None).unwrap();
+        let route = mb.create_route(&src.id, &dst.id, "dst", vec!["instruction".into()], false).unwrap();
+        let pair_id = route["pair_id"].as_str().unwrap();
+
+        let woken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let woken_cl = Arc::clone(&woken);
+        mb.set_wake_launcher(Arc::new(move |_st, _sid, _rid, _p| {
+            woken_cl.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }));
+
+        // 1. Active wake registered without completion channel (`register_active_run`), then stopped via `stop_session_fenced`.
+        let _ = mb.store_mailbox_envelope(&src.id, &dst.id, pair_id, "r1", "first", None).unwrap();
+        let _ = mb.claim_coalesced_wake(&dst.id, "run_no_done_rx").unwrap().unwrap();
+        let (cancel_tx, _cancel_rx) = tokio::sync::oneshot::channel();
+        store.register_active_run(&dst.id, "run_no_done_rx", cancel_tx);
+        let _ = queue.stop_session_fenced(&dst.id).await.unwrap();
+        let state_after_stop: Option<String> = mb.db.read(|conn| {
+            conn.query_row("SELECT state FROM chat_mailbox_wakes WHERE target_session_id=?1", [&dst.id], |r| r.get(0))
+                .unwrap()
+        });
+        assert!(state_after_stop.is_none(), "stopping a non-completion active wake must clear admitted state");
+        assert_eq!(mb.process_pending_wakes_once_async().await, 0, "pre-stop mail must stay suppressed");
+
+        // Post-stop mail must wake cleanly.
+        let _ = mb.store_mailbox_envelope(&src.id, &dst.id, pair_id, "r2", "after stop", None).unwrap();
+        assert_eq!(mb.process_pending_wakes_once_async().await, 1);
+        assert_eq!(woken.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // 2. Stale `'admitted'` row (idle session) cleared by `suppress_wakes_for_stop`, and subsequent mail still wakes.
+        mb.suppress_wakes_for_stop(&dst.id);
+        let state_after_stale_stop: Option<String> = mb.db.read(|conn| {
+            conn.query_row("SELECT state FROM chat_mailbox_wakes WHERE target_session_id=?1", [&dst.id], |r| r.get(0))
+                .unwrap()
+        });
+        assert!(state_after_stale_stop.is_none(), "suppress_wakes_for_stop must clear stale admitted state");
+        let _ = mb.store_mailbox_envelope(&src.id, &dst.id, pair_id, "r3", "after second stop", None).unwrap();
+        assert_eq!(mb.process_pending_wakes_once_async().await, 1);
+        assert_eq!(woken.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn duplicate_delivery_and_cancelled_mail_do_not_rewake_already_attempted_unread_mail() {
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(
+            ServerStore::open(
+                tmp.path().join("mb_dedup.sqlite3").to_str().unwrap(),
+                "dedup".into(),
+                "tok".into(),
+            )
+            .unwrap(),
+        );
+        let reg = Arc::new(AgentAuthorityRegistry::new(store.server_identity(), tmp.path()));
+        let mb = CrossChatMailbox::open(store.clone(), reg, tmp.path().to_path_buf()).unwrap();
+        let src = store.create_session(Some("src".into()), "Src".into(), Backend::Claude, None, None, None, None).unwrap();
+        let dst = store.create_session(Some("dst".into()), "Dst".into(), Backend::Claude, None, None, None, None).unwrap();
+        let route = mb.create_route(&src.id, &dst.id, "dst", vec!["instruction".into()], false).unwrap();
+        let pair_id = route["pair_id"].as_str().unwrap();
+
+        let woken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let woken_cl = Arc::clone(&woken);
+        mb.set_wake_launcher(Arc::new(move |_st, _sid, _rid, _p| {
+            woken_cl.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }));
+
+        // Mail 1 arrives, wakes once, wake completes while Mail 1 stays unread.
+        let m1 = mb.store_mailbox_envelope(&src.id, &dst.id, pair_id, "r1", "msg 1", None).unwrap();
+        let m1_id = m1["message_id"].as_str().unwrap();
+        assert_eq!(mb.process_pending_wakes_once_async().await, 1);
+        let rid1: String = mb.db.read(|conn| {
+            conn.query_row("SELECT run_id FROM chat_mailbox_wakes WHERE target_session_id=?1", [&dst.id], |r| r.get(0))
+                .unwrap()
+        });
+        mb.complete_wake(&dst.id, &rid1);
+
+        // Duplicate delivery notification for already-attempted Mail 1 must NOT re-wake.
+        mb.notify_external_mail_wake_if_unread(&dst.id, m1_id);
+        assert_eq!(mb.process_pending_wakes_once_async().await, 0);
+
+        // Mail 2 arrives, then is cancelled before wake dispatches -> must NOT spuriously re-wake for Mail 1.
+        let m2 = mb.store_mailbox_envelope(&src.id, &dst.id, pair_id, "r2", "msg 2 cancelled", None).unwrap();
+        let m2_id = m2["message_id"].as_str().unwrap();
+        let _ = mb.cancel_handoff_envelope(m2_id).unwrap();
+        assert_eq!(mb.process_pending_wakes_once_async().await, 0);
+        assert_eq!(woken.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }
