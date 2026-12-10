@@ -127,6 +127,10 @@ export class SessionMutationReconciler {
     if (!history) return mergeSession(current, incoming)
 
     const result = { ...current, ...incoming }
+    clearOmittedPendingInteractions(current, result, incoming)
+    if (incoming.handover_and_archive === undefined && current.handover_and_archive) {
+      result.handover_and_archive = false
+    }
     const incomingUpdatedAt = timestamp(incoming.updated_at)
     for (const field of SESSION_MUTATION_FIELDS) {
       const fieldHistory = history.fields.get(field)
@@ -282,8 +286,26 @@ function timestamp(value: string | null | undefined): number | null {
   return Number.isFinite(parsed) ? parsed : null
 }
 
+/**
+ * Rust v2 servers predating explicit false/0 wire tombstones omit cleared
+ * pending-interaction fields from Session JSON. Never let `{ ...current, ...incoming }`
+ * retain a stale waiting badge once an authoritative full/summary Session omits them.
+ */
+export function clearOmittedPendingInteractions(current: Session, result: Session, incoming: Session): void {
+  if (incoming.needs_user_action === undefined && current.needs_user_action) result.needs_user_action = false
+  if (incoming.pending_interaction_count === undefined && (current.pending_interaction_count ?? 0) > 0) result.pending_interaction_count = 0
+  if (incoming.codex_needs_user_action === undefined && current.codex_needs_user_action) result.codex_needs_user_action = false
+  if (incoming.codex_pending_interaction_count === undefined && (current.codex_pending_interaction_count ?? 0) > 0) result.codex_pending_interaction_count = 0
+  if (incoming.claude_needs_user_action === undefined && current.claude_needs_user_action) result.claude_needs_user_action = false
+  if (incoming.claude_pending_interaction_count === undefined && (current.claude_pending_interaction_count ?? 0) > 0) result.claude_pending_interaction_count = 0
+}
+
 function mergeSession(current: Session, incoming: Session): Session {
   const result = { ...current, ...incoming }
+  clearOmittedPendingInteractions(current, result, incoming)
+  if (incoming.handover_and_archive === undefined && current.handover_and_archive) {
+    result.handover_and_archive = false
+  }
   return sameSession(current, result) ? current : result
 }
 

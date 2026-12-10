@@ -230,7 +230,10 @@ pub struct Session {
     pub archived: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at: Option<String>,
-    #[serde(default, deserialize_with = "de_lossy_bool", skip_serializing_if = "is_false")]
+    // load-bearing: mutable boolean/counter flags that transition back from true/>0 to false/0
+    // MUST always serialize explicitly so clients merging Session summaries never retain stale
+    // badges (`needs_user_action: true`, `pending_interaction_count: 1`, `handover_and_archive: true`).
+    #[serde(default, deserialize_with = "de_lossy_bool")]
     pub handover_and_archive: bool,
     #[serde(default, deserialize_with = "de_lossy_i64")]
     pub sort_order: i64,
@@ -260,17 +263,17 @@ pub struct Session {
     pub manual_unread: bool,
     #[serde(default, deserialize_with = "de_lossy_bool")]
     pub running: bool,
-    #[serde(default, deserialize_with = "de_lossy_bool", skip_serializing_if = "is_false")]
+    #[serde(default, deserialize_with = "de_lossy_bool")]
     pub needs_user_action: bool,
-    #[serde(default, deserialize_with = "de_lossy_usize", skip_serializing_if = "is_zero_usize")]
+    #[serde(default, deserialize_with = "de_lossy_usize")]
     pub pending_interaction_count: usize,
-    #[serde(default, deserialize_with = "de_lossy_bool", skip_serializing_if = "is_false")]
+    #[serde(default, deserialize_with = "de_lossy_bool")]
     pub codex_needs_user_action: bool,
-    #[serde(default, deserialize_with = "de_lossy_usize", skip_serializing_if = "is_zero_usize")]
+    #[serde(default, deserialize_with = "de_lossy_usize")]
     pub codex_pending_interaction_count: usize,
-    #[serde(default, deserialize_with = "de_lossy_bool", skip_serializing_if = "is_false")]
+    #[serde(default, deserialize_with = "de_lossy_bool")]
     pub claude_needs_user_action: bool,
-    #[serde(default, deserialize_with = "de_lossy_usize", skip_serializing_if = "is_zero_usize")]
+    #[serde(default, deserialize_with = "de_lossy_usize")]
     pub claude_pending_interaction_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub emergency_alert: Option<EmergencyAlert>,
@@ -282,7 +285,7 @@ pub struct Session {
     pub codex_goal: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_goal_time_budget_seconds: Option<u64>,
-    #[serde(default, deserialize_with = "de_lossy_bool", skip_serializing_if = "is_false")]
+    #[serde(default, deserialize_with = "de_lossy_bool")]
     pub codex_goal_time_budget_exhausted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gemini_goal: Option<serde_json::Value>,
@@ -294,7 +297,7 @@ pub struct Session {
     pub subagent_limit_control: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_transport: Option<String>,
-    #[serde(default, deserialize_with = "de_lossy_bool", skip_serializing_if = "is_false")]
+    #[serde(default, deserialize_with = "de_lossy_bool")]
     pub claude_stop_fence_pending: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_provider: Option<String>,
@@ -1351,6 +1354,18 @@ mod tests {
         assert_eq!(sess.claude_pending_interaction_count, 2);
         let sess_json = serde_json::to_value(&sess).unwrap();
         assert!(sess_json.get("emergency_alert").is_none());
+        // Cleared pending-interaction and handover flags must serialize explicit false/0 tombstones
+        // so clients merging Session summaries never retain stale waiting badges.
+        let cleared_json = serde_json::to_value(&Session { id: "s_clear".into(), ..Default::default() }).unwrap();
+        assert_eq!(cleared_json.get("needs_user_action"), Some(&serde_json::json!(false)));
+        assert_eq!(cleared_json.get("pending_interaction_count"), Some(&serde_json::json!(0)));
+        assert_eq!(cleared_json.get("codex_needs_user_action"), Some(&serde_json::json!(false)));
+        assert_eq!(cleared_json.get("codex_pending_interaction_count"), Some(&serde_json::json!(0)));
+        assert_eq!(cleared_json.get("claude_needs_user_action"), Some(&serde_json::json!(false)));
+        assert_eq!(cleared_json.get("claude_pending_interaction_count"), Some(&serde_json::json!(0)));
+        assert_eq!(cleared_json.get("handover_and_archive"), Some(&serde_json::json!(false)));
+        assert_eq!(cleared_json.get("codex_goal_time_budget_exhausted"), Some(&serde_json::json!(false)));
+        assert_eq!(cleared_json.get("claude_stop_fence_pending"), Some(&serde_json::json!(false)));
 
         // Session::effective_provider_session_id resolves provider_session_id, backend-specific legacy keys, and session_id.
         for (backend, key, expected) in [

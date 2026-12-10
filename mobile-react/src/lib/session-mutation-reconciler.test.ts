@@ -215,3 +215,28 @@ const session = (patch: Partial<Session> = {}): Session => ({
   )
   assert.equal(current.handover_and_archive, false, 'a stale session poll must not restore a canceled handover_and_archive badge')
 }
+
+{
+  // Older Rust v2 servers omit false/0 pending-interaction and handover flags when cleared;
+  // merging a fresh server Session must immediately clear stale badges rather than retaining them.
+  const reconciler = new SessionMutationReconciler()
+  const waiting = session({
+    backend: 'gemini',
+    needs_user_action: true,
+    pending_interaction_count: 1,
+    codex_needs_user_action: true,
+    codex_pending_interaction_count: 2,
+    claude_needs_user_action: true,
+    claude_pending_interaction_count: 1,
+    handover_and_archive: true,
+  })
+  const sparseCleared = session({ backend: 'gemini', latest_event_type: 'gemini_interaction_resolved' })
+  const merged = reconciler.reconcileIncoming(waiting, sparseCleared, reconciler.captureRead())
+  assert.equal(merged.needs_user_action, false)
+  assert.equal(merged.pending_interaction_count, 0)
+  assert.equal(merged.codex_needs_user_action, false)
+  assert.equal(merged.codex_pending_interaction_count, 0)
+  assert.equal(merged.claude_needs_user_action, false)
+  assert.equal(merged.claude_pending_interaction_count, 0)
+  assert.equal(merged.handover_and_archive, false)
+}

@@ -45,13 +45,19 @@ export interface ProviderInteractionCardProps {
 }
 
 export function CodexInteractionShelf() {
-  const { supported, mutating, error, runtime, session, refresh, run } = useCodexRuntime()
+  const { supported, loading, refreshing, mutating, error, runtime, session, refresh, run } = useCodexRuntime()
   const respond = (interactionId: string, response: Record<string, JsonValue>) => {
     if (!supported || !session) return Promise.resolve(null)
     return run(async () => {
       await client.resolveCodexInteraction(session.id, interactionId, response)
     })
   }
+  const advertisedPendingCount = Math.max(
+    session?.codex_pending_interaction_count ?? 0,
+    session?.codex_needs_user_action ? 1 : 0,
+    session?.latest_event_type === 'codex_interaction_requested' ? 1 : 0,
+  )
+  const runtimeConfirmedEmpty = runtime !== null && !loading && !refreshing && runtime.pending_interactions.length === 0
   return <ProviderInteractionShelf
     providerName="Codex"
     supported={supported}
@@ -63,11 +69,7 @@ export function CodexInteractionShelf() {
     error={error}
     sessionId={session?.id ?? null}
     interactions={runtime?.pending_interactions ?? []}
-    pendingInteractionCount={Math.max(
-      session?.codex_pending_interaction_count ?? 0,
-      session?.codex_needs_user_action ? 1 : 0,
-      session?.latest_event_type === 'codex_interaction_requested' ? 1 : 0,
-    )}
+    pendingInteractionCount={runtimeConfirmedEmpty ? 0 : advertisedPendingCount}
     closeTestID="codex-requests-close"
     onRetry={refresh}
     onRespond={respond}
@@ -129,7 +131,11 @@ export function ProviderInteractionShelf({
       {available ? <Pressable
         accessibilityRole="button"
         accessibilityLabel={`${providerName} needs ${visibleCount === 1 ? 'your input' : `${visibleCount} responses`}`}
-        onPress={() => { setOpen(true); requestAnimationFrame(dismissAppKeyboard) }}
+        onPress={() => {
+          setOpen(true)
+          if (interactions.length === 0 && onRetry) void onRetry().catch(() => undefined)
+          requestAnimationFrame(dismissAppKeyboard)
+        }}
         style={({ pressed }) => [
           styles.shelf,
           { backgroundColor: `${colors.orange}1f`, borderColor: colors.orange, opacity: pressed ? 0.7 : 1 },
@@ -170,7 +176,8 @@ export function ProviderInteractionShelf({
             {available && !error && interactions.length === 0 ? (
               <View style={[styles.loadingRequest, { backgroundColor: colors.surface, borderColor: colors.border }]}>
                 <ActivityIndicator size="small" color={colors.orange} />
-                <Text style={{ color: colors.muted, fontSize: 12 }}>Loading the pending {providerName} request…</Text>
+                <Text style={{ flex: 1, color: colors.muted, fontSize: 12 }}>Loading the pending {providerName} request…</Text>
+                {onRetry ? <Action label="Retry" disabled={busy} onPress={() => { void onRetry().catch(() => undefined) }} /> : null}
               </View>
             ) : null}
             {available ? interactions.map(interaction => (

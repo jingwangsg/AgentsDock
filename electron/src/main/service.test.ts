@@ -1239,6 +1239,36 @@ describe('session summary merging', () => {
       unacknowledged_emergency_count: 0
     })])
   })
+
+  it('clears omitted pending-interaction flags when older Rust v2 summaries drop false/0 fields', () => {
+    const previous: Session[] = [{
+      id: 'chat',
+      title: 'Gemini',
+      backend: 'gemini',
+      needs_user_action: true,
+      pending_interaction_count: 1,
+      codex_needs_user_action: true,
+      codex_pending_interaction_count: 1,
+      claude_needs_user_action: true,
+      claude_pending_interaction_count: 1,
+      handover_and_archive: true,
+    }]
+
+    expect(mergeSessionSummaries(previous, [{
+      id: 'chat',
+      title: 'Gemini',
+      backend: 'gemini',
+      latest_event_type: 'gemini_interaction_resolved',
+    }])).toEqual([expect.objectContaining({
+      needs_user_action: false,
+      pending_interaction_count: 0,
+      codex_needs_user_action: false,
+      codex_pending_interaction_count: 0,
+      claude_needs_user_action: false,
+      claude_pending_interaction_count: 0,
+      handover_and_archive: false,
+    })])
+  })
 })
 
 describe('background refresh failures', () => {

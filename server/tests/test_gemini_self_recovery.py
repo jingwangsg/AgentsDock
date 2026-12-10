@@ -447,6 +447,24 @@ class GeminiSelfRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(finished_denied[0]["is_error"])
         self.assertIn("Hub denied credential", finished_denied[0]["message"])
 
+    def test_public_session_exports_pending_interaction_count_and_clears_when_zero(self):
+        sess = {
+            "id": "sess_pub_interact",
+            "title": "Gemini Chat",
+            "backend": server.BACKEND_GEMINI,
+            "pending_interaction_count": 1,
+            "needs_user_action": True,
+        }
+        mid = server.public_session(sess, summary=True)
+        self.assertEqual(mid["pending_interaction_count"], 1)
+        self.assertTrue(mid["needs_user_action"])
+
+        sess["pending_interaction_count"] = 0
+        sess["needs_user_action"] = False
+        cleared = server.public_session(sess, summary=True)
+        self.assertEqual(cleared["pending_interaction_count"], 0)
+        self.assertFalse(cleared["needs_user_action"])
+
 
 if __name__ == "__main__":
     unittest.main()

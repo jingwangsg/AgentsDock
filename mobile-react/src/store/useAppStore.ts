@@ -102,7 +102,7 @@ import { BUILT_IN_HUB_TOKEN, DEFAULT_SERVER_URL, localHubAlive } from '../lib/se
 import { serverSearchQuery } from '../lib/server-search'
 import { geminiBackendSupported, runtimeSelectionError } from '../lib/runtime-catalog'
 import { clearCodeReviewFallbacks } from '../lib/code-review'
-import { SessionMutationReconciler, type SessionReadToken } from '../lib/session-mutation-reconciler'
+import { SessionMutationReconciler, clearOmittedPendingInteractions, type SessionReadToken } from '../lib/session-mutation-reconciler'
 import { subagentSnapshotMeta, type SubagentSnapshotMeta } from '../lib/run-subagents'
 import { APP_FONT_SCALE_DEFAULT, clampAppFontScale } from '../lib/typography'
 import { isWelcomeSession, withoutWelcomeRecord } from '../lib/welcome-session'
@@ -7932,7 +7932,7 @@ function mergeSessionState(
 function mergeTurnResponseSession(incoming: Session, current: Session): Session {
   const preserveLatestEvent = (current.latest_event_seq ?? 0) > (incoming.latest_event_seq ?? 0)
   const preserveLatestAgentEvent = (current.latest_agent_event_seq ?? 0) > (incoming.latest_agent_event_seq ?? 0)
-  return {
+  const result: Session = {
     ...current,
     ...incoming,
     ...(preserveLatestEvent ? {
@@ -7946,6 +7946,8 @@ function mergeTurnResponseSession(incoming: Session, current: Session): Session 
       latest_agent_event_type: current.latest_agent_event_type,
     } : {}),
   }
+  clearOmittedPendingInteractions(current, result, incoming)
+  return result
 }
 
 async function updateBadge(state: Pick<AppState, 'sessions' | 'profiles' | 'activeProfileId'>): Promise<void> {

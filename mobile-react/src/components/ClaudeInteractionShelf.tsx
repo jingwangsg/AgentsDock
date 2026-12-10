@@ -5,6 +5,8 @@ import { useClaudeRuntime } from './ClaudeRuntimeContext'
 export function ClaudeInteractionShelf() {
   const {
     supported,
+    loading,
+    refreshing,
     mutating,
     runtimeError,
     interactionError,
@@ -21,6 +23,13 @@ export function ClaudeInteractionShelf() {
     })
   }
 
+  const advertisedPendingCount = Math.max(
+    session?.claude_pending_interaction_count ?? 0,
+    session?.claude_needs_user_action ? 1 : 0,
+    session?.latest_event_type === 'claude_interaction_requested' ? 1 : 0,
+  )
+  const runtimeConfirmedEmpty = runtime !== null && !loading && !refreshing && runtime.pending_interactions.length === 0
+
   return <ProviderInteractionShelf
     providerName="Claude"
     supported={supported}
@@ -33,11 +42,7 @@ export function ClaudeInteractionShelf() {
     error={interactionError ?? (runtime === null ? runtimeError : null)}
     sessionId={session?.id ?? null}
     interactions={runtime?.pending_interactions ?? []}
-    pendingInteractionCount={Math.max(
-      session?.claude_pending_interaction_count ?? 0,
-      session?.claude_needs_user_action ? 1 : 0,
-      session?.latest_event_type === 'claude_interaction_requested' ? 1 : 0,
-    )}
+    pendingInteractionCount={runtimeConfirmedEmpty ? 0 : advertisedPendingCount}
     closeTestID="claude-requests-close"
     onRetry={refresh}
     onRespond={respond}

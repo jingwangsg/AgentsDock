@@ -10631,7 +10631,17 @@ export function mergeSessionSummaries(previous: Session[], incoming: Session[]):
   return incoming.map(summary => {
     const existing = previousById.get(summary.id)
     if (!existing) return summary
-    const merged = preserveCustomProviderModels(existing, { ...existing, ...summary })
+    const next: Session = { ...existing, ...summary }
+    // load-bearing: older Rust v2 servers omit cleared false/0 interaction flags from Session JSON;
+    // never let a stale waiting badge survive across `{ ...existing, ...summary }`.
+    if (summary.needs_user_action === undefined && existing.needs_user_action) next.needs_user_action = false
+    if (summary.pending_interaction_count === undefined && (existing.pending_interaction_count ?? 0) > 0) next.pending_interaction_count = 0
+    if (summary.codex_needs_user_action === undefined && existing.codex_needs_user_action) next.codex_needs_user_action = false
+    if (summary.codex_pending_interaction_count === undefined && (existing.codex_pending_interaction_count ?? 0) > 0) next.codex_pending_interaction_count = 0
+    if (summary.claude_needs_user_action === undefined && existing.claude_needs_user_action) next.claude_needs_user_action = false
+    if (summary.claude_pending_interaction_count === undefined && (existing.claude_pending_interaction_count ?? 0) > 0) next.claude_pending_interaction_count = 0
+    if (summary.handover_and_archive === undefined && existing.handover_and_archive) next.handover_and_archive = false
+    const merged = preserveCustomProviderModels(existing, next)
     return jsonEqual(existing, merged) ? existing : merged
   })
 }

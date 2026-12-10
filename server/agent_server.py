@@ -56985,6 +56985,7 @@ def public_session(
             "id", "title", "folder", "cwd", "backend", "model", "effort", "codex_provider",
             *detail_fields,
             "codex_thread_status",
+            "pending_interaction_count", "needs_user_action",
             "codex_pending_interaction_count", "codex_needs_user_action",
             "claude_pending_interaction_count", "claude_needs_user_action",
             "parent_id", "fork_from", "memory_forked", "memory_seed_used",
@@ -56994,6 +56995,16 @@ def public_session(
             "last_read_agent_event_seq", "last_read_agent_event_at", "manual_unread",
         )
     }
+    codex_pending = int(sess.get("codex_pending_interaction_count") or 0)
+    claude_pending = int(sess.get("claude_pending_interaction_count") or 0)
+    generic_pending = int(sess.get("pending_interaction_count") or 0)
+    public["pending_interaction_count"] = max(generic_pending, codex_pending + claude_pending)
+    public["needs_user_action"] = bool(
+        sess.get("needs_user_action")
+        or sess.get("codex_needs_user_action")
+        or sess.get("claude_needs_user_action")
+        or public["pending_interaction_count"] > 0
+    )
     if public["backend"] == BACKEND_GEMINI and public["model"]:
         # Chats of the earlier Gemini CLI integration stored the Hub's model ids; clients offer the Antigravity CLI's.
         public["model"] = gemini_agent_client.model_family(public["model"])
