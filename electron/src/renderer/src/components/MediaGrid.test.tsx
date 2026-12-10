@@ -443,4 +443,39 @@ describe('MediaGrid documents', () => {
     window.removeEventListener('agentsdock:open-canvas', openCanvas)
     window.removeEventListener('agentsdock:open-agent-file', openEditor)
   })
+
+  it('opens binary workspace artifacts like .pptx natively instead of routing them to the text editor', () => {
+    const openExternally = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(window, 'agentsDock', {
+      configurable: true,
+      value: {
+        files: {
+          mediaURL: vi.fn(),
+          open: openExternally,
+          save: vi.fn(),
+          reveal: vi.fn()
+        },
+        pins: { put: vi.fn(), remove: vi.fn() }
+      } as unknown as AgentsDockAPI
+    })
+    const deckFile: AgentFile = {
+      id: 'pptx-1',
+      session_id: 'chat-1',
+      filename: 'talk_v5.pptx',
+      title: 'Keynote Deck',
+      size: 35_127_296,
+      source_path: '/work/project/talk_v5.pptx',
+      content_type: 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
+    }
+    const openEditor = vi.fn()
+    window.addEventListener('agentsdock:open-agent-file', openEditor)
+    render(<MediaGrid files={[deckFile]} sessionId="chat-1" />)
+
+    expect(screen.queryByTitle('Open in Editor')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /Keynote Deck/i }))
+
+    expect(openEditor).not.toHaveBeenCalled()
+    expect(openExternally).toHaveBeenCalledWith('chat-1', deckFile)
+    window.removeEventListener('agentsdock:open-agent-file', openEditor)
+  })
 })

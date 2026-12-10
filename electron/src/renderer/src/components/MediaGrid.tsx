@@ -5,7 +5,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import * as Dialog from '@radix-ui/react-dialog'
 import { Check, ChevronLeft, ChevronRight, Copy, Download, ExternalLink, File, FileCode2, FolderOpen, Frame, Maximize2, Pin, Play, Search, X } from 'lucide-react'
 import { agentFileCanvasName } from '@shared/canvas'
-import { effectiveFileContentType, isInternalViewerFile, isPreviewableFile } from '@shared/file-content-type'
+import { effectiveFileContentType, isInternalViewerFile, isNonEditorBinaryFile, isPreviewableFile } from '@shared/file-content-type'
 import { agentFileBelongsToSession } from '@shared/session-files'
 import type { AgentFile, PinnedItem, WorkspaceProfileScope } from '@shared/types'
 import { trackEvent } from '../lib/analytics'
@@ -57,7 +57,7 @@ const MediaTile = memo(function MediaTile({ file, sessionId, profileScope, works
   const media = (type.startsWith('image/') || type.startsWith('video/')) && (!shared || Boolean(source))
   const workspacePath = workspacePathForAgentFile(file, workspaceRoot)
   const canvasName = !shared ? agentFileCanvasName(file, sessionId) : null
-  const canOpenInEditor = !shared && (Boolean(workspacePath) || isInternalViewerFile(file))
+  const canOpenInEditor = !shared && ((Boolean(workspacePath) && !isNonEditorBinaryFile(file)) || isInternalViewerFile(file))
   const openInEditor = () => requestOpenAgentFile(sessionId, file)
   const openCanvas = () => void requestOpenCanvasFile(sessionId, file)
   // Its absolute path on the server: where the agent wrote it, else the server's stored copy (uploads).

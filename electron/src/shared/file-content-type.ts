@@ -16,6 +16,14 @@ const EDITOR_TEXT_FILENAMES = new Set([
   'build', 'buck', 'dockerfile', 'gemfile', 'license', 'makefile', 'procfile',
   'rakefile', 'readme', 'workspace'
 ])
+const NON_EDITOR_BINARY_EXTENSIONS = new Set([
+  '7z', 'aac', 'apk', 'app', 'avi', 'bin', 'bz2', 'ckpt', 'db', 'deb', 'dll',
+  'dmg', 'doc', 'docx', 'dylib', 'exe', 'flac', 'gz', 'h5', 'hdf5', 'ipa',
+  'jar', 'key', 'm4a', 'm4v', 'mkv', 'mov', 'mp3', 'mp4', 'mpkg', 'npy', 'npz',
+  'numbers', 'ogg', 'onnx', 'pages', 'parquet', 'pkg', 'pkl', 'ppt', 'pptx',
+  'pt', 'pth', 'rar', 'rpm', 'safetensors', 'so', 'sqlite', 'sqlite3', 'tar',
+  'tgz', 'wasm', 'wav', 'webm', 'whl', 'xls', 'xlsx', 'xz', 'zip'
+])
 
 export type InternalFileViewerKind = 'image' | 'pdf' | 'markdown' | 'text' | 'unsupported'
 
@@ -60,6 +68,20 @@ export function internalFileViewerKind(file: Pick<AgentFile, 'filename' | 'conte
 
 export function isInternalViewerFile(file: Pick<AgentFile, 'filename' | 'content_type'>): boolean {
   return internalFileViewerKind(file) !== 'unsupported'
+}
+
+export function isNonEditorBinaryFile(file: Pick<AgentFile, 'filename' | 'content_type'>): boolean {
+  if (isInternalViewerFile(file)) return false
+  const contentType = effectiveFileContentType(file).split(';', 1)[0].trim()
+  if (
+    contentType.startsWith('audio/')
+    || contentType.startsWith('video/')
+    || contentType.startsWith('application/vnd.')
+    || /^application\/(?:zip|gzip|x-gzip|x-tar|x-7z-compressed|x-rar-compressed|x-bzip2|x-xz|msword|x-apple-diskimage)$/.test(contentType)
+  ) return true
+  const name = file.filename.toLocaleLowerCase()
+  const extension = name.includes('.') ? name.split('.').at(-1) ?? '' : ''
+  return NON_EDITOR_BINARY_EXTENSIONS.has(extension)
 }
 
 export function isEditorTextFile(file: Pick<AgentFile, 'filename' | 'content_type'>): boolean {

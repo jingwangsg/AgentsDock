@@ -14,7 +14,7 @@ private struct BridgeStartResponse: Decodable {
 }
 
 @MainActor
-final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate, UNUserNotificationCenterDelegate {
+final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate, UNUserNotificationCenterDelegate {
     private var window: NSWindow?
     private var webView: WKWebView?
     private var secondaryWindows: [NSWindow] = []
@@ -1088,13 +1088,23 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
                 return
             }
             let panel = NSSavePanel()
-            if let file = args.count > 1 ? args[1] as? [String: Any] : nil,
-               let name = (file["name"] as? String) ?? (file["filename"] as? String) ?? (file["path"] as? String) {
-                panel.nameFieldStringValue = URL(fileURLWithPath: name).lastPathComponent
+            panel.canCreateDirectories = true
+            if let file = args.count > 1 ? args[1] as? [String: Any] : nil {
+                let rawName = [
+                    file["filename"] as? String,
+                    file["name"] as? String,
+                    file["path"] as? String,
+                ]
+                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first { !$0.isEmpty }
+                if let rawName {
+                    panel.nameFieldStringValue = URL(fileURLWithPath: rawName).lastPathComponent
+                }
             }
             panel.beginSheetModal(for: targetWindow) { [weak self] resp in
                 guard let self else { return }
-                self.resolveNative(on: targetWebView, id: id, ok: true, result: resp == .OK ? (panel.url?.path ?? "") : NSNull())
+                let savedPath = resp == .OK ? panel.url?.path : nil
+                self.resolveNative(on: targetWebView, id: id, ok: true, result: (savedPath?.isEmpty == false ? savedPath! : NSNull()))
             }
 
         case "files:begin-drag":
@@ -1567,12 +1577,17 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
         wv.evaluateJavaScript(js, completionHandler: nil)
     }
 
-    // Restrict main-frame navigations strictly to the authenticated local bridge origin (and about:blank).
+    // Restrict main-frame navigations strictly to the authenticated local bridge origin (and about:blank),
+    // while allowing explicit downloads (`<a download>` or non-displayable responses) to route to NSSavePanel.
     func webView(
         _ webView: WKWebView,
         decidePolicyFor navigationAction: WKNavigationAction,
         decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void
     ) {
+        if navigationAction.shouldPerformDownload {
+            decisionHandler(.download)
+            return
+        }
         if navigationAction.targetFrame?.isMainFrame == true {
             let url = navigationAction.request.url
             if Self.isAllowedMainFrameNavigationURL(url, bridgePort: bridgePort) {
@@ -1589,6 +1604,47 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
             return
         }
         decisionHandler(.allow)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationResponse: WKNavigationResponse,
+        decisionHandler: @escaping @MainActor @Sendable (WKNavigationResponsePolicy) -> Void
+    ) {
+        if !navigationResponse.canShowMIMEType {
+            decisionHandler(.download)
+            return
+        }
+        decisionHandler(.allow)
+    }
+
+    func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+        download.delegate = self
+    }
+
+    func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+        download.delegate = self
+    }
+
+    func download(
+        _ download: WKDownload,
+        decideDestinationUsing response: URLResponse,
+        suggestedFilename: String,
+        completionHandler: @escaping @MainActor @Sendable (URL?) -> Void
+    ) {
+        let panel = NSSavePanel()
+        panel.canCreateDirectories = true
+        let cleanName = suggestedFilename.trimmingCharacters(in: .whitespacesAndNewlines)
+        panel.nameFieldStringValue = cleanName.isEmpty
+            ? "download"
+            : URL(fileURLWithPath: cleanName).lastPathComponent
+        if let targetWindow = activeWindow() {
+            panel.beginSheetModal(for: targetWindow) { resp in
+                completionHandler(resp == .OK ? panel.url : nil)
+            }
+        } else {
+            completionHandler(panel.runModal() == .OK ? panel.url : nil)
+        }
     }
 
     // Open external target=_blank links in the user's default browser.

@@ -6401,9 +6401,12 @@ export class AppService {
         await response.body?.cancel().catch(() => undefined)
         throw error
       }
+      const isAbsolutePath = path.startsWith('/')
       if (response.status === 404) {
         await response.body?.cancel().catch(() => undefined)
-        response = await scope.client.workspacePreviewRequest(sessionId, path)
+        response = isAbsolutePath
+          ? await scope.client.absolutePreviewRequest(sessionId, path)
+          : await scope.client.workspacePreviewRequest(sessionId, path)
         try {
           this.assertCurrentScope(scope)
         } catch (error) {
@@ -6413,7 +6416,9 @@ export class AppService {
       }
       if (response.status === 404 || response.status === 415) {
         await response.body?.cancel().catch(() => undefined)
-        const file = await scope.client.workspaceFile(sessionId, path)
+        const file = isAbsolutePath
+          ? await scope.client.absoluteFile(sessionId, path)
+          : await scope.client.workspaceFile(sessionId, path)
         this.assertCurrentScope(scope)
         response = new Response(file.content, {
           status: 200,

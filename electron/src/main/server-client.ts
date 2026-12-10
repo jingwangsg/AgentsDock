@@ -2385,8 +2385,13 @@ export class AgentServerClient {
     return this.previewRequest('preview', sessionId, path, request, callerSignal)
   }
 
-  absolutePreviewRequest(sessionId: string, absolutePath: string, request: Request): Promise<Response> {
-    return this.previewRequest('absolute-preview', sessionId, absolutePath, request)
+  absolutePreviewRequest(
+    sessionId: string,
+    absolutePath: string,
+    request?: Request,
+    callerSignal?: AbortSignal
+  ): Promise<Response> {
+    return this.previewRequest('absolute-preview', sessionId, absolutePath, request, callerSignal)
   }
 
   private previewRequest(
@@ -2424,9 +2429,10 @@ export class AgentServerClient {
     const headers = new Headers()
     this.applyAuth(headers, configuration)
     const query = new URLSearchParams({ path })
+    const route = path.startsWith('/') ? 'absolute-download' : 'download'
     return fetch(configurationURL(
       configuration,
-      `/api/sessions/${encodeURIComponent(sessionId)}/workspace/download?${query}`
+      `/api/sessions/${encodeURIComponent(sessionId)}/workspace/${route}?${query}`
     ), {
       method: 'GET',
       headers,

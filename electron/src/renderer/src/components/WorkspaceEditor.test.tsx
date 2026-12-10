@@ -892,6 +892,23 @@ describe('WorkspaceEditor', () => {
     expect(screen.getByRole('button', { name: 'Open src/App.tsx' })).toBeEnabled()
   })
 
+  it('offers a direct Download button on the error banner when a workspace file exceeds the text limit', async () => {
+    const user = userEvent.setup()
+    vi.mocked(window.agentsDock.workspace.read).mockRejectedValueOnce(new Error('File exceeds text limit.'))
+    renderEditor()
+    act(() => {
+      window.dispatchEvent(new CustomEvent('agentsdock:open-workspace-path', {
+        detail: { sessionId: 'chat-a', path: 'slides/talk.pptx' }
+      }))
+    })
+
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent('File exceeds text limit.')
+    await user.click(within(alert).getByRole('button', { name: 'Download…' }))
+
+    expect(window.agentsDock.workspace.download).toHaveBeenCalledWith('chat-a', 'slides/talk.pptx')
+  })
+
   it('opens an editable untitled buffer and asks for its path only on first save', async () => {
     const user = userEvent.setup()
     renderEditor()

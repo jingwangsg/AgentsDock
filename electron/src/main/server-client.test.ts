@@ -2363,6 +2363,12 @@ describe('AgentServerClient live stream', () => {
     const headers = new Headers(init.headers)
     expect(headers.get('X-AgentsDock-Token')).toBe('secret')
     expect(response).toBe(serverResponse)
+
+    await client.workspaceDownloadRequest('chat one', '/srv/decks/talk.pptx')
+    const [absUrl] = fetchMock.mock.calls[1] as [string, RequestInit]
+    expect(absUrl).toBe(
+      'http://example.test:7850/api/sessions/chat%20one/workspace/absolute-download?path=%2Fsrv%2Fdecks%2Ftalk.pptx'
+    )
   })
 
   it('requests a conversation export through the authenticated session route of the profile', async () => {

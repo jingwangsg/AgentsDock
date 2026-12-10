@@ -919,5 +919,11 @@ final class WebViewBridgeContractTests: XCTestCase {
         XCTAssertTrue(mainSrc.contains("agentsdock_desktop_host_store_ephemeral_secret("))
         XCTAssertTrue(mainSrc.contains("agentsdock_desktop_host_free_string(ptr)"))
         XCTAssertTrue(mainSrc.contains("result: [\"secretHandle\": handle]"))
+
+        // Download contracts: files:save prefers filename & allows folder creation; WKDownloadDelegate routes web downloads to NSSavePanel
+        XCTAssertTrue(mainSrc.contains("WKDownloadDelegate"))
+        XCTAssertTrue(mainSrc.contains("navigationAction.shouldPerformDownload"))
+        XCTAssertTrue(mainSrc.contains("!navigationResponse.canShowMIMEType"))
+        XCTAssertTrue(mainSrc.contains("panel.canCreateDirectories = true"))
     }
 }

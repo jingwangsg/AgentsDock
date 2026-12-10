@@ -5,7 +5,7 @@ import { useDocumentVisible } from '../lib/use-document-visible'
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Bot, ChevronDown, ChevronRight, Copy, Download, ExternalLink, File, FileCode2, FileStack, FolderOpen, Frame, LoaderCircle, Pin, Play, RefreshCw, X } from 'lucide-react'
 import { agentFileCanvasName } from '@shared/canvas'
-import { effectiveFileContentType, isEditorTextFile, isPreviewableFile } from '@shared/file-content-type'
+import { effectiveFileContentType, isEditorTextFile, isNonEditorBinaryFile, isPreviewableFile } from '@shared/file-content-type'
 import type { AgentFile, Event as AgentEvent, PinnedItem, WorkspaceProfileScope } from '@shared/types'
 import { agentFileBelongsToSession, eventFileForSession, isolateSessionEvent } from '@shared/session-files'
 import { trackEvent } from '../lib/analytics'
@@ -280,7 +280,7 @@ function PinnedSection({ profileScope, sessionId, pins, setPins, files }: { prof
   })
   return <section className="inspector-section pins-section"><h3><Pin size={14} />{" "}{t("ui.Inspector.PinnedSection.pinned_f20c879")}{" "}<small>{visiblePins.length}</small></h3>{!visiblePins.length ? <p>{t("ui.Inspector.PinnedSection.pin_important_messages_or_files_from_the_t_28fc9c2")}</p> : <div className="pin-list">{visiblePins.map(({ pin, file }) => {
     const canvasName = file ? agentFileCanvasName(file, sessionId) : null
-    const canOpenInEditor = Boolean(file && (workspacePathForAgentFile(file, workspaceRoot) || isEditorTextFile(file)))
+    const canOpenInEditor = Boolean(file && ((workspacePathForAgentFile(file, workspaceRoot) && !isNonEditorBinaryFile(file)) || isEditorTextFile(file)))
     const open = () => {
       if (file) {
         if (canvasName) requestOpenCanvasFile(sessionId, file)
@@ -360,7 +360,7 @@ function MediaInspector({ profileScope, sessionId, workspaceRoot, files, total, 
   })}</div>{documents.length > 0 && <div className="document-list">{documents.map(file => {
     const workspacePath = workspacePathForAgentFile(file, workspaceRoot)
     const canvasName = agentFileCanvasName(file, sessionId)
-    const canOpenInEditor = Boolean(workspacePath) || isEditorTextFile(file)
+    const canOpenInEditor = (Boolean(workspacePath) && !isNonEditorBinaryFile(file)) || isEditorTextFile(file)
     const openInEditor = () => requestOpenAgentFile(sessionId, file)
     const openCanvas = () => void requestOpenCanvasFile(sessionId, file)
     return <NativeFileDragSurface key={file.id} sessionId={sessionId} file={file}>{canvasName ? <Frame size={14} /> : <File size={14} />}<button type="button" className="inspector-document-title" data-native-drag-ignore onClick={() => canvasName ? openCanvas() : canOpenInEditor ? openInEditor() : runAction(window.agentsDock.files.open(sessionId, file))}><strong title={file.filename}>{file.filename}</strong><small>{canvasName ? `${t('chatOutputs.canvas')}${formatBytes(file.size) ? ` · ${formatBytes(file.size)}` : ''}` : formatBytes(file.size)}</small></button>{canOpenInEditor && <button type="button" data-native-drag-ignore title={t("ui.Inspector.open_in_editor_f395ae5")} onClick={openInEditor}><FileCode2 size={12} /></button>}<button type="button" data-native-drag-ignore title={t("ui.Inspector.download_d6eafe8")} onClick={() => runAction(saveAgentFile(sessionId, file))}><Download size={12} /></button><button type="button" data-native-drag-ignore title={t("ui.Inspector.show_in_folder_3c4d9b8")} onClick={() => runAction(window.agentsDock.files.reveal(sessionId, file))}><FolderOpen size={12} /></button></NativeFileDragSurface>

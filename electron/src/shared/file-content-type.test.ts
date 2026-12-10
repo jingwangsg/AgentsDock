@@ -5,6 +5,7 @@ import {
   internalFileViewerKind,
   isEditorTextFile,
   isInternalViewerFile,
+  isNonEditorBinaryFile,
   isPreviewableFile
 } from './file-content-type'
 
@@ -42,5 +43,9 @@ describe('file content type normalization', () => {
     expect(internalFileViewerKind({ filename: 'bundle.zip', content_type: null })).toBe('unsupported')
     expect(isInternalViewerFile({ filename: 'paper.pdf', content_type: null })).toBe(true)
     expect(isInternalViewerFile({ filename: 'bundle.zip', content_type: null })).toBe(false)
+    expect(isNonEditorBinaryFile({ filename: 'talk.pptx', content_type: null })).toBe(true)
+    expect(isNonEditorBinaryFile({ filename: 'bundle.zip', content_type: 'application/octet-stream' })).toBe(true)
+    expect(isNonEditorBinaryFile({ filename: 'paper.pdf', content_type: null })).toBe(false)
+    expect(isNonEditorBinaryFile({ filename: 'policy_runner.py', content_type: 'application/octet-stream' })).toBe(false)
   })
 })

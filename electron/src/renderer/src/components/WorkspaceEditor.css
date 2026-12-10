@@ -1403,6 +1403,17 @@
 
 .workspace-editor-workspace-error button:hover { background: #ffffff12; }
 
+.workspace-editor-workspace-error button.workspace-editor-workspace-error-action {
+  width: auto;
+  height: 26px;
+  gap: 5px;
+  padding: 0 9px;
+  border: 1px solid currentColor;
+  font-size: var(--text-size-micro);
+  font-weight: var(--text-weight-label);
+  white-space: nowrap;
+}
+
 .workspace-editor-palette-with-alert {
   display: grid;
   grid-template-rows: auto auto auto minmax(0, 1fr);

@@ -12,7 +12,7 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -185,6 +185,7 @@ pub struct DesktopHostState {
     pub renderer_dir: PathBuf,
     pub bridge_token: String,
     pub http: reqwest::Client,
+    pub download_http: reqwest::Client,
     pub local_store: Mutex<LocalStore>,
     pub quic_client: DualTransportClient,
     pub event_tx: broadcast::Sender<HostEventEnvelope>,
@@ -234,6 +235,15 @@ impl DesktopHostState {
             .timeout(Duration::from_secs(30))
             .pool_idle_timeout(Duration::from_secs(60))
             .build()?;
+        let download_http = reqwest::Client::builder()
+            // load-bearing: never follow redirects so auth tokens cannot leak cross-origin;
+            // omit a total wall-clock timeout so large or slow downloads never abort at 30s.
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(30))
+            .read_timeout(Duration::from_secs(120))
+            .pool_idle_timeout(Duration::from_secs(60))
+            .build()?;
         Self::new_inner(
             user_data_dir,
             renderer_dir,
@@ -241,6 +251,7 @@ impl DesktopHostState {
             initial_hub_url,
             initial_token,
             http,
+            download_http,
         )
     }
 
@@ -253,6 +264,7 @@ impl DesktopHostState {
         initial_token: Option<String>,
         http: reqwest::Client,
     ) -> Result<Arc<Self>> {
+        let download_http = http.clone();
         Self::new_inner(
             user_data_dir,
             renderer_dir,
@@ -260,6 +272,7 @@ impl DesktopHostState {
             initial_hub_url,
             initial_token,
             http,
+            download_http,
         )
     }
 
@@ -270,6 +283,7 @@ impl DesktopHostState {
         initial_hub_url: Option<String>,
         initial_token: Option<String>,
         http: reqwest::Client,
+        download_http: reqwest::Client,
     ) -> Result<Arc<Self>> {
         std::fs::create_dir_all(&user_data_dir)
             .with_context(|| format!("creating desktop user_data_dir {:?}", user_data_dir))?;
@@ -317,6 +331,7 @@ impl DesktopHostState {
             renderer_dir,
             bridge_token,
             http,
+            download_http,
             local_store: Mutex::new(local_store),
             quic_client: DualTransportClient::new()?,
             event_tx,
@@ -1535,7 +1550,7 @@ impl DesktopHostState {
             .ok_or_else(|| anyhow!("No profile for media request"))?;
         let url = format!("{}{}", profile.server_url.trim_end_matches('/'), path);
         let is_head = method == reqwest::Method::HEAD;
-        let mut req = self.http.request(method, &url);
+        let mut req = self.download_http.request(method, &url);
         if !profile.access_token.trim().is_empty() {
             req = req.header("Authorization", format!("Bearer {}", profile.access_token.trim()));
         }
@@ -3810,58 +3825,315 @@ impl DesktopHostState {
         }))
     }
 
-    /// Downloads a session attachment or workspace file from the active Hub into a host-managed
-    /// temporary file under `<temp_dir>/AgentsDockFiles/<uuid>/<sanitized_basename>`.
-    /// Never overwrites arbitrary caller-supplied destination paths.
+    async fn send_download_get(&self, profile: &StoredProfile, path: &str) -> Result<reqwest::Response> {
+        let url = format!("{}{}", profile.server_url.trim_end_matches('/'), path);
+        let mut req = self.download_http.get(&url);
+        if !profile.access_token.trim().is_empty() {
+            req = req.header("Authorization", format!("Bearer {}", profile.access_token.trim()));
+        }
+        req.send().await.with_context(|| format!("Download request failed: {path}"))
+    }
+
+    async fn stream_response_to_target(
+        &self,
+        mut resp: reqwest::Response,
+        target: &Path,
+        progress: Option<(&str, &str, Option<u64>)>,
+    ) -> Result<()> {
+        if target.is_dir() {
+            return Err(anyhow!("Download destination is a directory: {}", target.display()));
+        }
+        let parent_dir = target
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        tokio::fs::create_dir_all(parent_dir).await?;
+        let part_path = parent_dir.join(format!(
+            ".agentsdock-dl-{}.part",
+            uuid::Uuid::new_v4().simple()
+        ));
+
+        let total = if let Some((_, _, declared_total)) = progress {
+            let has_content_encoding = resp.headers().get("content-encoding").is_some();
+            if has_content_encoding {
+                resp.headers()
+                    .get("x-uncompressed-length")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .or(declared_total)
+            } else {
+                resp.headers()
+                    .get("content-length")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .or(declared_total)
+            }
+        } else {
+            None
+        };
+
+        let started_at = Instant::now();
+        let mut last_reported_at: Option<Instant> = None;
+        let mut written: u64 = 0;
+
+        if let Some((save_id, display_name, _)) = progress {
+            self.emit(
+                "files:save-progress",
+                json!({
+                    "saveId": save_id,
+                    "name": display_name,
+                    "written": 0,
+                    "total": total,
+                }),
+            );
+            last_reported_at = Some(started_at);
+        }
+
+        let write_result: Result<()> = async {
+            let mut file = tokio::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&part_path)
+                .await?;
+            while let Some(chunk) = resp.chunk().await? {
+                file.write_all(&chunk).await?;
+                written = written.saturating_add(chunk.len() as u64);
+                if let Some((save_id, display_name, _)) = progress {
+                    let now = Instant::now();
+                    if last_reported_at
+                        .map(|prev| now.duration_since(prev) >= Duration::from_millis(150))
+                        .unwrap_or(true)
+                    {
+                        last_reported_at = Some(now);
+                        let elapsed = now.duration_since(started_at).as_secs_f64();
+                        let bps = if elapsed > 0.05 && written > 0 {
+                            Some((written as f64 / elapsed).round() as u64)
+                        } else {
+                            None
+                        };
+                        let mut payload = json!({
+                            "saveId": save_id,
+                            "name": display_name,
+                            "written": written,
+                            "total": total,
+                        });
+                        if let (Some(rate), Some(obj)) = (bps, payload.as_object_mut()) {
+                            obj.insert("bytesPerSecond".to_string(), json!(rate));
+                        }
+                        self.emit("files:save-progress", payload);
+                    }
+                }
+            }
+            file.flush().await?;
+            drop(file);
+            tokio::fs::rename(&part_path, target).await?;
+            Ok(())
+        }
+        .await;
+
+        if write_result.is_err() {
+            let _ = tokio::fs::remove_file(&part_path).await;
+        }
+        write_result
+    }
+
+    async fn write_bytes_atomically(target: &Path, bytes: &[u8]) -> Result<()> {
+        if target.is_dir() {
+            return Err(anyhow!("Download destination is a directory: {}", target.display()));
+        }
+        let parent_dir = target
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        tokio::fs::create_dir_all(parent_dir).await?;
+        let part_path = parent_dir.join(format!(
+            ".agentsdock-dl-{}.part",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let write_result: Result<()> = async {
+            let mut file = tokio::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&part_path)
+                .await?;
+            file.write_all(bytes).await?;
+            file.flush().await?;
+            drop(file);
+            tokio::fs::rename(&part_path, target).await?;
+            Ok(())
+        }
+        .await;
+        if write_result.is_err() {
+            let _ = tokio::fs::remove_file(&part_path).await;
+        }
+        write_result
+    }
+
+    /// Downloads a session attachment or workspace file from the active Hub.
+    /// When `dest_path` is supplied (e.g. from `NSSavePanel`), streams directly to that
+    /// destination path and emits `files:save-progress`. When `dest_path` is omitted,
+    /// writes into `<temp_dir>/AgentsDockFiles/<uuid>/<sanitized_basename>`.
     pub async fn download_session_file_to_path(
         &self,
         session_id: &str,
         file_obj: &Value,
         dest_path: Option<&str>,
     ) -> Result<String> {
-        let managed_root = std::env::temp_dir().join("AgentsDockFiles");
-        if let Some(d) = dest_path.map(str::trim).filter(|s| !s.is_empty()) {
-            if !is_path_inside_managed_dir(Path::new(d), &managed_root) {
-                return Err(anyhow!(
-                    "Arbitrary download destination outside host-managed temp directory is not allowed"
-                ));
+        let explicit_dest = dest_path.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(d) = explicit_dest {
+            if d.contains('\0') {
+                return Err(anyhow!("Invalid download destination path"));
+            }
+            if Path::new(d).is_dir() {
+                return Err(anyhow!("Download destination is a directory: {d}"));
             }
         }
-        let pid = self.active_profile_id();
-        let (hub_path, default_name) = if let Some(fid) = file_obj.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-            let fname = file_obj
-                .get("filename")
-                .or_else(|| file_obj.get("name"))
+
+        let profile = self.active_profile()?;
+        let (default_name, display_name, declared_total, workspace_path, primary_hub_path) =
+            if let Some(fid) = file_obj
+                .get("id")
                 .and_then(|v| v.as_str())
-                .unwrap_or("download.bin")
-                .to_string();
-            (
-                format!("/api/sessions/{}/files/{}", pct_encode(session_id), pct_encode(fid)),
-                fname,
-            )
-        } else if let Some(rel) = file_obj.get("path").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-            let fname = Path::new(rel)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("file.bin")
-                .to_string();
-            (
-                format!("/api/sessions/{}/workspace/download?path={}", pct_encode(session_id), pct_encode(rel)),
-                fname,
-            )
+                .filter(|s| !s.is_empty())
+            {
+                let fname = file_obj
+                    .get("filename")
+                    .or_else(|| file_obj.get("name"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("download.bin")
+                    .to_string();
+                let title = file_obj
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&fname)
+                    .to_string();
+                let size = file_obj.get("size").and_then(|v| v.as_u64());
+                (
+                    fname,
+                    title,
+                    size,
+                    None,
+                    format!(
+                        "/api/sessions/{}/files/{}",
+                        pct_encode(session_id),
+                        pct_encode(fid)
+                    ),
+                )
+            } else if let Some(rel) = file_obj
+                .get("path")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                let fname = Path::new(rel)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("file.bin")
+                    .to_string();
+                let route = if rel.starts_with('/') {
+                    "absolute-download"
+                } else {
+                    "download"
+                };
+                (
+                    fname.clone(),
+                    fname,
+                    None,
+                    Some(rel.to_string()),
+                    format!(
+                        "/api/sessions/{}/workspace/{}?path={}",
+                        pct_encode(session_id),
+                        route,
+                        pct_encode(rel)
+                    ),
+                )
+            } else {
+                return Err(anyhow!("File descriptor missing id and path"));
+            };
+
+        let target = if let Some(d) = explicit_dest {
+            PathBuf::from(d)
         } else {
-            return Err(anyhow!("File descriptor missing id and path"));
+            let safe_name = sanitize_download_filename(&default_name);
+            std::env::temp_dir()
+                .join("AgentsDockFiles")
+                .join(uuid::Uuid::new_v4().simple().to_string())
+                .join(safe_name)
         };
 
-        let (status, _headers, bytes) = self.hub_raw_media(&pid, &hub_path, None).await?;
-        if status >= 400 {
-            return Err(anyhow!("Hub file download failed (HTTP {status})"));
+        let save_id = explicit_dest.map(|_| uuid::Uuid::new_v4().to_string());
+        let download_res: Result<()> = async {
+            let mut resp = self.send_download_get(&profile, &primary_hub_path).await?;
+            let mut status = resp.status().as_u16();
+
+            if let Some(ref ws_path) = workspace_path {
+                let is_abs = ws_path.starts_with('/');
+                if status == 404 {
+                    drop(resp);
+                    let preview_route = if is_abs { "absolute-preview" } else { "preview" };
+                    let preview_path = format!(
+                        "/api/sessions/{}/workspace/{}?path={}",
+                        pct_encode(session_id),
+                        preview_route,
+                        pct_encode(ws_path)
+                    );
+                    resp = self.send_download_get(&profile, &preview_path).await?;
+                    status = resp.status().as_u16();
+                }
+                if status == 404 || status == 415 {
+                    drop(resp);
+                    let file_route = if is_abs { "absolute-file" } else { "file" };
+                    let file_path = format!(
+                        "/api/sessions/{}/workspace/{}?path={}",
+                        pct_encode(session_id),
+                        file_route,
+                        pct_encode(ws_path)
+                    );
+                    let (file_status, parsed) = self
+                        .hub_json_with_status(
+                            Some(&profile.id),
+                            reqwest::Method::GET,
+                            &file_path,
+                            None,
+                            HubAuthMode::Bearer,
+                        )
+                        .await?;
+                    if !(200..300).contains(&file_status) {
+                        return Err(anyhow!(
+                            "{}",
+                            Self::format_hub_error(file_status, &parsed)
+                        ));
+                    }
+                    let content = parsed
+                        .get("content")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| anyhow!("Workspace file response missing content"))?;
+                    Self::write_bytes_atomically(&target, content.as_bytes()).await?;
+                    return Ok(());
+                }
+            }
+
+            if status >= 400 {
+                let body_text = resp.text().await.unwrap_or_default();
+                let parsed = serde_json::from_str::<Value>(&body_text)
+                    .unwrap_or_else(|_| Value::String(body_text));
+                return Err(anyhow!("{}", Self::format_hub_error(status, &parsed)));
+            }
+
+            let progress = save_id
+                .as_deref()
+                .map(|id| (id, display_name.as_str(), declared_total));
+            self.stream_response_to_target(resp, &target, progress).await
         }
-        let safe_name = sanitize_download_filename(&default_name);
-        let dir = managed_root.join(uuid::Uuid::new_v4().simple().to_string());
-        std::fs::create_dir_all(&dir)?;
-        let target = dir.join(safe_name);
-        std::fs::write(&target, &bytes)?;
+        .await;
+
+        if let Some(id) = save_id {
+            self.emit("files:save-progress", json!({ "saveId": id, "done": true }));
+        }
+        download_res?;
         Ok(target.to_string_lossy().into_owned())
     }
 
@@ -3872,19 +4144,21 @@ impl DesktopHostState {
         if session_id.trim().is_empty() || clean_target.is_empty() {
             return Err(anyhow!("sessionId and target are required"));
         }
-        let pid = self.active_profile_id();
+        let profile = self.active_profile()?;
         let hub_path = format!(
             "/api/sessions/{}/links/file?target={}",
             pct_encode(session_id),
             pct_encode(clean_target)
         );
-        let (status, headers, bytes) = self.hub_raw_media(&pid, &hub_path, None).await?;
+        let resp = self.send_download_get(&profile, &hub_path).await?;
+        let status = resp.status().as_u16();
         if status == 404 {
             return Err(anyhow!("Linked file failed: 404"));
         }
         if status >= 400 {
             return Err(anyhow!("Linked file failed: {status}"));
         }
+        let headers = resp.headers();
         let raw_filename = headers
             .get("content-disposition")
             .and_then(|v| v.to_str().ok())
@@ -3903,12 +4177,11 @@ impl DesktopHostState {
             .map(|s| s.split(';').next().unwrap_or(s).trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "application/octet-stream".to_string());
-        let dir = std::env::temp_dir()
+        let out_path = std::env::temp_dir()
             .join("AgentsDockFiles")
-            .join(uuid::Uuid::new_v4().simple().to_string());
-        std::fs::create_dir_all(&dir)?;
-        let out_path = dir.join(&safe_name);
-        std::fs::write(&out_path, &bytes)?;
+            .join(uuid::Uuid::new_v4().simple().to_string())
+            .join(&safe_name);
+        self.stream_response_to_target(resp, &out_path, None).await?;
         Ok(json!({
             "path": out_path.to_string_lossy(),
             "filename": safe_name,
@@ -4811,21 +5084,6 @@ fn sanitize_download_filename(raw: &str) -> String {
     } else {
         trimmed.chars().take(180).collect()
     }
-}
-
-fn is_path_inside_managed_dir(candidate: &Path, managed_root: &Path) -> bool {
-    if candidate.components().any(|c| matches!(c, Component::ParentDir)) {
-        return false;
-    }
-    if candidate.starts_with(managed_root) {
-        return true;
-    }
-    if let Ok(canon_root) = std::fs::canonicalize(managed_root) {
-        if candidate.starts_with(&canon_root) {
-            return true;
-        }
-    }
-    false
 }
 
 fn extract_content_disposition_filename(header_val: &str) -> Option<String> {

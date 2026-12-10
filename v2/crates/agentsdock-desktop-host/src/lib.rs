@@ -143,6 +143,48 @@ async fn handle_ipc(
     if !verify_bridge_token(&state, &headers, None) {
         return (StatusCode::UNAUTHORIZED, Json(json!({ "ok": false, "error": "Unauthorized bridge call" }))).into_response();
     }
+    if matches!(
+        req.channel.as_str(),
+        "files:download-to-path" | "workspace:download-to-path" | "files:download-linked"
+    ) {
+        // load-bearing: WKWebView fetch() aborts after ~60s with zero response bytes; emit
+        // valid JSON leading whitespace keepalive bytes every 20s during long downloads.
+        let (tx, rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(8);
+        let state_c = Arc::clone(&state);
+        let channel = req.channel;
+        let args = req.args;
+        tokio::spawn(async move {
+            let fut = ipc::dispatch_ipc(&state_c, &channel, &args);
+            tokio::pin!(fut);
+            let mut ticker = tokio::time::interval(Duration::from_secs(20));
+            ticker.tick().await;
+            let result = loop {
+                tokio::select! {
+                    res = &mut fut => break res,
+                    _ = ticker.tick() => {
+                        if tx.send(bytes::Bytes::from_static(b" ")).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            };
+            let payload = match result {
+                Ok(val) => json!({ "ok": true, "result": val }),
+                Err(err) => json!({ "ok": false, "error": err.to_string() }),
+            };
+            if let Ok(raw) = serde_json::to_vec(&payload) {
+                let _ = tx.send(bytes::Bytes::from(raw)).await;
+            }
+        });
+        let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|chunk| (Ok::<bytes::Bytes, std::convert::Infallible>(chunk), rx))
+        });
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))
+            .body(Body::from_stream(stream))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
     match ipc::dispatch_ipc(&state, &req.channel, &req.args).await {
         Ok(result) => (StatusCode::OK, Json(json!({ "ok": true, "result": result }))).into_response(),
         Err(err) => (
@@ -2966,16 +3008,19 @@ mod tests {
         assert_eq!(std::fs::read(&clip_path).unwrap(), b"hello");
         assert!(state.resolve_admitted_upload_path(clip_b64["path"].as_str().unwrap()).is_ok());
 
-        // 3. Download path safety: arbitrary caller dest_path outside managed temp dir is rejected.
-        let outside_dest = dir.path().join("do_not_overwrite.txt");
-        assert!(ipc::dispatch_ipc(
+        // 3. Download destinations: explicit caller dest_path outside temp dir is allowed and
+        // written atomically, while omitted dest_path still sanitizes traversal filenames inside
+        // <temp_dir>/AgentsDockFiles.
+        let outside_dest = dir.path().join("user_downloads/nested/downloaded.txt");
+        let saved_outside = ipc::dispatch_ipc(
             &state,
             "files:download-to-path",
             &[json!("s1"), json!({ "id": "f1", "filename": "ok.txt" }), json!(outside_dest.to_string_lossy())],
         )
         .await
-        .is_err());
-        assert!(!outside_dest.exists());
+        .unwrap();
+        assert_eq!(saved_outside.as_str().unwrap(), outside_dest.to_string_lossy());
+        assert_eq!(std::fs::read(&outside_dest).unwrap(), b"safe-payload");
         let safe_dl = ipc::dispatch_ipc(
             &state,
             "files:download-to-path",
@@ -5006,5 +5051,209 @@ mod tests {
 
         state.shutdown();
         srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn downloads_allow_any_destination_stream_progress_handle_absolute_and_fallbacks() {
+        let payload_bin: Vec<u8> = (0..(256 * 1024)).map(|i| (i % 251) as u8).collect();
+        let payload_bin_c = payload_bin.clone();
+        let mock = Router::new()
+            .route(
+                "/api/sessions/:sid/files/:fid",
+                get({
+                    let data = payload_bin_c.clone();
+                    move |AxumPath((_sid, fid)): AxumPath<(String, String)>| {
+                        let data = data.clone();
+                        async move {
+                            if fid == "broken" {
+                                return (
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    Json(json!({ "detail": "Disk read failed on server" })),
+                                )
+                                    .into_response();
+                            }
+                            (
+                                StatusCode::OK,
+                                [(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"))],
+                                data,
+                            )
+                                .into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/sessions/:sid/workspace/download",
+                get(|Query(q): Query<HashMap<String, String>>| async move {
+                    match q.get("path").map(String::as_str) {
+                        Some("slides/deck.pptx") => (StatusCode::OK, b"PPTX-REL-BYTES".to_vec()).into_response(),
+                        _ => (StatusCode::NOT_FOUND, "not found").into_response(),
+                    }
+                }),
+            )
+            .route(
+                "/api/sessions/:sid/workspace/preview",
+                get(|Query(q): Query<HashMap<String, String>>| async move {
+                    match q.get("path").map(String::as_str) {
+                        Some("fallback/image.png") => (StatusCode::OK, b"PNG-PREVIEW-BYTES".to_vec()).into_response(),
+                        Some("fallback/notes.txt") => (StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported").into_response(),
+                        _ => (StatusCode::NOT_FOUND, "not found").into_response(),
+                    }
+                }),
+            )
+            .route(
+                "/api/sessions/:sid/workspace/file",
+                get(|Query(q): Query<HashMap<String, String>>| async move {
+                    match q.get("path").map(String::as_str) {
+                        Some("fallback/notes.txt") => Json(json!({ "content": "text-fallback-body" })).into_response(),
+                        _ => (StatusCode::NOT_FOUND, "not found").into_response(),
+                    }
+                }),
+            )
+            .route(
+                "/api/sessions/:sid/workspace/absolute-download",
+                get(|Query(q): Query<HashMap<String, String>>| async move {
+                    match q.get("path").map(String::as_str) {
+                        Some("/srv/decks/talk.pptx") => (StatusCode::OK, b"PPTX-ABS-BYTES".to_vec()).into_response(),
+                        _ => (StatusCode::NOT_FOUND, "not found").into_response(),
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let ren_dir = dir.path().join("ren");
+        std::fs::create_dir_all(&ren_dir).unwrap();
+        std::fs::write(ren_dir.join("index.html"), "<html></html>").unwrap();
+
+        let (port, bridge_token, state, tx) = start_async(
+            dir.path().join("user"),
+            ren_dir,
+            Some(format!("http://{addr}")),
+            Some("dl-token".into()),
+        )
+        .await
+        .unwrap();
+
+        let mut events_rx = state.event_tx.subscribe();
+        let client = reqwest::Client::new();
+
+        // 1. Real /__bridge/ipc HTTP call saves a 256 KiB binary artifact outside temp dir and emits save progress.
+        let custom_dest = dir.path().join("Downloads/Nested/talk.pptx");
+        let resp: Value = client
+            .post(format!("http://127.0.0.1:{port}/__bridge/ipc"))
+            .header("X-AgentsDock-Bridge-Token", &bridge_token)
+            .json(&json!({
+                "channel": "files:download-to-path",
+                "args": [
+                    "s1",
+                    { "id": "art-1", "filename": "talk.pptx", "title": "Keynote Deck", "size": payload_bin.len() },
+                    custom_dest.to_string_lossy()
+                ]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(resp["ok"], true, "bridge response: {resp}");
+        assert_eq!(resp["result"], custom_dest.to_string_lossy().as_ref());
+        assert_eq!(std::fs::read(&custom_dest).unwrap(), payload_bin);
+
+        let mut progress_events = Vec::new();
+        while let Ok(env) = events_rx.try_recv() {
+            if env.name == "files:save-progress" {
+                progress_events.push(env.payload);
+            }
+        }
+        assert!(
+            progress_events.iter().any(|p| p.get("name").and_then(|v| v.as_str()) == Some("Keynote Deck")),
+            "expected initial progress event with file title: {progress_events:?}"
+        );
+        assert!(
+            progress_events.last().and_then(|p| p.get("done")).and_then(|v| v.as_bool()) == Some(true),
+            "expected final done=true progress event: {progress_events:?}"
+        );
+
+        // 2. Relative workspace download + absolute workspace download + 404/415 fallbacks.
+        let rel_dest = dir.path().join("Downloads/rel.pptx");
+        let rel_saved = ipc::dispatch_ipc(
+            &state,
+            "workspace:download-to-path",
+            &[json!("s1"), json!("slides/deck.pptx"), json!(rel_dest.to_string_lossy())],
+        )
+        .await
+        .unwrap();
+        assert_eq!(rel_saved.as_str().unwrap(), rel_dest.to_string_lossy());
+        assert_eq!(std::fs::read(&rel_dest).unwrap(), b"PPTX-REL-BYTES");
+
+        let abs_dest = dir.path().join("Downloads/abs.pptx");
+        let abs_saved = ipc::dispatch_ipc(
+            &state,
+            "workspace:download-to-path",
+            &[json!("s1"), json!("/srv/decks/talk.pptx"), json!(abs_dest.to_string_lossy())],
+        )
+        .await
+        .unwrap();
+        assert_eq!(abs_saved.as_str().unwrap(), abs_dest.to_string_lossy());
+        assert_eq!(std::fs::read(&abs_dest).unwrap(), b"PPTX-ABS-BYTES");
+
+        let preview_dest = dir.path().join("Downloads/preview.png");
+        ipc::dispatch_ipc(
+            &state,
+            "workspace:download-to-path",
+            &[json!("s1"), json!("fallback/image.png"), json!(preview_dest.to_string_lossy())],
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&preview_dest).unwrap(), b"PNG-PREVIEW-BYTES");
+
+        let text_dest = dir.path().join("Downloads/notes.txt");
+        ipc::dispatch_ipc(
+            &state,
+            "workspace:download-to-path",
+            &[json!("s1"), json!("fallback/notes.txt"), json!(text_dest.to_string_lossy())],
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&text_dest).unwrap(), b"text-fallback-body");
+
+        // 3. Failed download preserves existing target file, leaves no .part temp file, and emits done=true.
+        let keep_dest = dir.path().join("Downloads/keep.bin");
+        std::fs::write(&keep_dest, b"original-contents").unwrap();
+        let err = ipc::dispatch_ipc(
+            &state,
+            "files:download-to-path",
+            &[json!("s1"), json!({ "id": "broken", "filename": "broken.bin" }), json!(keep_dest.to_string_lossy())],
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("Disk read failed on server"), "unexpected err: {err}");
+        assert_eq!(std::fs::read(&keep_dest).unwrap(), b"original-contents");
+        let leftover_parts: Vec<_> = std::fs::read_dir(dir.path().join("Downloads"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".part"))
+            .collect();
+        assert!(leftover_parts.is_empty(), "found leftover .part files: {leftover_parts:?}");
+
+        // 4. Rejecting a directory target fails cleanly without overwriting it.
+        let existing_dir = dir.path().join("Downloads");
+        assert!(ipc::dispatch_ipc(
+            &state,
+            "files:download-to-path",
+            &[json!("s1"), json!({ "id": "art-1", "filename": "talk.pptx" }), json!(existing_dir.to_string_lossy())],
+        )
+        .await
+        .is_err());
+
+        state.shutdown();
+        let _ = tx.send(());
+        srv_task.abort();
     }
 }

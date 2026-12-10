@@ -355,6 +355,7 @@ export function WorkspaceEditor({
   const [deletingEntry, setDeletingEntry] = useState(false)
   const [workspaceMutationPath, setWorkspaceMutationPath] = useState<string | null>(null)
   const [workspaceError, setWorkspaceError] = useState<string | null>(null)
+  const [workspaceErrorDownload, setWorkspaceErrorDownload] = useState<{ message: string; path: string } | null>(null)
   const [editorAppearance, setEditorAppearance] = useState(readEditorAppearance)
   const [editorNavigation, setEditorNavigation] = useState<EditorNavigationRequest | null>(null)
   const [editorSplit, setEditorSplit] = useState(readEditorSplitPreference)
@@ -1918,14 +1919,19 @@ export function WorkspaceEditor({
     }
   }
 
-  const downloadWorkspaceEntry = async (entry: WorkspaceEntry) => {
-    if (entry.kind !== 'file') return
+  const downloadWorkspacePath = async (path: string) => {
     setWorkspaceError(null)
+    setWorkspaceErrorDownload(null)
     try {
-      await window.agentsDock.workspace.download(session.id, entry.path)
+      await window.agentsDock.workspace.download(session.id, path)
     } catch (error) {
       if (mountedRef.current) setWorkspaceError(errorMessage(error))
     }
+  }
+
+  const downloadWorkspaceEntry = async (entry: WorkspaceEntry) => {
+    if (entry.kind !== 'file') return
+    await downloadWorkspacePath(entry.path)
   }
 
   const requestRenameWorkspaceEntry = (entry: WorkspaceEntry) => {
@@ -2396,6 +2402,9 @@ export function WorkspaceEditor({
         && requestIsCurrent(openRequest)
       ) {
         if (!options.quiet) {
+          if (isDownloadableTextReadError(message)) {
+            setWorkspaceErrorDownload({ message, path })
+          }
           reportOpenError(message)
         }
       }
@@ -2571,6 +2580,9 @@ export function WorkspaceEditor({
         mountedRef.current
         && requestIsCurrent(openRequest)
       ) {
+        if (isDownloadableTextReadError(message)) {
+          setWorkspaceErrorDownload({ message, path })
+        }
         reportOpenError(message)
       }
       return false
@@ -3866,8 +3878,19 @@ export function WorkspaceEditor({
     </section>
   }
 
+  const downloadableErrorPath = workspaceError && workspaceErrorDownload?.message === workspaceError
+    ? workspaceErrorDownload.path
+    : null
   const workspaceErrorNotice = workspaceError
-    ? <div className="workspace-editor-workspace-error" role="alert" aria-atomic="true"><span>{workspaceError}</span><button type="button" aria-label={t('editor.dismissWorkspaceError')} onClick={() => setWorkspaceError(null)}><X size={13} /></button></div>
+    ? <div className="workspace-editor-workspace-error" role="alert" aria-atomic="true">
+      <span>{workspaceError}</span>
+      {downloadableErrorPath && <button
+        type="button"
+        className="workspace-editor-workspace-error-action"
+        onClick={() => void downloadWorkspacePath(downloadableErrorPath)}
+      ><Download size={12} />{t('editor.download')}</button>}
+      <button type="button" aria-label={t('editor.dismissWorkspaceError')} onClick={() => { setWorkspaceError(null); setWorkspaceErrorDownload(null) }}><X size={13} /></button>
+    </div>
     : null
 
   const renderFilePalette = () => <div
@@ -4973,6 +4996,10 @@ function openArtifactPreviewFile(file: AgentFile, viewerKind: 'image' | 'pdf'): 
     lines: 0,
     error: null
   }
+}
+
+function isDownloadableTextReadError(message: string): boolean {
+  return /text limit|text transfer limit|binary file|not utf-8|file_too_large/i.test(message)
 }
 
 function workspaceFileViewerKind(path: string): Exclude<InternalFileViewerKind, 'unsupported'> {
