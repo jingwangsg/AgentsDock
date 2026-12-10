@@ -7726,6 +7726,54 @@ describe('Composer', () => {
     })])
     expect(send.mock.calls[0][0].chatReferences[0].handover_archive).toBeUndefined()
   })
+
+  it('reconciles a stale queued turn when remove or send-now returns queued turn not found', async () => {
+    const user = userEvent.setup()
+    const remove = vi.fn().mockRejectedValue(new Error('queued turn not found'))
+    const runNow = vi.fn().mockRejectedValue(new Error('queued turn not found'))
+    const list = vi.fn().mockResolvedValue([])
+    Object.assign(window.agentsDock, { queue: { remove, runNow, list } })
+
+    const staleTurn = { queued_id: 'q-stale', session_id: 'chat-1', prompt: 'Already steered', file_ids: [], position: 1 }
+    const baseSnapshot = {
+      session: { id: 'chat-1', title: 'Chat', backend: 'codex' as const },
+      events: [],
+      files: [],
+      queuedTurns: [staleTurn],
+      hasMoreEvents: false,
+      historyVerified: true,
+      filesTotal: 0,
+      cachedAt: 0
+    }
+    useAppStore.setState({
+      connected: true,
+      health: { ok: true },
+      activeSessionIds: new Set(['chat-1']),
+      error: null,
+      snapshots: { 'chat-1': baseSnapshot }
+    })
+
+    const view = render(<Composer />)
+    await user.click(screen.getByTitle('Remove from queue'))
+    await waitFor(() => expect(list).toHaveBeenCalledWith('chat-1'))
+    await waitFor(() => expect(useAppStore.getState().snapshots['chat-1'].queuedTurns).toEqual([]))
+    // Removing an already-consumed queued turn reconciles cleanly without flashing an error toast.
+    expect(useAppStore.getState().error).toBeNull()
+
+    // Send now on a stale turn refreshes the queue so the ghost row disappears while reporting the server error.
+    list.mockClear()
+    act(() => {
+      useAppStore.setState({
+        error: null,
+        snapshots: { 'chat-1': { ...baseSnapshot, queuedTurns: [staleTurn] } }
+      })
+    })
+    await user.click(await screen.findByRole('button', { name: 'Send now' }))
+    await waitFor(() => expect(list).toHaveBeenCalledWith('chat-1'))
+    await waitFor(() => expect(useAppStore.getState().snapshots['chat-1'].queuedTurns).toEqual([]))
+    expect(useAppStore.getState().error).toMatch(/queued turn not found/i)
+    view.unmount()
+  })
 })
 
 function definedValues(patch: Record<string, unknown>): Record<string, unknown> {

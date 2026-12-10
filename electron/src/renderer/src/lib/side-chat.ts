@@ -43,6 +43,7 @@ export interface SideChatSnapshot {
   unverified?: boolean
   revision?: number
   loading?: boolean
+  clearing?: boolean
   rewinding?: boolean
   lastRequestId?: string
   draft: string
@@ -353,6 +354,7 @@ export class SideChatController {
         ...state,
         synced: true,
         loading: false,
+        clearing: this.clearing.has(key),
         unverified: false,
         revision: chat.revision,
         sideChatId: chat.side_chat_id,
@@ -452,7 +454,7 @@ export class SideChatController {
     const attachmentsAllowed = sideChatAttachmentsAvailable(app.health)
     const uploads = attachmentsAllowed ? snapshot.uploads : []
     if (!api || window.agentsDock.sharedChat || !this.current(scope) || !app.connected
-      || !sideQuestionsAvailable(app.health, session.backend) || snapshot.pending || snapshot.rewinding
+      || !sideQuestionsAvailable(app.health, session.backend) || snapshot.pending || snapshot.rewinding || snapshot.clearing
       || snapshot.uploading.length > 0
       || (!question && uploads.length === 0)
       || Array.from(question).length > sideQuestionLimit(app.health)) return
@@ -527,25 +529,36 @@ export class SideChatController {
     const key = this.key(scope, sessionId)
     const api = window.agentsDock.sideQuestions
     if (!api?.clear || !this.current(scope) || this.clearing.has(key)) return
-    const snapshot = this.snapshot(scope, sessionId)
-    if (snapshot.revision === undefined) return
     const epoch = this.epoch
     this.clearing.add(key)
-    // Clear the draft at the user's action boundary. Anything typed while the
-    // server closes the previous conversation belongs to the next one.
-    this.update(scope, sessionId, state => ({ ...state, draft: '', uploads: [], uploading: [], editing: null }))
+    // Clear the draft at the user's action boundary and show in-flight state immediately so slow
+    // remote/Mirror Mode clears give instant feedback instead of appearing unresponsive.
+    this.update(scope, sessionId, state => ({ ...state, clearing: true, error: null, draft: '', uploads: [], uploading: [], editing: null }))
     try {
+      let snapshot = this.snapshot(scope, sessionId)
+      if (snapshot.revision === undefined) {
+        await this.refresh(scope, sessionId)
+        if (this.epoch !== epoch || !this.current(scope)) return
+        snapshot = this.snapshot(scope, sessionId)
+        if (snapshot.revision === undefined) return
+      }
       const result = await api.clear(scope, sessionId, snapshot.sideChatId)
       if (this.epoch !== epoch || !this.current(scope)) return
       this.optimistic.delete(key)
+      this.clearing.delete(key)
       this.applySynced(scope, sessionId, result)
     } catch {
+      this.clearing.delete(key)
       if (this.epoch === epoch && this.current(scope)) {
         await this.refresh(scope, sessionId)
         if (this.epoch !== epoch || !this.current(scope)) return
-        this.update(scope, sessionId, state => ({ ...state, error: 'side_chat_sync_failed' }))
+        this.update(scope, sessionId, state => ({ ...state, clearing: false, error: 'side_chat_sync_failed' }))
       }
-    } finally { this.clearing.delete(key) }
+    } finally {
+      if (this.clearing.delete(key) && this.epoch === epoch && this.snapshots.has(key)) {
+        this.update(scope, sessionId, state => state.clearing ? { ...state, clearing: false } : state)
+      }
+    }
   }
   reconcileProfiles(profiles: PublicServerProfile[]): void {
     for (const [key, scope] of this.scopes) {

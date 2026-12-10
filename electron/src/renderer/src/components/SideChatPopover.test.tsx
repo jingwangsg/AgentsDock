@@ -1,5 +1,5 @@
-import { cleanup, render, screen } from '@testing-library/react'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AgentsDockAPI } from '@shared/ipc'
 import { setLocale } from '@shared/i18n'
 import type { Backend, Health, Session } from '@shared/types'
@@ -41,5 +41,45 @@ describe('Side chat button', () => {
       expect(button(backend, null)).toBe(true)
       expect(button(backend, { ok: true })).toBe(true)
     }
+  })
+
+  it('disables Clear with a spinner while a synced clear request is in flight', async () => {
+    let resolveClear!: (value: unknown) => void
+    const clear = vi.fn().mockImplementation(() => new Promise(resolve => { resolveClear = resolve }))
+    const read = vi.fn().mockResolvedValue({
+      session_id: 'chat-a',
+      side_chat_id: 'side-1',
+      revision: 2,
+      last_request_id: 'req-1',
+      exchanges: [{ request_id: 'req-1', question: 'Status?', status: 'completed', answer: 'Running', created_at: 'now', updated_at: 'now' }]
+    })
+    Object.defineProperty(window, 'agentsDock', {
+      configurable: true,
+      value: { sideQuestions: { read, clear }, events: { on: vi.fn().mockReturnValue(() => {}) } } as unknown as AgentsDockAPI
+    })
+    useAppStore.setState({
+      activeProfileId: 'server-a',
+      profileGeneration: 7,
+      switchingProfileId: null,
+      connected: true,
+      profiles: [{ id: 'server-a', name: 'Server A', serverUrl: 'http://server-a', serverIdentity: null, hasAccessToken: true, connectionState: 'online', serverSetupComplete: true, cachedUnreadCount: 0 }],
+      health: health(['gemini'])
+    })
+
+    const controller = new SideChatController()
+    render(<SideChatPopover session={{ id: 'chat-a', title: 'Research', backend: 'gemini' } as Session} scope={scope}
+      controller={controller} open={true} focusVersion={0} onOpenChange={() => undefined} />)
+
+    await waitFor(() => expect(screen.getByText('Status?')).toBeInTheDocument())
+    const clearBtn = screen.getByRole('button', { name: 'Clear side chat' })
+    expect(clearBtn).not.toBeDisabled()
+    fireEvent.click(clearBtn)
+
+    expect(clearBtn).toBeDisabled()
+    await waitFor(() => expect(clear).toHaveBeenCalledWith(scope, 'chat-a', 'side-1'))
+
+    resolveClear({ session_id: 'chat-a', side_chat_id: 'side-2', revision: 3, last_request_id: null, exchanges: [] })
+    await waitFor(() => expect(clearBtn).not.toBeDisabled())
+    expect(screen.queryByText('Status?')).not.toBeInTheDocument()
   })
 })

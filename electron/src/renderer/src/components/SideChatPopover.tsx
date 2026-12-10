@@ -1,6 +1,6 @@
 import * as Popover from '@radix-ui/react-popover'
-import { MessageCircleQuestion, Trash2, X } from 'lucide-react'
-import { useId, useRef } from 'react'
+import { LoaderCircle, MessageCircleQuestion, Trash2, X } from 'lucide-react'
+import { useCallback, useId, useRef, useSyncExternalStore } from 'react'
 import { t } from '@shared/i18n'
 import { sideQuestionsAvailable, type SideQuestionScope } from '@shared/side-questions'
 import type { Session } from '@shared/types'
@@ -18,6 +18,9 @@ export function SideChatPopover({ session, scope, controller, open, focusVersion
   const titleId = useId()
   const content = useRef<HTMLDivElement>(null)
   useTransientClose(open, () => onOpenChange(false))
+  const subscribe = useCallback((listener: () => void) => controller.subscribe(scope, session.id, listener), [controller, scope.profileId, scope.profileGeneration, scope.serverIdentity, session.id])
+  const getSnapshot = useCallback(() => controller.snapshot(scope, session.id), [controller, scope.profileId, scope.profileGeneration, scope.serverIdentity, session.id])
+  const snapshot = useSyncExternalStore(subscribe, getSnapshot)
   const listed = useAppStore(state => sideQuestionsAvailable(state.health, session.backend))
   // Codex and Claude keep the button on a server that does not list them (an older one, or one that has
   // not answered yet): the panel says what is missing. Any other backend has it where the server lists it.
@@ -50,7 +53,10 @@ export function SideChatPopover({ session, scope, controller, open, focusVersion
           <header className="side-chat-heading">
             <h3 id={titleId}><MessageCircleQuestion size={16} />{t('sideChat.title')}</h3>
             <button type="button" className="icon-button" aria-label={t('sideChat.clear')} title={t('sideChat.clear')}
-              onClick={() => controller.clear(scope, session.id)}><Trash2 size={15} /></button>
+              disabled={Boolean(snapshot.clearing)}
+              onClick={() => controller.clear(scope, session.id)}>
+              {snapshot.clearing ? <LoaderCircle className="spin" size={15} /> : <Trash2 size={15} />}
+            </button>
             <Popover.Close asChild><button type="button" className="icon-button" aria-label={t('sideChat.close')} title={t('sideChat.close')}><X size={16} /></button></Popover.Close>
           </header>
           <SideQuestionPanel session={session} scope={scope} controller={controller} focusVersion={focusVersion} />

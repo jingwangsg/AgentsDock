@@ -1968,14 +1968,15 @@ async fn execute_session_rewind_inner(
                         // is absent. Fall back to `thread/revert` (`beforeTurnId`), then legacy `thread/rollback`.
                         let mut last_err: Option<anyhow::Error> = None;
                         if let Some(ref cutoff) = last_turn_id {
-                            let fork_params = serde_json::json!({
-                                "lastTurnId": cutoff,
-                                "excludeTurns": true,
-                            });
+                            let mut fork_params = resume_overrides.clone();
+                            if let Some(obj) = fork_params.as_object_mut() {
+                                obj.insert("lastTurnId".into(), serde_json::json!(cutoff));
+                                obj.insert("excludeTurns".into(), serde_json::json!(true));
+                            }
                             let fork_res = match mgr.fork_thread(&tid, fork_params.clone()).await {
                                 Ok(v) => Ok(v),
                                 Err(_) if already_loaded => {
-                                    let _ = mgr.resume_thread(&tid, serde_json::json!({})).await;
+                                    let _ = mgr.resume_thread(&tid, resume_overrides.clone()).await;
                                     mgr.fork_thread(&tid, fork_params).await
                                 }
                                 Err(e) => Err(e),

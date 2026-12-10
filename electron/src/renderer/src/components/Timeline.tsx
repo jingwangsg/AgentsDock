@@ -124,6 +124,9 @@ export const Timeline = memo(function Timeline({ sessionId, focused = true }: { 
   const loading = useAppStore(state => resolvedSessionId
     ? state.loadingSessionIds?.has(resolvedSessionId) ?? state.loadingSessionId === resolvedSessionId
     : false)
+  const syncStatus = useAppStore(state => resolvedSessionId
+    ? (state.syncBySession?.[resolvedSessionId]?.status ?? (state.syncSessionId === resolvedSessionId ? state.syncStatus : 'idle'))
+    : 'idle')
   const [showColdLoader, setShowColdLoader] = useState(false)
   const recoveringEmptyCache = Boolean(snapshot && snapshotNeedsAuthoritativeTail(snapshot))
 
@@ -149,10 +152,10 @@ export const Timeline = memo(function Timeline({ sessionId, focused = true }: { 
     healthKnown,
     healthActive
   )
-  return <TimelineSession key={workspaceKey} profileId={activeProfileId} profileGeneration={profileGeneration} serverIdentity={serverIdentity} sessionId={resolvedSessionId} snapshot={snapshot} pendingSubmission={pendingSubmission} liveTurnState={liveTurnState} activeCodexRunId={activeCodexRunId} rewindIdle={rewindSupported && !healthActive && !admitting && !rewinding} checkpointRestoreSupported={checkpointRestoreSupported} steerRewindSupported={steerRewindSupported} focused={focused} />
+  return <TimelineSession key={workspaceKey} profileId={activeProfileId} profileGeneration={profileGeneration} serverIdentity={serverIdentity} sessionId={resolvedSessionId} snapshot={snapshot} pendingSubmission={pendingSubmission} liveTurnState={liveTurnState} activeCodexRunId={activeCodexRunId} rewindIdle={rewindSupported && !healthActive && !admitting && !rewinding} checkpointRestoreSupported={checkpointRestoreSupported} steerRewindSupported={steerRewindSupported} syncStatus={syncStatus} focused={focused} />
 })
 
-function TimelineSession({ profileId, profileGeneration, serverIdentity, sessionId, snapshot, pendingSubmission, liveTurnState, activeCodexRunId, rewindIdle, checkpointRestoreSupported, steerRewindSupported, focused }: { profileId: string | null; profileGeneration: number; serverIdentity: string | null; sessionId: string; snapshot: SessionSnapshot; pendingSubmission?: PendingTurnSubmission; liveTurnState: boolean | null; activeCodexRunId: string | null; rewindIdle: boolean; checkpointRestoreSupported: boolean; steerRewindSupported: boolean; focused: boolean }) {
+function TimelineSession({ profileId, profileGeneration, serverIdentity, sessionId, snapshot, pendingSubmission, liveTurnState, activeCodexRunId, rewindIdle, checkpointRestoreSupported, steerRewindSupported, syncStatus, focused }: { profileId: string | null; profileGeneration: number; serverIdentity: string | null; sessionId: string; snapshot: SessionSnapshot; pendingSubmission?: PendingTurnSubmission; liveTurnState: boolean | null; activeCodexRunId: string | null; rewindIdle: boolean; checkpointRestoreSupported: boolean; steerRewindSupported: boolean; syncStatus: string; focused: boolean }) {
   useLocale()
   const ref = useRef<VirtuosoHandle>(null)
   const minimapRef = useRef<TimelineMinimapHandle>(null)
@@ -424,9 +427,23 @@ function TimelineSession({ profileId, profileGeneration, serverIdentity, session
   const newestLoadedAgentSeq = useMemo(() => sourceEvents.reduce((latest, event) => (
     isAgentVisibleEvent(event) ? Math.max(latest, event.seq) : latest
   ), 0), [sourceEvents])
-  const [initialLocation] = useState(() => initialTimelineLocation(initialViewState, items.map(item => item.key), unreadAtOpen))
+  const isSyncing = syncStatus === 'syncing' || syncStatus === 'reconnecting'
+  const isSyncingRef = useRef(isSyncing)
+  isSyncingRef.current = isSyncing
+  const prevSyncStatusRef = useRef(syncStatus)
+  // True once the user explicitly scrolls up or navigates into history during this visit.
+  const userScrolledAwayRef = useRef(false)
+  // True while a sync cycle is expected to land on the latest messages once it becomes live
+  // (unless the user explicitly scrolls away first).
+  const syncLandingActiveRef = useRef(isSyncing)
+  const [initialLocation] = useState<TimelineInitialLocation>(() => (
+    isSyncing
+      ? { index: 'LAST', align: 'end' }
+      : initialTimelineLocation(initialViewState, items.map(item => item.key), unreadAtOpen)
+  ))
   const [restoringSavedView, setRestoringSavedView] = useState(() => Boolean(
-    initialViewState?.atBottom === false
+    !isSyncing
+    && initialViewState?.atBottom === false
     && Number.isSafeInteger(initialViewState.topItemSeq)
     && Number(initialViewState.topItemSeq) > 0
     && !items.some(item => item.key === initialViewState.topItemId)
@@ -464,6 +481,10 @@ function TimelineSession({ profileId, profileGeneration, serverIdentity, session
     const recovering = sourceLocationRef.current.baseKey === listBaseKey
     const returningFromHistory = sourceLocationRef.current.sourceKey.startsWith('history:')
       && listSourceKey.startsWith('live:')
+    const landAtLatestOnRemount = !recovering
+      && !historicalWindow
+      && !userScrolledAwayRef.current
+      && (returningFromHistory || openSettlingRef.current || syncLandingActiveRef.current)
     const location = remountTimelineLocation(
       {
         atBottom: atBottomRef.current,
@@ -471,7 +492,7 @@ function TimelineSession({ profileId, profileGeneration, serverIdentity, session
         topOffset: topOffsetRef.current
       },
       items.map(item => item.key),
-      recovering ? undefined : historicalLocation ?? (returningFromHistory ? { index: 'LAST', align: 'end' } : undefined)
+      recovering ? undefined : historicalLocation ?? (landAtLatestOnRemount ? { index: 'LAST', align: 'end' } : undefined)
     )
     sourceLocationRef.current = { sourceKey: listSourceKey, baseKey: listBaseKey, location, recovering }
     if (!historicalWindow && isLatestTimelineLocation(location)) {
@@ -509,6 +530,8 @@ function TimelineSession({ profileId, profileGeneration, serverIdentity, session
   }, [initialViewState, sessionId])
 
   const scrollToLoadedIndex = useCallback((index: number, behavior: 'auto' | 'smooth' = 'auto') => {
+    userScrolledAwayRef.current = true
+    syncLandingActiveRef.current = false
     const lease = ++historySeekLease.current
     const navigate = () => {
       if (lease === historySeekLease.current) ref.current?.scrollToIndex({ index, align: 'center', behavior })
@@ -523,6 +546,7 @@ function TimelineSession({ profileId, profileGeneration, serverIdentity, session
   }, [])
   const startLatestNavigation = useCallback((deferFrames = 0) => {
     cancelSavedViewRestore()
+    userScrolledAwayRef.current = false
     const lease = ++historySeekLease.current
     historicalPagingRef.current = null
     if (workspaceLayoutFrame.current != null) window.cancelAnimationFrame(workspaceLayoutFrame.current)
@@ -659,9 +683,9 @@ function TimelineSession({ profileId, profileGeneration, serverIdentity, session
   }, [])
 
   const persistView = useCallback((): Promise<void> | null => {
-    // A transient position captured while the opened chat is still settling
+    // A transient position captured while the opened chat is still settling or syncing
     // would be restored on the next open as a "strange landing point".
-    if (restoringSavedViewRef.current || openSettlingRef.current) return null
+    if (restoringSavedViewRef.current || openSettlingRef.current || (isSyncingRef.current && syncLandingActiveRef.current)) return null
     const state: ViewState = {
       sessionId,
       topItemId: topItemIdRef.current,
@@ -801,6 +825,7 @@ function TimelineSession({ profileId, profileGeneration, serverIdentity, session
 
   const settleLatestLayout = useCallback(() => {
     if (!openSettlingRef.current) return
+    const holdingForSync = isSyncingRef.current && syncLandingActiveRef.current && !userScrolledAwayRef.current
     const finishSettling = () => {
       if (openSettleTimer.current != null) window.clearTimeout(openSettleTimer.current)
       openSettleTimer.current = null
@@ -811,7 +836,7 @@ function TimelineSession({ profileId, profileGeneration, serverIdentity, session
     if (
       historicalWindow
       || historySeekLease.current !== openSettleLease.current
-      || Date.now() - openSettleStartedAt.current > OPEN_SETTLE_MAX_MS
+      || (!holdingForSync && Date.now() - openSettleStartedAt.current > OPEN_SETTLE_MAX_MS)
     ) {
       finishSettling()
       return
@@ -831,10 +856,51 @@ function TimelineSession({ profileId, profileGeneration, serverIdentity, session
       })
     })
     if (openSettleTimer.current != null) window.clearTimeout(openSettleTimer.current)
-    openSettleTimer.current = window.setTimeout(finishSettling, OPEN_SETTLE_QUIET_MS)
+    // While remote sync is still in flight, keep holding the bottom instead of expiring at 600ms
+    // and stranding the viewport at the pre-sync tail when synced messages arrive.
+    openSettleTimer.current = holdingForSync ? null : window.setTimeout(finishSettling, OPEN_SETTLE_QUIET_MS)
   }, [historicalWindow, scrollToLatest])
 
   useEffect(() => { settleLatestLayout() }, [items, settleLatestLayout])
+
+  useEffect(() => {
+    const prev = prevSyncStatusRef.current
+    prevSyncStatusRef.current = syncStatus
+    const wasSyncing = prev === 'syncing' || prev === 'reconnecting'
+    const nowSyncing = syncStatus === 'syncing' || syncStatus === 'reconnecting'
+    if (!wasSyncing && nowSyncing) {
+      if (!historicalWindow && !userScrolledAwayRef.current && (atBottomRef.current || openSettlingRef.current || restoringSavedViewRef.current)) {
+        cancelSavedViewRestore()
+        syncLandingActiveRef.current = true
+        openSettlingRef.current = true
+        openSettleStartedAt.current = Date.now()
+        openSettleLease.current = historySeekLease.current
+        if (openSettleTimer.current != null) {
+          window.clearTimeout(openSettleTimer.current)
+          openSettleTimer.current = null
+        }
+      }
+      return
+    }
+    if (wasSyncing && !nowSyncing) {
+      const shouldLandAtLatest = syncLandingActiveRef.current
+        && syncStatus === 'live'
+        && !userScrolledAwayRef.current
+        && (!historicalWindow || Boolean(historicalWindow.restoredView))
+      syncLandingActiveRef.current = false
+      if (shouldLandAtLatest) {
+        cancelSavedViewRestore()
+        if (historicalWindow?.restoredView) setHistoricalWindow(null)
+        setNewBelow(false)
+        openSettlingRef.current = true
+        openSettleStartedAt.current = Date.now()
+        openSettleLease.current = historySeekLease.current
+        settleLatestLayout()
+      } else if (openSettlingRef.current) {
+        settleLatestLayout()
+      }
+    }
+  }, [cancelSavedViewRestore, historicalWindow, settleLatestLayout, syncStatus])
 
   useEffect(() => () => {
     if (openSettleTimer.current != null) window.clearTimeout(openSettleTimer.current)
@@ -925,6 +991,8 @@ function TimelineSession({ profileId, profileGeneration, serverIdentity, session
 
   const openSearchResult = useCallback(async (result: TimelineSearchResult) => {
     cancelSavedViewRestore()
+    userScrolledAwayRef.current = true
+    syncLandingActiveRef.current = false
     const directIndex = projected.current.findIndex(item => {
       if (timelineItemHasEvent(item, result.event_id)) return true
       const [start, end] = timelineItemSequenceRange(item)
@@ -1084,6 +1152,8 @@ function TimelineSession({ profileId, profileGeneration, serverIdentity, session
     cancelSavedViewRestore()
     if (event.deltaY >= 0) return
     // The user is scrolling up on purpose: stop holding the bottom.
+    userScrolledAwayRef.current = true
+    syncLandingActiveRef.current = false
     if (openSettlingRef.current) {
       openSettlingRef.current = false
       if (openSettleTimer.current != null) window.clearTimeout(openSettleTimer.current)
@@ -1123,6 +1193,8 @@ function TimelineSession({ profileId, profileGeneration, serverIdentity, session
   }, [items, navigatorLandmarks, syncMinimapToVisibleRange])
   const seekTimeline = useCallback(async (landmark: TimelineNavigatorLandmark) => {
     cancelSavedViewRestore()
+    userScrolledAwayRef.current = true
+    syncLandingActiveRef.current = false
     const directIndex = landmark.index ?? items.findIndex(item => {
       const [start, end] = timelineItemSequenceRange(item)
       return start <= landmark.end_seq && landmark.start_seq <= end
@@ -1243,7 +1315,10 @@ function TimelineSession({ profileId, profileGeneration, serverIdentity, session
         atBottomThreshold={80}
         atBottomStateChange={value => {
           atBottomRef.current = value
-          if (value) distanceFromBottomRef.current = 0
+          if (value) {
+            distanceFromBottomRef.current = 0
+            if (!openSettlingRef.current) userScrolledAwayRef.current = false
+          }
           setAtBottom(value)
           syncMinimapToVisibleRange()
           scheduleViewSave()

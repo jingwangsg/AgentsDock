@@ -5264,4 +5264,81 @@ mod tests {
         let _ = tx.send(());
         srv_task.abort();
     }
+
+    #[test]
+    fn cached_timeline_reduces_queued_turns_on_turn_steered_and_late_delta_merge() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state::DesktopHostState::new(
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            "bridge-tok".into(),
+            None,
+            None,
+        )
+        .unwrap();
+        let pid = state.active_profile_id();
+        let sid = "sess_queue_cache";
+
+        state.set_cached_timeline(
+            &pid,
+            sid,
+            json!({
+                "session": { "id": sid, "title": "Queue Cache", "backend": "gemini" },
+                "events": [
+                    { "seq": 10, "id": "e10", "session_id": sid, "type": "turn_queued", "queued_id": "q_1", "prompt": "Why no reply", "position": 1 }
+                ],
+                "queuedTurns": [
+                    { "queued_id": "q_1", "session_id": sid, "prompt": "Why no reply", "file_ids": [], "position": 1 }
+                ],
+                "queuedAsOfSeq": 10,
+                "latest_seq": 10,
+                "files": [],
+                "filesTotal": 0,
+                "hasMoreEvents": false
+            }),
+        );
+
+        // Live WS delivers turn_steered for q_1: cached queuedTurns must remove q_1 as queuedAsOfSeq advances.
+        state.append_cached_timeline_event(
+            &pid,
+            sid,
+            &json!({
+                "seq": 12,
+                "id": "e12",
+                "session_id": sid,
+                "type": "turn_steered",
+                "run_id": "run_1",
+                "queued_id": "q_1",
+                "prompt": "Why no reply",
+                "native_steer": true,
+                "provider_user_authored": true
+            }),
+            true,
+        );
+        let after_steer = state.get_cached_timeline(&pid, sid).unwrap();
+        assert_eq!(after_steer["queuedAsOfSeq"], json!(12));
+        assert_eq!(after_steer["queuedTurns"], json!([]));
+
+        // A slower delta merge whose queue snapshot was taken at seq 11 (before steer at seq 12)
+        // must fold already-cached seq 12 turn_steered instead of resurrecting q_1.
+        state.merge_cached_timeline(
+            &pid,
+            sid,
+            10,
+            &json!({
+                "events": [
+                    { "seq": 11, "id": "e11", "session_id": sid, "type": "tool_finished" }
+                ],
+                "queuedTurns": [
+                    { "queued_id": "q_1", "session_id": sid, "prompt": "Why no reply", "file_ids": [], "position": 1 }
+                ],
+                "queuedAsOfSeq": 11,
+                "latest_seq": 11
+            }),
+        );
+        let after_merge = state.get_cached_timeline(&pid, sid).unwrap();
+        assert_eq!(after_merge["queuedAsOfSeq"], json!(12));
+        assert_eq!(after_merge["queuedTurns"], json!([]));
+        state.shutdown();
+    }
 }

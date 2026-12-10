@@ -3555,40 +3555,59 @@ async fn dispatch_sessions_and_workspace(state: &Arc<DesktopHostState>, channel:
     }
 }
 
+async fn side_chat_hub_json(
+    state: &Arc<DesktopHostState>,
+    pid: Option<&str>,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> Result<Value> {
+    let (status, parsed) = state
+        .hub_json_with_status(pid, method, path, body, HubAuthMode::NativeAdmin)
+        .await?;
+    if !(200..300).contains(&status) {
+        return Err(anyhow!(
+            "side_question_http_{status}: {}",
+            DesktopHostState::format_hub_error(status, &parsed)
+        ));
+    }
+    Ok(parsed)
+}
+
 async fn dispatch_providers_and_collab(state: &Arc<DesktopHostState>, channel: &str, args: &[Value]) -> Result<Value> {
     match channel {
         // ── Side Chat, Chat Shares, Background Activity ─────────────────────────────────────
         "side-chat:read" => {
             let pid = scope_profile_id(args, 0);
-            state.hub_json(pid, Method::GET, &format!("/api/sessions/{}/side-chat", pct_encode(arg_str(args, 1))), None, HubAuthMode::NativeAdmin).await
+            side_chat_hub_json(state, pid, Method::GET, &format!("/api/sessions/{}/side-chat", pct_encode(arg_str(args, 1))), None).await
         }
         "side-chat:submit" => {
             let pid = scope_profile_id(args, 0);
-            state.hub_json(pid, Method::POST, &format!("/api/sessions/{}/side-chat", pct_encode(arg_str(args, 1))), Some(arg_val(args, 2)), HubAuthMode::NativeAdmin).await
+            side_chat_hub_json(state, pid, Method::POST, &format!("/api/sessions/{}/side-chat", pct_encode(arg_str(args, 1))), Some(arg_val(args, 2))).await
         }
         "side-chat:stop" => {
             let pid = scope_profile_id(args, 0);
-            state.hub_json(pid, Method::DELETE, &format!("/api/sessions/{}/side-chat/requests/{}", pct_encode(arg_str(args, 1)), pct_encode(arg_str(args, 2))), None, HubAuthMode::NativeAdmin).await
+            side_chat_hub_json(state, pid, Method::DELETE, &format!("/api/sessions/{}/side-chat/requests/{}", pct_encode(arg_str(args, 1)), pct_encode(arg_str(args, 2))), None).await
         }
         "side-chat:clear" => {
             let pid = scope_profile_id(args, 0);
-            state.hub_json(pid, Method::DELETE, &format!("/api/sessions/{}/side-chat/{}", pct_encode(arg_str(args, 1)), pct_encode(arg_str(args, 2))), None, HubAuthMode::NativeAdmin).await
+            side_chat_hub_json(state, pid, Method::DELETE, &format!("/api/sessions/{}/side-chat/{}", pct_encode(arg_str(args, 1)), pct_encode(arg_str(args, 2))), None).await
         }
         "side-chat:rewind" => {
             let pid = scope_profile_id(args, 0);
-            state.hub_json(pid, Method::POST, &format!("/api/sessions/{}/side-chat/rewind", pct_encode(arg_str(args, 1))), Some(arg_val(args, 2)), HubAuthMode::NativeAdmin).await
+            side_chat_hub_json(state, pid, Method::POST, &format!("/api/sessions/{}/side-chat/rewind", pct_encode(arg_str(args, 1))), Some(arg_val(args, 2))).await
         }
         "side-questions:ask" => {
             let pid = scope_profile_id(args, 0);
-            state.hub_json(pid, Method::POST, &format!("/api/sessions/{}/side-questions", pct_encode(arg_str(args, 1))), Some(arg_val(args, 2)), HubAuthMode::NativeAdmin).await
+            side_chat_hub_json(state, pid, Method::POST, &format!("/api/sessions/{}/side-questions", pct_encode(arg_str(args, 1))), Some(arg_val(args, 2))).await
         }
         "side-questions:cancel" => {
             let pid = scope_profile_id(args, 0);
-            state.hub_json(pid, Method::DELETE, &format!("/api/sessions/{}/side-questions/{}", pct_encode(arg_str(args, 1)), pct_encode(arg_str(args, 2))), None, HubAuthMode::NativeAdmin).await
+            side_chat_hub_json(state, pid, Method::DELETE, &format!("/api/sessions/{}/side-questions/{}", pct_encode(arg_str(args, 1)), pct_encode(arg_str(args, 2))), None).await
         }
         "side-questions:close" => {
             let pid = scope_profile_id(args, 0);
-            state.hub_json(pid, Method::DELETE, &format!("/api/sessions/{}/side-chats/{}", pct_encode(arg_str(args, 1)), pct_encode(arg_str(args, 2))), None, HubAuthMode::NativeAdmin).await
+            side_chat_hub_json(state, pid, Method::DELETE, &format!("/api/sessions/{}/side-chats/{}", pct_encode(arg_str(args, 1)), pct_encode(arg_str(args, 2))), None).await
         }
         "chat-shares:preview" => {
             let pid = scope_profile_id(args, 0);

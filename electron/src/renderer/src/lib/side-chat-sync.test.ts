@@ -433,4 +433,29 @@ describe('server-owned side chat', () => {
     expect(controller.snapshot(scope, session.id).uploads).toEqual([])
     expect(controller.snapshot(scope, session.id).exchanges[0].files).toEqual([file])
   })
+
+  it('tracks clearing state while Clear is in flight and awaits an initial read instead of silently dropping the click', async () => {
+    const { api, controller } = fixture()
+    const initialRead = deferred<SyncedSideChat>()
+    const cleared = deferred<SyncedSideChat>()
+    api.read.mockReturnValueOnce(initialRead.promise)
+    api.clear.mockReturnValueOnce(cleared.promise)
+
+    const refresh = controller.refresh(scope, session.id)
+    expect(controller.snapshot(scope, session.id).revision).toBeUndefined()
+
+    // Clicking Clear before the initial synced read settles must wait for it instead of silently no-oping.
+    controller.clear(scope, session.id)
+    expect(controller.snapshot(scope, session.id).clearing).toBe(true)
+    expect(api.clear).not.toHaveBeenCalled()
+
+    initialRead.resolve(chat(4, {}))
+    await refresh
+    await vi.waitFor(() => expect(api.clear).toHaveBeenCalledExactlyOnceWith(scope, session.id, 'side-a'))
+    expect(controller.snapshot(scope, session.id).clearing).toBe(true)
+
+    cleared.resolve(chat(5, undefined, 'side-b'))
+    await vi.waitFor(() => expect(controller.snapshot(scope, session.id).clearing).toBe(false))
+    expect(controller.snapshot(scope, session.id)).toMatchObject({ sideChatId: 'side-b', revision: 5, exchanges: [] })
+  })
 })

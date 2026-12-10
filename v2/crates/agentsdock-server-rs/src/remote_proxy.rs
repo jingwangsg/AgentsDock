@@ -536,15 +536,16 @@ async fn handle_http_proxy(state: Arc<RemoteProxyState>, remote_id: String, path
             {
                 send_once(TunnelLane::Main).await
             }
-            // Idempotent read hit a pooled keepalive socket that the upstream closed mid-flight
-            // (e.g. an older 5s-keepalive server or slow tunnel drain); retry once on a fresh socket.
-            Err(e) if is_read && !e.is_timeout() && !e.is_connect() => {
+            // Idempotent read or bodyless DELETE hit a pooled keepalive socket that the upstream
+            // closed mid-flight (e.g. an older 5s-keepalive server or slow tunnel drain); retry
+            // once on a fresh socket.
+            Err(e) if (is_read || (parts.method == Method::DELETE && body_bytes.is_empty())) && !e.is_timeout() && !e.is_connect() => {
                 tracing::debug!(
                     remote_id = %remote_id,
                     method = %parts.method,
                     path = %clean_path,
                     error = %e,
-                    "Remote closed pooled read connection before response; retrying read once"
+                    "Remote closed pooled connection before response; retrying idempotent request once"
                 );
                 send_once(lane).await
             }

@@ -55,7 +55,7 @@ export function updateQueuedTurns(current: QueuedTurn[], event: Event): QueuedTu
     })
     return changed ? next : current
   }
-  if ((event.type === 'turn_unqueued' || event.type === 'turn_started' || isNativeSteerEvent(event)) && event.queued_id) {
+  if ((event.type === 'turn_unqueued' || event.type === 'turn_started' || event.type === 'turn_steered' || isNativeSteerEvent(event)) && event.queued_id) {
     return current.filter(turn => turn.queued_id !== event.queued_id)
   }
   if (event.type === 'turn_queue_run_now' && event.queued_id) {

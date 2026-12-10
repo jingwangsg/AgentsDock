@@ -4954,11 +4954,23 @@ function QueuedRow({ profileId, profileGeneration, steeringScope, turn, sessionI
     if (profileIsActive(profileId, profileGeneration)) {
       useAppStore.getState().applyQueuedTurnsResponse(sessionId, request, turns)
     }
+    return turns
   }
-  const runAndRefresh = async (action: () => Promise<unknown>) => {
+  const runAndRefresh = async (action: () => Promise<unknown>, options?: { ignoreMissingQueuedId?: string }) => {
     if (!profileIsActive(profileId, profileGeneration)) return
     try { await action(); if (profileIsActive(profileId, profileGeneration)) await refresh() }
-    catch (error) { if (profileIsActive(profileId, profileGeneration)) reportActionError(error) }
+    catch (error) {
+      if (!profileIsActive(profileId, profileGeneration)) return
+      const refreshed = await refresh().catch(() => null)
+      if (!profileIsActive(profileId, profileGeneration)) return
+      if (
+        options?.ignoreMissingQueuedId
+        && /queued turn not found/i.test(cleanActionError(error))
+        && refreshed !== null
+        && !refreshed.some(item => item.queued_id === options.ignoreMissingQueuedId)
+      ) return
+      reportActionError(error)
+    }
   }
   const steer = async () => {
     if (steeringBlocked) { reportActionError(t('composer.runtimeSteerUnavailable')); return }
@@ -4990,7 +5002,14 @@ function QueuedRow({ profileId, profileGeneration, steeringScope, turn, sessionI
         useAppStore.getState().applyQueuedTurnsResponse(sessionId, request, turns)
       }
     }
-    catch (error) { if (!isSteeringCancellation(error) && profileIsActive(profileId, profileGeneration)) reportActionError(error) }
+    catch (error) {
+      if (isSteeringCancellation(error) || !profileIsActive(profileId, profileGeneration)) return
+      if (/queued turn not found/i.test(cleanActionError(error))) {
+        await refresh().catch(() => undefined)
+        if (!profileIsActive(profileId, profileGeneration)) return
+      }
+      reportActionError(error)
+    }
   }
   const skipBlockingDelivery = async () => {
     if (!deliveryToSkip || !canSkipBlockingDelivery || skippingDelivery || steeringPending) return
@@ -5079,7 +5098,7 @@ function QueuedRow({ profileId, profileGeneration, steeringScope, turn, sessionI
           onClick={() => void runAndRefresh(async () => {
             const removed = await window.agentsDock.queue.remove(sessionId, turn.queued_id)
             if (removed) trackEvent('scheduled_job_run_cancelled')
-          })}
+          }, { ignoreMissingQueuedId: turn.queued_id })}
         ><Trash2 size={13} /></button>{reorderable && movementMenu}</div>
       : agentMessage
       ? <div className="queue-actions"><button
@@ -5122,7 +5141,7 @@ function QueuedRow({ profileId, profileGeneration, steeringScope, turn, sessionI
       disabled={steeringPending || skippingDelivery}
       onClick={() => void skipBlockingDelivery()}
     >{skippingDelivery ? <LoaderCircle className="spin" size={13} /> : <X size={13} />} <b>{skippingDelivery ? t("ui.Composer.QueuedRow.skipping_3aaedc1") : t("ui.Composer.QueuedRow.skip_delivery_7a6d970")}</b></button>}
-    <button type="button" className="queue-action" title={t("ui.Composer.QueuedRow.remove_from_queue_c0b9d9e")} onClick={() => void runAndRefresh(() => window.agentsDock.queue.remove(sessionId, turn.queued_id))}><Trash2 size={13} /></button>
+    <button type="button" className="queue-action" title={t("ui.Composer.QueuedRow.remove_from_queue_c0b9d9e")} onClick={() => void runAndRefresh(() => window.agentsDock.queue.remove(sessionId, turn.queued_id), { ignoreMissingQueuedId: turn.queued_id })}><Trash2 size={13} /></button>
     {movementMenu}
     </div>}
   </div>

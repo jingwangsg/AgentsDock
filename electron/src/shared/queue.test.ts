@@ -109,4 +109,18 @@ describe('streamed async queued message bodies', () => {
     expect(ordinary[0].prompt).toBe('A normal user edit')
     expect(ordinary[0].message_body).toBeUndefined()
   })
+
+  it('removes a queued turn on turn_steered with a matching queued_id', () => {
+    const steered: Event = {
+      id: 'steered-1',
+      session_id: 'chat-1',
+      seq: 9,
+      type: 'turn_steered',
+      ts: '2026-12-10T14:19:37Z',
+      queued_id: 'queued-1',
+      run_id: 'run-1',
+      prompt: 'First'
+    }
+    expect(updateQueuedTurns(queue, steered).map(item => item.queued_id)).toEqual(['queued-2'])
+  })
 })

@@ -1341,8 +1341,23 @@ impl DesktopHostState {
                 .max();
             if let Some(end_seq) = ev_end_seq {
                 let prev = existing_obj.get("latest_seq").and_then(|v| v.as_u64()).unwrap_or(0);
+                let prev_queued_as_of = existing_obj
+                    .get("queuedAsOfSeq")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(prev);
                 existing_obj.insert("latest_seq".to_string(), json!(prev.max(end_seq)));
-                existing_obj.insert("queuedAsOfSeq".to_string(), json!(prev.max(end_seq)));
+                // load-bearing: never advance queuedAsOfSeq without reducing queuedTurns on the
+                // event, or reopening/promoting from cache skips turn_steered/turn_started and
+                // resurrects already-consumed queued rows.
+                if end_seq > prev_queued_as_of {
+                    let turns = existing_obj
+                        .entry("queuedTurns".to_string())
+                        .or_insert_with(|| Value::Array(Vec::new()));
+                    if let Some(arr) = turns.as_array_mut() {
+                        reduce_cached_queued_turns_event(arr, &ev);
+                    }
+                    existing_obj.insert("queuedAsOfSeq".to_string(), json!(end_seq));
+                }
             }
             if let Some(seq) = ev.get("seq").and_then(|v| v.as_u64()) {
                 let trimmed_first_seq = {
@@ -1449,12 +1464,6 @@ impl DesktopHostState {
                     existing_obj.insert("session".to_string(), sess.clone());
                 }
             }
-            if let Some(qt) = delta_obj.get("queuedTurns").or_else(|| delta_obj.get("queued_turns")) {
-                existing_obj.insert("queuedTurns".to_string(), qt.clone());
-            }
-            if let Some(as_of) = delta_obj.get("queuedAsOfSeq") {
-                existing_obj.insert("queuedAsOfSeq".to_string(), as_of.clone());
-            }
             if let Some(total) = delta_obj.get("eventsTotal") {
                 if !total.is_null() {
                     existing_obj.insert("eventsTotal".to_string(), total.clone());
@@ -1510,6 +1519,35 @@ impl DesktopHostState {
                     }
                     existing_obj.insert("events".to_string(), Value::Array(merged));
                 }
+            }
+            if let Some(qt) = delta_obj.get("queuedTurns").or_else(|| delta_obj.get("queued_turns")) {
+                let mut turns = qt.as_array().cloned().unwrap_or_default();
+                let mut as_of = delta_obj
+                    .get("queuedAsOfSeq")
+                    .and_then(|v| v.as_u64())
+                    .or_else(|| delta_obj.get("latest_seq").and_then(|v| v.as_u64()))
+                    .unwrap_or(after);
+                // Fold any already-cached live WS events newer than the delta's queue cursor so
+                // a slower background reconcile cannot resurrect a turn already steered/started.
+                if let Some(events) = existing_obj.get("events").and_then(|v| v.as_array()) {
+                    for ev in events {
+                        let end_seq = ev
+                            .get("merged_through_seq")
+                            .and_then(|v| v.as_u64())
+                            .into_iter()
+                            .chain(ev.get("seq").and_then(|v| v.as_u64()))
+                            .max()
+                            .unwrap_or(0);
+                        if end_seq > as_of {
+                            reduce_cached_queued_turns_event(&mut turns, ev);
+                            as_of = as_of.max(end_seq);
+                        }
+                    }
+                }
+                existing_obj.insert("queuedTurns".to_string(), Value::Array(turns));
+                existing_obj.insert("queuedAsOfSeq".to_string(), json!(as_of));
+            } else if let Some(as_of) = delta_obj.get("queuedAsOfSeq") {
+                existing_obj.insert("queuedAsOfSeq".to_string(), as_of.clone());
             }
             existing_obj.insert("cachedAt".to_string(), json!(chrono::Utc::now().timestamp_millis()));
             existing.clone()
@@ -3813,9 +3851,22 @@ impl DesktopHostState {
                                     let ev_type = ev.get("type").and_then(|t| t.as_str()).unwrap_or("");
                                     let mut flush_now = false;
                                     match ev_type {
-                                        "turn_started" => active_session = true,
+                                        "turn_started" => {
+                                            active_session = true;
+                                            flush_now = true;
+                                        }
                                         "turn_finished" | "turn_stopped" | "error" => {
                                             active_session = false;
+                                            flush_now = true;
+                                        }
+                                        "turn_steered"
+                                        | "turn_queued"
+                                        | "turn_unqueued"
+                                        | "turn_queue_updated"
+                                        | "turn_queue_paused"
+                                        | "turn_queue_run_now"
+                                        | "turn_queue_reordered"
+                                        | "turn_queue_delivery_fenced" => {
                                             flush_now = true;
                                         }
                                         "history_rewound" => {
@@ -6710,4 +6761,238 @@ pub(crate) fn normalize_timeline_snapshot(
         }
     }
     latest_seq
+}
+
+/// Applies one live or delta timeline event to a cached `queuedTurns` array, matching
+/// `electron/src/shared/queue.ts::updateQueuedTurns` so cached snapshots never lie about
+/// `queuedAsOfSeq` after a live `turn_steered`/`turn_started`/`turn_unqueued` event.
+pub(crate) fn reduce_cached_queued_turns_event(turns: &mut Vec<Value>, ev: &Value) {
+    if ev.get("imported") == Some(&Value::Bool(true))
+        && ev.get("metadata_only") == Some(&Value::Bool(true))
+    {
+        return;
+    }
+    let ev_type = ev.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    let qid = ev
+        .get("queued_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty());
+
+    let sort_by_position = |list: &mut Vec<Value>| {
+        list.sort_by_key(|item| {
+            item.get("position")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(u64::MAX)
+        });
+    };
+
+    if matches!(ev_type, "turn_unqueued" | "turn_started" | "turn_steered") {
+        if let Some(queued_id) = qid {
+            turns.retain(|item| item.get("queued_id").and_then(|v| v.as_str()) != Some(queued_id));
+        }
+        return;
+    }
+
+    if matches!(ev_type, "turn_queued" | "turn_queue_delivery_fenced") {
+        if let Some(queued_id) = qid {
+            let fenced = ev_type == "turn_queue_delivery_fenced";
+            let mut next = if let Some(qt) = ev.get("queued_turn").and_then(|v| v.as_object()) {
+                qt.clone()
+            } else {
+                serde_json::Map::new()
+            };
+            next.insert("queued_id".to_string(), json!(queued_id));
+            if let Some(sid) = ev.get("session_id").and_then(|v| v.as_str()) {
+                next.entry("session_id".to_string()).or_insert_with(|| json!(sid));
+            }
+            if let Some(prompt) = ev.get("prompt").and_then(|v| v.as_str()) {
+                next.entry("prompt".to_string()).or_insert_with(|| json!(prompt));
+                next.entry("display_prompt".to_string()).or_insert_with(|| json!(prompt));
+            } else {
+                next.entry("prompt".to_string()).or_insert_with(|| json!(""));
+            }
+            if !next.contains_key("file_ids") {
+                next.insert(
+                    "file_ids".to_string(),
+                    ev.get("file_ids").cloned().unwrap_or_else(|| json!([])),
+                );
+            }
+            for key in [
+                "backend",
+                "position",
+                "purpose",
+                "job_id",
+                "job_title",
+                "job_scheduled_run_at",
+                "source_session_id",
+                "target_session_id",
+                "chat_references",
+                "team_references",
+                "cross_chat_envelope_id",
+                "secure_peer_envelope_id",
+                "cross_chat_exchange_id",
+                "cross_chat_exchange_leg_id",
+                "cross_chat_exchange_status",
+                "conversation_mode",
+                "source_title",
+                "shared_chat_id",
+                "shared_chat_request_id",
+                "author_label",
+                "message_body",
+                "message_revision",
+                "message_edited_by_user",
+            ] {
+                if !next.contains_key(key) {
+                    if let Some(val) = ev.get(key) {
+                        if !val.is_null() {
+                            next.insert(key.to_string(), val.clone());
+                        }
+                    }
+                }
+            }
+            if !next.contains_key("created_at") {
+                if let Some(ts) = ev.get("ts") {
+                    next.insert("created_at".to_string(), ts.clone());
+                }
+            }
+            next.insert("paused".to_string(), Value::Bool(fenced));
+            next.insert(
+                "pause_reason".to_string(),
+                if fenced { json!("delivery_uncertain") } else { Value::Null },
+            );
+            next.insert(
+                "promoted".to_string(),
+                Value::Bool(ev.get("promoted") == Some(&Value::Bool(true))),
+            );
+            turns.retain(|item| item.get("queued_id").and_then(|v| v.as_str()) != Some(queued_id));
+            turns.push(Value::Object(next));
+            sort_by_position(turns);
+        }
+        return;
+    }
+
+    if ev_type == "turn_queue_paused" {
+        let mut paused_ids: HashSet<&str> = HashSet::new();
+        if let Some(arr) = ev.get("queued_ids").and_then(|v| v.as_array()) {
+            for id in arr.iter().filter_map(|v| v.as_str()) {
+                paused_ids.insert(id);
+            }
+        } else if let Some(queued_id) = qid {
+            paused_ids.insert(queued_id);
+        }
+        if paused_ids.is_empty() {
+            return;
+        }
+        for item in turns.iter_mut() {
+            let Some(obj) = item.as_object_mut() else { continue };
+            let matches_id = obj
+                .get("queued_id")
+                .and_then(|v| v.as_str())
+                .is_some_and(|id| paused_ids.contains(id));
+            if !matches_id {
+                continue;
+            }
+            let already_fenced = obj.get("paused") == Some(&Value::Bool(true))
+                && matches!(
+                    obj.get("pause_reason").and_then(|v| v.as_str()),
+                    Some("stopped" | "delivery_uncertain")
+                );
+            if !already_fenced {
+                obj.insert("paused".to_string(), Value::Bool(true));
+                obj.insert("pause_reason".to_string(), json!("stopped"));
+            }
+        }
+        return;
+    }
+
+    if ev_type == "turn_queue_run_now" {
+        if let Some(queued_id) = qid {
+            let superseded: HashSet<&str> = ev
+                .get("superseded_queued_ids")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+                .unwrap_or_default();
+            if !superseded.is_empty() {
+                turns.retain(|item| {
+                    !item
+                        .get("queued_id")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|id| superseded.contains(id))
+                });
+            }
+            for item in turns.iter_mut() {
+                if let Some(obj) = item.as_object_mut() {
+                    if obj.get("queued_id").and_then(|v| v.as_str()) == Some(queued_id) {
+                        obj.insert("promoted".to_string(), Value::Bool(true));
+                        obj.insert("paused".to_string(), Value::Bool(false));
+                        obj.insert("pause_reason".to_string(), Value::Null);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    if ev_type == "turn_queue_updated" {
+        if let Some(queued_id) = qid {
+            for item in turns.iter_mut() {
+                let Some(obj) = item.as_object_mut() else { continue };
+                if obj.get("queued_id").and_then(|v| v.as_str()) != Some(queued_id) {
+                    continue;
+                }
+                if let Some(qt) = ev.get("queued_turn").and_then(|v| v.as_object()) {
+                    for (k, v) in qt {
+                        obj.insert(k.clone(), v.clone());
+                    }
+                }
+                if let Some(prompt) = ev.get("prompt").and_then(|v| v.as_str()) {
+                    obj.insert("prompt".to_string(), json!(prompt));
+                    obj.insert("display_prompt".to_string(), json!(prompt));
+                }
+                for key in [
+                    "file_ids",
+                    "chat_references",
+                    "team_references",
+                    "conversation_mode",
+                    "source_title",
+                    "position",
+                    "message_body",
+                    "message_revision",
+                    "message_edited_by_user",
+                ] {
+                    if let Some(val) = ev.get(key) {
+                        if !val.is_null() {
+                            obj.insert(key.to_string(), val.clone());
+                        }
+                    }
+                }
+            }
+            sort_by_position(turns);
+        }
+        return;
+    }
+
+    if let Some(positions) = ev.get("positions").and_then(|v| v.as_array()) {
+        if !positions.is_empty() {
+            let mut pos_map: HashMap<&str, Value> = HashMap::new();
+            for entry in positions {
+                if let (Some(id), Some(pos)) = (
+                    entry.get("queued_id").and_then(|v| v.as_str()),
+                    entry.get("position"),
+                ) {
+                    pos_map.insert(id, pos.clone());
+                }
+            }
+            for item in turns.iter_mut() {
+                if let Some(obj) = item.as_object_mut() {
+                    if let Some(id) = obj.get("queued_id").and_then(|v| v.as_str()) {
+                        if let Some(pos) = pos_map.get(id) {
+                            obj.insert("position".to_string(), pos.clone());
+                        }
+                    }
+                }
+            }
+            sort_by_position(turns);
+        }
+    }
 }

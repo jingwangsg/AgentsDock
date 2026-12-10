@@ -765,6 +765,41 @@ impl CodexAppServerSupervisor {
         self.request_raw(method, params, self.request_timeout).await
     }
 
+    fn merge_thread_config(&self, caller_config: Option<serde_json::Value>) -> Option<serde_json::Value> {
+        let caller_obj = caller_config.and_then(|v| v.as_object().cloned());
+        let mcp_enabled_key = format!(
+            "mcp_servers.{}.enabled",
+            crate::provider_mcp::CODEX_PROVIDER_MCP_SERVER_NAME
+        );
+        // load-bearing: side chats explicitly disable the run-bound provider MCP server so they
+        // remain read-only; all other store-backed thread/start, thread/resume, and thread/fork
+        // calls must carry the MCP config or Codex drops the namespace on loaded/forked threads.
+        let caller_disables_provider_mcp = caller_obj
+            .as_ref()
+            .and_then(|obj| obj.get(&mcp_enabled_key))
+            .and_then(|v| v.as_bool())
+            == Some(false);
+        let mut merged = serde_json::Map::new();
+        if !caller_disables_provider_mcp {
+            if let Some(store) = self.store.lock().clone() {
+                for (k, v) in crate::provider_mcp::codex_provider_mcp_config(&store.http_origin()) {
+                    merged.insert(k, v);
+                }
+            }
+        }
+        if let Some(obj) = caller_obj {
+            for (k, v) in obj {
+                merged.insert(k, v);
+            }
+        }
+        if self.hub_auth_install.is_some() {
+            for (k, v) in crate::hub_provider_auth::codex_config_json() {
+                merged.insert(k, v);
+            }
+        }
+        (!merged.is_empty()).then_some(serde_json::Value::Object(merged))
+    }
+
     pub async fn start_thread(self: &Arc<Self>, opts: ThreadStartOptions) -> Result<String> {
         let mut p = serde_json::Map::from_iter([("cwd".into(), serde_json::json!(opts.cwd))]);
         for (k, v) in [
@@ -773,13 +808,7 @@ impl CodexAppServerSupervisor {
             ("permissionProfile", opts.codex_permission_profile), ("approvalsReviewer", opts.codex_approvals_reviewer),
             ("developerInstructions", opts.developer_instructions),
         ] { if let Some(val) = v { p.insert(k.into(), serde_json::json!(val)); } }
-        if self.hub_auth_install.is_some() {
-            let mut merged = opts.config.and_then(|v| v.as_object().cloned()).unwrap_or_default();
-            for (k, v) in crate::hub_provider_auth::codex_config_json() {
-                merged.insert(k, v);
-            }
-            p.insert("config".into(), serde_json::Value::Object(merged));
-        } else if let Some(cfg) = opts.config {
+        if let Some(cfg) = self.merge_thread_config(opts.config) {
             p.insert("config".into(), cfg);
         }
         let res = self.request("thread/start", serde_json::Value::Object(p)).await?;
@@ -791,12 +820,8 @@ impl CodexAppServerSupervisor {
     pub async fn resume_thread(self: &Arc<Self>, thread_id: &str, overrides: serde_json::Value) -> Result<String> {
         let mut p = overrides.as_object().cloned().unwrap_or_default();
         p.insert("threadId".into(), serde_json::json!(thread_id));
-        if self.hub_auth_install.is_some() {
-            let mut merged = p.get("config").and_then(|v| v.as_object().cloned()).unwrap_or_default();
-            for (k, v) in crate::hub_provider_auth::codex_config_json() {
-                merged.insert(k, v);
-            }
-            p.insert("config".into(), serde_json::Value::Object(merged));
+        if let Some(cfg) = self.merge_thread_config(p.remove("config")) {
+            p.insert("config".into(), cfg);
         }
         let res = self.request("thread/resume", serde_json::Value::Object(p)).await?;
         let tid = res.pointer("/thread/id").or_else(|| res.get("threadId")).and_then(|v| v.as_str()).unwrap_or(thread_id).to_string();
@@ -807,12 +832,8 @@ impl CodexAppServerSupervisor {
     pub async fn fork_thread(self: &Arc<Self>, source_thread_id: &str, overrides: serde_json::Value) -> Result<String> {
         let mut p = overrides.as_object().cloned().unwrap_or_default();
         p.insert("threadId".into(), serde_json::json!(source_thread_id));
-        if self.hub_auth_install.is_some() {
-            let mut merged = p.get("config").and_then(|v| v.as_object().cloned()).unwrap_or_default();
-            for (k, v) in crate::hub_provider_auth::codex_config_json() {
-                merged.insert(k, v);
-            }
-            p.insert("config".into(), serde_json::Value::Object(merged));
+        if let Some(cfg) = self.merge_thread_config(p.remove("config")) {
+            p.insert("config".into(), cfg);
         }
         let res = self.request("thread/fork", serde_json::Value::Object(p)).await?;
         let tid = res.pointer("/thread/id").or_else(|| res.get("threadId")).and_then(|v| v.as_str()).ok_or_else(|| anyhow!("missing fork thread id"))?.to_string();
@@ -2046,5 +2067,85 @@ while True:
         assert!(!sess_after.codex_needs_user_action);
         assert!(!sess_after.needs_user_action);
         sup.close().await;
+    }
+
+    #[tokio::test]
+    async fn store_backed_thread_start_resume_and_fork_inject_provider_mcp_unless_disabled() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("rpc.jsonl");
+        let mock = dir.path().join("mock-codex-mcp-cfg");
+        std::fs::write(&mock, format!(r#"#!/usr/bin/env python3
+import sys, json
+log = open({log:?}, "a", encoding="utf-8")
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    msg = json.loads(line)
+    m, rid = msg.get("method"), msg.get("id")
+    if m in ("thread/start", "thread/resume", "thread/fork"):
+        log.write(json.dumps({{"method": m, "params": msg.get("params")}}) + "\n")
+        log.flush()
+    if m == "initialize":
+        print(json.dumps({{"jsonrpc":"2.0","id":rid,"result":{{"userAgent":"mock"}}}}), flush=True)
+    elif m == "thread/start":
+        print(json.dumps({{"jsonrpc":"2.0","id":rid,"result":{{"thread":{{"id":"thr_s1"}}}}}}), flush=True)
+    elif m == "thread/resume":
+        print(json.dumps({{"jsonrpc":"2.0","id":rid,"result":{{"thread":{{"id":msg["params"]["threadId"]}}}}}}), flush=True)
+    elif m == "thread/fork":
+        print(json.dumps({{"jsonrpc":"2.0","id":rid,"result":{{"thread":{{"id":"thr_f1"}}}}}}), flush=True)
+    elif rid is not None:
+        print(json.dumps({{"jsonrpc":"2.0","id":rid,"result":{{}}}}), flush=True)
+"#, log = log_path.to_string_lossy())).unwrap();
+        std::fs::set_permissions(&mock, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let store = Arc::new(
+            crate::store::ServerStore::open(
+                dir.path().join("store.sqlite3").to_str().unwrap(),
+                "test-mcp-cfg".into(),
+                "test-tok".into(),
+            )
+            .unwrap(),
+        );
+        store.set_http_port(7899);
+        let sup = CodexAppServerSupervisor::new(
+            mock.to_string_lossy().to_string(),
+            vec!["app-server".into()],
+            dir.path().to_path_buf(),
+            4,
+        );
+        sup.attach_store(store);
+        sup.start().await.unwrap();
+
+        let _ = sup.start_thread(ThreadStartOptions { cwd: "/tmp".into(), ..Default::default() }).await.unwrap();
+        let _ = sup.resume_thread("thr_s1", serde_json::json!({ "cwd": "/tmp" })).await.unwrap();
+        let _ = sup.fork_thread("thr_s1", serde_json::json!({ "lastTurnId": "turn_1", "excludeTurns": true })).await.unwrap();
+        let _ = sup.fork_thread("thr_s1", serde_json::json!({
+            "config": {
+                "mcp_servers._agentsdock_internal_provider_9f3a2c71.enabled": false,
+                "mcp_servers._agentsdock_internal_provider_9f3a2c71.url": "http://127.0.0.1:0",
+            }
+        })).await.unwrap();
+        sup.close().await;
+
+        let url_key = format!("mcp_servers.{}.url", crate::provider_mcp::CODEX_PROVIDER_MCP_SERVER_NAME);
+        let enabled_key = format!("mcp_servers.{}.enabled", crate::provider_mcp::CODEX_PROVIDER_MCP_SERVER_NAME);
+        let entries: Vec<serde_json::Value> = std::fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(entries.len(), 4);
+        for idx in 0..3 {
+            let url = entries[idx]["params"]["config"][&url_key].as_str().unwrap_or("");
+            assert!(
+                url.starts_with("http://127.0.0.1:7899/"),
+                "call {idx} ({}) missing provider MCP url: {}",
+                entries[idx]["method"],
+                entries[idx]["params"]
+            );
+        }
+        assert_eq!(entries[3]["params"]["config"][&enabled_key], serde_json::json!(false));
+        assert_eq!(entries[3]["params"]["config"][&url_key], serde_json::json!("http://127.0.0.1:0"));
     }
 }
