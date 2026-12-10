@@ -6,6 +6,15 @@ const TEMPORARY_DIRECTORY = 'agentsdock-file-transfers'
 const SHARED_FILE_LIFETIME_MS = 24 * 60 * 60 * 1000
 let transferSequence = 0
 
+// load-bearing: Expo's Android File(dir, name) leaves RFC-2396 path chars like
+// [ ] ^ unencoded, and File.rename() calls Uri.withAppendedPath without encoding
+// spaces (e.g. "report (1).pdf"), causing JavaFile's URI.create() to throw
+// IllegalArgumentException. Passing a single percent-encoded URI to File and
+// using File.move() keeps valid file:// URIs on both Android and iOS.
+function encodedChildFile(directory: Directory, filename: string): File {
+  return new File(`${directory.uri.replace(/\/+$/, '')}/${encodeURIComponent(filename)}`)
+}
+
 export const runNativeFileTransfer = createFileTransferRunner<Directory, File>({
   pickDirectory: async () => {
     if (typeof Directory.pickDirectoryAsync !== 'function') throw new Error('Choosing a download folder is unavailable in this app build. Please update the app.')
@@ -23,7 +32,7 @@ export const runNativeFileTransfer = createFileTransferRunner<Directory, File>({
     }
     const directory = new Directory(root, `${Date.now()}-${++transferSequence}`)
     directory.create()
-    return new File(directory, filename)
+    return encodedChildFile(directory, filename)
   },
   // idempotent: a retry overwrites the part a dropped attempt wrote (the directory is this transfer's own).
   download: async (source, file, signal, onProgress) => File.downloadFileAsync(source.url, file, { headers: source.headers, signal, onProgress, idempotent: true }),
@@ -31,11 +40,18 @@ export const runNativeFileTransfer = createFileTransferRunner<Directory, File>({
     // Copy to the picked Directory itself. Constructing a child by appending
     // a filename is invalid for Android's opaque SAF content:// tree URIs.
     // Expo's iOS picker establishes security-scoped access for this operation.
+    let current = file
+    const stagingDirectory = file.parentDirectory
     for (let attempt = 0; attempt < 1000; attempt += 1) {
       const name = numberedDownloadFilename(filename, attempt)
-      if (file.name !== name) file.rename(name)
+      if (current.name !== name) {
+        // load-bearing: File.rename() produces unencoded file:// URIs on Android.
+        const next = encodedChildFile(stagingDirectory, name)
+        await current.move(next)
+        current = next
+      }
       try {
-        await file.copy(directory, { overwrite: false })
+        await current.copy(directory, { overwrite: false })
         return name
       } catch (cause) {
         // Native copy performs the existence check, covering both files and

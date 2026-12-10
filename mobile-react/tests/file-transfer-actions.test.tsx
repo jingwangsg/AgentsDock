@@ -212,7 +212,39 @@ assert.equal(saved.get('content://synthetic.provider/tree/picked-folder/report.t
 assert.equal(saved.get('content://synthetic.provider/tree/picked-folder/report (1).txt'), 42)
 assert.equal(saved.get('content://synthetic.provider/tree/picked-folder/report (2).txt'), 100)
 assert(nativeTransfer.copies.every(copy => copy.overwrite === false && copy.directoryTarget), 'Native copies must target the picked Directory, never append names to provider tree URIs')
+assert.equal(nativeTransfer.moves.length, 2, 'Collision renames must use File.move with encoded URIs instead of unencoded File.rename')
+assert(nativeTransfer.copies.every(copy => !/\s/.test(copy.from)), 'Native copy source file:// URIs must percent-encode spaces')
 await close()
+
+// Filenames with RFC-2396 reserved/excluded characters (brackets, caret, hash, percent, spaces, CJK)
+// must stay percent-encoded in temporary file:// URIs across initial download, collision move/copy, and share.
+{
+  const specialName = 'GenRec 研究脉络 [v2] ^1 #2 %20.pdf'
+  const collidedName = 'GenRec 研究脉络 [v2] ^1 #2 %20 (1).pdf'
+  reset()
+  nativeTransfer.picker = async () => new Directory('content://synthetic.provider/tree/picked-folder')
+  nativeTransfer.put(`content://synthetic.provider/tree/picked-folder/${specialName}`, 55)
+  await click(await mount({ name: 'special filename download', family: 'media', filename: specialName }))
+  await flush()
+  assert.match(rendered(), /Saved GenRec 研究脉络 \[v2\] \^1 #2 %20 \(1\)\.pdf to the selected folder/)
+  assert.equal(nativeTransfer.files().get(`content://synthetic.provider/tree/picked-folder/${specialName}`), 55)
+  assert.equal(nativeTransfer.files().get(`content://synthetic.provider/tree/picked-folder/${collidedName}`), 100)
+  assert.equal(nativeTransfer.moves.length, 1)
+  assert.match(nativeTransfer.moves[0].from, /%5Bv2%5D%20%5E1%20%232%20%2520\.pdf$/)
+  assert.match(nativeTransfer.moves[0].to, /%5Bv2%5D%20%5E1%20%232%20%2520%20\(1\)\.pdf$/)
+  await close()
+
+  reset()
+  setTestWidth(1024)
+  await act(async () => {
+    renderer = create(<ArtifactFileViewerModal request={{ kind: 'artifacts', sessionId: 'session-a', files: [{ ...baseFile, filename: specialName, content_type: 'application/pdf' }], initialId: baseFile.id, ownerKey: 'test' }} modalInsets={insets} onClose={() => {}} />)
+  })
+  await click(label('Share file'))
+  await flush()
+  assert.equal(nativeTransfer.shares.length, 1)
+  assert.match(nativeTransfer.shares[0], /%5Bv2%5D%20%5E1%20%232%20%2520\.pdf$/)
+  await close()
+}
 
 reset()
 nativeTransfer.copy = async () => { throw new Error('Cloud folder access was revoked') }

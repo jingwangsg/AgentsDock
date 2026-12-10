@@ -10,11 +10,35 @@ export const cacheDirectory = 'file:///synthetic-cache/'
 const data = new Map<string, number>()
 const contents = new Map<string, string>()
 const directories = new Set<string>()
-const pathFor = (parts: Array<string | { uri: string }>) => parts.map((part, index) => (typeof part === 'string' ? part : part.uri).replace(index ? /^\/+|\/+$/g : /\/+$/g, '')).join('/')
+const encodeExpoJoinSegment = (segment: string) => segment.replace(/%/g, '%25').replace(/ /g, '%20').replace(/\?/g, '%3F').replace(/#/g, '%23')
+const pathFor = (parts: Array<string | { uri: string }>) => {
+  const raw = parts.map((part, index) => (typeof part === 'string' ? part : part.uri).replace(index ? /^\/+|\/+$/g : /\/+$/g, ''))
+  if (raw.length > 1 && raw[0].startsWith('file://')) return [raw[0], ...raw.slice(1).map(encodeExpoJoinSegment)].join('/')
+  return raw.join('/')
+}
+// Mirrors Android java.net.URI.create() in expo-file-system JavaFile.kt.
+function assertValidAndroidFileUri(uri: string) {
+  if (!uri.startsWith('file://')) return
+  const path = uri.slice('file://'.length)
+  for (let i = 0; i < path.length; i += 1) {
+    const ch = path[i]
+    if (ch === '%') {
+      if (!/^[0-9A-Fa-f]{2}$/.test(path.slice(i + 1, i + 3))) {
+        throw new Error(`Malformed escape pair at index ${'file://'.length + i}: ${uri}`)
+      }
+      i += 2
+      continue
+    }
+    if (!/^[A-Za-z0-9\-_.!~*'():@&=+$,;/]$/.test(ch)) {
+      throw new Error(`Illegal character in path at index ${'file://'.length + i}: ${uri}`)
+    }
+  }
+}
 export const nativeTransfer = {
   pickerCalls: 0,
   downloads: [] as Array<{ url: string; file: File; options: { headers?: Record<string, string>; signal?: AbortSignal; idempotent?: boolean; onProgress?: (progress: { bytesWritten: number; totalBytes: number }) => void } }>,
   shares: [] as string[],
+  moves: [] as Array<{ from: string; to: string }>,
   copies: [] as Array<{ from: string; to: string; overwrite?: boolean; directoryTarget: boolean }>,
   deleted: [] as string[],
   picker: async () => new Directory('file:///user-selected-folder'),
@@ -23,7 +47,7 @@ export const nativeTransfer = {
   sharingAvailable: true,
   share: async () => {},
   reset() {
-    this.pickerCalls = 0; this.downloads = []; this.shares = []; this.copies = []; this.deleted = []
+    this.pickerCalls = 0; this.downloads = []; this.shares = []; this.moves = []; this.copies = []; this.deleted = []
     data.clear(); contents.clear(); directories.clear()
     this.picker = async () => new Directory('file:///user-selected-folder')
     this.download = async file => { data.set(file.uri, 100); return file }
@@ -38,7 +62,11 @@ export class Directory {
   uri: string
   constructor(...parts: Array<string | { uri: string }>) { this.uri = pathFor(parts) }
   static async pickDirectoryAsync() { nativeTransfer.pickerCalls += 1; return nativeTransfer.picker() }
-  get name() { return this.uri.split('/').at(-1)! }
+  get name() {
+    const raw = this.uri.split('/').at(-1)!
+    if (!this.uri.startsWith('file://')) return raw
+    try { return decodeURIComponent(raw) } catch { return raw }
+  }
   create() { directories.add(this.uri) }
   list() { return [...directories].filter(uri => uri.slice(0, uri.lastIndexOf('/')) === this.uri).map(uri => new Directory(uri)) }
   delete() {
@@ -50,7 +78,11 @@ export class Directory {
 export class File {
   uri: string
   constructor(...parts: Array<string | { uri: string }>) { this.uri = pathFor(parts) }
-  get name() { return this.uri.split('/').at(-1)! }
+  get name() {
+    const raw = this.uri.split('/').at(-1)!
+    if (!this.uri.startsWith('file://')) return raw
+    try { return decodeURIComponent(raw) } catch { return raw }
+  }
   get parentDirectory() { return new Directory(this.uri.slice(0, this.uri.lastIndexOf('/'))) }
   get exists() { return data.has(this.uri) }
   get size() { return data.get(this.uri) ?? null }
@@ -61,8 +93,9 @@ export class File {
     contents.delete(this.uri)
   }
   rename(name: string) {
+    // Mirrors Expo Android FileSystemPath.kt: Uri.withAppendedPath leaves spaces unencoded.
     const old = this.uri
-    this.uri = pathFor([this.parentDirectory, name])
+    this.uri = `${this.parentDirectory.uri.replace(/\/+$/, '')}/${name.replace(/^\/+|\/+$/g, '')}`
     const size = data.get(old)
     const text = contents.get(old)
     data.delete(old)
@@ -70,12 +103,30 @@ export class File {
     if (size != null) data.set(this.uri, size)
     if (text != null) contents.set(this.uri, text)
   }
+  async move(target: File) {
+    assertValidAndroidFileUri(this.uri)
+    assertValidAndroidFileUri(target.uri)
+    const old = this.uri
+    nativeTransfer.moves.push({ from: old, to: target.uri })
+    const size = data.get(old)
+    const text = contents.get(old)
+    data.delete(old)
+    contents.delete(old)
+    this.uri = target.uri
+    if (size != null) data.set(this.uri, size)
+    if (text != null) contents.set(this.uri, text)
+  }
   static async downloadFileAsync(url: string, file: File, options: { headers?: Record<string, string>; signal?: AbortSignal; idempotent?: boolean; onProgress?: (progress: { bytesWritten: number; totalBytes: number }) => void }) {
+    assertValidAndroidFileUri(file.uri)
     nativeTransfer.downloads.push({ url, file, options })
     return nativeTransfer.download(file, url, options)
   }
   async copy(target: File | Directory, options: { overwrite?: boolean } = {}) {
-    const destination = target instanceof Directory ? new File(target, this.name) : target
+    assertValidAndroidFileUri(this.uri)
+    const destination = target instanceof Directory
+      ? new File(`${target.uri.replace(/\/+$/, '')}/${target.uri.startsWith('file://') ? encodeURIComponent(this.name) : this.name}`)
+      : target
+    assertValidAndroidFileUri(destination.uri)
     nativeTransfer.copies.push({ from: this.uri, to: destination.uri, overwrite: options.overwrite, directoryTarget: target instanceof Directory })
     await nativeTransfer.copy(this, destination)
     if (destination.exists && !options.overwrite) throw new Error('File already exists')
@@ -83,7 +134,7 @@ export class File {
   }
 }
 export async function isAvailableAsync() { return nativeTransfer.sharingAvailable }
-export async function shareAsync(uri: string) { nativeTransfer.shares.push(uri); await nativeTransfer.share() }
+export async function shareAsync(uri: string) { assertValidAndroidFileUri(uri); nativeTransfer.shares.push(uri); await nativeTransfer.share() }
 export async function deleteAsync() {}
 export async function getInfoAsync() { return { exists: false } }
 export async function downloadAsync() { throw new Error('Legacy transfer must not run in these tests') }
