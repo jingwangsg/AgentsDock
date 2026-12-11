@@ -27,7 +27,9 @@ EFFORT_HEADER = "X-AgentsDock-Gemini-Effort"
 # The Antigravity CLI names a model as the Gemini API does ("gemini-4-argon"); the Gemini CLI sent the Hub's id.
 GENERATE = re.compile(r"/v1beta/models/(?P<model>(?:gcp/google/)?(?:eccn-)?gemini-[A-Za-z0-9._-]{1,100})"
                       r":(?P<method>streamGenerateContent|generateContent|countTokens)(?:\?alt=sse)?")
-MAX_BODY = 16 * 1024 * 1024
+# Multimodal + 1M–2M token Gemini turns and context-summarization payloads routinely exceed
+# 16 MiB once inline images are base64-encoded; keep a bounded 128 MiB (9-digit) cap.
+MAX_BODY = 128 * 1024 * 1024
 CREDENTIAL_RE = re.compile(r"[!-~]{1,16384}")
 DIRECT_CONNECT_TIMEOUT = 4.0
 DIRECT_UNREACHABLE_COOLDOWN_SECONDS = 300.0
@@ -109,6 +111,7 @@ class GatewayError(RuntimeError):
             400: "NVIDIA Inference Hub rejected the Gemini request.",
             401: "NVIDIA Inference Hub requires a valid Hub credential.",
             403: "This credential cannot access the requested Inference Hub model.",
+            413: "NVIDIA Inference Hub rejected the Gemini request because it exceeded the upstream size limit.",
             422: "NVIDIA Inference Hub rejected the Gemini request.",
             429: "NVIDIA Inference Hub is rate limited. Try again later.",
         }.get(self.status, "NVIDIA Inference Hub is unavailable."))

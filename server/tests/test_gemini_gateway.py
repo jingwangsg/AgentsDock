@@ -165,6 +165,13 @@ class GeminiGatewayTests(unittest.TestCase):
                 self.assertEqual(response.status, status)
         self.assertFalse(self.upstream.calls)
 
+    def test_large_multimodal_payload_above_16mib_is_forwarded(self):
+        big_body = b'{"contents":[{"text":"' + (b"a" * (18 * 1024 * 1024)) + b'"}]}'
+        with self.request(path=PATH, body=big_body, headers=self.headers) as response:
+            self.assertEqual(response.status, 200)
+            response.read()
+        self.assertEqual(len(self.upstream.calls[-1][2]), len(big_body))
+
     def test_filtered_catalog_and_rotation_or_removal_on_existing_gateway(self):
         for key in ("fixture-key", "rotated-key"):
             self.key.write_text(key)

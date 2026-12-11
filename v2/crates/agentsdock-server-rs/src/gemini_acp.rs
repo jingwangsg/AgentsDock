@@ -39,7 +39,11 @@ pub const DEFAULT_GEMINI_EFFORT: &str = "xhigh";
 pub const MCP_SERVER_NAME: &str = "agentsdock_internal_provider_9f3a2c71";
 const ARGON_MODEL: &str = "gcp/google/gemini-4-argon";
 const EFFORT_HEADER: &str = "x-agentsdock-gemini-effort";
-const MAX_GATEWAY_BODY_BYTES: usize = 16 * 1024 * 1024;
+// load-bearing: multimodal + 1M–2M token Gemini turns and pre-invocation context summarization
+// payloads routinely exceed 16 MiB once inline images are base64-encoded (~18–50 MiB). Keep a
+// bounded cap (128 MiB, 9 digits) so runaway local payloads are still rejected while legitimate
+// multimodal turns and compactions reach upstream instead of failing locally with 413.
+pub const MAX_GATEWAY_BODY_BYTES: usize = 128 * 1024 * 1024;
 const MAX_TURN_OUTPUT_BYTES: usize = 4_000_000;
 const DIRECT_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 const DIRECT_UNREACHABLE_COOLDOWN_SECS: u64 = 300;
@@ -265,6 +269,7 @@ fn gateway_error_message(status: u16, budget: bool) -> &'static str {
         400 | 422 => "NVIDIA Inference Hub rejected the Gemini request.",
         401 => "NVIDIA Inference Hub requires a valid Hub credential.",
         403 => "This credential cannot access the requested Inference Hub model.",
+        413 => "NVIDIA Inference Hub rejected the Gemini request because it exceeded the upstream size limit.",
         429 => "NVIDIA Inference Hub is rate limited. Try again later.",
         _ => "NVIDIA Inference Hub is unavailable.",
     }
@@ -6109,6 +6114,80 @@ for raw in sys.stdin:
         assert!(resp_ok.text().await.unwrap().contains("RELAY_OK"));
         assert!(direct_in_cooldown());
         mark_direct_reachable();
+    }
+
+    #[tokio::test]
+    async fn gateway_accepts_multimodal_payloads_above_16mib_and_still_rejects_above_limit() {
+        let received_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = received_bytes.clone();
+        let upstream_app = Router::new()
+            .route(
+                "/v1/models",
+                get(|| async {
+                    axum::Json(serde_json::json!({ "data": [{ "id": "gcp/google/gemini-4-neon" }] }))
+                }),
+            )
+            .route(
+                "/v1beta/models/*rest",
+                post(move |req: Request| {
+                    let counter = counter.clone();
+                    async move {
+                        let bytes = axum::body::to_bytes(req.into_body(), MAX_GATEWAY_BODY_BYTES)
+                            .await
+                            .unwrap();
+                        counter.store(bytes.len(), Ordering::SeqCst);
+                        (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))],
+                            r#"{"candidates":[{"content":{"parts":[{"text":"LARGE_OK"}]}}]}"#,
+                        )
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { let _ = axum::serve(listener, upstream_app).await; });
+
+        let gw = GeminiGateway::start(
+            "nvapi-test-key".into(),
+            format!("http://127.0.0.1:{upstream_port}"),
+        )
+        .await
+        .unwrap();
+        let cli = reqwest::Client::new();
+        let gw_url = format!(
+            "http://127.0.0.1:{}/v1beta/models/gemini-4-neon:generateContent",
+            gw.port
+        );
+
+        // 18 MiB JSON payload (above the old 16 MiB cap) must forward cleanly.
+        let pad_len = 18 * 1024 * 1024;
+        let mut big_body = String::with_capacity(pad_len + 32);
+        big_body.push_str(r#"{"contents":[{"text":""#);
+        big_body.extend(std::iter::repeat('a').take(pad_len));
+        big_body.push_str(r#""}]}"#);
+        let expected_len = big_body.len();
+        let resp_big = cli
+            .post(&gw_url)
+            .header("x-goog-api-key", &gw.token)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(big_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_big.status(), 200);
+        assert!(resp_big.text().await.unwrap().contains("LARGE_OK"));
+        assert_eq!(received_bytes.load(Ordering::SeqCst), expected_len);
+
+        // Declared Content-Length above MAX_GATEWAY_BODY_BYTES is still rejected locally with 413.
+        let resp_too_big = cli
+            .post(&gw_url)
+            .header("x-goog-api-key", &gw.token)
+            .header(header::CONTENT_LENGTH, (MAX_GATEWAY_BODY_BYTES + 1).to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_too_big.status(), 413);
     }
 
     #[tokio::test]
