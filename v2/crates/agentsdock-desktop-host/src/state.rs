@@ -1060,6 +1060,123 @@ impl DesktopHostState {
         rt.health = Some(health);
     }
 
+    /// Synchronizes `rt.health`'s `active` / `active_sessions` / `active_runs` with authoritative
+    /// session activity updates, optionally emitting `server:connection` when activity changed.
+    pub fn sync_runtime_health_activity(
+        &self,
+        profile_id: &str,
+        profile_gen: u64,
+        updates: &[(&str, bool, Option<&str>)],
+        emit_if_changed: bool,
+    ) -> bool {
+        if updates.is_empty() {
+            return false;
+        }
+        let updated_health = {
+            let mut rts = self.runtimes.write();
+            let Some(rt) = rts.get_mut(profile_id) else {
+                return false;
+            };
+            let Some(health) = rt.health.as_mut() else {
+                return false;
+            };
+            let Some(obj) = health.as_object_mut() else {
+                return false;
+            };
+            let mut active: Vec<String> = obj
+                .get("active")
+                .or_else(|| obj.get("active_sessions"))
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            let prev_active = active.clone();
+            let has_active_sessions = obj.contains_key("active_sessions");
+            let mut runs = obj.get("active_runs").and_then(|v| v.as_array()).cloned();
+            let prev_runs = runs.clone();
+
+            for &(sid, is_active, run_id) in updates {
+                if sid.is_empty() {
+                    continue;
+                }
+                if is_active {
+                    if !active.iter().any(|x| x == sid) {
+                        active.push(sid.to_string());
+                    }
+                    if let Some(rid) = run_id.filter(|r| !r.is_empty()) {
+                        let list = runs.get_or_insert_with(Vec::new);
+                        list.retain(|row| row.get("session_id").and_then(|v| v.as_str()) != Some(sid));
+                        list.push(json!({ "session_id": sid, "run_id": rid }));
+                    }
+                } else {
+                    active.retain(|x| x != sid);
+                    if let Some(list) = runs.as_mut() {
+                        list.retain(|row| row.get("session_id").and_then(|v| v.as_str()) != Some(sid));
+                    }
+                }
+            }
+
+            if active == prev_active && runs == prev_runs {
+                return false;
+            }
+            let active_val = Value::Array(active.iter().cloned().map(Value::String).collect());
+            obj.insert("active".to_string(), active_val.clone());
+            if has_active_sessions {
+                obj.insert("active_sessions".to_string(), active_val);
+            }
+            if let Some(list) = runs {
+                obj.insert("active_runs".to_string(), Value::Array(list));
+            }
+            health.clone()
+        };
+        if emit_if_changed && self.profile_generation() == profile_gen && self.active_profile_id() == profile_id {
+            let ident = self.profile_by_id(profile_id).and_then(|p| p.server_identity);
+            self.emit(
+                "server:connection",
+                json!({
+                    "profileId": profile_id,
+                    "profileGeneration": profile_gen,
+                    "serverIdentity": ident,
+                    "connected": true,
+                    "connectionState": "online",
+                    "health": updated_health,
+                }),
+            );
+        }
+        true
+    }
+
+    pub fn sync_runtime_health_from_sessions(
+        &self,
+        profile_id: &str,
+        profile_gen: u64,
+        sessions: &[Value],
+        emit_if_changed: bool,
+    ) -> bool {
+        let stream_seqs: HashMap<String, u64> = {
+            let streams = self.session_streams.lock();
+            streams
+                .iter()
+                .filter(|(_, entry)| entry.profile_id == profile_id && entry.profile_gen == profile_gen)
+                .map(|(sid, entry)| (sid.clone(), entry.latest_seq.load(Ordering::SeqCst)))
+                .collect()
+        };
+        let mut updates: Vec<(&str, bool, Option<&str>)> = Vec::new();
+        for sess in sessions {
+            let Some(running) = sess.get("running").and_then(|v| v.as_bool()) else {
+                continue;
+            };
+            let Some(sid) = sess.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let summary_seq = sess.get("latest_event_seq").and_then(|v| v.as_u64()).unwrap_or(0);
+            if stream_seqs.get(sid).is_some_and(|&live_seq| live_seq > summary_seq) {
+                continue;
+            }
+            updates.push((sid, running, None));
+        }
+        self.sync_runtime_health_activity(profile_id, profile_gen, &updates, emit_if_changed)
+    }
+
     pub fn get_runtime_sessions(&self, profile_id: &str) -> Vec<Value> {
         self.runtimes
             .read()
@@ -1359,6 +1476,7 @@ impl DesktopHostState {
                     existing_obj.insert("queuedAsOfSeq".to_string(), json!(end_seq));
                 }
             }
+            let activity_edge = event_turn_activity(&ev);
             if let Some(seq) = ev.get("seq").and_then(|v| v.as_u64()) {
                 let trimmed_first_seq = {
                     let events = existing_obj
@@ -1400,6 +1518,11 @@ impl DesktopHostState {
                     if let Some(first_seq) = first_seq_opt {
                         existing_obj.insert("nextTimelineBefore".to_string(), first_seq);
                     }
+                }
+            }
+            if let Some(running) = activity_edge {
+                if let Some(sess_obj) = existing_obj.get_mut("session").and_then(|v| v.as_object_mut()) {
+                    sess_obj.insert("running".to_string(), Value::Bool(running));
                 }
             }
             existing_obj.insert("cachedAt".to_string(), json!(chrono::Utc::now().timestamp_millis()));
@@ -2856,6 +2979,7 @@ impl DesktopHostState {
                                                 rt.sessions = arr.clone();
                                                 rt.cached_unread_count = unread;
                                             }
+                                            state_quic.sync_runtime_health_from_sessions(&pid, gen, arr, true);
                                             state_quic.emit(
                                                 "server:sessions",
                                                 json!({
@@ -2900,8 +3024,10 @@ impl DesktopHostState {
             let mut ws_power_rx = state_ws.power_suspended_tx.subscribe();
             let ws_loop = async move {
                 let mut backoff_ms = WS_RETRY_INITIAL_MS;
+                let mut needs_health_reconcile = false;
                 loop {
                     if *ws_power_rx.borrow() {
+                        needs_health_reconcile = true;
                         let _ = ws_state_tx.send_replace(WsLinkState::Connecting);
                         if ws_power_rx.wait_for(|&s| !s).await.is_err() {
                             break;
@@ -2948,6 +3074,32 @@ impl DesktopHostState {
                             was_connected = true;
                             opened_at = Instant::now();
                             let _ = ws_state_tx.send_replace(WsLinkState::Connected);
+                            if needs_health_reconcile {
+                                needs_health_reconcile = false;
+                                if let Ok(fresh_health) = state_ws
+                                    .hub_json(Some(&pid), reqwest::Method::GET, "/api/health", None, HubAuthMode::Bearer)
+                                    .await
+                                {
+                                    if state_ws.profile_generation() == gen && state_ws.active_profile_id() == pid {
+                                        let changed = state_ws.get_runtime_health(&pid).as_ref() != Some(&fresh_health);
+                                        state_ws.set_runtime_health(&pid, fresh_health.clone());
+                                        if changed {
+                                            let ident = state_ws.profile_by_id(&pid).and_then(|p| p.server_identity);
+                                            state_ws.emit(
+                                                "server:connection",
+                                                json!({
+                                                    "profileId": pid,
+                                                    "profileGeneration": gen,
+                                                    "serverIdentity": ident,
+                                                    "connected": true,
+                                                    "connectionState": "online",
+                                                    "health": fresh_health,
+                                                }),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
                             const SESSIONS_COALESCE_MS: u64 = 80;
                             let mut sessions_dirty = false;
                             let mut sessions_flush_at: Option<tokio::time::Instant> = None;
@@ -3051,6 +3203,7 @@ impl DesktopHostState {
                                                 diff
                                             };
                                             if changed {
+                                                state_ws.sync_runtime_health_from_sessions(&pid, gen, std::slice::from_ref(&sess), true);
                                                 if let Ok(parsed) = serde_json::from_value::<Session>(sess) {
                                                     let _ = state_ws.local_store.lock().upsert_session(&pid, &parsed);
                                                 }
@@ -3115,6 +3268,7 @@ impl DesktopHostState {
                                                     diff
                                                 };
                                                 if changed {
+                                                    state_ws.sync_runtime_health_from_sessions(&pid, gen, arr, true);
                                                     sessions_dirty = true;
                                                     if sessions_flush_at.is_none() {
                                                         sessions_flush_at = Some(
@@ -3192,6 +3346,9 @@ impl DesktopHostState {
                                 }
                             }
                         }
+                    }
+                    if was_connected {
+                        needs_health_reconcile = true;
                     }
                     if was_connected && opened_at.elapsed() >= Duration::from_secs(STABLE_CONN_SECS) {
                         backoff_ms = WS_RETRY_INITIAL_MS;
@@ -3403,7 +3560,12 @@ impl DesktopHostState {
         let running = snap
             .get("session")
             .and_then(|s| s.get("running"))
-            .and_then(|v| v.as_bool());
+            .and_then(|v| v.as_bool())
+            .or_else(|| {
+                snap.get("events")
+                    .and_then(|v| v.as_array())
+                    .and_then(|events| events.iter().rev().find_map(event_turn_activity))
+            });
 
         if is_replace {
             self.set_cached_timeline(pid, sid, snap.clone());
@@ -3476,6 +3638,13 @@ impl DesktopHostState {
             // straight to latest with zero `syncing` flash.
             if parked_seq > requested_after {
                 if let Some(mut cached) = self.get_cached_timeline(&pid, &session_id) {
+                    if let Some(running) = cached
+                        .get("session")
+                        .and_then(|s| s.get("running"))
+                        .and_then(|v| v.as_bool())
+                    {
+                        self.sync_runtime_health_activity(&pid, gen, &[(&session_id, running, None)], true);
+                    }
                     if let Some(obj) = cached.as_object_mut() {
                         obj.insert("historyVerified".to_string(), Value::Bool(true));
                     }
@@ -3512,6 +3681,9 @@ impl DesktopHostState {
                 if let Ok(reconciled) = state.reconcile_timeline_http(&pid, &sid, sync_after).await {
                     if state.profile_generation() != gen || state.active_profile_id() != pid {
                         return;
+                    }
+                    if let Some(running) = reconciled.running {
+                        state.sync_runtime_health_activity(&pid, gen, &[(&sid, running, None)], true);
                     }
                     let has_delta_events = reconciled
                         .snapshot
@@ -3719,6 +3891,7 @@ impl DesktopHostState {
                         }
                         if let Some(running) = reconciled.running {
                             active_session = running;
+                            state.sync_runtime_health_activity(&pid, gen, &[(&sid, running, None)], true);
                         }
                         if fg_task.load(Ordering::SeqCst) {
                             state.emit(
@@ -3907,13 +4080,13 @@ impl DesktopHostState {
                                     }
                                     let ev_type = ev.get("type").and_then(|t| t.as_str()).unwrap_or("");
                                     let mut flush_now = false;
+                                    let activity_edge = event_turn_activity(&ev);
+                                    if let Some(running) = activity_edge {
+                                        active_session = running;
+                                        flush_now = true;
+                                    }
                                     match ev_type {
-                                        "turn_started" => {
-                                            active_session = true;
-                                            flush_now = true;
-                                        }
-                                        "turn_finished" | "turn_stopped" | "error" => {
-                                            active_session = false;
+                                        "error" => {
                                             flush_now = true;
                                         }
                                         "turn_steered"
@@ -3933,6 +4106,14 @@ impl DesktopHostState {
                                             }
                                         }
                                         _ => {}
+                                    }
+                                    if let Some(running) = activity_edge {
+                                        let run_id = running
+                                            .then(|| ev.get("run_id").and_then(|v| v.as_str()))
+                                            .flatten();
+                                        // Foreground events deliver `activeSession` via `server:event` below;
+                                        // parked streams do not emit `server:event`, so emit `server:connection`.
+                                        state.sync_runtime_health_activity(&pid, gen, &[(&sid, running, run_id)], !is_fg);
                                     }
                                     if ev_type != "history_rewound" {
                                         pending_disk_events += 1;
@@ -7051,5 +7232,44 @@ pub(crate) fn reduce_cached_queued_turns_event(turns: &mut Vec<Value>, ev: &Valu
             }
             sort_by_position(turns);
         }
+    }
+}
+
+pub fn health_contains_active_session(health: &Value, session_id: &str) -> bool {
+    health
+        .get("active")
+        .or_else(|| health.get("active_sessions"))
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some(session_id)))
+        || health
+            .get("active_runs")
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| {
+                arr.iter()
+                    .any(|row| row.get("session_id").and_then(|v| v.as_str()) == Some(session_id))
+            })
+}
+
+fn event_turn_activity(ev: &Value) -> Option<bool> {
+    if ev.get("metadata_only").and_then(|v| v.as_bool()) == Some(true) {
+        return None;
+    }
+    let imported = ev.get("imported").and_then(|v| v.as_bool()) == Some(true);
+    let run_id = ev.get("run_id").and_then(|v| v.as_str()).unwrap_or("");
+    if imported && run_id.starts_with("import_") {
+        return None;
+    }
+    match ev.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+        "turn_started" => Some(true),
+        "turn_finished" => Some(false),
+        "turn_stopped" => {
+            let native_steer = ev.get("native_steer").and_then(|v| v.as_bool()) == Some(true)
+                || ev
+                    .get("superseded_by_run_id")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.trim().is_empty());
+            if native_steer { None } else { Some(false) }
+        }
+        _ => None,
     }
 }

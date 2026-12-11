@@ -5424,4 +5424,214 @@ mod tests {
         state.shutdown();
         srv.abort();
     }
+
+    #[tokio::test]
+    async fn turns_stop_verifies_idle_against_health_for_legacy_stopped_false_and_preserves_message_replies() {
+        let app = Router::new()
+            .route(
+                "/api/health",
+                get(|| async {
+                    Json(json!({
+                        "ok": true,
+                        "server_identity": "ident-stop-test",
+                        "active": ["s_still_running"],
+                        "active_sessions": ["s_still_running"],
+                        "active_runs": [{ "session_id": "s_still_running", "run_id": "r_live" }],
+                    }))
+                }),
+            )
+            .route(
+                "/api/sessions/s_idle/stop",
+                axum::routing::post(|| async {
+                    Json(json!({ "ok": true, "stopped": false, "paused_queued": 0, "goal_paused": false }))
+                }),
+            )
+            .route(
+                "/api/sessions/s_still_running/stop",
+                axum::routing::post(|| async {
+                    Json(json!({ "ok": true, "stopped": false, "paused_queued": 0, "goal_paused": false }))
+                }),
+            )
+            .route(
+                "/api/sessions/s_followup/stop",
+                axum::routing::post(|| async {
+                    Json(json!({
+                        "ok": true,
+                        "stopped": false,
+                        "pending": false,
+                        "message": "Claude stopped the answer it was writing and is now replying to your follow-up."
+                    }))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = DesktopHostState::new(
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            "tok".into(),
+            Some(format!("http://{addr}")),
+            Some("hubtok".into()),
+        )
+        .unwrap();
+        let pid = state.active_profile_id();
+        state.set_runtime_health(
+            &pid,
+            json!({
+                "ok": true,
+                "active": ["s_idle", "s_still_running", "s_followup"],
+                "active_sessions": ["s_idle", "s_still_running", "s_followup"],
+                "active_runs": [
+                    { "session_id": "s_idle", "run_id": "r_old" },
+                    { "session_id": "s_still_running", "run_id": "r_live" },
+                    { "session_id": "s_followup", "run_id": "r_fu" },
+                ],
+            }),
+        );
+        let mut rx = state.event_tx.subscribe();
+
+        // 1. Legacy Rust Hub returns bare `{ ok: true, stopped: false }` for an already-idle chat:
+        //    desktop-host checks `/api/health`, emits refreshed `server:connection`, and flips `stopped: true`.
+        let idle_res = ipc::dispatch_ipc(&state, "turns:stop", &[json!("s_idle")]).await.unwrap();
+        assert_eq!(idle_res["stopped"], true);
+        let mut saw_idle_conn = false;
+        while let Ok(env) = rx.try_recv() {
+            if env.name == "server:connection" {
+                let active = env.payload["health"]["active"].as_array().cloned().unwrap_or_default();
+                if active == vec![json!("s_still_running")] {
+                    saw_idle_conn = true;
+                }
+            }
+        }
+        assert!(saw_idle_conn, "expected refreshed server:connection after idle /stop verification");
+
+        // 2. If `/api/health` still shows the session active, keep `stopped: false`.
+        let still_res = ipc::dispatch_ipc(&state, "turns:stop", &[json!("s_still_running")]).await.unwrap();
+        assert_eq!(still_res["stopped"], false);
+
+        // 3. A server reply carrying a specific explanation (e.g. Claude follow-up kept) must NOT be flipped.
+        let fu_res = ipc::dispatch_ipc(&state, "turns:stop", &[json!("s_followup")]).await.unwrap();
+        assert_eq!(fu_res["stopped"], false);
+        assert!(fu_res["message"].as_str().is_some_and(|m| m.contains("follow-up")));
+
+        state.shutdown();
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn activity_sync_updates_health_on_reconcile_parked_events_and_session_summary() {
+        let app = Router::new().route(
+            "/api/sessions/s_py",
+            get(|| async {
+                // Python-style snapshot without `session.running`, ending in `turn_finished`.
+                Json(json!({
+                    "session": { "id": "s_py", "title": "Py", "backend": "gemini", "latest_event_seq": 12 },
+                    "events": [
+                        { "id": "e11", "session_id": "s_py", "seq": 11, "type": "assistant_text", "text": "err 413" },
+                        { "id": "e12", "session_id": "s_py", "seq": 12, "type": "turn_finished", "run_id": "r_py" }
+                    ],
+                    "latest_seq": 12,
+                    "has_more": false,
+                    "queued_turns": [],
+                    "files": [],
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = DesktopHostState::new(
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            "tok".into(),
+            Some(format!("http://{addr}")),
+            Some("hubtok".into()),
+        )
+        .unwrap();
+        let pid = state.active_profile_id();
+        let gen = state.profile_generation();
+        state.set_runtime_health(
+            &pid,
+            json!({
+                "ok": true,
+                "active": ["s_rs", "s_py"],
+                "active_sessions": ["s_rs", "s_py"],
+                "active_runs": [
+                    { "session_id": "s_rs", "run_id": "r_rs" },
+                    { "session_id": "s_py", "run_id": "r_py" },
+                ],
+            }),
+        );
+        let mut rx = state.event_tx.subscribe();
+
+        // 1. Rust-style session_summary (`running: false`) clears `rt.health` and emits `server:connection`.
+        assert!(state.sync_runtime_health_from_sessions(
+            &pid,
+            gen,
+            &[json!({ "id": "s_rs", "running": false, "latest_event_seq": 3044 })],
+            true,
+        ));
+        let h1 = state.get_runtime_health(&pid).unwrap();
+        assert_eq!(h1["active"], json!(["s_py"]));
+        assert_eq!(h1["active_sessions"], json!(["s_py"]));
+        assert_eq!(h1["active_runs"], json!([{ "session_id": "s_py", "run_id": "r_py" }]));
+        let env1 = rx.try_recv().unwrap();
+        assert_eq!(env1.name, "server:connection");
+        assert_eq!(env1.payload["health"]["active"], json!(["s_py"]));
+
+        // 2. Appending a live `turn_finished` to cached timeline also clears cached `session.running`,
+        //    while an imported historical `turn_started` does not flip it back to true.
+        state.set_cached_timeline(
+            &pid,
+            "s_rs",
+            json!({
+                "session": { "id": "s_rs", "running": true },
+                "events": [{ "id": "e1", "session_id": "s_rs", "seq": 1, "type": "turn_started", "run_id": "r_rs" }],
+                "latest_seq": 1,
+                "queuedTurns": [],
+                "files": [],
+            }),
+        );
+        state.append_cached_timeline_event(
+            &pid,
+            "s_rs",
+            &json!({ "id": "e2", "session_id": "s_rs", "seq": 2, "type": "turn_finished", "run_id": "r_rs" }),
+            false,
+        );
+        assert_eq!(state.get_cached_timeline(&pid, "s_rs").unwrap()["session"]["running"], false);
+        state.append_cached_timeline_event(
+            &pid,
+            "s_rs",
+            &json!({ "id": "e3", "session_id": "s_rs", "seq": 3, "type": "turn_started", "run_id": "import_1", "imported": true }),
+            false,
+        );
+        assert_eq!(state.get_cached_timeline(&pid, "s_rs").unwrap()["session"]["running"], false);
+
+        // 3. Reconciling `s_py` via `timeline:subscribe` clears `s_py` from `rt.health` even when
+        //    the server omits `session.running` (Python Hub contract).
+        state.subscribe_session_timeline("s_py".into(), Some(10));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let mut saw_py_cleared = false;
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await {
+                if env.name == "server:connection" && env.payload["health"]["active"] == json!([]) {
+                    saw_py_cleared = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_py_cleared, "expected timeline HTTP reconcile to clear s_py from active health");
+        assert_eq!(state.get_runtime_health(&pid).unwrap()["active"], json!([]));
+
+        state.shutdown();
+        srv.abort();
+    }
 }

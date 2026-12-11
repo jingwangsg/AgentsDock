@@ -1202,3 +1202,32 @@ async fn run_now_while_explicit_stop_fence_is_active_defers_immediately_and_succ
 
     let _ = coord.stop_session_fenced(&sess.id).await;
 }
+
+#[tokio::test]
+async fn stop_on_already_idle_session_returns_stopped_true_without_duplicate_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(
+        ServerStore::open(
+            dir.path().join("db.sqlite3").to_str().unwrap(),
+            "idle-stop-test".into(),
+            String::new(),
+        )
+        .unwrap(),
+    );
+    let sess = store
+        .create_session(None, "Idle Stop".into(), Backend::Gemini, None, None, None, None)
+        .unwrap();
+    let coord = Arc::new(QueueCoordinator::new(store.clone(), dir.path().to_path_buf()));
+
+    let stop_res = coord.stop_session_fenced(&sess.id).await.unwrap();
+    assert_eq!(stop_res["ok"], true);
+    assert_eq!(stop_res["stopped"], true);
+    assert_eq!(stop_res["pending"], false);
+    assert_eq!(stop_res["was_running"], false);
+
+    let evs = store.load_all_events_asc(&sess.id).unwrap();
+    assert!(
+        !evs.iter().any(|e| e.event_type == "turn_stopped"),
+        "stopping an already-idle session must not append a synthetic turn_stopped event: {evs:?}"
+    );
+}

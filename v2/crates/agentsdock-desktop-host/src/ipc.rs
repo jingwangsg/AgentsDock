@@ -2866,11 +2866,59 @@ async fn dispatch_sessions_and_workspace(state: &Arc<DesktopHostState>, channel:
             let mut resp = state
                 .hub_json(None, Method::POST, &format!("/api/sessions/{}/stop", pct_encode(sid)), Some(json!({})), HubAuthMode::Bearer)
                 .await?;
+            let pid = state.active_profile_id();
+            let gen = state.profile_generation();
+            let mut needs_idle_verify = false;
             if let Some(obj) = resp.as_object_mut() {
                 if !obj.get("stopped").is_some_and(|v| v.is_boolean()) {
                     let stopped = obj.get("ok").and_then(|v| v.as_bool()).unwrap_or(true);
                     obj.insert("stopped".to_string(), Value::Bool(stopped));
                 }
+                let stopped = obj.get("stopped").and_then(|v| v.as_bool()).unwrap_or(false);
+                let ok = obj.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+                let flagged = ["timed_out", "pending", "deferred", "superseded"]
+                    .iter()
+                    .any(|k| obj.get(*k).and_then(|v| v.as_bool()) == Some(true));
+                let has_message = obj
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|m| !m.trim().is_empty());
+                // Older Rust Hubs return bare `{ ok: true, stopped: false }` when the session was
+                // already idle; verify against `/api/health` before surfacing a false stop failure.
+                if !stopped && ok && !flagged && !has_message {
+                    needs_idle_verify = true;
+                }
+            }
+            if needs_idle_verify {
+                if let Ok(health) = state
+                    .hub_json(Some(&pid), Method::GET, "/api/health", None, HubAuthMode::Bearer)
+                    .await
+                {
+                    let is_active = crate::state::health_contains_active_session(&health, sid);
+                    state.set_runtime_health(&pid, health.clone());
+                    if state.profile_generation() == gen && state.active_profile_id() == pid {
+                        let ident = state.profile_by_id(&pid).and_then(|p| p.server_identity);
+                        state.emit(
+                            "server:connection",
+                            json!({
+                                "profileId": pid,
+                                "profileGeneration": gen,
+                                "serverIdentity": ident,
+                                "connected": true,
+                                "connectionState": "online",
+                                "health": health,
+                            }),
+                        );
+                    }
+                    if !is_active {
+                        if let Some(obj) = resp.as_object_mut() {
+                            obj.insert("stopped".to_string(), Value::Bool(true));
+                        }
+                    }
+                }
+            }
+            if resp.get("stopped").and_then(|v| v.as_bool()) == Some(true) {
+                state.sync_runtime_health_activity(&pid, gen, &[(sid, false, None)], false);
             }
             Ok(resp)
         }

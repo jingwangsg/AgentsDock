@@ -951,9 +951,24 @@ export const useAppStore = create<AppState>((set, get) => ({
           // Filtering only removes, so an unchanged size means unchanged members; keep the
           // reference so the sidebar selector does not re-render on every session poll.
           const collapsedFolders = [...state.collapsedFolders].filter(folder => ![...emergencyFolders].some(alerted => folderIsWithin(alerted, folder)))
+          let activeSessionIds = state.activeSessionIds
+          let health = state.health
+          for (const session of sessions) {
+            if (typeof session.running !== 'boolean') continue
+            const residentEndSeq = eventsEndSeq(snapshots[session.id]?.events ?? [])
+            if (residentEndSeq > (session.latest_event_seq ?? 0)) continue
+            if (session.running !== activeSessionIds.has(session.id)) {
+              if (activeSessionIds === state.activeSessionIds) activeSessionIds = new Set(state.activeSessionIds)
+              if (session.running) activeSessionIds.add(session.id)
+              else activeSessionIds.delete(session.id)
+              health = healthWithLiveActivity(health, session.id, { active: session.running })
+            }
+          }
           return {
             sessions,
             snapshots,
+            activeSessionIds,
+            health,
             collapsedFolders: collapsedFolders.length === state.collapsedFolders.size ? state.collapsedFolders : new Set(collapsedFolders),
             archivedCollapsed: sessions.some(session => session.archived && !session.scheduled_job_run && activeEmergencyAlert(session)) ? false : state.archivedCollapsed,
             ...focusedPaneAliases(state, layout)
@@ -1135,8 +1150,34 @@ export const useAppStore = create<AppState>((set, get) => ({
             : mergeSnapshots(previous, snapshot)
           const loadingSessionIds = withoutSessionId(state.loadingSessionIds, sessionId)
           const pending = state.pendingTurnSubmissions[sessionId]
+          let activeSessionIds = state.activeSessionIds
+          let health = state.health
+          if (source === 'server') {
+            const prevEndSeq = eventsEndSeq(previous?.events ?? [])
+            const incomingEndSeq = eventsEndSeq(snapshot.events)
+            let resolvedRunning: boolean | undefined
+            if (typeof snapshot.session?.running === 'boolean') {
+              const snapshotSeq = Math.max(snapshot.session.latest_event_seq ?? 0, incomingEndSeq)
+              if (prevEndSeq <= snapshotSeq) resolvedRunning = snapshot.session.running
+            } else if (snapshot.events.length > 0 && incomingEndSeq >= prevEndSeq) {
+              for (let index = snapshot.events.length - 1; index >= 0; index -= 1) {
+                const candidate = snapshot.events[index]
+                if (isImportedProviderControlMetadata(candidate) || isImportedHistoryRecord(candidate) || isNativeSteerTransitionStop(candidate)) continue
+                if (candidate.type === 'turn_started') { resolvedRunning = true; break }
+                if (candidate.type === 'turn_finished' || candidate.type === 'turn_stopped') { resolvedRunning = false; break }
+              }
+            }
+            if (typeof resolvedRunning === 'boolean' && resolvedRunning !== activeSessionIds.has(sessionId)) {
+              activeSessionIds = new Set(activeSessionIds)
+              if (resolvedRunning) activeSessionIds.add(sessionId)
+              else activeSessionIds.delete(sessionId)
+              health = healthWithLiveActivity(health, sessionId, { active: resolvedRunning })
+            }
+          }
           return {
             snapshots: cacheSnapshot(state.snapshots, sessionId, incoming, visibleChatSessionIds(currentChatPaneLayout(state).panes)),
+            activeSessionIds,
+            health,
             pendingTurnSubmissions: pending && pendingTurnSubmissionAccepted(pending, incoming.events)
               ? removePendingTurnSubmission(state.pendingTurnSubmissions, sessionId, pending.token)
               : state.pendingTurnSubmissions,

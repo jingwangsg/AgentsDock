@@ -543,6 +543,8 @@ export interface Session {
   latest_event_seq?: number | null
   latest_event_at?: string | null
   latest_event_type?: string | null
+  /** Live run flag included by Rust Hubs on session summaries and snapshots; omitted by legacy Python Hubs. */
+  running?: boolean
   /** Count of history rewinds on the server; every `history_rewound` tombstone carries the value it produced. */
   history_revision?: number | null
   latest_agent_event_seq?: number | null

@@ -1212,8 +1212,12 @@ async fn execute_control_cmd(
                         (st.as_u16() as u32, msg)
                     })?;
                 if let Some(obj) = res.as_object_mut() {
-                    let stopped = obj.get("stopped").and_then(|v| v.as_bool()).unwrap_or(false);
-                    obj.entry("killed_process".to_string()).or_insert(serde_json::Value::Bool(stopped));
+                    let killed = obj
+                        .get("was_running")
+                        .or_else(|| obj.get("stopped"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    obj.entry("killed_process".to_string()).or_insert(serde_json::Value::Bool(killed));
                 }
                 serde_json::to_vec(&res).map_err(|e| (500, e.to_string()))
             } else {

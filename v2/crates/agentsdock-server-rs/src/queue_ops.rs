@@ -1540,7 +1540,18 @@ impl QueueCoordinator {
                     ..Default::default()
                 }, 4096);
             }
-            Ok(serde_json::json!({ "ok": true, "stopped": outcome.stopped, "paused_queued": paused_queued, "goal_paused": goal_paused }))
+            // load-bearing: mirror Python `stop_turn` contract — when the session is already idle
+            // (`!outcome.timed_out`), the requested terminal state is satisfied so `stopped: true`
+            // lets clients clear stale local running markers; `was_running` preserves whether an
+            // active run was actually interrupted.
+            Ok(serde_json::json!({
+                "ok": true,
+                "stopped": true,
+                "pending": false,
+                "was_running": outcome.stopped,
+                "paused_queued": paused_queued,
+                "goal_paused": goal_paused,
+            }))
         }
     }
 }

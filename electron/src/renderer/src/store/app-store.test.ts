@@ -3631,6 +3631,125 @@ describe('selected live timeline', () => {
     }
   })
 
+  it('reconciles activeSessionIds and health from authoritative server:timeline and server:sessions updates without regressing newer live events', async () => {
+    const handlers = await initializeLiveEventHandlers()
+    const baseHealth: Health = {
+      ok: true,
+      api_contract_version: 8,
+      websocket_runtime: true,
+      active: ['chat-a'],
+      active_sessions: ['chat-a'],
+      active_runs: [{ session_id: 'chat-a', run_id: 'run-1' }]
+    }
+    const baseSession: Session = { ...sessionFor('chat-a'), latest_event_seq: 10 }
+    useAppStore.setState({
+      connected: true,
+      health: baseHealth,
+      sessions: [baseSession],
+      activeSessionIds: new Set(['chat-a']),
+      snapshots: {
+        'chat-a': {
+          session: baseSession,
+          events: [eventFor('chat-a', 10, { type: 'turn_started', run_id: 'run-1' })],
+          eventsTotal: 1,
+          hasMoreEvents: false,
+          queuedTurns: [],
+          files: [],
+          filesTotal: 0,
+          generation: 1,
+          cachedAt: 1
+        }
+      }
+    })
+
+    // 1. A cached snapshot must never clear live activity.
+    handlers.get('server:timeline')?.({
+      profileId: null,
+      profileGeneration: 0,
+      sessionId: 'chat-a',
+      source: 'cache',
+      mode: 'merge',
+      snapshot: {
+        session: { ...baseSession, running: false, latest_event_seq: 11 },
+        events: [eventFor('chat-a', 11, { type: 'turn_finished', run_id: 'run-1' })],
+        eventsTotal: 2,
+        hasMoreEvents: false,
+        queuedTurns: [],
+        files: [],
+        filesTotal: 0,
+        generation: 1,
+        cachedAt: 1
+      }
+    })
+    expect(useAppStore.getState().activeSessionIds.has('chat-a')).toBe(true)
+
+    // 2. An authoritative server timeline snapshot without `session.running` (Python Hub)
+    //    ending in `turn_finished` clears both activeSessionIds and health.active.
+    handlers.get('server:timeline')?.({
+      profileId: null,
+      profileGeneration: 0,
+      sessionId: 'chat-a',
+      source: 'server',
+      mode: 'merge',
+      snapshot: {
+        session: { ...baseSession, latest_event_seq: 11 },
+        events: [eventFor('chat-a', 11, { type: 'turn_finished', run_id: 'run-1' })],
+        eventsTotal: 2,
+        hasMoreEvents: false,
+        queuedTurns: [],
+        files: [],
+        filesTotal: 0,
+        generation: 1,
+        cachedAt: 1
+      }
+    })
+    expect(useAppStore.getState().activeSessionIds.has('chat-a')).toBe(false)
+    expect(useAppStore.getState().health?.active).toEqual([])
+    expect(useAppStore.getState().health?.active_runs).toEqual([])
+
+    // 3. `server:sessions` with explicit `running: true` activates the session, and a stale
+    //    `running: false` behind resident live events (seq 12 > summary seq 11) is ignored.
+    handlers.get('server:sessions')?.({
+      profileId: null,
+      profileGeneration: 0,
+      sessions: [{ ...baseSession, running: true, latest_event_seq: 12 }]
+    })
+    expect(useAppStore.getState().activeSessionIds.has('chat-a')).toBe(true)
+    const activeRef = useAppStore.getState().activeSessionIds
+    // Reference-stable when unchanged.
+    handlers.get('server:sessions')?.({
+      profileId: null,
+      profileGeneration: 0,
+      sessions: [{ ...baseSession, running: true, latest_event_seq: 12 }]
+    })
+    expect(useAppStore.getState().activeSessionIds).toBe(activeRef)
+    // Advance resident snapshot to seq 12 and send stale summary seq 11 with running: false.
+    useAppStore.setState(state => ({
+      snapshots: {
+        ...state.snapshots,
+        'chat-a': {
+          ...state.snapshots['chat-a'],
+          events: [...state.snapshots['chat-a'].events, eventFor('chat-a', 12, { type: 'turn_started', run_id: 'run-2' })]
+        }
+      }
+    }))
+    handlers.get('server:sessions')?.({
+      profileId: null,
+      profileGeneration: 0,
+      sessions: [{ ...baseSession, running: false, latest_event_seq: 11 }]
+    })
+    expect(useAppStore.getState().activeSessionIds.has('chat-a')).toBe(true)
+
+    // 4. Fresh `server:sessions` summary at seq >= resident clears activeSessionIds and health.
+    handlers.get('server:sessions')?.({
+      profileId: null,
+      profileGeneration: 0,
+      sessions: [{ ...baseSession, running: false, latest_event_seq: 13 }]
+    })
+    expect(useAppStore.getState().activeSessionIds.has('chat-a')).toBe(false)
+    expect(useAppStore.getState().health?.active).toEqual([])
+  })
+
   it.each(['turn_started', 'turn_finished'])('does not let pending %s activity override a newer explicit health result', async type => {
     vi.useFakeTimers()
     try {
