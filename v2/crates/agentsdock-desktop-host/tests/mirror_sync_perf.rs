@@ -305,7 +305,7 @@ async fn mirror_mode_aligns_compression_skeleton_cache_reopen_etag_and_summary_c
     let open_reqs = http_log.lock().clone();
     let open_get = open_reqs
         .iter()
-        .find(|r| r.path_and_query.contains(&format!("/api/sessions/{rem_heavy_1}")))
+        .find(|r| r.path_and_query.contains(&format!("/api/sessions/{rem_heavy_1}?")))
         .expect("expected GET /api/sessions/:id");
     assert!(open_get.path_and_query.contains("skeleton=true"), "timeline:open must send skeleton=true");
     assert_eq!(open_get.content_encoding.as_deref(), Some("gzip"), "remote proxied timeline must preserve gzip");
@@ -578,6 +578,366 @@ async fn mirror_mode_aligns_compression_skeleton_cache_reopen_etag_and_summary_c
     legacy_srv.abort();
     etag_state.shutdown();
     ws_state.shutdown();
+    proxy_srv.abort();
+    hub_srv.abort();
+    rem_srv.abort();
+}
+
+#[tokio::test]
+async fn mirror_sync_parallelizes_remote_switch_ws_open_reconcile_and_compacts_cached_older_pages() {
+    use axum::extract::ws::{Message as AxWsMsg, WebSocketUpgrade};
+    use axum::extract::{Path as AxPath, RawQuery};
+
+    const SIM_RTT_MS: u64 = 120;
+    let hub_tok = "hub-par-token-0123456789abcdef01234".to_string();
+    let rem_tok = "rem-par-token-0123456789abcdef01234".to_string();
+
+    // 1. Real remote server with a 60-turn heavy chat (180 events > TIMELINE_TAIL_LIMIT=120)
+    let rem_dir = tempfile::tempdir().unwrap();
+    let rem_store = Arc::new(
+        ServerStore::open(
+            rem_dir.path().join("rem.sqlite3").to_str().unwrap(),
+            "ident-par-remote".into(),
+            rem_tok.clone(),
+        )
+        .unwrap(),
+    );
+    let heavy_sid = seed_heavy_chat(&rem_store, "Heavy Parallel Chat", 60, 16 * 1024);
+    let rem_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rem_addr = rem_listener.local_addr().unwrap();
+    let rem_app = build_router(rem_store.clone());
+    let rem_srv = tokio::spawn(async move {
+        let _ = axum::serve(rem_listener, rem_app).await;
+    });
+
+    // 2. Real Hub proxying that remote
+    let hub_dir = tempfile::tempdir().unwrap();
+    let hub_store = Arc::new(
+        ServerStore::open(
+            hub_dir.path().join("hub.sqlite3").to_str().unwrap(),
+            "ident-par-hub".into(),
+            hub_tok.clone(),
+        )
+        .unwrap(),
+    );
+    let hub_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hub_addr = hub_listener.local_addr().unwrap();
+    let hub_app = build_router(hub_store.clone());
+    let hub_srv = tokio::spawn(async move {
+        let _ = axum::serve(hub_listener, hub_app).await;
+    });
+
+    let setup_client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let reg: Value = setup_client
+        .post(format!("http://{hub_addr}/api/admin/remote-servers"))
+        .header("X-AgentsDock-Token", &hub_tok)
+        .json(&json!({
+            "name": "Slow Remote GPU",
+            "ssh_host": format!("http://{rem_addr}"),
+            "install_dir": "~/.agentsdock-server",
+            "remote_port": rem_addr.port(),
+            "token": rem_tok,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let remote_id = reg["id"]
+        .as_str()
+        .or_else(|| reg["server"]["id"].as_str())
+        .unwrap()
+        .to_string();
+
+    // 3. Wrap Hub in measuring proxy with 120ms simulated RTT per HTTP request
+    let (proxy_url, http_log, proxy_srv) =
+        spawn_measuring_proxy(format!("http://{hub_addr}"), SIM_RTT_MS).await;
+
+    let user_dir = tempfile::tempdir().unwrap();
+    let ren_dir = tempfile::tempdir().unwrap();
+    let state = DesktopHostState::new(
+        user_dir.path().to_path_buf(),
+        ren_dir.path().to_path_buf(),
+        "bridge-par".into(),
+        Some(proxy_url.clone()),
+        Some(hub_tok.clone()),
+    )
+    .unwrap();
+    let boot = dispatch_ipc(&state, "app:bootstrap", &[]).await.unwrap();
+    let remote_pid = boot["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["serverUrl"].as_str().unwrap_or("").contains(&format!("/api/remote/{remote_id}")))
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Assertion 1: `servers:switch` to `/api/remote/*` runs `/api/health` in parallel with
+    // sessions/jobs/folders/catalog (1 RTT instead of 2 serial RTTs).
+    http_log.lock().clear();
+    let t_sw = Instant::now();
+    let _sw = dispatch_ipc(&state, "servers:switch", &[json!(remote_pid)]).await.unwrap();
+    let sw_elapsed = t_sw.elapsed();
+    let sw_reqs = http_log.lock().clone();
+    assert!(
+        sw_reqs.iter().any(|r| r.path_and_query.ends_with("/api/health")),
+        "expected /api/health during remote switch"
+    );
+    assert!(
+        sw_reqs.iter().any(|r| r.path_and_query.ends_with("/api/sessions?summary=true")),
+        "expected /api/sessions?summary=true during remote switch"
+    );
+    assert!(
+        sw_elapsed < Duration::from_millis(SIM_RTT_MS * 2 - 20),
+        "remote servers:switch must overlap /api/health with bootstrap batch (< {}ms), took {:?}",
+        SIM_RTT_MS * 2 - 20,
+        sw_elapsed
+    );
+
+    // Assertion 2: `timeline:older` sends `compact=true&skeleton=true`, strips historical
+    // tool_finished events, and persists the prepended page into `timeline_cache` (across restart).
+    http_log.lock().clear();
+    let snap = dispatch_ipc(&state, "timeline:open", &[json!(heavy_sid)]).await.unwrap();
+    let tail_events = snap["events"].as_array().unwrap();
+    assert_eq!(tail_events.len(), 120);
+    assert_eq!(snap["hasMoreEvents"], true);
+    let before_seq = snap["nextTimelineBefore"].as_u64().unwrap();
+    assert_eq!(before_seq, 61);
+
+    http_log.lock().clear();
+    let older = dispatch_ipc(&state, "timeline:older", &[json!(heavy_sid), json!(before_seq), json!(480)])
+        .await
+        .unwrap();
+    let older_reqs = http_log.lock().clone();
+    let older_req = older_reqs
+        .iter()
+        .find(|r| r.path_and_query.contains(&format!("/api/sessions/{heavy_sid}?")))
+        .expect("expected GET /api/sessions/:id for timeline:older");
+    assert!(
+        older_req.path_and_query.contains("compact=true"),
+        "timeline:older must request compact=true, got {}",
+        older_req.path_and_query
+    );
+    assert!(
+        older_req.path_and_query.contains("limit=240"),
+        "timeline:older compact page must clamp limit=480 to 240, got {}",
+        older_req.path_and_query
+    );
+    assert!(
+        older_req.path_and_query.contains("skeleton=true"),
+        "timeline:older must request skeleton=true, got {}",
+        older_req.path_and_query
+    );
+    let older_events = older["events"].as_array().unwrap();
+    assert_eq!(older_events.len(), 40, "60 older events = 20 turns x (user_message + assistant_text), omitting 20 tool_finished");
+    assert!(
+        older_events.iter().all(|e| e["type"] != "tool_finished"),
+        "compact=true older page must omit tool_finished events"
+    );
+    assert_eq!(older["hasMoreEvents"], false);
+
+    // Prepend must be persisted in RAM and SQLite disk cache across restart.
+    let cached_now = dispatch_ipc(&state, "timeline:cached", &[json!(heavy_sid)]).await.unwrap();
+    assert_eq!(cached_now["events"].as_array().map(Vec::len), Some(160));
+    assert_eq!(cached_now["events"][0]["seq"], 1);
+    assert_eq!(cached_now["hasMoreEvents"], false);
+    assert!(cached_now["nextTimelineBefore"].is_null());
+
+    state.shutdown();
+    let restarted = DesktopHostState::new(
+        user_dir.path().to_path_buf(),
+        ren_dir.path().to_path_buf(),
+        "bridge-par-2".into(),
+        None,
+        None,
+    )
+    .unwrap();
+    let cached_disk = dispatch_ipc(&restarted, "timeline:cached", &[json!(heavy_sid)]).await.unwrap();
+    assert_eq!(
+        cached_disk["events"].as_array().map(Vec::len),
+        Some(160),
+        "prepended compact older page must persist across restart"
+    );
+    assert_eq!(cached_disk["hasMoreEvents"], false);
+    restarted.shutdown();
+
+    // Assertion 3: Parallel WS + HTTP on BOTH cold `timeline:open` AND warm `timeline:subscribe`
+    // with lag > 20 (60 events) against a simulated-RTT HTTP+WS server (< 2 RTTs each).
+    let delay_events = Arc::new(Mutex::new((1u64..=10).map(|seq| json!({
+        "id": format!("e-{seq}"),
+        "seq": seq,
+        "session_id": "s-delay",
+        "type": "assistant_text",
+        "text": format!("msg {seq}"),
+    })).collect::<Vec<Value>>()));
+    let ws_queries: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let (live_tx, _) = tokio::sync::broadcast::channel::<Value>(32);
+
+    let ev_http = delay_events.clone();
+    let ev_sess = delay_events.clone();
+    let ws_q_log = ws_queries.clone();
+    let ws_live_tx = live_tx.clone();
+    let delay_app = Router::new()
+        .route("/api/health", get(|| async {
+            Json(json!({ "ok": true, "version": "2.0.0", "server_identity": "ident-delay", "capabilities": { "skeleton_events_v1": { "available": true } } }))
+        }))
+        .route("/api/sessions", get(move || {
+            let evs = ev_sess.clone();
+            async move {
+                let latest = evs.lock().last().and_then(|e| e["seq"].as_u64()).unwrap_or(0);
+                Json(json!({
+                    "sessions": [{
+                        "id": "s-delay",
+                        "title": "Delayed Chat",
+                        "backend": "codex",
+                        "latest_event_seq": latest,
+                        "history_revision": 0,
+                        "running": false,
+                    }]
+                }))
+            }
+        }))
+        .route("/api/sessions/:sid", get(move |AxPath(_sid): AxPath<String>, RawQuery(q): RawQuery| {
+            let evs = ev_http.clone();
+            async move {
+                tokio::time::sleep(Duration::from_millis(SIM_RTT_MS)).await;
+                let qs = q.unwrap_or_default();
+                let after = qs.split('&').find_map(|p| p.strip_prefix("after=")).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+                let all = evs.lock().clone();
+                let latest = all.last().and_then(|e| e["seq"].as_u64()).unwrap_or(0);
+                let slice: Vec<Value> = if after > 0 {
+                    all.into_iter().filter(|e| e["seq"].as_u64().unwrap_or(0) > after).collect()
+                } else {
+                    all
+                };
+                Json(json!({
+                    "session": { "id": "s-delay", "title": "Delayed Chat", "backend": "codex", "latest_event_seq": latest, "history_revision": 0, "running": false },
+                    "events": slice,
+                    "queued_turns": [],
+                    "latest_seq": latest,
+                    "has_more": false,
+                    "events_omitted_after": 0,
+                }))
+            }
+        }))
+        .route("/api/sessions/:sid/events", get(move |RawQuery(q): RawQuery, ws: WebSocketUpgrade| {
+            let ws_q_log = ws_q_log.clone();
+            let live_tx = ws_live_tx.clone();
+            async move {
+                tokio::time::sleep(Duration::from_millis(SIM_RTT_MS)).await;
+                ws_q_log.lock().push(q.unwrap_or_default());
+                ws.protocols(["agentsdock-events-v1"]).on_upgrade(move |mut socket| async move {
+                    let mut rx = live_tx.subscribe();
+                    while let Ok(ev) = rx.recv().await {
+                        if socket.send(AxWsMsg::Text(ev.to_string())).await.is_err() {
+                            break;
+                        }
+                    }
+                })
+            }
+        }));
+    let delay_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let delay_addr = delay_l.local_addr().unwrap();
+    let delay_srv = tokio::spawn(async move {
+        let _ = axum::serve(delay_l, delay_app).await;
+    });
+
+    let delay_dir = tempfile::tempdir().unwrap();
+    let delay_state = DesktopHostState::new(
+        delay_dir.path().to_path_buf(),
+        ren_dir.path().to_path_buf(),
+        "bridge-delay".into(),
+        Some(format!("http://{delay_addr}")),
+        Some("delay-tok".into()),
+    )
+    .unwrap();
+    let mut ev_rx = delay_state.event_tx.subscribe();
+    let _ = dispatch_ipc(&delay_state, "app:bootstrap", &[]).await.unwrap();
+
+    // 3a. Cold `timeline:open` overlaps HTTP (120ms) and WS (120ms) -> live in ~1 RTT (< 220ms)
+    while ev_rx.try_recv().is_ok() {}
+    let t_open = Instant::now();
+    let open_snap = dispatch_ipc(&delay_state, "timeline:open", &[json!("s-delay")]).await.unwrap();
+    assert_eq!(open_snap["latest_seq"], 10);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Ok(env) = ev_rx.recv().await {
+            if env.name == "server:sync" && env.payload["sessionId"] == "s-delay" && env.payload["state"] == "live" {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let open_live_elapsed = t_open.elapsed();
+    assert!(
+        open_live_elapsed < Duration::from_millis(SIM_RTT_MS * 2 - 20),
+        "cold timeline:open must overlap HTTP and WS handshakes (< {}ms), took {:?}",
+        SIM_RTT_MS * 2 - 20,
+        open_live_elapsed
+    );
+    assert!(
+        ws_queries.lock().last().is_some_and(|q| q.contains("after=10")),
+        "parallel cold open WS must start at known_latest_seq=10, got {:?}",
+        ws_queries.lock()
+    );
+
+    // Confirm live event 11 arrives immediately over the preconnected WS
+    let _ = live_tx.send(json!({ "id": "e-11", "seq": 11, "session_id": "s-delay", "type": "assistant_text", "text": "live 11" }));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Ok(env) = ev_rx.recv().await {
+            if env.name == "server:event" && env.payload["event"]["seq"] == 11 {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    // 3b. Warm `timeline:subscribe` with 60-event lag (> old cap 20) overlaps HTTP delta and WS at after=70
+    delay_state.unsubscribe_session_ws("s-delay");
+    {
+        let mut evs = delay_events.lock();
+        for seq in 11..=70u64 {
+            evs.push(json!({ "id": format!("e-{seq}"), "seq": seq, "session_id": "s-delay", "type": "assistant_text", "text": format!("lag {seq}") }));
+        }
+    }
+    let _ = dispatch_ipc(&delay_state, "sessions:list", &[]).await.unwrap();
+    ws_queries.lock().clear();
+    while ev_rx.try_recv().is_ok() {}
+    let t_sub = Instant::now();
+    let _ = dispatch_ipc(&delay_state, "timeline:subscribe", &[json!("s-delay"), json!(10)]).await.unwrap();
+    let mut saw_merge = false;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Ok(env) = ev_rx.recv().await {
+            if env.name == "server:timeline" && env.payload["sessionId"] == "s-delay" && env.payload["mode"] == "merge" {
+                saw_merge = true;
+            }
+            if env.name == "server:sync" && env.payload["sessionId"] == "s-delay" && env.payload["state"] == "live" {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let sub_elapsed = t_sub.elapsed();
+    assert!(saw_merge, "expected HTTP delta merge during warm subscribe");
+    assert!(
+        sub_elapsed < Duration::from_millis(SIM_RTT_MS * 2 - 20),
+        "warm timeline:subscribe with 60-event lag must overlap HTTP delta and WS (< {}ms), took {:?}",
+        SIM_RTT_MS * 2 - 20,
+        sub_elapsed
+    );
+    assert!(
+        ws_queries.lock().last().is_some_and(|q| q.contains("after=70")),
+        "parallel warm subscribe WS must start at known_latest_seq=70 (not stale 10), got {:?}",
+        ws_queries.lock()
+    );
+
+    delay_state.shutdown();
+    delay_srv.abort();
     proxy_srv.abort();
     hub_srv.abort();
     rem_srv.abort();

@@ -2,9 +2,9 @@
 //! and `electron/src/preload/index.ts`.
 
 use crate::state::{
-    base64_decode, compact_timeline_events_in_value, derive_has_more, json_events_max_end_seq,
-    normalize_timeline_snapshot, normalize_url, pct_encode, read_token_file, DesktopHostState,
-    HubAuthMode, TIMELINE_TAIL_LIMIT,
+    base64_decode, build_session_ws_req, compact_timeline_events_in_value, derive_has_more,
+    json_events_max_end_seq, normalize_timeline_snapshot, normalize_url, pct_encode,
+    read_token_file, DesktopHostState, HubAuthMode, TIMELINE_TAIL_LIMIT,
 };
 use anyhow::{anyhow, Result};
 use reqwest::Method;
@@ -2624,20 +2624,40 @@ async fn dispatch_sessions_and_workspace(state: &Arc<DesktopHostState>, channel:
             state.set_selected_session(Some(sid.to_string()));
             let use_skeleton = state.profile_supports_skeleton(&pid);
             let skeleton_q = if use_skeleton { "&skeleton=true" } else { "" };
-            let mut snap = state
-                .hub_json(
-                    None,
-                    Method::GET,
-                    &format!("/api/sessions/{}?limit={TIMELINE_TAIL_LIMIT}&tail=true&visible=true{skeleton_q}", pct_encode(sid)),
-                    None,
-                    HubAuthMode::Bearer,
-                )
-                .await?;
+            let tail_path = format!(
+                "/api/sessions/{}?limit={TIMELINE_TAIL_LIMIT}&tail=true&visible=true{skeleton_q}",
+                pct_encode(sid)
+            );
+            // Overlap the live session WS handshake with the initial HTTP tail fetch whenever
+            // `sessions?summary=true` already gave a positive `latest_event_seq`, cutting cold
+            // open `Syncing` latency from RTT(HTTP)+RTT(WS) to max(HTTP, WS).
+            let (known_latest_seq, _) = state.known_session_cursor(&pid, sid);
+            let parallel_ws_cursor = known_latest_seq.filter(|&n| n > 0);
+            let parallel_ws_req = parallel_ws_cursor.and_then(|cursor| {
+                let profile = state.profile_by_id(&pid)?;
+                build_session_ws_req(&profile, sid, cursor, use_skeleton)
+            });
+            let (mut snap, mut preconnected_ws) = if let Some(ws_req) = parallel_ws_req {
+                let (snap_res, ws_res) = tokio::join!(
+                    state.hub_json(None, Method::GET, &tail_path, None, HubAuthMode::Bearer),
+                    tokio_tungstenite::connect_async(ws_req),
+                );
+                (snap_res?, ws_res.ok().map(|(ws, _)| ws))
+            } else {
+                let snap = state
+                    .hub_json(None, Method::GET, &tail_path, None, HubAuthMode::Bearer)
+                    .await?;
+                (snap, None)
+            };
             let latest_seq = normalize_timeline_snapshot(&mut snap, None, true);
+            if parallel_ws_cursor.is_some_and(|cursor| latest_seq < cursor) {
+                // History rewound between summary listing and tail open; reconnect at `latest_seq`.
+                preconnected_ws = None;
+            }
             state.set_cached_timeline(&pid, sid, snap.clone());
             // load-bearing: Electron renderer's `app-store.ts` assumes `timeline:open` activates
             // the live session event stream (needed for `history_rewound` & live turn updates).
-            state.subscribe_session_ws(sid.to_string(), Some(latest_seq));
+            state.subscribe_session_ws_preconnected(sid.to_string(), Some(latest_seq), preconnected_ws);
             if use_skeleton {
                 // `skeleton=true` omits inline `files` on GET /api/sessions/:id; hydrate asynchronously
                 // via ETag-revalidated `/files` just like mobile and Electron `refreshTimelineFiles`.
@@ -2648,18 +2668,36 @@ async fn dispatch_sessions_and_workspace(state: &Arc<DesktopHostState>, channel:
         "timeline:older" | "timeline:historical-older" => {
             let _interactive = state.begin_interactive_op();
             let sid = arg_str(args, 0);
+            let before = arg_u64(args, 1);
             let pid = state.active_profile_id();
+            // Cap compact older pages to 240 raw rows (matching mobile `LEGACY_OLDER_LIMIT`):
+            // large enough for 1-page history bootstrap even with streaming delta chunks, while
+            // keeping heavy chats fast and fitting cleanly inside `MAX_CACHED_EVENTS` (500).
+            const COMPACT_OLDER_EVENT_LIMIT: u64 = 240;
+            let limit = arg_u64(args, 2)
+                .unwrap_or(120)
+                .clamp(1, COMPACT_OLDER_EVENT_LIMIT);
             let q = build_query(&[
-                ("before", arg_u64(args, 1).map(|n| n.to_string())),
-                ("limit", Some(arg_u64(args, 2).unwrap_or(120).to_string())),
+                ("before", before.map(|n| n.to_string())),
+                ("limit", Some(limit.to_string())),
                 ("tail", Some("true".to_string())),
                 ("visible", Some("true".to_string())),
+                // load-bearing: `agentsdock-server-rs` has no semantic paging yet; compact older
+                // pages match `mobile-react` and avoid pulling 1-2 MB of historical tool payloads
+                // across 4 serial bootstrap pages over slow remote tunnels.
+                ("compact", Some("true".to_string())),
                 ("skeleton", state.profile_supports_skeleton(&pid).then(|| "true".to_string())),
             ]);
             let page = state
                 .hub_json(None, Method::GET, &format!("/api/sessions/{}{q}", pct_encode(sid)), None, HubAuthMode::Bearer)
                 .await?;
-            Ok(normalize_timeline_page(page))
+            let normalized = normalize_timeline_page(page);
+            if channel == "timeline:older" {
+                if let Some(before_seq) = before {
+                    state.prepend_cached_timeline(&pid, sid, before_seq, &normalized);
+                }
+            }
+            Ok(normalized)
         }
         "timeline:around" => {
             let _interactive = state.begin_interactive_op();
