@@ -857,6 +857,55 @@ describe('Composer', () => {
     await waitFor(() => expect(useAppStore.getState().error).toBe('Clipboard staging denied'))
   })
 
+  it('pastes images from clipboardData.items and falls back to native stageClipboardFiles without intercepting plain text', async () => {
+    const stageClipboardImage = vi.fn().mockResolvedValue({ path: '/tmp/item-shot.png', name: 'item-shot.png', size: 4, type: 'image/png' })
+    const stageClipboardFiles = vi.fn().mockResolvedValue([{ path: '/tmp/native-rtfd.png', name: 'native-rtfd.png', size: 8, type: 'image/png' }])
+    const upload = vi.fn(async (_sid: string, paths: string[]) => paths.map((path, idx) => ({
+      id: `file-${idx}-${path}`, session_id: 'chat-1', filename: path.split('/').at(-1)!, content_type: 'image/png', size: 8, kind: 'upload'
+    })))
+    Object.defineProperty(window, 'agentsDock', {
+      configurable: true,
+      value: {
+        preferences: { get: vi.fn().mockResolvedValue(''), set: vi.fn().mockResolvedValue(undefined) },
+        files: {
+          stageNativeFiles: vi.fn(async (files: File[]) => files.map(() => null)),
+          stageNativeFile: vi.fn().mockResolvedValue(null),
+          stageClipboardImage,
+          stageClipboardFiles,
+          upload,
+          mediaURL: vi.fn(() => 'agentsdock-media://test')
+        }
+      } as unknown as AgentsDockAPI
+    })
+    render(<Composer />)
+    const editor = screen.getByPlaceholderText('Message')
+
+    // Plain text paste stays native and never calls stageClipboardFiles.
+    expect(fireEvent.paste(editor, {
+      clipboardData: { files: [], items: [], types: ['text/plain'], getData: () => 'plain text' }
+    })).toBe(true)
+    expect(stageClipboardFiles).not.toHaveBeenCalled()
+
+    // Image exposed only via clipboardData.items attaches through stageClipboardImage.
+    const itemFile = new File(['data'], 'from-items.png', { type: 'image/png' })
+    expect(fireEvent.paste(editor, {
+      clipboardData: {
+        files: [],
+        items: [{ kind: 'file', getAsFile: () => itemFile }],
+        types: ['Files'],
+        getData: () => ''
+      }
+    })).toBe(false)
+    await waitFor(() => expect(upload).toHaveBeenCalledWith('chat-1', ['/tmp/item-shot.png']))
+
+    // Empty files + empty plain text (e.g. WKWebView RTFD / HEIC / NSFilePromiseProvider) uses native fallback.
+    expect(fireEvent.paste(editor, {
+      clipboardData: { files: [], items: [], types: ['text/html'], getData: () => '' }
+    })).toBe(false)
+    await waitFor(() => expect(stageClipboardFiles).toHaveBeenCalledTimes(1))
+    await waitFor(() => expect(upload).toHaveBeenCalledWith('chat-1', ['/tmp/native-rtfd.png']))
+  })
+
   it('keeps a structured route hint visible after a long pasted checkpoint path', () => {
     const checkpoint = `demo:/fixtures/checkpoints/${'synthetic-model-variant/'.repeat(8)}exports/model_step_001000`
     expect(checkpoint.length).toBeGreaterThan(200)

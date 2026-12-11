@@ -1020,4 +1020,48 @@ final class WebViewBridgeContractTests: XCTestCase {
         XCTAssertTrue(mainSrc.contains("case \"native:web-storage:remove\":"))
         XCTAssertTrue(mainSrc.contains("case \"native:web-storage:clear\":"))
     }
+
+    func testStageClipboardFilesUsesNativeReadClipboardAndPreservesMimeType() throws {
+        let ctx = try makePreloadContext()
+        let out = try runAsyncJS(ctx, body: """
+          window.__mockNative = function(ch) {
+            if (ch === 'files:read-clipboard') {
+              return { ok: true, result: [{ path: '/tmp/staged_shot.png', type: 'image/png' }] };
+            }
+            return { ok: false, error: 'unexpected' };
+          };
+          window.__mockIpc = function(ch, args) {
+            if (ch === 'files:stage-native-batch') {
+              return { ok: true, result: args[0].map(p => ({ path: p, name: 'staged_shot.png', size: 42 })) };
+            }
+            return { ok: false, error: 'unexpected' };
+          };
+          const refs = await window.agentsDock.files.stageClipboardFiles();
+          return {
+            refs,
+            nativeChannels: window.__nativeCalls.map(c => c.channel),
+            ipcChannels: window.__ipcCalls.map(c => c.channel)
+          };
+        """)
+        XCTAssertEqual(out["nativeChannels"] as? [String], ["files:read-clipboard"])
+        XCTAssertEqual(out["ipcChannels"] as? [String], ["files:stage-native-batch"])
+        let refs = try XCTUnwrap(out["refs"] as? [[String: Any]])
+        XCTAssertEqual(refs.count, 1)
+        XCTAssertEqual(refs[0]["path"] as? String, "/tmp/staged_shot.png")
+        XCTAssertEqual(refs[0]["type"] as? String, "image/png")
+
+        let mainSrc = try String(
+            contentsOf: Self.webViewAppDir.appendingPathComponent("main.swift"),
+            encoding: .utf8
+        )
+        for expected in [
+            "case \"files:read-clipboard\":",
+            "readClipboardFiles(from: NSPasteboard.general",
+            "NSImage(pasteboard: pasteboard)",
+            "data:image/(png|jpe?g|gif|webp);base64",
+            "forType: .rtfd",
+        ] {
+            XCTAssertTrue(mainSrc.contains(expected), "main.swift missing \(expected)")
+        }
+    }
 }

@@ -52,6 +52,7 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
     private var pendingTermination: PendingAppTermination?
     private var pendingMirrorChange: PendingMirrorModeChange?
     private var terminationApproved: Bool = false
+    private var userDataDirURL: URL?
     private var webStorageFileURL: URL?
     private var persistedWebStorage: [String: String] = [:]
 
@@ -85,7 +86,9 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
         self.hostHandle = handle
         self.bridgePort = port
         self.bridgeToken = token
-        let storageURL = URL(fileURLWithPath: userDataDir).appendingPathComponent("web_storage.json")
+        let userDataURL = URL(fileURLWithPath: userDataDir)
+        self.userDataDirURL = userDataURL
+        let storageURL = userDataURL.appendingPathComponent("web_storage.json")
         self.webStorageFileURL = storageURL
         self.persistedWebStorage = Self.loadWebStorage(from: storageURL)
 
@@ -1055,6 +1058,20 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
                 self.resolveNative(on: targetWebView, id: id, ok: true, result: paths)
             }
 
+        case "files:read-clipboard":
+            let stagedDir = (userDataDirURL ?? FileManager.default.temporaryDirectory).appendingPathComponent("staged")
+            let items = Self.readClipboardFiles(from: NSPasteboard.general, stagedDir: stagedDir)
+            if self.hostHandle != 0 {
+                for item in items {
+                    if let path = item["path"] {
+                        _ = path.withCString { cPath in
+                            agentsdock_desktop_host_admit_upload_path(self.hostHandle, cPath)
+                        }
+                    }
+                }
+            }
+            self.resolveNative(on: targetWebView, id: id, ok: true, result: items)
+
         case "native:pick-team-secret":
             guard let targetWindow else {
                 resolveNative(on: targetWebView, id: id, ok: false, error: "No active window")
@@ -1177,6 +1194,178 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
         default:
             resolveNative(on: targetWebView, id: id, ok: true, result: NSNull())
         }
+    }
+
+    private static let maxClipboardFileBytes = 64 * 1024 * 1024
+
+    private static func mimeTypeForFileURL(_ url: URL) -> String {
+        let ext = url.pathExtension.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !ext.isEmpty else { return "" }
+        return UTType(filenameExtension: ext)?.preferredMIMEType ?? ""
+    }
+
+    private static func sanitizeStagedFilename(_ raw: String, fallback: String = "clipboard.png") -> String {
+        let base = URL(fileURLWithPath: raw).lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !base.isEmpty else { return fallback }
+        let clean = String(base.map { ch in
+            (ch.isASCII && (ch.isLetter || ch.isNumber || ch == "." || ch == "-" || ch == "_")) ? ch : "_"
+        })
+        return clean.isEmpty || clean == "." || clean == ".." ? fallback : clean
+    }
+
+    private static func writeStagedClipboardBytes(
+        _ data: Data,
+        filename: String,
+        mimeType: String,
+        stagedDir: URL
+    ) -> [String: String]? {
+        guard !data.isEmpty, data.count <= maxClipboardFileBytes else { return nil }
+        do {
+            try FileManager.default.createDirectory(at: stagedDir, withIntermediateDirectories: true)
+            let prefix = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+            let safeName = sanitizeStagedFilename(filename)
+            let destURL = stagedDir.appendingPathComponent("\(prefix)_\(safeName)")
+            try data.write(to: destURL, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destURL.path)
+            return ["path": destURL.path, "type": mimeType]
+        } catch {
+            return nil
+        }
+    }
+
+    private static func encodeImageDataAsPNG(_ data: Data) -> Data? {
+        if let rep = NSBitmapImageRep(data: data),
+           let png = rep.representation(using: .png, properties: [:]) {
+            return png
+        }
+        if let image = NSImage(data: data),
+           let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            return NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:])
+        }
+        return nil
+    }
+
+    /// Reads images or local files from `NSPasteboard` when `WKWebView` leaves `clipboardData.files`
+    /// empty or unusable (e.g., `com.apple.flat-rtfd`, HTML inline data URIs, raw HEIC/WebP/BMP,
+    /// extensionless/non-image Finder files, or stale `file-url` paired with valid PNG).
+    static func readClipboardFiles(from pasteboard: NSPasteboard, stagedDir: URL) -> [[String: String]] {
+        // 1. Existing readable regular file URLs (skip directories and stale/missing temp paths).
+        if let urls = pasteboard.readObjects(
+            forClasses: [NSURL.self],
+            options: [.urlReadingFileURLsOnly: true]
+        ) as? [URL] {
+            var fileEntries: [[String: String]] = []
+            for url in urls where url.isFileURL {
+                var isDir: ObjCBool = false
+                if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir),
+                   !isDir.boolValue,
+                   FileManager.default.isReadableFile(atPath: url.path) {
+                    fileEntries.append(["path": url.path, "type": mimeTypeForFileURL(url)])
+                }
+            }
+            if !fileEntries.isEmpty {
+                return fileEntries
+            }
+        }
+
+        // 2. Direct raw image data on pasteboard items (PNG/JPEG/GIF/WebP preserved; TIFF/HEIC/BMP -> PNG).
+        let directTypes: [(NSPasteboard.PasteboardType, String, String, Bool)] = [
+            (.png, "image.png", "image/png", false),
+            (NSPasteboard.PasteboardType("public.jpeg"), "image.jpeg", "image/jpeg", false),
+            (NSPasteboard.PasteboardType("com.compuserve.gif"), "image.gif", "image/gif", false),
+            (NSPasteboard.PasteboardType("org.webmproject.webp"), "image.webp", "image/webp", false),
+            (.tiff, "image.png", "image/png", true),
+            (NSPasteboard.PasteboardType("public.heic"), "image.png", "image/png", true),
+            (NSPasteboard.PasteboardType("com.microsoft.bmp"), "image.png", "image/png", true),
+        ]
+        var staged: [[String: String]] = []
+        let pbItems = pasteboard.pasteboardItems ?? []
+        for item in pbItems {
+            for (pbType, filename, mimeType, transcodeToPNG) in directTypes {
+                guard let raw = item.data(forType: pbType), !raw.isEmpty else { continue }
+                let bytes = transcodeToPNG ? encodeImageDataAsPNG(raw) : raw
+                if let bytes, let entry = writeStagedClipboardBytes(bytes, filename: filename, mimeType: mimeType, stagedDir: stagedDir) {
+                    staged.append(entry)
+                    break
+                }
+            }
+        }
+        if !staged.isEmpty {
+            return staged
+        }
+
+        // 3. RTFD rich clipboard attachments (Notes, Mail, WeChat rich copy).
+        for item in pbItems {
+            guard let rtfd = item.data(forType: .rtfd),
+                  let attr = NSAttributedString(rtfd: rtfd, documentAttributes: nil) else { continue }
+            attr.enumerateAttribute(.attachment, in: NSRange(location: 0, length: attr.length), options: []) { value, _, _ in
+                guard let attachment = value as? NSTextAttachment else { return }
+                if let wrapper = attachment.fileWrapper, let raw = wrapper.regularFileContents, !raw.isEmpty {
+                    let rawName = wrapper.preferredFilename ?? wrapper.filename ?? "clipboard.png"
+                    let ext = URL(fileURLWithPath: rawName).pathExtension.lowercased()
+                    let directMime: String? = switch ext {
+                    case "png": "image/png"
+                    case "jpg", "jpeg": "image/jpeg"
+                    case "gif": "image/gif"
+                    case "webp": "image/webp"
+                    default: nil
+                    }
+                    if let mime = directMime,
+                       let entry = writeStagedClipboardBytes(raw, filename: rawName, mimeType: mime, stagedDir: stagedDir) {
+                        staged.append(entry)
+                    } else if let png = encodeImageDataAsPNG(raw),
+                              let entry = writeStagedClipboardBytes(png, filename: "image.png", mimeType: "image/png", stagedDir: stagedDir) {
+                        staged.append(entry)
+                    }
+                } else if let img = attachment.image,
+                          let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil),
+                          let png = NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:]),
+                          let entry = writeStagedClipboardBytes(png, filename: "image.png", mimeType: "image/png", stagedDir: stagedDir) {
+                    staged.append(entry)
+                }
+            }
+        }
+        if !staged.isEmpty {
+            return staged
+        }
+
+        // 4. Inline base64 data:image/... URIs inside HTML clipboard payloads (never reads file:// from HTML).
+        if let regex = try? NSRegularExpression(
+            pattern: #"data:image/(png|jpe?g|gif|webp);base64,([A-Za-z0-9+/=\r\n\t ]+)"#,
+            options: [.caseInsensitive]
+        ) {
+            for item in pbItems {
+                guard let html = item.string(forType: .html), !html.isEmpty else { continue }
+                let nsHtml = html as NSString
+                for match in regex.matches(in: html, range: NSRange(location: 0, length: nsHtml.length)) {
+                    let rawSub = nsHtml.substring(with: match.range(at: 1)).lowercased()
+                    let b64 = nsHtml.substring(with: match.range(at: 2))
+                    guard let decoded = Data(base64Encoded: b64, options: .ignoreUnknownCharacters), !decoded.isEmpty else { continue }
+                    let (ext, mime): (String, String) = switch rawSub {
+                    case "jpg", "jpeg": ("jpeg", "image/jpeg")
+                    case "gif": ("gif", "image/gif")
+                    case "webp": ("webp", "image/webp")
+                    default: ("png", "image/png")
+                    }
+                    if let entry = writeStagedClipboardBytes(decoded, filename: "image.\(ext)", mimeType: mime, stagedDir: stagedDir) {
+                        staged.append(entry)
+                    }
+                }
+            }
+        }
+        if !staged.isEmpty {
+            return staged
+        }
+
+        // 5. General AppKit NSImage pasteboard representation fallback.
+        if let img = NSImage(pasteboard: pasteboard),
+           let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil),
+           let png = NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:]),
+           let entry = writeStagedClipboardBytes(png, filename: "image.png", mimeType: "image/png", stagedDir: stagedDir) {
+            return [entry]
+        }
+
+        return []
     }
 
     private func emitLocalEvent(on wv: WKWebView, name: String, payload: Any) {

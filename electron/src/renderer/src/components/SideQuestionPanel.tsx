@@ -19,25 +19,12 @@ import {
 import type { AgentFile, NativeFileRef, Session, WorkspaceProfileScope } from '@shared/types'
 import { formatBytes } from '../lib/format'
 import { useLocale } from '../lib/i18n'
-import { nativeFileRefsFromFiles } from '../lib/native-files'
+import { clipboardFiles, nativeFileRefsFromFiles, nativeFileRefsFromPaste, shouldFallbackToNativeClipboardFiles } from '../lib/native-files'
 import { SideChatController, type SideChatExchange } from '../lib/side-chat'
 import { useAppStore } from '../store/app-store'
 import { MarkdownContent } from './MarkdownContent'
 import { MediaGrid, MediaPreviewDialog } from './MediaGrid'
 import './SideQuestionPanel.css'
-
-function clipboardFiles(data: DataTransfer | null): File[] {
-  if (!data) return []
-  if (data.files?.length) return Array.from(data.files)
-  const items = Array.from(data.items ?? [])
-  const extracted: File[] = []
-  for (const item of items) {
-    if (item.kind !== 'file') continue
-    const file = item.getAsFile()
-    if (file) extracted.push(file)
-  }
-  return extracted
-}
 
 function SideChatCopyButton({ text, label = t('sideChat.copy') }: { text: string; label?: string }) {
   const [copied, setCopied] = useState(false)
@@ -196,10 +183,12 @@ export function SideQuestionPanel({ session, scope, controller, active = true, f
     jumpToLatest()
     void controller.send(scope, session)
   }
-  const handleFiles = async (files: FileList | File[]) => {
+  const handleFiles = async (files: FileList | File[], options?: { fromPaste?: boolean }) => {
     if (!ready || !attachmentsSupported) return
     try {
-      const refs = await nativeFileRefsFromFiles(files)
+      const refs = options?.fromPaste
+        ? await nativeFileRefsFromPaste(files)
+        : await nativeFileRefsFromFiles(files)
       if (refs.length) await controller.attachFiles(scope, session.id, refs)
     } catch {
       // File staging errors are non-fatal; keep current draft intact.
@@ -504,7 +493,13 @@ export function SideQuestionPanel({ session, scope, controller, active = true, f
             const pasted = clipboardFiles(event.clipboardData)
             if (pasted.length) {
               event.preventDefault()
-              void handleFiles(pasted)
+              void handleFiles(pasted, { fromPaste: true })
+              return
+            }
+            const pastedText = event.clipboardData?.getData('text/plain') ?? ''
+            if (shouldFallbackToNativeClipboardFiles(event.clipboardData, pastedText)) {
+              event.preventDefault()
+              void handleFiles([], { fromPaste: true })
             }
           }}
           onKeyDown={event => {

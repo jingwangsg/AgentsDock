@@ -2356,6 +2356,9 @@ mod tests {
         assert!(staged_txt["name"].as_str().unwrap().ends_with(".md"));
         let staged_clip = ipc::dispatch_ipc(&state, "files:stage-clipboard", &[json!([1, 2, 3]), json!("shot.png"), json!("image/png")]).await.unwrap();
         assert_eq!(staged_clip["type"], "image/png");
+        let staged_clip_no_ext = ipc::dispatch_ipc(&state, "files:stage-clipboard", &[json!([1, 2, 3]), json!("diagram"), json!("image/webp")]).await.unwrap();
+        assert_eq!(staged_clip_no_ext["type"], "image/webp");
+        assert!(staged_clip_no_ext["name"].as_str().unwrap().ends_with(".webp"));
 
         let up_res = ipc::dispatch_ipc(&state, "files:upload", &[json!("s1"), json!([staged_txt["path"]])]).await.unwrap();
         assert_eq!(up_res[0]["id"], "f-up-1");

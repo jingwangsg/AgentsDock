@@ -18,7 +18,7 @@ import { trackEvent } from '../lib/analytics'
 import { backendLabel, formatBytes, runtimeLabel } from '../lib/format'
 import { CodexModelDiscovery } from './CodexModelDiscovery'
 import { cancelComposerEditorLayout, composerTextCanUseMirror, observeComposerEditorWidth, scheduleComposerEditorLayout, syncComposerEditorMirror } from '../lib/composer-editor-layout'
-import { nativeFileRefsFromFiles } from '../lib/native-files'
+import { clipboardFiles, nativeFileRefsFromFiles, nativeFileRefsFromPaste, shouldFallbackToNativeClipboardFiles } from '../lib/native-files'
 import { profileSessionKey } from '../lib/profile-scope'
 import { orderedActiveSessions, providerSessionId, rankMentionRows, rankSessionsForSearch, sessionMatchesQuery, sidebarFolders } from '../lib/sessions'
 import {
@@ -1796,10 +1796,12 @@ export const Composer = memo(function Composer({ dropActive = false, sessionId, 
       )) reportActionError(error)
     }
   }
-  const handleFiles = async (files: FileList | File[]) => {
+  const handleFiles = async (files: FileList | File[], options?: { fromPaste?: boolean }) => {
     if (writeDisabled) return
     try {
-      const refs = await nativeFileRefsFromFiles(files)
+      const refs = options?.fromPaste
+        ? await nativeFileRefsFromPaste(files)
+        : await nativeFileRefsFromFiles(files)
       if (refs.length) await addFiles(refs)
     } catch (error) {
       if (selectedId && composerSessionIsCurrent(
@@ -2441,11 +2443,17 @@ export const Composer = memo(function Composer({ dropActive = false, sessionId, 
             }
           }}
           onPaste={event => {
-            if (event.clipboardData.files.length) { event.preventDefault(); void handleFiles(event.clipboardData.files); return }
+            const pastedFiles = clipboardFiles(event.clipboardData)
+            if (pastedFiles.length) { event.preventDefault(); void handleFiles(pastedFiles, { fromPaste: true }); return }
             const { selectionStart: start, selectionEnd: end, value } = event.currentTarget
             nativeEditSelectionRef.current = { source: draftRef.current, start, end }
             // Line breaks as the textarea stores them.
             const pasted = event.clipboardData.getData('text/plain').replace(/\r\n?/gu, '\n')
+            if (!writeDisabled && shouldFallbackToNativeClipboardFiles(event.clipboardData, pasted)) {
+              event.preventDefault()
+              void handleFiles([], { fromPaste: true })
+              return
+            }
             // An @ typed just before a pasted chat id begins its id token.
             const typedAt = value[start - 1] === '@' ? 1 : 0
             if (!crossChatSupported || !chatIdTokens(`${typedAt ? '@' : ''}${pasted}`).length) return

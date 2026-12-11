@@ -885,6 +885,28 @@ enum PreloadBridgeScript {
                 name,
                 type
               ),
+              stageClipboardFiles: async () => {
+                const items = await invokeNative('files:read-clipboard');
+                if (!Array.isArray(items) || !items.length) return [];
+                const paths = [];
+                const types = [];
+                for (const item of items) {
+                  const p = typeof item === 'string'
+                    ? item
+                    : (item && typeof item.path === 'string' ? item.path : '');
+                  if (!p) continue;
+                  paths.push(p);
+                  types.push(item && typeof item.type === 'string' ? item.type : '');
+                }
+                if (!paths.length) return [];
+                const refs = await invoke('files:stage-native-batch', paths);
+                if (!Array.isArray(refs)) return [];
+                return refs.map((ref, idx) => (
+                  ref && typeof ref === 'object' && !ref.type && types[idx]
+                    ? { ...ref, type: types[idx] }
+                    : ref
+                ));
+              },
               stageTextAttachment: (content, name) => invoke('files:stage-text', content, name),
               upload: (sessionId, paths) => invoke('files:upload', sessionId, paths),
               list: (sessionId, offset, limit, contentPrefix) => invoke('files:list', sessionId, offset, limit, contentPrefix),

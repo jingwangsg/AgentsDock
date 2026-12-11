@@ -622,6 +622,9 @@ fn guess_upload_mime(filename: &str) -> &'static str {
         "gif" => "image/gif",
         "webp" => "image/webp",
         "svg" => "image/svg+xml",
+        "heic" | "heif" => "image/heic",
+        "tif" | "tiff" => "image/tiff",
+        "bmp" => "image/bmp",
         "pdf" => "application/pdf",
         "md" | "markdown" => "text/markdown",
         "txt" | "log" => "text/plain",
@@ -3426,14 +3429,34 @@ async fn dispatch_sessions_and_workspace(state: &Arc<DesktopHostState>, channel:
             state.stage_bytes_with_type(content.as_bytes(), &md_name, Some("text/markdown"))
         }
         "files:stage-clipboard" => {
-            let name = arg_opt_str(args, 1).unwrap_or("clipboard.png");
+            let raw_name = arg_opt_str(args, 1).unwrap_or("clipboard.png").trim();
             let mime = arg_opt_str(args, 2).unwrap_or("image/png");
+            let name = if raw_name.contains('.') && !raw_name.ends_with('.') {
+                raw_name.to_string()
+            } else {
+                let ext = match mime.to_ascii_lowercase().as_str() {
+                    "image/jpeg" | "image/jpg" => "jpg",
+                    "image/gif" => "gif",
+                    "image/webp" => "webp",
+                    "image/svg+xml" => "svg",
+                    "image/heic" | "image/heif" => "heic",
+                    "image/tiff" => "tiff",
+                    "image/bmp" => "bmp",
+                    _ => "png",
+                };
+                let stem = raw_name.trim_end_matches('.');
+                if stem.is_empty() {
+                    format!("clipboard.{ext}")
+                } else {
+                    format!("{stem}.{ext}")
+                }
+            };
             let bytes: Vec<u8> = match args.first() {
                 Some(Value::String(b64)) => base64_decode(b64)?,
                 Some(Value::Array(a)) => a.iter().filter_map(|x| x.as_u64().map(|n| n as u8)).collect(),
                 _ => Vec::new(),
             };
-            state.stage_bytes_with_type(&bytes, name, Some(mime))
+            state.stage_bytes_with_type(&bytes, &name, Some(mime))
         }
         "files:upload" => {
             let sid = arg_str(args, 0);

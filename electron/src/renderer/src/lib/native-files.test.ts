@@ -1,6 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AgentsDockAPI } from '@shared/ipc'
-import { nativeFileRefsFromFiles } from './native-files'
+import {
+  clipboardFiles,
+  nativeFileRefsFromFiles,
+  nativeFileRefsFromPaste,
+  shouldFallbackToNativeClipboardFiles
+} from './native-files'
 
 const previousAPI = window.agentsDock
 afterEach(() => { Object.defineProperty(window, 'agentsDock', { configurable: true, value: previousAPI }) })
@@ -54,5 +59,58 @@ describe('native file selection', () => {
     ])
     expect(stageNativeFiles).toHaveBeenCalledExactlyOnceWith(files)
     expect(stageClipboardImage).not.toHaveBeenCalled()
+  })
+  it('extracts clipboard files from DataTransfer.items when DataTransfer.files is empty', () => {
+    const file = new File(['png'], 'from-items.png', { type: 'image/png' })
+    const data = {
+      files: [],
+      items: [
+        { kind: 'string', getAsFile: () => null },
+        { kind: 'file', getAsFile: () => file }
+      ]
+    } as unknown as DataTransfer
+    expect(clipboardFiles(data)).toEqual([file])
+  })
+  it('triggers native clipboard fallback only when bridge exposes stageClipboardFiles and paste is non-text or carries Files', () => {
+    const stageClipboardFiles = vi.fn().mockResolvedValue([])
+    Object.defineProperty(window, 'agentsDock', { configurable: true, value: {
+      sharedChat: false,
+      files: { stageNativeFile: vi.fn(), stageClipboardImage: vi.fn(), stageClipboardFiles }
+    } as unknown as AgentsDockAPI })
+
+    expect(shouldFallbackToNativeClipboardFiles({ types: ['text/plain'] } as unknown as DataTransfer, 'hello')).toBe(false)
+    expect(shouldFallbackToNativeClipboardFiles({ types: ['text/html'] } as unknown as DataTransfer, '')).toBe(true)
+    expect(shouldFallbackToNativeClipboardFiles({ types: ['Files'] } as unknown as DataTransfer, 'shot.png')).toBe(true)
+
+    Object.defineProperty(window, 'agentsDock', { configurable: true, value: {
+      sharedChat: true,
+      files: { stageNativeFile: vi.fn(), stageClipboardImage: vi.fn(), stageClipboardFiles }
+    } as unknown as AgentsDockAPI })
+    expect(shouldFallbackToNativeClipboardFiles({ types: ['Files'] } as unknown as DataTransfer, '')).toBe(false)
+  })
+  it('falls back to stageClipboardFiles when paste files are empty, non-image under stubbed stageNativeFiles, or fail arrayBuffer read', async () => {
+    const staged = [{ path: '/tmp/native-shot.png', name: 'native-shot.png', size: 12, type: 'image/png' }]
+    const stageClipboardFiles = vi.fn().mockResolvedValue(staged)
+    Object.defineProperty(window, 'agentsDock', { configurable: true, value: {
+      sharedChat: false,
+      files: {
+        stageNativeFiles: vi.fn(async (files: File[]) => files.map(() => null)),
+        stageNativeFile: vi.fn().mockResolvedValue(null),
+        stageClipboardImage: vi.fn(),
+        stageClipboardFiles
+      }
+    } as unknown as AgentsDockAPI })
+
+    await expect(nativeFileRefsFromPaste([])).resolves.toEqual(staged)
+
+    const noExt = new File(['png'], 'shot_no_ext', { type: '' })
+    await expect(nativeFileRefsFromPaste([noExt])).resolves.toEqual(staged)
+
+    const stale = new File([], 'missing.png', { type: 'image/png' })
+    vi.spyOn(stale, 'arrayBuffer').mockRejectedValue(new Error('NotFoundError'))
+    await expect(nativeFileRefsFromPaste([stale])).resolves.toEqual(staged)
+
+    stageClipboardFiles.mockResolvedValueOnce([])
+    await expect(nativeFileRefsFromPaste([stale])).rejects.toThrow('NotFoundError')
   })
 })
