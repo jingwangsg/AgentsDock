@@ -3111,6 +3111,7 @@ async fn session_summaries_ws(
     upgrade.on_upgrade(move |mut socket| async move {
         let server_identity = store.server_identity().to_string();
         let mut rx = store.subscribe_summaries();
+        let mut del_rx = store.subscribe_deletions();
         let mut folder_watch = store.event_bus().state().subscribe_folder_order();
         if send_folder_order {
             let sf = crate::surfaces_folders::SurfacesFoldersStore::new(
@@ -3158,6 +3159,30 @@ async fn session_summaries_ws(
                     });
                     if socket.send(Message::Text(frame.to_string())).await.is_err() {
                         break;
+                    }
+                }
+                del = del_rx.recv() => {
+                    match del {
+                        Ok(session_id) => {
+                            let pkt = serde_json::json!({
+                                "type": "session_deleted",
+                                "server_identity": server_identity,
+                                "session_id": session_id,
+                            });
+                            if socket.send(Message::Text(pkt.to_string())).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            let pkt = serde_json::json!({
+                                "type": "session_deleted",
+                                "server_identity": server_identity,
+                            });
+                            if socket.send(Message::Text(pkt.to_string())).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
                 }
                 res = rx.recv() => {
@@ -3493,11 +3518,38 @@ mod tests {
             );
         }
 
-        // 7. DELETE /api/sessions/:id returns 200 then 404 JSON
+        // 7. DELETE /api/sessions/:id broadcasts `session_deleted` over /api/session-summaries/events and returns 200 then 404 JSON
+        let mut del_rx = store.subscribe_deletions();
+        let ws_url = format!("ws://{addr}/api/session-summaries/events?token={tok}");
+        let mut ws_req = tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(ws_url).unwrap();
+        ws_req.headers_mut().insert(
+            "Sec-WebSocket-Protocol",
+            axum::http::HeaderValue::from_static("agentsdock-session-summaries-v2"),
+        );
+        let (mut sum_ws, _) = tokio_tungstenite::connect_async(ws_req).await.unwrap();
+        // Consume initial folder_order frame.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), futures_util::StreamExt::next(&mut sum_ws)).await;
+
         let del1 = client.delete(format!("{base}/api/sessions/{sid}")).header("Authorization", &auth_hdr).send().await.unwrap();
         assert_eq!(del1.status(), StatusCode::OK);
+        assert_eq!(del_rx.try_recv().unwrap(), sid.as_str());
+        let ws_pkt = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while let Some(Ok(tokio_tungstenite::tungstenite::Message::Text(txt))) = futures_util::StreamExt::next(&mut sum_ws).await {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
+                    if v.get("type").and_then(|t| t.as_str()) == Some("session_deleted") {
+                        return v;
+                    }
+                }
+            }
+            panic!("session_deleted frame not received");
+        })
+        .await
+        .unwrap();
+        assert_eq!(ws_pkt["session_id"], sid.as_str());
+
         let del2 = client.delete(format!("{base}/api/sessions/{sid}")).header("Authorization", &auth_hdr).send().await.unwrap();
         assert_eq!(del2.status(), StatusCode::NOT_FOUND);
+        assert!(del_rx.try_recv().is_err(), "404 retry must not re-broadcast session_deleted");
 
         srv_handle.abort();
     }

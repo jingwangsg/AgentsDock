@@ -2832,7 +2832,13 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (get().switchingProfileId) return false
     const scope = captureProfileScope(get())
     try {
-      await window.agentsDock.sessions.remove(sessionId)
+      try {
+        await window.agentsDock.sessions.remove(sessionId)
+      } catch (error) {
+        // Reconcile locally when the server reports the chat is already gone (404 Not Found),
+        // rather than stranding a deleted ghost row in the sidebar behind a repeating error toast.
+        if (!/^(?:not found|session not found)$/i.test(errorMessage(error).trim())) throw error
+      }
       if (!profileScopeMatches(scope, get())) return false
       const sessions = get().sessions.filter(session => session.id !== sessionId)
       snapshotAccess.delete(sessionId)

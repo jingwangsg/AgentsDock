@@ -2262,15 +2262,33 @@ async fn dispatch_sessions_and_workspace(state: &Arc<DesktopHostState>, channel:
         }
         "sessions:remove" => {
             let sid = arg_str(args, 0);
-            let resp = state
-                .hub_json(None, Method::DELETE, &format!("/api/sessions/{}", pct_encode(sid)), None, HubAuthMode::Bearer)
+            let (status, parsed) = state
+                .hub_json_with_status(None, Method::DELETE, &format!("/api/sessions/{}", pct_encode(sid)), None, HubAuthMode::Bearer)
                 .await?;
-            let deleted = resp.get("deleted").and_then(|v| v.as_bool()) != Some(false);
-            let pid = state.active_profile_id();
-            state.disconnect_terminal(&pid, sid);
-            state.unsubscribe_session_ws(sid);
-            state.invalidate_cached_timeline(&pid, sid);
-            state.browser_proxy.dispose_session(sid);
+            // Treat HTTP 404 as idempotent deletion so ghost sessions already deleted on another
+            // device clean up local state/cache instead of remaining stuck behind a Not Found error.
+            let deleted = if status == 404 {
+                true
+            } else if (200..300).contains(&status) {
+                parsed.get("deleted").and_then(|v| v.as_bool()) != Some(false)
+            } else {
+                return Err(anyhow!("{}", DesktopHostState::format_hub_error(status, &parsed)));
+            };
+            if deleted {
+                let pid = state.active_profile_id();
+                state.remove_local_session(&pid, sid);
+                let ident = state.profile_by_id(&pid).and_then(|p| p.server_identity);
+                let snapshot = state.get_runtime_sessions(&pid);
+                state.emit(
+                    "server:sessions",
+                    json!({
+                        "profileId": pid,
+                        "profileGeneration": state.profile_generation(),
+                        "serverIdentity": ident,
+                        "sessions": snapshot,
+                    }),
+                );
+            }
             Ok(Value::Bool(deleted))
         }
         "sessions:fork" => {

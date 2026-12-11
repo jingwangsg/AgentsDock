@@ -52,6 +52,8 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
     private var pendingTermination: PendingAppTermination?
     private var pendingMirrorChange: PendingMirrorModeChange?
     private var terminationApproved: Bool = false
+    private var webStorageFileURL: URL?
+    private var persistedWebStorage: [String: String] = [:]
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let env = ProcessInfo.processInfo.environment
@@ -83,6 +85,9 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
         self.hostHandle = handle
         self.bridgePort = port
         self.bridgeToken = token
+        let storageURL = URL(fileURLWithPath: userDataDir).appendingPathComponent("web_storage.json")
+        self.webStorageFileURL = storageURL
+        self.persistedWebStorage = Self.loadWebStorage(from: storageURL)
 
         let wsCenter = NSWorkspace.shared.notificationCenter
         wsCenter.addObserver(self, selector: #selector(handleWorkspaceWillSleep(_:)), name: NSWorkspace.willSleepNotification, object: nil)
@@ -293,6 +298,35 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
         }
     }
 
+    private static func loadWebStorage(from url: URL) -> [String: String] {
+        guard let data = try? Data(contentsOf: url),
+              let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return [:]
+        }
+        var out: [String: String] = [:]
+        for (k, v) in raw {
+            if let str = v as? String {
+                out[k] = str
+            }
+        }
+        return out
+    }
+
+    private func persistWebStorageToDisk() {
+        guard let url = webStorageFileURL else { return }
+        do {
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            let data = try JSONSerialization.data(withJSONObject: persistedWebStorage, options: [.sortedKeys])
+            try data.write(to: url, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        } catch {
+            // Keep in-memory storage active even if disk persistence temporarily fails.
+        }
+    }
+
     private func makeConfiguredWebView(frame: NSRect) -> WKWebView {
         let config = WKWebViewConfiguration()
         config.preferences.setValue(true, forKey: "developerExtrasEnabled")
@@ -301,7 +335,8 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
         let preload = PreloadBridgeScript.make(
             port: bridgePort,
             bridgeToken: bridgeToken,
-            smokeTest: isSmokeTest
+            smokeTest: isSmokeTest,
+            initialWebStorage: persistedWebStorage
         )
         contentController.addUserScript(
             WKUserScript(source: preload, injectionTime: .atDocumentStart, forMainFrameOnly: true)
@@ -614,6 +649,25 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
         let targetWindow = targetWebView.window ?? activeWindow()
 
         switch channel {
+        case "native:web-storage:set":
+            if let key = args.first as? String, args.count >= 2, let value = args[1] as? String {
+                persistedWebStorage[key] = value
+                persistWebStorageToDisk()
+            }
+            if id > 0 { resolveNative(on: targetWebView, id: id, ok: true, result: true) }
+
+        case "native:web-storage:remove":
+            if let key = args.first as? String {
+                persistedWebStorage.removeValue(forKey: key)
+                persistWebStorageToDisk()
+            }
+            if id > 0 { resolveNative(on: targetWebView, id: id, ok: true, result: true) }
+
+        case "native:web-storage:clear":
+            persistedWebStorage.removeAll()
+            persistWebStorageToDisk()
+            if id > 0 { resolveNative(on: targetWebView, id: id, ok: true, result: true) }
+
         case "native:clipboard:read":
             let text = NSPasteboard.general.string(forType: .string) ?? ""
             resolveNative(on: targetWebView, id: id, ok: true, result: text)

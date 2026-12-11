@@ -1568,6 +1568,59 @@ impl DesktopHostState {
         }
     }
 
+    /// Removes a deleted session from live streams, in-memory runtime list, timeline cache,
+    /// SQLite WAL cache, and revalidated `/api/sessions` ETag cache.
+    pub fn remove_local_session(&self, profile_id: &str, session_id: &str) {
+        self.disconnect_terminal(profile_id, session_id);
+        self.unsubscribe_session_ws(session_id);
+        self.invalidate_cached_timeline(profile_id, session_id);
+        self.browser_proxy.dispose_session(session_id);
+        {
+            let store = self.local_store.lock();
+            let _ = store.delete_session(profile_id, session_id);
+        }
+        {
+            let mut rts = self.runtimes.write();
+            let rt = rts.entry(profile_id.to_string()).or_default();
+            rt.sessions
+                .retain(|s| s.get("id").and_then(|v| v.as_str()) != Some(session_id));
+            rt.cached_unread_count = rt
+                .sessions
+                .iter()
+                .filter(|s| s.get("unread_count").and_then(|u| u.as_u64()).unwrap_or(0) > 0)
+                .count();
+        }
+        let prefix = format!("{profile_id}|");
+        self.etag_cache
+            .lock()
+            .retain(|k, _| !(k.starts_with(&prefix) && k.contains("/api/sessions")));
+    }
+
+    /// Prunes cached SQLite sessions & timeline snapshots absent from an authoritative summary list.
+    pub fn prune_stale_local_sessions(&self, profile_id: &str, live_sessions: &[Value]) {
+        let live_ids: HashSet<&str> = live_sessions
+            .iter()
+            .filter_map(|v| v.get("id").and_then(|id| id.as_str()))
+            .collect();
+        let stale_ids: Vec<String> = {
+            let store = self.local_store.lock();
+            let stale = store
+                .list_sessions(profile_id)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|s| !live_ids.contains(s.id.as_str()))
+                .map(|s| s.id)
+                .collect::<Vec<_>>();
+            for sid in &stale {
+                let _ = store.delete_session(profile_id, sid);
+            }
+            stale
+        };
+        for sid in stale_ids {
+            self.invalidate_cached_timeline(profile_id, &sid);
+        }
+    }
+
     pub fn get_cached_canvas(&self, profile_id: &str, session_id: &str, name: &str) -> Option<Value> {
         self.canvas_cache
             .read()
@@ -2488,21 +2541,27 @@ impl DesktopHostState {
                             } else {
                                 HashMap::new()
                             };
-                            for del_id in &delta.session_deletes {
-                                by_id.remove(del_id);
-                            }
-                            let store = self.local_store.lock();
-                            for raw in delta.session_upserts_json {
-                                if let Ok(v) = serde_json::from_slice::<Value>(&raw) {
-                                    if let Ok(s) = serde_json::from_value::<Session>(v.clone()) {
-                                        let _ = store.upsert_session(&pid, &s);
-                                    }
-                                    if let Some(id) = v.get("id").and_then(|x| x.as_str()) {
-                                        by_id.insert(id.to_string(), v);
-                                    } else {
-                                        sessions_json.push(v);
+                            {
+                                let store = self.local_store.lock();
+                                for del_id in &delta.session_deletes {
+                                    by_id.remove(del_id);
+                                    let _ = store.delete_session(&pid, del_id);
+                                }
+                                for raw in delta.session_upserts_json {
+                                    if let Ok(v) = serde_json::from_slice::<Value>(&raw) {
+                                        if let Ok(s) = serde_json::from_value::<Session>(v.clone()) {
+                                            let _ = store.upsert_session(&pid, &s);
+                                        }
+                                        if let Some(id) = v.get("id").and_then(|x| x.as_str()) {
+                                            by_id.insert(id.to_string(), v);
+                                        } else {
+                                            sessions_json.push(v);
+                                        }
                                     }
                                 }
+                            }
+                            for del_id in &delta.session_deletes {
+                                self.invalidate_cached_timeline(&pid, del_id);
                             }
                             sessions_json.extend(by_id.into_values());
                             sessions_json.sort_by(|a, b| {
@@ -2524,12 +2583,15 @@ impl DesktopHostState {
                 {
                     if let Some(arr) = resp.get("sessions").and_then(|v| v.as_array()) {
                         sessions_json = arr.clone();
-                        let store = self.local_store.lock();
-                        for v in arr {
-                            if let Ok(s) = serde_json::from_value::<Session>(v.clone()) {
-                                let _ = store.upsert_session(&pid, &s);
+                        {
+                            let store = self.local_store.lock();
+                            for v in arr {
+                                if let Ok(s) = serde_json::from_value::<Session>(v.clone()) {
+                                    let _ = store.upsert_session(&pid, &s);
+                                }
                             }
                         }
+                        self.prune_stale_local_sessions(&pid, arr);
                     }
                 } else {
                     // Offline fallback: read from local SQLite WAL cache
@@ -3005,18 +3067,7 @@ impl DesktopHostState {
                                     "session_deleted" => {
                                         let del_id = val.get("session_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
                                         if !del_id.is_empty() {
-                                            state_ws.unsubscribe_session_ws(&del_id);
-                                            state_ws.invalidate_cached_timeline(&pid, &del_id);
-                                            {
-                                                let mut rts = state_ws.runtimes.write();
-                                                let rt = rts.entry(pid.clone()).or_default();
-                                                rt.sessions.retain(|s| s.get("id").and_then(|v| v.as_str()) != Some(del_id.as_str()));
-                                                rt.cached_unread_count = rt
-                                                    .sessions
-                                                    .iter()
-                                                    .filter(|s| s.get("unread_count").and_then(|u| u.as_u64()).unwrap_or(0) > 0)
-                                                    .count();
-                                            }
+                                            state_ws.remove_local_session(&pid, &del_id);
                                             sessions_dirty = false;
                                             sessions_flush_at = None;
                                             flush_sessions(&state_ws, &pid, gen);
@@ -3025,12 +3076,18 @@ impl DesktopHostState {
                                             .await
                                         {
                                             if let Some(arr) = resp.get("sessions").and_then(|v| v.as_array()) {
+                                                state_ws.prune_stale_local_sessions(&pid, arr);
                                                 let changed = {
                                                     let mut rts = state_ws.runtimes.write();
                                                     let rt = rts.entry(pid.clone()).or_default();
                                                     let diff = rt.sessions != *arr;
                                                     if diff {
                                                         rt.sessions = arr.clone();
+                                                        rt.cached_unread_count = rt
+                                                            .sessions
+                                                            .iter()
+                                                            .filter(|s| s.get("unread_count").and_then(|u| u.as_u64()).unwrap_or(0) > 0)
+                                                            .count();
                                                     }
                                                     diff
                                                 };

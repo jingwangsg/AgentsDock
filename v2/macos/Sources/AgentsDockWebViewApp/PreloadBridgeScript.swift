@@ -4,15 +4,79 @@ import Foundation
 /// existing React 19 renderer (`electron/out/renderer/`) runs unmodified with 100% `window.agentsDock`
 /// API compatibility, live SSE event delivery, and a sandboxed `<webview>` custom element shim.
 enum PreloadBridgeScript {
-    static func make(port: UInt16, bridgeToken: String, smokeTest: Bool) -> String {
+    static func make(
+        port: UInt16,
+        bridgeToken: String,
+        smokeTest: Bool,
+        initialWebStorage: [String: String] = [:]
+    ) -> String {
         let escapedToken = bridgeToken.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
         let smokeFlag = smokeTest ? "true" : "false"
+        let initialStorageJSON: String = {
+            guard !initialWebStorage.isEmpty,
+                  let data = try? JSONSerialization.data(withJSONObject: initialWebStorage, options: [.sortedKeys]),
+                  let raw = String(data: data, encoding: .utf8) else {
+                return "{}"
+            }
+            return raw
+                .replacingOccurrences(of: "<", with: "\\u003c")
+                .replacingOccurrences(of: "\u{2028}", with: "\\u2028")
+                .replacingOccurrences(of: "\u{2029}", with: "\\u2029")
+        }()
         return """
         (function() {
           if (window.agentsDock) return;
           const BRIDGE_BASE = "http://127.0.0.1:\(port)";
           const BRIDGE_TOKEN = "\(escapedToken)";
           const SMOKE_TEST = \(smokeFlag);
+
+          // Persist window.localStorage across random ephemeral bridge ports by hydrating once
+          // per page session from userDataDir/web_storage.json and mirroring writes back to Swift.
+          try {
+            const initialStorage = \(initialStorageJSON);
+            if (window.localStorage) {
+              const storageProto = (typeof Storage !== 'undefined' && Storage.prototype)
+                ? Storage.prototype
+                : Object.getPrototypeOf(window.localStorage);
+              const origSet = storageProto && typeof storageProto.setItem === 'function' ? storageProto.setItem : null;
+              const origRemove = storageProto && typeof storageProto.removeItem === 'function' ? storageProto.removeItem : null;
+              const origClear = storageProto && typeof storageProto.clear === 'function' ? storageProto.clear : null;
+              const hydratedKey = '__agentsdock_web_storage_hydrated__';
+              const alreadyHydrated = Boolean(window.sessionStorage && window.sessionStorage.getItem(hydratedKey) === '1');
+              if (!alreadyHydrated && initialStorage && typeof initialStorage === 'object' && origSet) {
+                for (const [k, v] of Object.entries(initialStorage)) {
+                  if (typeof v === 'string') origSet.call(window.localStorage, k, v);
+                }
+                if (window.sessionStorage) window.sessionStorage.setItem(hydratedKey, '1');
+              }
+              const postStorage = (channel, args) => {
+                try {
+                  if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.agentsdockNative) {
+                    window.webkit.messageHandlers.agentsdockNative.postMessage({ id: 0, channel, args });
+                  }
+                } catch (_) {}
+              };
+              if (storageProto && origSet && !storageProto.__agentsdockPatched) {
+                storageProto.__agentsdockPatched = true;
+                storageProto.setItem = function(key, value) {
+                  origSet.call(this, key, value);
+                  if (this === window.localStorage) postStorage('native:web-storage:set', [String(key), String(value)]);
+                };
+                if (origRemove) {
+                  storageProto.removeItem = function(key) {
+                    origRemove.call(this, key);
+                    if (this === window.localStorage) postStorage('native:web-storage:remove', [String(key)]);
+                  };
+                }
+                if (origClear) {
+                  storageProto.clear = function() {
+                    origClear.call(this);
+                    if (this === window.localStorage) postStorage('native:web-storage:clear', []);
+                  };
+                }
+              }
+            }
+          } catch (_) {}
 
           // Forward console errors and uncaught exceptions in smoke/diagnostic mode.
           if (SMOKE_TEST) {

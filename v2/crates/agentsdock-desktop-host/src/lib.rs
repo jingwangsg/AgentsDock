@@ -5341,4 +5341,84 @@ mod tests {
         assert_eq!(after_merge["queuedTurns"], json!([]));
         state.shutdown();
     }
+
+    #[tokio::test]
+    async fn sessions_remove_prunes_local_state_and_treats_404_as_idempotent() {
+        use axum::routing::delete;
+        let app = Router::new()
+            .route(
+                "/api/sessions/s_ok",
+                delete(|| async { (StatusCode::OK, Json(json!({ "ok": true, "deleted": true }))) }),
+            )
+            .route(
+                "/api/sessions/s_ghost",
+                delete(|| async { (StatusCode::NOT_FOUND, Json(json!({ "detail": "Not Found" }))) }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = DesktopHostState::new(
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            "tok".into(),
+            Some(format!("http://{addr}")),
+            Some("hubtok".into()),
+        )
+        .unwrap();
+        let pid = state.active_profile_id();
+        for sid in ["s_ok", "s_ghost", "s_keep"] {
+            state
+                .local_store
+                .lock()
+                .upsert_session(
+                    &pid,
+                    &agentsdock_proto::model::Session {
+                        id: sid.into(),
+                        title: sid.into(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+        state.set_runtime_sessions(
+            &pid,
+            vec![
+                json!({ "id": "s_ok", "title": "s_ok" }),
+                json!({ "id": "s_ghost", "title": "s_ghost" }),
+                json!({ "id": "s_keep", "title": "s_keep" }),
+            ],
+        );
+
+        assert_eq!(
+            ipc::dispatch_ipc(&state, "sessions:remove", &[json!("s_ok")]).await.unwrap(),
+            json!(true)
+        );
+        assert_eq!(
+            ipc::dispatch_ipc(&state, "sessions:remove", &[json!("s_ghost")]).await.unwrap(),
+            json!(true)
+        );
+
+        let rt_ids: Vec<String> = state
+            .get_runtime_sessions(&pid)
+            .iter()
+            .filter_map(|s| s.get("id").and_then(|v| v.as_str()).map(String::from))
+            .collect();
+        assert_eq!(rt_ids, vec!["s_keep"]);
+        let db_ids: Vec<String> = state
+            .local_store
+            .lock()
+            .list_sessions(&pid)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(db_ids, vec!["s_keep"]);
+
+        state.shutdown();
+        srv.abort();
+    }
 }

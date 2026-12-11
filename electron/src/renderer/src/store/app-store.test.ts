@@ -4549,6 +4549,38 @@ describe('chat selection', () => {
     expect(subscribe).toHaveBeenCalledWith(fallbackId, 8)
   })
 
+  it('reconciles locally without error when deleting a chat already gone on the server (404 Not Found)', async () => {
+    const remove = vi.fn().mockRejectedValue(new Error('Not Found'))
+    const subscribe = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(window, 'agentsDock', {
+      configurable: true,
+      value: {
+        sessions: { remove },
+        timeline: { open: vi.fn(), subscribe, unsubscribe: vi.fn().mockResolvedValue(undefined) },
+        preferences: { setScoped: vi.fn().mockResolvedValue(undefined), set: vi.fn().mockResolvedValue(undefined) }
+      } as unknown as AgentsDockAPI
+    })
+    useAppStore.setState({
+      activeProfileId: 'local', profileGeneration: 1, switchingProfileId: null,
+      profiles: [profileFor('local')],
+      chatPanes: { primary: 'ghost-chat', secondary: null }, focusedChatPane: 'primary', selectedSessionId: 'ghost-chat',
+      loadingSessionIds: new Set(), loadingSessionId: null, syncBySession: {}, error: null,
+      sessions: [sessionFor('ghost-chat'), sessionFor('live-chat')],
+      snapshots: {
+        'ghost-chat': snapshot('ghost-chat', [eventFor('ghost-chat', 1)]),
+        'live-chat': snapshot('live-chat', [eventFor('live-chat', 3)])
+      }
+    })
+
+    await expect(useAppStore.getState().deleteSession('ghost-chat')).resolves.toBe(true)
+    await settleMicrotasks()
+
+    expect(remove).toHaveBeenCalledWith('ghost-chat')
+    expect(useAppStore.getState().sessions.map(s => s.id)).toEqual(['live-chat'])
+    expect(useAppStore.getState().error).toBeNull()
+    expect(useAppStore.getState().selectedSessionId).toBe('live-chat')
+  })
+
   it('keeps only a bounded tail when a deeply paged chat moves to the background', async () => {
     const subscribe = vi.fn().mockResolvedValue(undefined)
     Object.defineProperty(window, 'agentsDock', {

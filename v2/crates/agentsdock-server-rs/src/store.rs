@@ -329,6 +329,7 @@ pub struct ServerStore {
     reasoning_streams: Mutex<HashMap<String, BTreeMap<(String, String), ReasoningStreamEntry>>>,
     reasoning_stream_revision: AtomicU64,
     summary_tx: broadcast::Sender<Session>,
+    deleted_tx: broadcast::Sender<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -404,6 +405,7 @@ impl ServerStore {
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(1);
         let (summary_tx, _) = broadcast::channel(256);
+        let (deleted_tx, _) = broadcast::channel(256);
 
         // Recover any stale `running: true` left behind by a previous process crash/restart,
         // emitting a durable `turn_stopped` marker (`recovered_after_restart: true`) atomically via
@@ -590,6 +592,7 @@ impl ServerStore {
             reasoning_streams: Mutex::new(HashMap::new()),
             reasoning_stream_revision: AtomicU64::new(0),
             summary_tx,
+            deleted_tx,
         })
     }
 
@@ -2478,6 +2481,7 @@ impl ServerStore {
         })();
         self.deleting_sessions.lock().remove(session_id);
         if matches!(res, Ok(true)) {
+            let _ = self.deleted_tx.send(session_id.to_string());
             if let Some(queue) = self.queue_owner.read().upgrade() {
                 if let Some(mb) = queue.mailbox() {
                     mb.on_session_deleted(session_id);
@@ -4209,6 +4213,10 @@ impl ServerStore {
 
     pub fn subscribe_summaries(&self) -> broadcast::Receiver<Session> {
         self.summary_tx.subscribe()
+    }
+
+    pub fn subscribe_deletions(&self) -> broadcast::Receiver<String> {
+        self.deleted_tx.subscribe()
     }
 
     fn session_channel(&self, session_id: &str) -> broadcast::Sender<Event> {

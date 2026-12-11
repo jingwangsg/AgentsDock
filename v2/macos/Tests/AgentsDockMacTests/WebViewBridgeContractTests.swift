@@ -15,7 +15,7 @@ final class WebViewBridgeContractTests: XCTestCase {
             .appendingPathComponent("Sources/AgentsDockWebViewApp")
     }
 
-    private func loadPreloadBridgeJS() throws -> String {
+    private func loadPreloadBridgeJS(initialWebStorageJSON: String = "{}") throws -> String {
         let path = Self.webViewAppDir.appendingPathComponent("PreloadBridgeScript.swift")
         let src = try String(contentsOf: path, encoding: .utf8)
         guard let startRange = src.range(of: "return \"\"\"\n"),
@@ -38,6 +38,7 @@ final class WebViewBridgeContractTests: XCTestCase {
             .replacingOccurrences(of: "\\(port)", with: "41234")
             .replacingOccurrences(of: "\\(escapedToken)", with: "test-bridge-token")
             .replacingOccurrences(of: "\\(smokeFlag)", with: "false")
+            .replacingOccurrences(of: "\\(initialStorageJSON)", with: initialWebStorageJSON)
             .replacingOccurrences(of: "\\\\", with: "\\")
     }
 
@@ -945,5 +946,78 @@ final class WebViewBridgeContractTests: XCTestCase {
             })()
         """)
         XCTAssertEqual(ok?.toBool(), true)
+    }
+
+    func testWebStorageBridgeHydratesOnceAndMirrorsLocalStorageWrites() throws {
+        let ctx = try XCTUnwrap(JSContext())
+        var jsExceptions: [String] = []
+        ctx.exceptionHandler = { _, exc in
+            jsExceptions.append(exc?.toString() ?? "unknown JS exception")
+        }
+        let harness = """
+        var window = globalThis;
+        var nativePosts = [];
+        function FakeStorage() { this._m = new Map(); }
+        FakeStorage.prototype.getItem = function(k) { return this._m.has(String(k)) ? this._m.get(String(k)) : null; };
+        FakeStorage.prototype.setItem = function(k, v) { this._m.set(String(k), String(v)); };
+        FakeStorage.prototype.removeItem = function(k) { this._m.delete(String(k)); };
+        FakeStorage.prototype.clear = function() { this._m.clear(); };
+        var Storage = FakeStorage;
+        window.localStorage = new FakeStorage();
+        window.sessionStorage = new FakeStorage();
+        window.webkit = {
+          messageHandlers: {
+            agentsdockNative: { postMessage: function(msg) { nativePosts.push(msg); } }
+          }
+        };
+        window.addEventListener = function() {};
+        window.dispatchEvent = function() {};
+        window.CustomEvent = function(n, o) { this.type = n; this.detail = o && o.detail; };
+        window.EventSource = function() {};
+        globalThis.document = {
+          createElement: function() { return {}; },
+          addEventListener: function() {},
+          documentElement: { style: {} }
+        };
+        globalThis.customElements = { get: function() { return null; }, define: function() {} };
+        globalThis.HTMLElement = function() {};
+        globalThis.setTimeout = function() { return 1; };
+        globalThis.clearTimeout = function() {};
+        globalThis.fetch = function() { return Promise.resolve({ ok: true, json: function() { return Promise.resolve({ ok: true, result: null }); } }); };
+        """
+        ctx.evaluateScript(harness)
+        XCTAssertTrue(jsExceptions.isEmpty, "Harness JS error: \(jsExceptions)")
+
+        let preloadJS = try loadPreloadBridgeJS(initialWebStorageJSON: "{\"agentsdock.appearance\":\"dark\"}")
+        ctx.evaluateScript(preloadJS)
+        XCTAssertTrue(jsExceptions.isEmpty, "PreloadBridgeScript JS error: \(jsExceptions)")
+
+        // Hydrated synchronously without echoing back native writes, and sessionStorage stays un-mirrored.
+        XCTAssertEqual(ctx.evaluateScript("window.localStorage.getItem('agentsdock.appearance')")?.toString(), "dark")
+        XCTAssertEqual(ctx.evaluateScript("nativePosts.length")?.toInt32(), 0)
+
+        // Writes/removals/clears on localStorage mirror to Swift; sessionStorage writes do not.
+        ctx.evaluateScript("""
+            window.sessionStorage.setItem('ephemeral', '1');
+            window.localStorage.setItem('agentsdock.appearance', 'light');
+            window.localStorage.removeItem('agentsdock.appearance');
+            window.localStorage.clear();
+        """)
+        XCTAssertEqual(ctx.evaluateScript("nativePosts.length")?.toInt32(), 3)
+        XCTAssertEqual(ctx.evaluateScript("nativePosts[0].channel")?.toString(), "native:web-storage:set")
+        XCTAssertEqual(ctx.evaluateScript("nativePosts[0].args[0]")?.toString(), "agentsdock.appearance")
+        XCTAssertEqual(ctx.evaluateScript("nativePosts[0].args[1]")?.toString(), "light")
+        XCTAssertEqual(ctx.evaluateScript("nativePosts[1].channel")?.toString(), "native:web-storage:remove")
+        XCTAssertEqual(ctx.evaluateScript("nativePosts[2].channel")?.toString(), "native:web-storage:clear")
+
+        // Verify main.swift persists web_storage.json under userDataDir and wires all three channels.
+        let mainSrc = try String(
+            contentsOf: Self.webViewAppDir.appendingPathComponent("main.swift"),
+            encoding: .utf8
+        )
+        XCTAssertTrue(mainSrc.contains("web_storage.json"))
+        XCTAssertTrue(mainSrc.contains("case \"native:web-storage:set\":"))
+        XCTAssertTrue(mainSrc.contains("case \"native:web-storage:remove\":"))
+        XCTAssertTrue(mainSrc.contains("case \"native:web-storage:clear\":"))
     }
 }
