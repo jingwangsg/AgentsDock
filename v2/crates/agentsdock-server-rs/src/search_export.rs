@@ -14,11 +14,12 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use chrono::Utc;
+use futures_util::future::{BoxFuture, FutureExt, Shared};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 const TIMELINE_TITLE_MAX_CHARS: usize = 72;
 
@@ -74,14 +75,42 @@ struct CachedIndex {
     payload: TimelineIndexResponse,
 }
 
+struct GlobalSearch {
+    query: String,
+    limit: usize,
+    lsn: u64,
+    hits: Shared<BoxFuture<'static, Result<Vec<WireSearchHit>, String>>>,
+}
+
 pub struct SearchExportState {
     store: Arc<ServerStore>,
     index_cache: Mutex<HashMap<String, CachedIndex>>,
+    search_lock: Arc<tokio::sync::Mutex<()>>,
+    pending: Mutex<Weak<GlobalSearch>>,
 }
 
 impl SearchExportState {
     pub fn new(store: Arc<ServerStore>) -> Self {
-        Self { store, index_cache: Mutex::new(HashMap::new()) }
+        Self {
+            store,
+            index_cache: Mutex::new(HashMap::new()),
+            search_lock: Arc::default(),
+            pending: Mutex::default(),
+        }
+    }
+
+    async fn run_search<T: Send + 'static>(
+        &self,
+        search: impl FnOnce(&ServerStore) -> anyhow::Result<T> + Send + 'static,
+    ) -> anyhow::Result<T> {
+        // Queue before spawning so overlapping keystrokes don't tie up blocking threads.
+        // The SQLite call can outlive its HTTP request, so the worker owns the guard.
+        let guard = self.search_lock.clone().lock_owned().await;
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            search(&store)
+        }).await?
     }
 
     pub fn build_timeline_index(&self, session: &Session) -> Result<TimelineIndexResponse, anyhow::Error> {
@@ -256,26 +285,47 @@ async fn search_all_route(
     if let Err(resp) = check_auth(&st.store, &headers) { return resp; }
     let query = match validate_search_query(&q.q) { Ok(v) => v, Err(r) => return r };
     let limit = q.limit.clamp(1, 100);
-    let q_lower = query.to_ascii_lowercase();
-    let sessions = match st.store.list_sessions() {
-        Ok(s) => s,
-        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    // The chat switcher can request the same history through both route aliases.
+    // Only the callers retain the scan, so cancelling one never abandons the others.
+    let scan = {
+        let mut pending = st.pending.lock();
+        let lsn = st.store.global_lsn();
+        if let Some(scan) = pending.upgrade().filter(|scan| {
+            scan.query == query && scan.limit == limit && scan.lsn == lsn && scan.hits.peek().is_none()
+        }) {
+            scan
+        } else {
+            let state = st.clone();
+            let term = query.clone();
+            let hits = async move {
+                state.run_search(move |store| search_all(store, &term, limit)).await
+                    .map_err(|e| e.to_string())
+            }.boxed().shared();
+            let scan = Arc::new(GlobalSearch { query, limit, lsn, hits });
+            *pending = Arc::downgrade(&scan);
+            scan
+        }
     };
-    let searchable_ids: std::collections::HashSet<String> = sessions
+    match scan.hits.clone().await {
+        Ok(hits) => Json(serde_json::json!({ "query": scan.query, "results": hits })).into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+fn search_all(store: &ServerStore, query: &str, limit: usize) -> anyhow::Result<Vec<WireSearchHit>> {
+    let q_lower = query.to_ascii_lowercase();
+    let searchable_ids: std::collections::HashSet<String> = store.list_sessions()?
         .into_iter()
         .filter(is_session_searchable)
         .map(|s| s.id)
         .collect();
     if searchable_ids.is_empty() {
-        return Json(serde_json::json!({ "query": query, "results": [] })).into_response();
+        return Ok(Vec::new());
     }
 
     // Use SQLite FTS5 (`events_fts`) + `searchable_text` index to fetch only candidate `(session_id, seq)`
     // pairs instead of loading and deserializing every event of every session into RAM.
-    let candidate_pairs = match st.store.search_event_seqs(&query, None, (limit * 40).clamp(500, 4000)) {
-        Ok(rows) => rows,
-        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    };
+    let candidate_pairs = store.search_event_seqs(query, None, (limit * 40).clamp(500, 4000))?;
     let mut seqs_by_session: HashMap<String, Vec<i64>> = HashMap::new();
     for (sid, seq) in candidate_pairs {
         if searchable_ids.contains(&sid) {
@@ -285,7 +335,7 @@ async fn search_all_route(
 
     let mut hits: Vec<WireSearchHit> = Vec::new();
     for (sid, seqs) in seqs_by_session {
-        let Ok(events) = st.store.load_events_by_seqs(&sid, &seqs) else { continue };
+        let Ok(events) = store.load_events_by_seqs(&sid, &seqs) else { continue };
         let mut best: Option<WireSearchHit> = None;
         let mut count = 0usize;
         for ev in &events {
@@ -310,7 +360,7 @@ async fn search_all_route(
     }
     hits.sort_by(|a, b| b.ts.cmp(&a.ts).then_with(|| b.seq.cmp(&a.seq)));
     hits.truncate(limit);
-    Json(serde_json::json!({ "query": query, "results": hits })).into_response()
+    Ok(hits)
 }
 
 async fn search_session_route(
@@ -322,18 +372,23 @@ async fn search_session_route(
     if let Err(resp) = check_auth(&st.store, &headers) { return resp; }
     let query = match validate_search_query(&q.q) { Ok(v) => v, Err(r) => return r };
     let limit = q.limit.clamp(1, 100);
-    let Some(sess) = st.store.get_session(&session_id).ok().flatten() else {
+    st.run_search(move |store| Ok(search_session(store, session_id, query, limit))).await
+        .unwrap_or_else(|e| json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+fn search_session(store: &ServerStore, session_id: String, query: String, limit: usize) -> Response {
+    let Some(sess) = store.get_session(&session_id).ok().flatten() else {
         return json_error(StatusCode::NOT_FOUND, "session not found");
     };
     if sess.extra.get("_fork_initializing").and_then(|v| v.as_bool()).unwrap_or(false) {
         return json_error(StatusCode::CONFLICT, "session is still initializing");
     }
     let q_lower = query.to_ascii_lowercase();
-    let candidate_seqs: Vec<i64> = match st.store.search_event_seqs(&query, Some(&session_id), (limit * 10).clamp(200, 2000)) {
+    let candidate_seqs: Vec<i64> = match store.search_event_seqs(&query, Some(&session_id), (limit * 10).clamp(200, 2000)) {
         Ok(rows) => rows.into_iter().map(|(_, seq)| seq).collect(),
         Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
-    let Ok(events) = st.store.load_events_by_seqs(&session_id, &candidate_seqs) else {
+    let Ok(events) = store.load_events_by_seqs(&session_id, &candidate_seqs) else {
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, "failed to load events");
     };
     let mut results = Vec::new();
@@ -735,6 +790,51 @@ fn derive_landmark_title(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn only_matching_authorized_requests_share_a_pending_global_search() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("search.sqlite3");
+        let store = Arc::new(ServerStore::open(db.to_str().unwrap(), "test".into(), "token".into()).unwrap());
+        let st = Arc::new(SearchExportState::new(store.clone()));
+        let request = |q: &str, limit, authorized| {
+            let mut headers = HeaderMap::new();
+            if authorized {
+                headers.insert("authorization", HeaderValue::from_static("Bearer token"));
+            }
+            Box::pin(search_all_route(State(st.clone()), Query(SearchQuery { q: q.into(), limit }), headers))
+        };
+        for (q, limit, change, shared) in [
+            ("延迟", 2, false, true),
+            ("其他", 2, false, false),
+            ("延迟", 1, false, false),
+            ("延迟", 2, true, false),
+        ] {
+            // Park a FIFO waiter between requests. Only a shared scan can return before it.
+            let blocked = st.search_lock.lock().await;
+            let mut first = request("延迟", 2, true);
+            assert!(futures_util::poll!(&mut first).is_pending());
+            let mut barrier = Box::pin(st.search_lock.lock());
+            assert!(futures_util::poll!(&mut barrier).is_pending());
+            if change {
+                store.create_session(None, "New chat".into(), Backend::Claude, None, None, None, None).unwrap();
+            }
+            let mut next = request(q, limit, true);
+            assert!(futures_util::poll!(&mut next).is_pending());
+            drop(blocked);
+            if shared {
+                assert_eq!(request(q, limit, false).await.status(), StatusCode::UNAUTHORIZED);
+                drop(first);
+                let response = tokio::time::timeout(std::time::Duration::from_secs(2), next)
+                    .await.expect("cancelling the first caller lost the shared scan");
+                assert_eq!(response.status(), StatusCode::OK);
+                assert!(futures_util::poll!(request(q, limit, true)).is_pending());
+            } else {
+                assert_eq!(first.await.status(), StatusCode::OK);
+                assert!(futures_util::poll!(&mut next).is_pending());
+            }
+        }
+    }
 
     #[tokio::test]
     async fn search_timeline_index_and_export_contracts() {

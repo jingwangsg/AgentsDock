@@ -1,5 +1,16 @@
 # Public development log
 
+## 2026-12-14 — Desktop chat navigation, startup and history search
+
+- Desktop opens a confirmed new chat or fork while it refreshes the list. It no longer reloads the previous panes first. Manual refresh still reloads both panes. Stable drag settings let unchanged sidebar rows skip rendering.
+- The macOS app can display chats while model discovery finishes. When the server advertises QUIC but UDP is unreachable, HTTP can supply the list after a 250 ms head start for QUIC. The client discards late model lists after a server switch.
+- Rust AgentsServer uses a separate SQLite reader for history scans. Concurrent matching searches can share one scan, and startup alert recovery uses the existing event-type index.
+- Tested a local macOS 2.0.0 (201) fast build based on `1711a43b` in offscreen WKWebView against isolated Rust 2.0.0-beta.1 servers. With 400 ms added per HTTP request, median click-to-title for three new chats fell from 1,302 to 454 ms. Two forks displayed their history in 1,070–1,094 ms, down from 2,247–2,282 ms. With a 1.8 s delay on the model catalog, a first switch showed the destination messages in 471 ms, down from 2,067 ms. Two servers with identical chat IDs retained separate drafts.
+- Checked repeated creation, failure and retry, manual refresh, a 300-chat sidebar, typing, scrolling, search navigation and delayed model choices. Resume by ID used a simulated provider. A deliberately rejected new-agent submission recovered the draft and kept one new chat. No live provider turn was sent.
+- In a 150-chat database with 198,800 synthetic events, two search routes requested the same Chinese substring. An HTTP request for the latest 120 events started 40 ms later. Median response time across six trials per optimized server binary fell from 796 ms to 6 ms. Both search responses arrived in a median of 654 ms, down from 915 ms. All 136 search comparisons preserved the HTTP status and exact response body.
+- In four offscreen switches per build during Chinese history search, the median time from clicking an uncached chat to seeing its messages fell from 742 ms to 211 ms. The first matching snippet appeared in 761–809 ms in two runs, up from 502–561 ms. The first full scan of a cold database can still take several seconds.
+- Passed 737 desktop renderer tests, 63 desktop host tests, 78 core tests and six server tests, plus TypeScript and Rust checks, production renderer compilation, the optimized Rust server build and package checks for startup, reopen and two failure cases. Local build only. The search and alert changes require a server update.
+
 ## 2026-12-13 — Incremental local builds
 
 - The Android and macOS scripts accept `--fast` for local iteration. The Rust server uses `--profile fast`. Development packages use separate output directories and larger, unoptimized Rust binaries. The default commands retain release optimization and package validation.

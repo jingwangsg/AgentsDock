@@ -5983,8 +5983,9 @@ describe('Composer', () => {
     const created = { id: 'chat-new', title: 'fix the login bug', backend: 'codex', folder: 'Research' } as Session
     const create = vi.fn().mockResolvedValue(created)
     const send = vi.fn().mockResolvedValue({ session: { id: 'chat-1', title: 'Chat', backend: 'codex' }, queued: false })
-    // The sidebar refresh the store runs after a chat is created; here it only lists the new chat.
-    const refreshSessions = vi.fn(async () => { useAppStore.setState(state => ({ sessions: [...state.sessions, created] })) })
+    const refreshSessions = vi.fn(async (confirmed: Session) => {
+      useAppStore.setState(state => ({ sessions: [...state.sessions, confirmed] }))
+    })
     Object.defineProperty(window, 'agentsDock', {
       configurable: true,
       value: {
@@ -6045,7 +6046,7 @@ describe('Composer', () => {
         action: 'route', grant_intent: true
       }]
     })))
-    expect(refreshSessions).toHaveBeenCalledTimes(1)
+    expect(refreshSessions).toHaveBeenCalledExactlyOnceWith(created)
   })
 
   it('creates a Claude new agent from a Codex chat with Claude\'s models and server defaults', async () => {

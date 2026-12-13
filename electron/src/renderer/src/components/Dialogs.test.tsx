@@ -950,6 +950,39 @@ describe('SessionDialog runtime selection', () => {
     await waitFor(() => expect(create).toHaveBeenCalledWith(expect.objectContaining({ backend: 'codex', codex_provider: 'custom', model: 'provider/unlisted', effort: null })))
   })
 
+  it('never selects a late creation on another server, even when the chat ID exists there', async () => {
+    const previous = useAppStore.getState()
+    const refreshSessions = vi.fn()
+    const selectSession = vi.fn()
+    let finish!: (session: Session) => void
+    const create = vi.fn(() => new Promise<Session>(resolve => { finish = resolve }))
+    Object.defineProperty(window, 'agentsDock', { configurable: true, value: {
+      sessions: { create }, preferences: { set: vi.fn().mockResolvedValue(undefined) }
+    } as unknown as AgentsDockAPI })
+    useAppStore.setState({
+      activeProfileId: 'a', profileGeneration: 1, switchingProfileId: null, sessions: [],
+      runtimeCatalog, health: { ok: true }, modals: { ...previous.modals, newChat: true },
+      refreshSessions, selectSession
+    })
+    try {
+      const user = userEvent.setup()
+      render(<SessionDialog mode="newChat" />)
+      await user.click(screen.getByRole('button', { name: 'Create chat' }))
+      expect(create).toHaveBeenCalledOnce()
+      const other: Session = { id: 'same', title: 'On B', backend: 'codex' }
+      await act(async () => {
+        useAppStore.setState({ activeProfileId: 'b', profileGeneration: 2, sessions: [other] })
+        finish({ ...other, title: 'On A' })
+      })
+      expect(refreshSessions).not.toHaveBeenCalled()
+      expect(selectSession).not.toHaveBeenCalled()
+      expect(useAppStore.getState().sessions).toEqual([other])
+    } finally {
+      cleanup()
+      useAppStore.setState(previous)
+    }
+  })
+
   it('opens Settings for an unconfigured custom option without creating a normal Codex chat', async () => {
     const create = vi.fn()
     Object.defineProperty(window, 'agentsDock', { configurable: true, value: { sessions: { create } } as unknown as AgentsDockAPI })

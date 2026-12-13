@@ -71,6 +71,23 @@ describe('sidebar split pane context', () => {
     expect(row).not.toHaveTextContent(/(?:^|\s)[12](?:\s|$)/)
   })
 
+  it('keeps unrelated rows idle when a chat updates or selection changes', () => {
+    // A row can re-render without changing the DOM. Observe the title it paints.
+    const readTitle = vi.fn(() => 'Unrelated chat')
+    const other = { ...sessions[0], id: 'chat-3', get title() { return readTitle() } }
+    useAppStore.setState({ sessions: [...sessions, other] })
+    render(<Sidebar />)
+    expect(screen.getByText('Unrelated chat')).toBeVisible()
+    readTitle.mockClear()
+
+    const updated = { ...sessions[1], latest_agent_event_seq: 1 }
+    act(() => useAppStore.setState({ sessions: [sessions[0], updated, other] }))
+    expect(screen.getByText(updated.title).closest('.session-row')).toHaveClass('unread')
+    act(() => useAppStore.setState({ selectedSessionId: updated.id, chatPanes: { primary: updated.id, secondary: null } }))
+    expect(screen.getByText(updated.title).closest('.session-row')).toHaveClass('selected')
+    expect(readTitle).not.toHaveBeenCalled()
+  })
+
   it('opens a different timeline when the title in its draggable row is clicked', async () => {
     const user = userEvent.setup()
     const session = sessions[1]

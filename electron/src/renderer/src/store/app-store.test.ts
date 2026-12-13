@@ -1172,6 +1172,79 @@ describe('instant new chat defaults', () => {
     expect(useAppStore.getState().creatingChat).toBe(false)
   })
 
+  it.each(['create', 'fork'])('opens a confirmed %s before the list returns without refreshing the previous panes', async action => {
+    const previous = useAppStore.getState()
+    const source = sessionFor('source')
+    const other = sessionFor('other')
+    const created = sessionFor('new-id')
+    const list = deferred<Session[]>()
+    const listStarted = deferred<void>()
+    const open = vi.fn(async (id: string) => snapshot(id, [eventFor(id, 1)]))
+    Object.defineProperty(window, 'agentsDock', { configurable: true, value: {
+      sessions: { [action]: async () => created, list: () => { listStarted.resolve(); return list.promise } },
+      preferences: { getScoped: async () => null, setScoped: async () => undefined },
+      timeline: { cached: async () => null, open, unsubscribe: async () => undefined }
+    } as unknown as AgentsDockAPI })
+    useAppStore.setState({
+      profiles: [profile], activeProfileId: profile.id, profileGeneration: 1, switchingProfileId: null,
+      sessions: [source, other], selectedSessionId: source.id, chatPanes: { primary: source.id, secondary: other.id },
+      focusedChatPane: 'primary', snapshots: {}, creatingChat: false, health: { ok: true }, runtimeCatalog: null,
+      activeSessionIds: new Set(), turnAdmissionTokens: {}, requestNewChat, selectSession, refreshSessions
+    })
+    try {
+      const state = useAppStore.getState()
+      const pending = action === 'create' ? state.requestNewChat() : state.forkSession(source.id)
+      await listStarted.promise
+      const panesBeforeList = useAppStore.getState().chatPanes
+      list.resolve([source, created, other])
+      await pending
+      await settleMicrotasks()
+      expect(panesBeforeList).toEqual({ primary: created.id, secondary: other.id })
+      expect(useAppStore.getState().sessions).toEqual([source, created, other])
+      expect(open.mock.calls.map(([id]) => id)).toEqual([created.id])
+
+      await useAppStore.getState().refreshSessions()
+      expect(open.mock.calls.map(([id]) => id)).toEqual([created.id, created.id, other.id])
+    } finally {
+      useAppStore.setState(previous)
+    }
+  })
+
+  it('ignores an older list that would remove a newer chat or undo its live title', async () => {
+    const first = sessionFor('first')
+    const second = sessionFor('second')
+    const renamed = { ...first, title: 'Live title' }
+    const older = deferred<Session[]>()
+    const newer = deferred<Session[]>()
+    Object.defineProperty(window, 'agentsDock', { configurable: true, value: {
+      sessions: { list: vi.fn().mockReturnValueOnce(older.promise).mockReturnValueOnce(newer.promise) }
+    } as unknown as AgentsDockAPI })
+    useAppStore.setState({ sessions: [], switchingProfileId: null })
+    const pendingFirst = refreshSessions(first)
+    const pendingSecond = refreshSessions(second)
+    newer.resolve([renamed, second])
+    await pendingSecond
+    older.resolve([first])
+    await pendingFirst
+    expect(useAppStore.getState().sessions).toEqual([renamed, second])
+  })
+
+  it('keeps the newer chat summary and timeline error when a background list fails', async () => {
+    const created = sessionFor('confirmed')
+    const live = { ...created, title: 'Already renamed' }
+    const list = deferred<Session[]>()
+    Object.defineProperty(window, 'agentsDock', { configurable: true, value: {
+      sessions: { list: () => list.promise }
+    } as unknown as AgentsDockAPI })
+    useAppStore.setState({ sessions: [live], switchingProfileId: null })
+    const pending = refreshSessions(created)
+    useAppStore.getState().setError('Could not load this chat')
+    list.reject(new Error('List failed'))
+    await pending
+    expect(useAppStore.getState().sessions).toEqual([live])
+    expect(useAppStore.getState().error).toBe('Could not load this chat')
+  })
+
   it('creates once from the last-opened chat location and saved runtime defaults', async () => {
     const stored = { version: 1, folder: 'Saved', cwd: '/work/saved', backend: 'claude', model: 'claude-sonnet', effort: 'high' }
     const created = deferred<Session>()

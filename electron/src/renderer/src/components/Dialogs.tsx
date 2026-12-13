@@ -3419,7 +3419,12 @@ export function SessionDialog({ mode }: { mode: 'newChat' | 'resume' }) {
       } else {
         trackEvent('chat_resumed')
       }
-      await useAppStore.getState().refreshSessions(); useAppStore.getState().setModal(mode, false); await useAppStore.getState().selectSession(session.id)
+      const current = useAppStore.getState()
+      if (current.switchingProfileId || current.activeProfileId !== state.activeProfileId || current.profileGeneration !== state.profileGeneration
+        || captureWorkspaceScope(current)?.serverIdentity !== preferenceScope?.serverIdentity) return
+      void current.refreshSessions(session)
+      current.setModal(mode, false)
+      await current.selectSession(session.id)
     } catch (error) { useAppStore.getState().setError(message(error)) } finally { setSaving(false) }
   }
   const modelOptions = runtimeCatalogOptions(catalog, backend, 'models', model, codex_provider)
@@ -3809,12 +3814,14 @@ export function ImportChatsDialog() {
     }
   }
 
-  const finishResumeById = async (sessionId: string, origin: ImportDialogScope, epoch: number) => {
-    await useAppStore.getState().refreshSessions()
+  const finishResumeById = async (resumed: Session | string, origin: ImportDialogScope, epoch: number) => {
+    // Bulk import only returns an ID. Selecting it needs the corresponding row.
+    if (typeof resumed === 'string') await useAppStore.getState().refreshSessions()
+    else void useAppStore.getState().refreshSessions(resumed)
     if (!currentImportDialogScope(origin, epoch, requestEpoch.current)) return
     setResumingById(false)
     useAppStore.getState().setModal('importChats', false)
-    await useAppStore.getState().selectSession(sessionId)
+    await useAppStore.getState().selectSession(typeof resumed === 'string' ? resumed : resumed.id)
   }
 
   const resumeMatch = async (match: ResumeByIdMatch) => {
@@ -3920,7 +3927,7 @@ export function ImportChatsDialog() {
       })
       if (!currentImportDialogScope(origin, epoch, requestEpoch.current)) return
       trackEvent('chat_resumed')
-      await finishResumeById(session.id, origin, epoch)
+      await finishResumeById(session, origin, epoch)
     } catch (error) {
       if (currentImportDialogScope(origin, epoch, requestEpoch.current)) setResumeError(message(error))
     } finally {

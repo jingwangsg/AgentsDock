@@ -1658,6 +1658,242 @@ async fn websocket_delete_burst_coalesces_and_clears_cached_timelines() {
 }
 
 #[tokio::test]
+async fn first_paint_does_not_wait_for_catalog_and_refresh_shares_the_original_response() {
+    let ready = Arc::new(tokio::sync::Notify::new());
+    let gate = ready.clone();
+    let gets = Arc::new(AtomicUsize::new(0));
+    let calls = gets.clone();
+    let app = Router::new()
+        .route("/api/health", get(|| async { Json(json!({"ok":true,"server_identity":"test"})) }))
+        .route("/api/sessions", get(|| async { Json(json!({"sessions":[{"id":"s"}]})) }))
+        .route("/api/runtime/catalog", get(move || {
+            let n = calls.fetch_add(1, Ordering::SeqCst);
+            let gate = gate.clone();
+            async move {
+                if n == 0 { gate.notified().await; }
+                Json(json!({"backends":{},"version":n}))
+            }
+        }));
+    let (_dir, state, server) = isolated_host(app).await;
+    let mut events = state.event_tx.subscribe();
+    let (boot, other) = tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::join!(dispatch_ipc(&state, "app:bootstrap", &[]), dispatch_ipc(&state, "app:bootstrap", &[]))
+    }).await.expect("the chat list is ready before model discovery");
+    let boot = boot.unwrap();
+    assert_eq!(other.unwrap()["sessions"], boot["sessions"]);
+    assert_eq!(gets.load(Ordering::SeqCst), 1);
+    assert_eq!(boot["sessions"][0]["id"], "s");
+    assert!(boot["runtimeCatalog"].is_null());
+    let refresh = dispatch_ipc(&state, "servers:refresh", &[]);
+    let read = dispatch_ipc(&state, "runtime:catalog", &[]);
+    tokio::pin!(refresh);
+    tokio::pin!(read);
+    assert!(tokio::time::timeout(Duration::from_millis(50), &mut refresh).await.is_err());
+    assert!(tokio::time::timeout(Duration::from_millis(50), &mut read).await.is_err());
+    ready.notify_one();
+    let updated = tokio::time::timeout(Duration::from_secs(2), refresh).await.unwrap().unwrap();
+    assert_eq!(updated["runtimeCatalog"]["version"], 0);
+    assert_eq!(read.await.unwrap(), updated["runtimeCatalog"]);
+    assert_eq!(gets.load(Ordering::SeqCst), 1);
+    let runtime = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            let packet = events.recv().await.unwrap();
+            if packet.name == "server:runtime" { break packet.payload; }
+        }
+    }).await.unwrap();
+    assert_eq!(runtime["profileGeneration"], boot["profileGeneration"]);
+    assert_eq!(runtime["runtimeCatalog"], updated["runtimeCatalog"]);
+    let (fast, second) = tokio::join!(
+        dispatch_ipc(&state, "app:bootstrap", &[]),
+        dispatch_ipc(&state, "app:bootstrap", &[]),
+    );
+    assert_eq!(fast.unwrap()["runtimeCatalog"]["version"], 1);
+    assert_eq!(second.unwrap()["runtimeCatalog"]["version"], 1);
+    assert_eq!(gets.load(Ordering::SeqCst), 2);
+    state.shutdown();
+    server.abort();
+}
+
+#[tokio::test]
+async fn slow_cold_switch_does_not_block_a_different_profile() {
+    let (_dir, state, server) = isolated_host(Router::new()).await;
+    let started = Arc::new(tokio::sync::Notify::new());
+    let signal = started.clone();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let gate = release.clone();
+    let (_b, b, b_server) = isolated_host(Router::new().route("/api/health", get(move || async move {
+        signal.notify_one();
+        gate.notified().await;
+        Json(json!({"ok":true,"server_identity":"b"}))
+    }))).await;
+    let (_c, c, c_server) = isolated_host(Router::new()
+        .route("/api/health", get(|| async { Json(json!({"ok":true,"server_identity":"c"})) }))
+        .route("/api/sessions", get(|| async { Json(json!({"sessions":[{"id":"c-chat"}]})) }))
+    ).await;
+    let add = |host: &DesktopHostState| state.upsert_profile(None, &json!({
+        "serverUrl":host.active_profile().unwrap().server_url,"accessToken":"test-token"
+    }), false).unwrap()["id"].clone();
+    let args = [add(&b)];
+    let slow = dispatch_ipc(&state, "servers:switch", &args);
+    tokio::pin!(slow);
+    tokio::select! {
+        _ = started.notified() => {}
+        _ = &mut slow => panic!("slow switch finished before its health response"),
+    }
+    let next = [add(&c)];
+    let result = tokio::time::timeout(Duration::from_secs(1), dispatch_ipc(&state, "servers:switch", &next))
+        .await.expect("a new profile must not wait for the previous connection").unwrap();
+    assert_eq!(result["activeProfileId"], next[0]);
+    assert_eq!(result["sessions"][0]["id"], "c-chat");
+    release.notify_one();
+    assert!(slow.await.is_err());
+    assert_eq!(state.active_profile_id(), next[0]);
+    for host in [&state, &b, &c] { host.shutdown(); }
+    for handle in [server, b_server, c_server] { handle.abort(); }
+}
+
+#[tokio::test]
+async fn changed_health_identity_releases_refresh_without_publishing_the_old_catalog() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let ready = gate.clone();
+    let app = Router::new()
+        .route("/api/health", get(|| async { Json(json!({"ok":true,"server_identity":"first"})) }))
+        .route("/api/runtime/catalog", get(move || async move {
+            gate.notified().await;
+            Json(json!({"backends":{},"version":"old"}))
+        }));
+    let (_dir, state, server) = isolated_host(app).await;
+    dispatch_ipc(&state, "app:bootstrap", &[]).await.unwrap();
+    let refresh = dispatch_ipc(&state, "servers:refresh", &[]);
+    tokio::pin!(refresh);
+    assert!(tokio::time::timeout(Duration::from_millis(50), &mut refresh).await.is_err());
+    state.set_runtime_health(&state.active_profile_id(), json!({"ok":true,"server_identity":"new"}));
+    ready.notify_one();
+    let response = tokio::time::timeout(Duration::from_secs(1), refresh).await.unwrap();
+    assert!(response.is_err());
+    state.shutdown();
+    server.abort();
+}
+
+#[tokio::test]
+async fn delayed_catalog_cannot_replace_a_manual_refresh_or_cross_a_profile_switch() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let ready = gate.clone();
+    let app = Router::new()
+        .route("/api/health", get(|| async { Json(json!({"ok":true,"server_identity":"test"})) }))
+        .route("/api/runtime/catalog", get(move |req: Request| {
+            let gate = gate.clone();
+            async move {
+                let manual = req.uri().query() == Some("refresh=true");
+                if !manual { gate.notified().await; }
+                Json(json!({"backends":{},"manual":manual}))
+            }
+        }));
+    let (_dir, state, server) = isolated_host(app).await;
+    let mut events = state.event_tx.subscribe();
+    let boot = tokio::time::timeout(Duration::from_secs(1), dispatch_ipc(&state, "app:bootstrap", &[]))
+        .await.unwrap().unwrap();
+    let checked = dispatch_ipc(&state, "runtime:catalog", &[json!(true)]).await.unwrap();
+    assert_eq!(checked["manual"], true);
+    ready.notify_one();
+    let updated = dispatch_ipc(&state, "servers:refresh", &[]).await.unwrap();
+    assert_eq!(updated["runtimeCatalog"], checked);
+    dispatch_ipc(&state, "app:bootstrap", &[]).await.unwrap();
+    state.switch_profile(boot["activeProfileId"].as_str().unwrap()).unwrap();
+    ready.notify_one();
+    assert!(tokio::time::timeout(Duration::from_millis(100), async {
+        loop {
+            if events.recv().await.unwrap().name == "server:runtime" { break; }
+        }
+    }).await.is_err());
+    state.shutdown();
+    server.abort();
+}
+
+#[tokio::test]
+async fn silent_quic_does_not_delay_http_sessions_or_repeat_requests_on_error() {
+    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = udp.local_addr().unwrap().port();
+    let gets = Arc::new(AtomicUsize::new(0));
+    let hits = gets.clone();
+    let app = Router::new()
+        .route("/api/health", get(move || async move {
+            Json(json!({"ok":true,"server_identity":"hub","capabilities":{"adk2_quic_v1":{
+                "available":true,"quic_port":port,"cert_fingerprint_sha256":"ab".repeat(32)
+            }}}))
+        }))
+        .route("/api/sessions", get(move || {
+            let attempt = hits.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if attempt == 0 {
+                    Json(json!({"sessions":[{"id":"current"}]})).into_response()
+                } else {
+                    StatusCode::UNAUTHORIZED.into_response()
+                }
+            }
+        }));
+    let (_dir, state, server) = isolated_host(app).await;
+    let pid = state.active_profile_id();
+    state.local_store.lock().upsert_session(&pid, &agentsdock_proto::Session {
+        id: "removed".into(), ..Default::default()
+    }).unwrap();
+    // A TCP-only tunnel can expose HTTP and advertise QUIC without forwarding any UDP.
+    for _ in 0..2 {
+        let boot = tokio::time::timeout(Duration::from_secs(1), dispatch_ipc(&state, "app:bootstrap", &[]))
+            .await.expect("healthy HTTP must not wait for the 1.5s QUIC handshake timeout").unwrap();
+        assert_eq!(boot["sessions"].as_array().unwrap().len(), 1);
+        assert_eq!(boot["sessions"][0]["id"], "current");
+    }
+    assert_eq!(gets.load(Ordering::SeqCst), 2);
+    state.shutdown();
+    server.abort();
+}
+
+#[tokio::test]
+async fn failed_http_fallback_does_not_discard_a_slow_authenticated_quic_snapshot() {
+    use agentsdock_server_rs::{RunningServer, ServerOptions};
+    let dir = tempfile::tempdir().unwrap();
+    let hub = RunningServer::start(ServerOptions {
+        bind_http: "127.0.0.1:0".parse().unwrap(),
+        bind_quic: "127.0.0.1:0".parse().unwrap(),
+        state_dir: dir.path().into(),
+        server_name: "test".into(),
+        auth_token: "test-token".into(),
+    }).await.unwrap();
+    let chat = hub.store.create_session(None, "current".into(), Backend::Codex, None, None, None, None).unwrap();
+    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    hub.store.set_quic_port(udp.local_addr().unwrap().port());
+    let health = hub.store.health_json().unwrap();
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let gate = resume.clone();
+    let target = hub.quic_addr;
+    // Gate the real QUIC handshake on the HTTP response so the order is deterministic.
+    let relay = tokio::spawn(async move {
+        gate.notified().await;
+        let mut buf = vec![0u8; 65536];
+        let (n, client) = udp.recv_from(&mut buf).await.unwrap();
+        udp.send_to(&buf[..n], target).await.unwrap();
+        loop {
+            let (n, from) = udp.recv_from(&mut buf).await.unwrap();
+            udp.send_to(&buf[..n], if from == target { client } else { target }).await.unwrap();
+        }
+    });
+    let app = Router::new()
+        .route("/api/health", get(move || async { Json(health) }))
+        .route("/api/sessions", get(move || {
+            resume.notify_one();
+            async { StatusCode::UNAUTHORIZED }
+        }));
+    let (_dir, state, server) = isolated_host(app).await;
+    let boot = dispatch_ipc(&state, "app:bootstrap", &[]).await.unwrap();
+    assert_eq!(boot["sessions"][0]["id"], chat.id);
+    state.shutdown();
+    server.abort();
+    relay.abort();
+    hub.shutdown();
+}
+
+#[tokio::test]
 async fn cold_quic_snapshot_prunes_absent_sqlite_sessions_without_tombstones() {
     use agentsdock_server_rs::{RunningServer, ServerOptions};
     let hub_dir = tempfile::tempdir().unwrap();

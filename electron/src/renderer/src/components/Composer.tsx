@@ -1594,8 +1594,10 @@ export const Composer = memo(function Composer({ dropActive = false, sessionId, 
               ...(backend === 'codex' && session.backend === 'codex' && session.codex_provider === 'custom' ? { codex_provider: 'custom' as const } : {}),
               system_prompt: null
             })
-            // load-bearing: the store refuses a same-server reference whose chat is not yet in its session list.
-            await useAppStore.getState().refreshSessions()
+            // A draft restored after leaving this chat can still reference the new agent.
+            if (profileIsActive(activeProfileId, profileGeneration) && activeIdentity(useAppStore.getState()) === serverIdentity) {
+              void useAppStore.getState().refreshSessions(created)
+            }
           }
           trackEvent('chat_created')
         } catch (error) {

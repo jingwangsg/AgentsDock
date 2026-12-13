@@ -113,6 +113,8 @@ pub struct LocalStore {
     /// Separate read-only WAL connection for file-backed DBs so concurrent HTTP & QUIC
     /// readers never block behind background writes or 1,000-agent event bursts.
     read_conn: Option<Mutex<Connection>>,
+    /// Substring searches can scan every chat. Leave the timeline reader available.
+    search_conn: Option<Mutex<Connection>>,
 }
 
 impl LocalStore {
@@ -390,9 +392,10 @@ impl LocalStore {
             }
         }
 
-        let read_conn = if path == ":memory:" {
-            None
-        } else {
+        let open_reader = || -> rusqlite::Result<Option<Mutex<Connection>>> {
+            if path == ":memory:" {
+                return Ok(None);
+            }
             let rc = Connection::open_with_flags(
                 path,
                 rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -401,17 +404,22 @@ impl LocalStore {
             rc.execute_batch(
                 "PRAGMA trusted_schema = OFF; PRAGMA query_only = ON; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -4000; PRAGMA busy_timeout = 5000;",
             )?;
-            Some(Mutex::new(rc))
+            Ok(Some(Mutex::new(rc)))
         };
 
         Ok(Self {
             conn: Mutex::new(conn),
-            read_conn,
+            read_conn: open_reader()?,
+            search_conn: open_reader()?,
         })
     }
 
     fn reader(&self) -> parking_lot::MutexGuard<'_, Connection> {
         self.read_conn.as_ref().unwrap_or(&self.conn).lock()
+    }
+
+    fn search_reader(&self) -> parking_lot::MutexGuard<'_, Connection> {
+        self.search_conn.as_ref().unwrap_or(&self.conn).lock()
     }
 
     // ---- Server Profiles ----
@@ -1344,8 +1352,10 @@ impl LocalStore {
             .map(|i| format!("?{}", i + 2))
             .collect::<Vec<_>>()
             .join(", ");
+        // Without this index, SQLite can scan every chat in session order to avoid
+        // sorting the handful of alerts needed during startup reconciliation.
         let sql = format!(
-            "SELECT json FROM events
+            "SELECT json FROM events INDEXED BY idx_events_profile_type
              WHERE profile_id = ?1 AND event_type IN ({})
              ORDER BY session_id ASC, seq ASC",
             placeholders
@@ -1646,7 +1656,7 @@ impl LocalStore {
         let mut unique: Vec<i64> = seqs.to_vec();
         unique.sort_unstable();
         unique.dedup();
-        let conn = self.reader();
+        let conn = self.search_reader();
         let mut out = Vec::with_capacity(unique.len());
         for chunk in unique.chunks(400) {
             let placeholders = (0..chunk.len())
@@ -1691,7 +1701,7 @@ impl LocalStore {
             return Ok(Vec::new());
         }
         let cap = limit.clamp(1, 5000) as i64;
-        let conn = self.reader();
+        let conn = self.search_reader();
 
         let fts_query: String = trimmed
             .split_whitespace()
@@ -3192,6 +3202,7 @@ mod tests {
         store.upsert_events("p1", &events).unwrap();
 
         // FTS5 search hits
+        assert_eq!(store.search_event_seqs("p1", "stateful zstd", None, 10).unwrap(), vec![("sess_1".into(), 1)]);
         let hits = store.search_fts("p1", "stateful zstd", None, 10).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].event_seq, 1);
@@ -3222,6 +3233,58 @@ mod tests {
         store.upsert_session("p2", &conflict).unwrap();
         let err = store.merge_namespace("p1", "p2").unwrap_err();
         assert!(matches!(err, CacheMergeError::SessionCollision(ids) if ids == vec!["sess_1"]));
+    }
+
+    #[test]
+    fn startup_alerts_keep_session_and_sequence_order_across_event_types() {
+        let store = LocalStore::open(":memory:").unwrap();
+        let raised = "emergency_alert_raised";
+        let acknowledged = "emergency_alert_acknowledged";
+        let events = [
+            ("b", 1, raised),
+            ("a", 1, raised),
+            ("a", 2, "assistant_text"),
+            ("a", 3, acknowledged),
+        ].map(|(sid, seq, kind)| Event {
+            id: format!("{sid}{seq}"),
+            session_id: sid.into(),
+            seq,
+            event_type: kind.into(),
+            ..Default::default()
+        });
+        store.upsert_events("p1", &events).unwrap();
+        store.upsert_events("p2", &events).unwrap();
+        let alerts = store.load_events_by_types("p1", &[raised, acknowledged]).unwrap();
+        assert_eq!(alerts.iter().map(|ev| ev.id.as_str()).collect::<Vec<_>>(), ["a1", "a3", "b1"]);
+    }
+
+    #[test]
+    fn history_search_can_run_while_the_timeline_reader_is_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalStore::open(dir.path().join("search.db").to_str().unwrap()).unwrap();
+        store.upsert_events("p1", &[Event {
+            id: "e1".into(),
+            seq: 1,
+            session_id: "s1".into(),
+            event_type: "assistant_text".into(),
+            text: Some("Fix 延迟问题 in SearchPicker".into()),
+            ..Default::default()
+        }]).unwrap();
+
+        std::thread::scope(|scope| {
+            let timeline = store.reader();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let db = &store;
+            scope.spawn(move || {
+                let hits = db.search_event_seqs("p1", "延迟", None, 40).unwrap();
+                let (session, seq) = &hits[0];
+                let events = db.load_events_by_seqs("p1", session, &[*seq]).unwrap();
+                let _ = tx.send(events);
+            });
+            let result = rx.recv_timeout(std::time::Duration::from_secs(2));
+            drop(timeline);
+            assert_eq!(result.expect("blocked by timeline reader")[0].id, "e1");
+        });
     }
 
     #[test]
@@ -3257,8 +3320,8 @@ mod tests {
                 .unwrap();
             assert_eq!(journal.to_ascii_lowercase(), "wal");
         }
-        {
-            let rc = store.read_conn.as_ref().unwrap().lock();
+        for rc in [&store.read_conn, &store.search_conn] {
+            let rc = rc.as_ref().unwrap().lock();
             let trusted: i64 = rc
                 .query_row("PRAGMA trusted_schema", [], |r| r.get(0))
                 .unwrap();

@@ -3847,7 +3847,7 @@ export class AppService {
     const revision = this.sessionMembershipRevision
     const response = await scope.client.forkSession(sessionId)
     this.assertCurrentScope(scope)
-    // The renderer refreshes the list after a fork before selecting the new chat.
+    // The renderer reconciles the list in the background after a fork.
     if (revision !== this.sessionMembershipRevision) return response.session
     this.replaceSessionList(scope, response.sessions ?? insertAfter(this.sessions, response.session, sessionId))
     this.cache.putSessions(scope.namespace, this.sessions)

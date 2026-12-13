@@ -39,6 +39,8 @@ interface DropIndicator { id: string; placement: 'before' | 'after' | 'inside' }
 interface DragItemData { type: 'session' | 'folder'; label?: string; section?: string }
 
 export const SIDEBAR_LONG_PRESS = { delay: 280, tolerance: 6 } as const
+// New options invalidate dnd-kit's context and re-render every draggable row, even through memo.
+const SIDEBAR_POINTER_OPTIONS = { activationConstraint: SIDEBAR_LONG_PRESS }
 /** Pixels a subfolder's header and rows are indented for each level below the top level. */
 const SUBFOLDER_INDENT = 12
 
@@ -96,7 +98,7 @@ export function Sidebar({ hidden = false }: { hidden?: boolean }) {
   const sidebarScrollTop = useRef(0)
   const sidebarScrollingUntil = useRef(0)
   const sidebarScrollTimer = useRef<number | null>(null)
-  const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: SIDEBAR_LONG_PRESS }))
+  const sensors = useSensors(useSensor(PointerSensor, SIDEBAR_POINTER_OPTIONS))
   const visibleGroupChats = useMemo(
     () => groupChats.filter(group => groupVisibleForServer(group, serverIdentity)),
     [groupChats, serverIdentity]

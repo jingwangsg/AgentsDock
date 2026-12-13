@@ -293,7 +293,7 @@ interface AppState {
   attachPathsForSession(sessionId: string, files: NativeFileRef[]): Promise<boolean>
   addExistingUploadsForSession(sessionId: string, files: AgentFile[]): boolean
   removeUploadForSession(sessionId: string, fileId: string): void
-  refreshSessions(): Promise<void>
+  refreshSessions(created?: Session): Promise<void>
   rememberRemoteChatTitles(servers: readonly CrossServerChats[]): void
   requestNewChat(preset?: { folder: string; backend: Backend }): Promise<void>
   updateSession(
@@ -2344,16 +2344,24 @@ export const useAppStore = create<AppState>((set, get) => ({
   rememberRemoteChatTitles(servers) {
     set(state => ({ remoteChatTitles: { ...state.remoteChatTitles, ...remoteChatTitlesFrom(servers) } }))
   },
-  async refreshSessions() {
+  async refreshSessions(created) {
     if (get().switchingProfileId) return
     const scope = captureProfileScope(get())
+    // Selection requires a listed chat. A live summary may have beaten the create response.
+    if (created && !get().sessions.some(session => session.id === created.id)) {
+      set(state => ({ sessions: [created, ...state.sessions] }))
+    }
+    const before = get().sessions
     try {
       const incoming = applyPendingSessionPatches(await window.agentsDock.sessions.list())
       if (!profileScopeMatches(scope, get())) return
+      // A background list must not erase a confirmed chat or supersede a newer live update.
+      if (created && (get().sessions !== before || !incoming.some(session => session.id === created.id))) return
       set(state => {
         const sessions = reconcileSessions(state.sessions, incoming)
         return sessions === state.sessions ? state : { sessions }
       })
+      if (created) return
       // Only a server that has reported a tab revision has tabs to re-read; older servers have no tab endpoint.
       if (get().surfacesRevision !== undefined || get().health?.surfaces_revision !== undefined) void get().refreshSurfaces()
       // The sidebar refresh is the single full refresh: after the list is
@@ -2362,7 +2370,11 @@ export const useAppStore = create<AppState>((set, get) => ({
       const { chatPanes } = get()
       const openPanes = [chatPanes.primary, chatPanes.secondary].filter((id): id is string => Boolean(id))
       await Promise.all(openPanes.map(id => get().reloadSession(id)))
-    } catch (error) { if (profileScopeMatches(scope, get())) set({ error: errorMessage(error) }) }
+    } catch (error) {
+      if (!profileScopeMatches(scope, get())) return
+      if (created) logTimelineSelection('background session list failed', { sessionId: created.id, error: errorMessage(error) })
+      else set({ error: errorMessage(error) })
+    }
   },
 
   async requestNewChat(preset) {
@@ -2441,8 +2453,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         setWorkspacePreference(preferenceScope, directChatPlaceholderKey(session.id), directChatPlaceholderMarker(session))
       ]).catch(() => undefined)
       if (!workspaceScopeMatches(preferenceScope, get()) || !profileScopeMatches(profileScope, get())) return
-      await get().refreshSessions()
-      if (!workspaceScopeMatches(preferenceScope, get()) || !profileScopeMatches(profileScope, get())) return
+      void get().refreshSessions(session)
       await get().selectSession(session.id)
     } catch (error) {
       if (workspaceScopeMatches(preferenceScope, get()) && profileScopeMatches(profileScope, get())) set({ error: errorMessage(error) })
@@ -2693,8 +2704,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       const session = await window.agentsDock.sessions.fork(sessionId)
       trackEvent('chat_forked')
       if (!profileScopeMatches(scope, get())) return
-      await get().refreshSessions()
-      if (!profileScopeMatches(scope, get())) return
+      void get().refreshSessions(session)
       await get().selectSession(session.id)
     } catch (error) { if (profileScopeMatches(scope, get())) set({ error: forkErrorMessage(error) }) }
   },

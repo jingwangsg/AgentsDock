@@ -6,7 +6,7 @@ use agentsdock_core::sync::DualTransportClient;
 use agentsdock_proto::model::{BandwidthMode, ServerProfile, Session, TransportKind};
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{future::BoxFuture, FutureExt, SinkExt, StreamExt};
 use parking_lot::{Mutex, RwLock};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
@@ -164,6 +164,7 @@ pub struct ProfileRuntime {
     pub sessions: Vec<Value>,
     pub jobs: Vec<Value>,
     pub runtime_catalog: Option<Value>,
+    pending_catalog: Option<watch::Sender<()>>,
     pub folder_order: Vec<String>,
     pub shared_folder_order: bool,
     pub skeleton_events_supported: bool,
@@ -283,6 +284,7 @@ pub struct DesktopHostState {
     terminals: Mutex<HashMap<String, ActiveTerminal>>,
     ports: Mutex<HashMap<String, ActivePortTunnel>>,
     hub_ws_abort: Mutex<Option<tokio::task::AbortHandle>>,
+    startup: tokio::sync::Mutex<()>,
     runtime_retry_abort: Mutex<Option<tokio::task::AbortHandle>>,
     chat_warmer_abort: Mutex<Option<tokio::task::AbortHandle>>,
     session_streams: Mutex<HashMap<String, LiveSessionStream>>,
@@ -437,6 +439,7 @@ impl DesktopHostState {
             terminals: Mutex::new(HashMap::new()),
             ports: Mutex::new(HashMap::new()),
             hub_ws_abort: Mutex::new(None),
+            startup: tokio::sync::Mutex::new(()),
             runtime_retry_abort: Mutex::new(None),
             chat_warmer_abort: Mutex::new(None),
             session_streams: Mutex::new(HashMap::new()),
@@ -946,6 +949,7 @@ impl DesktopHostState {
                 rt.session_prefetch_supported = false;
                 rt.quic_consecutive_failures = 0;
                 rt.quic_backoff_until = None;
+                rt.pending_catalog = None;
                 rt.last_bootstrap_at = None;
                 rt.last_remotes_reconciled_at = None;
                 rt.connection_state = "connecting".to_string();
@@ -965,10 +969,17 @@ impl DesktopHostState {
         Ok(self.public_profile(&prof))
     }
 
-    fn abort_profile_scoped_streams(&self) {
+    fn abort_runtime_refresh(&self) {
+        for rt in self.runtimes.write().values_mut() {
+            rt.pending_catalog = None;
+        }
         if let Some(old) = self.runtime_retry_abort.lock().take() {
             old.abort();
         }
+    }
+
+    fn abort_profile_scoped_streams(&self) {
+        self.abort_runtime_refresh();
         if let Some(old) = self.hub_ws_abort.lock().take() {
             old.abort();
         }
@@ -2724,6 +2735,67 @@ impl DesktopHostState {
         Ok(assemble_canvas_page(&shell, &vendor, javascript, &state, theme))
     }
 
+    pub(crate) async fn pending_catalog(&self, profile: &StoredProfile, gen: u64) -> Result<Option<Value>> {
+        let pending = self.runtimes.read().get(&profile.id)
+            .filter(|rt| rt.last_bootstrap_gen == gen)
+            .and_then(|rt| rt.pending_catalog.as_ref().map(watch::Sender::subscribe));
+        let Some(mut pending) = pending else { return Ok(None) };
+        // A refresh may otherwise return a null catalog after the renderer saw server:runtime.
+        let _ = pending.changed().await;
+        if self.profile_generation() != gen || !self.endpoint_matches(profile) {
+            return Err(anyhow!("Server changed during model discovery"));
+        }
+        let runtimes = self.runtimes.read();
+        let rt = runtimes.get(&profile.id).ok_or_else(|| anyhow!("Server removed during model discovery"))?;
+        if rt.health.as_ref().and_then(|h| h["server_identity"].as_str()).is_some_and(|id| Some(id) != profile.server_identity.as_deref()) {
+            return Err(anyhow!("Server changed during model discovery"));
+        }
+        Ok(Some(rt.runtime_catalog.clone().unwrap_or(Value::Null)))
+    }
+
+    pub(crate) fn accept_runtime_catalog(&self, profile: &StoredProfile, catalog: &Value) {
+        let mut runtimes = self.runtimes.write();
+        if let Some(rt) = runtimes.get_mut(&profile.id) {
+            if rt.pending_catalog.take().is_some() {
+                rt.last_bootstrap_at = Some(Instant::now());
+            }
+            rt.runtime_catalog = Some(catalog.clone());
+        }
+    }
+
+    fn cached_bootstrap(&self) -> Option<Value> {
+        const BOOTSTRAP_COALESCE_WINDOW: Duration = Duration::from_millis(2500);
+        let pid = self.active_profile_id();
+        let gen = self.profile_generation();
+        let (health, sessions, jobs, catalog, order, shared) = {
+            let runtimes = self.runtimes.read();
+            let rt = runtimes.get(&pid)?;
+            if rt.last_bootstrap_gen != gen || (rt.pending_catalog.is_none() && rt.last_bootstrap_at?.elapsed() >= BOOTSTRAP_COALESCE_WINDOW) {
+                return None;
+            }
+            (rt.health.clone()?, rt.sessions.clone(), rt.jobs.clone(), rt.runtime_catalog.clone(),
+                rt.folder_order.clone(), rt.shared_folder_order)
+        };
+        let selected = self.selected_session_id.read().clone();
+        Some(json!({
+            "storageFull": false,
+            "settings": self.public_settings(),
+            "mailHints": Value::Null,
+            "health": health,
+            "sessions": sessions,
+            "jobs": jobs,
+            "runtimeCatalog": catalog,
+            "selectedSessionId": selected,
+            "folderOrder": order,
+            "sharedFolderOrder": shared,
+            "collapsedFolders": self.get_scoped_preference(&pid, "collapsedFolders", json!([])),
+            "archivedCollapsed": true,
+            "activeProfileId": pid,
+            "profiles": self.public_profiles(),
+            "profileGeneration": gen,
+        }))
+    }
+
     /// Sync the active profile via ADK2 QUIC (falling back to HTTP `/api/sessions?summary=true`)
     /// and populate `ProfileBootstrapPayload` matching `electron/src/shared/types.ts`.
     pub async fn bootstrap_active(self: &Arc<Self>) -> Result<Value> {
@@ -2734,7 +2806,32 @@ impl DesktopHostState {
         self: &Arc<Self>,
         allow_recent_coalesce: bool,
     ) -> Result<Value> {
-        const BOOTSTRAP_COALESCE_WINDOW: Duration = Duration::from_millis(2500);
+        if allow_recent_coalesce {
+            self.pending_catalog(&self.active_profile()?, self.profile_generation()).await?;
+            if let Some(snapshot) = self.cached_bootstrap() {
+                return Ok(snapshot);
+            }
+        }
+        self.bootstrap_profile(false).await
+    }
+
+    pub(crate) async fn bootstrap_window(self: &Arc<Self>) -> Result<Value> {
+        // Two WebViews can start together. A switch to another server must never wait on this lock.
+        let started = Instant::now();
+        let _startup = self.startup.lock().await;
+        let pid = self.active_profile_id();
+        let shared = self.runtimes.read().get(&pid).is_some_and(|rt| {
+            rt.pending_catalog.is_some() || rt.last_bootstrap_at.is_some_and(|at| at >= started)
+        });
+        if shared {
+            if let Some(snapshot) = self.cached_bootstrap() {
+                return Ok(snapshot);
+            }
+        }
+        self.bootstrap_profile(true).await
+    }
+
+    pub(crate) async fn bootstrap_profile(self: &Arc<Self>, defer_catalog: bool) -> Result<Value> {
         const REMOTES_RECONCILE_TTL: Duration = Duration::from_secs(15);
         const QUIC_BACKOFF_INITIAL_SECS: u64 = 30;
         const QUIC_BACKOFF_MAX_SECS: u64 = 300;
@@ -2742,52 +2839,6 @@ impl DesktopHostState {
         let mut profile = self.active_profile()?;
         let pid = profile.id.clone();
         let gen = self.profile_generation();
-
-        // Coalesce the renderer's immediate post-bootstrap/post-switch `servers:refresh`
-        // call when a healthy bootstrap for this exact `(profile_id, generation)` just completed,
-        // avoiding a 2x network round-trip storm and hub WS teardown/reconnect.
-        if allow_recent_coalesce {
-            let cached_boot = {
-                let rts = self.runtimes.read();
-                rts.get(&pid).and_then(|rt| {
-                    let recent = rt.last_bootstrap_gen == gen
-                        && rt.health.is_some()
-                        && rt.last_bootstrap_at.is_some_and(|t| t.elapsed() < BOOTSTRAP_COALESCE_WINDOW);
-                    if !recent {
-                        return None;
-                    }
-                    Some((
-                        rt.health.clone(),
-                        rt.sessions.clone(),
-                        rt.jobs.clone(),
-                        rt.runtime_catalog.clone(),
-                        rt.folder_order.clone(),
-                        rt.shared_folder_order,
-                    ))
-                })
-            };
-            if let Some((health, sessions, jobs, runtime_catalog, folder_order, shared_folder_order)) = cached_boot {
-                let collapsed = self.get_scoped_preference(&pid, "collapsedFolders", json!([]));
-                let selected = self.selected_session_id.read().clone();
-                return Ok(json!({
-                    "storageFull": false,
-                    "settings": self.public_settings(),
-                    "mailHints": Value::Null,
-                    "health": health,
-                    "sessions": sessions,
-                    "jobs": jobs,
-                    "runtimeCatalog": runtime_catalog,
-                    "selectedSessionId": selected,
-                    "folderOrder": folder_order,
-                    "sharedFolderOrder": shared_folder_order,
-                    "collapsedFolders": collapsed,
-                    "archivedCollapsed": true,
-                    "activeProfileId": pid,
-                    "profiles": self.public_profiles(),
-                    "profileGeneration": gen,
-                }));
-            }
-        }
 
         let _interactive_guard = self.begin_interactive_op();
         let is_remote_proxy = profile.server_url.contains("/api/remote/");
@@ -2824,6 +2875,18 @@ impl DesktopHostState {
         let mut skeleton_events_supported = false;
         let mut session_prefetch_supported = false;
 
+        let catalog = async {
+            let state = Arc::clone(self);
+            let id = pid.clone();
+            let mut fetch = async move {
+                state.hub_json_revalidated(Some(&id), "/api/runtime/catalog", HubAuthMode::Bearer).await.ok()
+            }.boxed();
+            if defer_catalog {
+                // Preserve fast catalogs in the first payload. Slow CLI discovery can finish after first paint.
+                return tokio::time::timeout(Duration::from_millis(100), &mut fetch).await.map_err(|_| fetch);
+            }
+            Ok(fetch.await)
+        };
         let (sessions_json, synced_lsn, quic_succeeded, quic_failed, jobs_res, folder_res, catalog_res) =
             if is_remote_proxy {
                 // load-bearing: Hub-proxied `/api/remote/*` profiles never do loopback token
@@ -2842,7 +2905,7 @@ impl DesktopHostState {
                     self.hub_json_revalidated(Some(&pid), "/api/sessions?summary=true", HubAuthMode::Bearer),
                     self.hub_json_revalidated(Some(&pid), "/api/jobs", HubAuthMode::Bearer),
                     self.hub_json_revalidated(Some(&pid), "/api/folders/order", HubAuthMode::Bearer),
-                    self.hub_json_revalidated(Some(&pid), "/api/runtime/catalog", HubAuthMode::Bearer),
+                    catalog,
                     remotes_fut,
                 );
                 match health_res {
@@ -3000,6 +3063,12 @@ impl DesktopHostState {
                 // 2. Concurrently fetch sessions (ADK2 QUIC delta or ETag-revalidated HTTP summary),
                 //    jobs, folder order, runtime catalog, and (when due) hub remote registry.
                 let sessions_fut = async {
+                    let http = async {
+                        self.hub_json_revalidated(Some(&pid), "/api/sessions?summary=true", HubAuthMode::Bearer)
+                            .await.ok().and_then(|v| v["sessions"].as_array().cloned())
+                    };
+                    tokio::pin!(http);
+                    let mut http_failed = false;
                     let mut sessions_json: Vec<Value> = Vec::new();
                     let mut synced_lsn = prev_lsn;
                     let mut quic_failed = false;
@@ -3020,11 +3089,26 @@ impl DesktopHostState {
                                 preferred_transport: TransportKind::Adk2Quic,
                                 bandwidth_mode: BandwidthMode::Auto,
                             };
-                            match self
-                                .quic_client
-                                .sync_quic_delta_any_addr(&core_profile, qaddr, prev_lsn, Vec::new())
-                                .await
-                            {
+                            // A TCP-only tunnel still advertises the Hub's UDP port. Give fast QUIC
+                            // a head start, then let either transport succeed without issuing two GETs.
+                            const QUIC_HEAD_START: Duration = Duration::from_millis(250);
+                            let quic = self.quic_client.sync_quic_delta_any_addr(&core_profile, qaddr, prev_lsn, Vec::new());
+                            tokio::pin!(quic);
+                            let result = tokio::select! {
+                                biased;
+                                result = &mut quic => result,
+                                rows = async {
+                                    tokio::time::sleep(QUIC_HEAD_START).await;
+                                    http.as_mut().await
+                                } => {
+                                    if rows.is_some() {
+                                        return (rows, prev_lsn, false, true);
+                                    }
+                                    http_failed = true;
+                                    quic.await
+                                }
+                            };
+                            match result {
                                 Ok((_addr, delta)) => {
                                     quic_succeeded = true;
                                     synced_lsn = delta.server_global_lsn;
@@ -3070,9 +3154,10 @@ impl DesktopHostState {
                     let sessions_json = if quic_succeeded {
                         // LSN zero is an authoritative full snapshot with no deletion tombstones.
                         Some(sessions_json)
+                    } else if http_failed {
+                        None
                     } else {
-                        self.hub_json_revalidated(Some(&pid), "/api/sessions?summary=true", HubAuthMode::Bearer)
-                            .await.ok().and_then(|v| v["sessions"].as_array().cloned())
+                        http.await
                     };
                     (sessions_json, synced_lsn, quic_succeeded, quic_failed)
                 };
@@ -3092,7 +3177,7 @@ impl DesktopHostState {
                         sessions_fut,
                         self.hub_json_revalidated(Some(&pid), "/api/jobs", HubAuthMode::Bearer),
                         self.hub_json_revalidated(Some(&pid), "/api/folders/order", HubAuthMode::Bearer),
-                        self.hub_json_revalidated(Some(&pid), "/api/runtime/catalog", HubAuthMode::Bearer),
+                        catalog,
                         remotes_fut,
                     );
                 (sessions_json, synced_lsn, quic_succeeded, quic_failed, jobs_res, folder_res, catalog_res)
@@ -3113,12 +3198,20 @@ impl DesktopHostState {
                 (serde_json::from_value::<Vec<String>>(saved).unwrap_or_default(), false)
             }
         };
-        let runtime_catalog = catalog_res.ok();
+        let (runtime_catalog, pending) = match catalog_res {
+            Ok(cat) => (cat, None),
+            Err(fetch) if health.is_none() => (fetch.await, None),
+            Err(mut fetch) => match fetch.as_mut().now_or_never() {
+                Some(cat) => (cat, None),
+                None => (None, Some(fetch)),
+            },
+        };
         if self.profile_generation() != gen || self.active_profile_id() != pid {
             return Err(anyhow!("Server changed during bootstrap"));
         }
         self.apply_session_list(&pid, session_revision, sessions_json, Some(synced_lsn));
 
+        let (catalog_done, catalog_waiter) = watch::channel(());
         let conn_state = if health.is_some() { "online" } else { "cached" }.to_string();
         let last_conn_error = if health.is_some() {
             None
@@ -3147,6 +3240,7 @@ impl DesktopHostState {
                 rt.quic_backoff_until = Some(Instant::now() + Duration::from_secs(secs));
             }
             rt.jobs = jobs.clone();
+            rt.pending_catalog = pending.as_ref().map(|_| catalog_done);
             rt.runtime_catalog = runtime_catalog.clone();
             rt.folder_order = folder_order.clone();
             rt.shared_folder_order = shared_folder_order;
@@ -3170,7 +3264,8 @@ impl DesktopHostState {
         self.emit("server:connection", conn_payload);
         self.emit_profiles_snapshot();
         self.spawn_hub_event_stream();
-        self.schedule_single_degraded_runtime_recheck(&pid, gen, server_identity.clone(), health.is_some(), runtime_catalog.as_ref());
+        self.schedule_single_degraded_runtime_recheck(&pid, gen, server_identity.clone(), health.is_some(),
+            runtime_catalog.as_ref(), pending.map(|fetch| (fetch, catalog_waiter)));
         if health.is_some() && session_prefetch_supported {
             self.spawn_chat_warmer();
         }
@@ -3669,6 +3764,7 @@ impl DesktopHostState {
         server_identity: Option<String>,
         connected: bool,
         runtime_catalog: Option<&Value>,
+        pending: Option<(BoxFuture<'static, Option<Value>>, watch::Receiver<()>)>,
     ) {
         if let Some(old) = self.runtime_retry_abort.lock().take() {
             old.abort();
@@ -3676,7 +3772,7 @@ impl DesktopHostState {
         if !connected {
             return;
         }
-        let needs_recheck = match runtime_catalog {
+        let needs_recheck = |catalog: Option<&Value>| match catalog {
             None => true,
             Some(cat) => cat
                 .get("backends")
@@ -3692,12 +3788,37 @@ impl DesktopHostState {
                     })
                 }),
         };
-        if !needs_recheck {
+        if !needs_recheck(runtime_catalog) {
             return;
         }
         let state = Arc::clone(self);
         let pid = profile_id.to_string();
         let handle = tokio::spawn(async move {
+            if let Some((fetch, mut waiter)) = pending {
+                // A newer bootstrap, manual recheck or endpoint change drops the sole sender.
+                let catalog = tokio::select! {
+                    biased;
+                    _ = waiter.changed() => return,
+                    result = fetch => result,
+                };
+                {
+                    let mut runtimes = state.runtimes.write();
+                    let Some(rt) = runtimes.get_mut(&pid) else { return };
+                    if waiter.has_changed().is_err() { return; }
+                    rt.pending_catalog = None;
+                    if state.profile_generation() != profile_gen || rt.health.as_ref()
+                        .and_then(|h| h["server_identity"].as_str()).is_some_and(|id| Some(id) != server_identity.as_deref()) { return; }
+                    if let Some(cat) = &catalog {
+                        rt.runtime_catalog = Some(cat.clone());
+                        state.emit("server:runtime", json!({
+                            "profileId": pid, "profileGeneration": profile_gen,
+                            "serverIdentity": server_identity, "runtimeCatalog": cat,
+                        }));
+                    }
+                    rt.last_bootstrap_at = Some(Instant::now());
+                }
+                if !needs_recheck(catalog.as_ref()) { return; }
+            }
             tokio::time::sleep(Duration::from_millis(5500)).await;
             if state.profile_generation() != profile_gen || state.active_profile_id() != pid {
                 return;
@@ -6238,9 +6359,7 @@ impl DesktopHostState {
     pub fn shutdown(&self) {
         self.quic_client.close_all_quic();
         self.browser_proxy.dispose_all();
-        if let Some(h) = self.runtime_retry_abort.lock().take() {
-            h.abort();
-        }
+        self.abort_runtime_refresh();
         if let Some(h) = self.hub_ws_abort.lock().take() {
             h.abort();
         }

@@ -814,7 +814,7 @@ pub async fn dispatch_ipc(state: &Arc<DesktopHostState>, channel: &str, args: &[
 async fn dispatch_servers_and_hub(state: &Arc<DesktopHostState>, channel: &str, args: &[Value]) -> Result<Value> {
     match channel {
         // ── Bootstrap, Language, Updates & Servers ──────────────────────────────────────────
-        "app:bootstrap" => state.bootstrap_active().await,
+        "app:bootstrap" => state.bootstrap_window().await,
         "language:get" => Ok(state.language_snapshot()),
         "language:set" => Ok(state.set_language(arg_str(args, 0))),
         "native:retry-storage" => Ok(json!(true)),
@@ -1037,7 +1037,7 @@ async fn dispatch_servers_and_hub(state: &Arc<DesktopHostState>, channel: &str, 
         }
         "servers:switch" => {
             let _ = state.switch_profile(arg_str(args, 0))?;
-            state.bootstrap_active().await
+            state.bootstrap_profile(!arg_bool(args, 1)).await
         }
         "servers:refresh" => state.bootstrap_active_with_options(true).await,
         "servers:restart-status" => {
@@ -4230,7 +4230,19 @@ async fn dispatch_providers_and_collab(state: &Arc<DesktopHostState>, channel: &
             } else {
                 ""
             };
-            state.hub_json(None, Method::GET, &format!("/api/runtime/catalog{q}"), None, HubAuthMode::Bearer).await
+            let gen = state.profile_generation();
+            let profile = state.bound_profile(&state.active_profile_id())?;
+            if !refresh {
+                if let Some(catalog) = state.pending_catalog(&profile, gen).await? {
+                    return if catalog.is_null() { Err(anyhow!("Runtime catalog unavailable")) } else { Ok(catalog) };
+                }
+            }
+            let catalog = state.hub_json(Some(&profile.id), Method::GET, &format!("/api/runtime/catalog{q}"), None, HubAuthMode::Bearer).await?;
+            if state.profile_generation() != gen || !state.endpoint_matches(&profile) {
+                return Err(anyhow!(STALE_WORKSPACE_SCOPE_ERROR));
+            }
+            state.accept_runtime_catalog(&profile, &catalog);
+            Ok(catalog)
         }
         "runtime:usage" => {
             let pid = scope_profile_id(args, 0);
