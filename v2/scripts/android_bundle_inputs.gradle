@@ -1,0 +1,23 @@
+import java.security.MessageDigest
+
+// Expo prebuild regenerates android/app. Declare the missing inputs on the actual
+// React Native bundle task so its normal output checks still handle deleted files.
+gradle.beforeProject { project ->
+    if (project.path != ':app') return
+    def mobile = project.rootDir.parentFile
+    project.tasks.matching { it.name == 'createBundleSideloadReleaseJsAndAssets' }.configureEach { task ->
+        task.inputs.files(project.fileTree(mobile) {
+            include 'app.json', 'app.config.*', 'package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml',
+                    'tsconfig.json', 'metro.config.*', 'babel.config.*', '.env', '.env.*',
+                    'assets/**', 'src/**', 'patches/**', 'modules/*/package.json', 'modules/*/src/**',
+                    'node_modules/.modules.yaml'
+        }).withPropertyName('agentsDockBundleFiles')
+
+        // Only persist a digest: a personal Expo build may inline a Hub token.
+        def env = System.getenv().findAll { name, value ->
+            name.startsWith('EXPO_') || name in ['NODE_ENV', 'BABEL_ENV', 'NODE_TEST_CONTEXT']
+        }.sort()
+        def digest = MessageDigest.getInstance('SHA-256').digest(groovy.json.JsonOutput.toJson(env).getBytes('UTF-8'))
+        task.inputs.property('agentsDockBundleEnvironment', digest.encodeHex().toString())
+    }
+}

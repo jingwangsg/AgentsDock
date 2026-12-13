@@ -179,6 +179,22 @@ Use a simulator or your own signing configuration. Read the
 device: using the existing bundle identifier can replace your installed app.
 Android development requires the Android toolchain.
 
+### Fast local Rust builds
+
+Run the command for the component you changed from the repository root.
+
+| Component | Local development command | Output |
+|---|---|---|
+| Rust server | `cargo build --manifest-path v2/Cargo.toml --profile fast -p agentsdock-server-rs` | `v2/target/fast/agentsdock-server-rs` |
+| [macOS WKWebView](electron/README.md) | `./v2/scripts/build_macos.sh --fast` | App and PKG in `v2/dist/fast/` |
+| [Android ARM64](mobile-react/README.md) | `./v2/scripts/build_android.sh --fast` | APK in `v2/dist/fast/` |
+
+The first build populates separate caches. Later Rust edits use incremental
+compilation with optimization and LTO disabled. The resulting binaries can be
+larger and slower at runtime. For distribution or performance measurements,
+use the original client commands without `--fast` and build the server with
+`--release`. Fast clients use the same app identifiers as the regular builds.
+
 ### Website
 
 The product site is plain HTML, CSS, and JavaScript. With Python 3 installed,

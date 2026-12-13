@@ -1,5 +1,11 @@
 # Public development log
 
+## 2026-12-13 — Incremental local builds
+
+- The Android and macOS scripts accept `--fast` for local iteration. The Rust server uses `--profile fast`. Development packages use separate output directories and larger, unoptimized Rust binaries. The default commands retain release optimization and package validation.
+- The desktop build checks the renderer inputs and output, reuses Swift build products and relinks when the Rust archive changes. Android tracks app configuration, assets, dependency metadata and Expo environment changes. The Android and desktop Cargo builds can run concurrently.
+- Tested both modes locally, including source and configuration changes, a signed Android installation over the fast variant, and macOS package startup, reopen and failure detection against isolated Rust servers. No update was published.
+
 ## 2026-12-13 — Faster model selection and reliable Cursor tool calls
 
 - Android build 208 displays saved model and reasoning choices from the selected server while checking for updates. Opening the picker shares the connection's catalog request. Retry and Recheck still request fresh discovery. Saved choices do not supply login status or permissions.

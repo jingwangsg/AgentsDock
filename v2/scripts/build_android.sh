@@ -2,23 +2,32 @@
 # Builds the Android APK (Rust JNI core + mobile-react UI):
 #   v2/dist/AgentsDock-2.0.0-android-arm64.apk
 #
-# Usage: v2/scripts/build_android.sh [--bump]
+# Usage: v2/scripts/build_android.sh [--fast] [--bump]
+#   --fast   Incremental local Rust build. Keep its APK and JNI library under v2/dist/fast.
 #   --bump   Increment mobile-react/app.json expo.android.versionCode and its two contract tests.
 #   BUILD_SO_ONLY=1  Only cross-compile and verify libagentsdock_core.so.
 set -euo pipefail
 
 BUMP=0
-case "${1:-}" in
-  '') ;;
-  --bump) BUMP=1 ;;
-  *) echo "Usage: $0 [--bump]" >&2; exit 2 ;;
-esac
+PROFILE=release-client
+for arg in "$@"; do
+  case "$arg" in
+    --fast) PROFILE=fast-client ;;
+    --bump) BUMP=1 ;;
+    *) echo "Usage: $0 [--fast] [--bump]" >&2; exit 2 ;;
+  esac
+done
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 MOBILE="$ROOT/../mobile-react"
 GRADLE_FILE="$MOBILE/android/app/build.gradle"
 TESTS=(tests/android-platform-contract.test.mjs tests/android-updater-contract.test.mjs)
 DIST="$ROOT/dist"
+JNI_DIR="$MOBILE/modules/agentsdock-rust-core/android/src/main/jniLibs"
+if [[ "$PROFILE" == fast-client ]]; then
+  DIST="$DIST/fast"
+  JNI_DIR="$DIST/jniLibs"
+fi
 APK_OUT="$DIST/AgentsDock-2.0.0-android-arm64.apk"
 
 CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
@@ -31,7 +40,9 @@ export PATH="${CARGO_HOME_DIR}/bin:/opt/homebrew/bin:$JAVA_HOME/bin:$ANDROID_HOM
 NDK="$ANDROID_HOME/ndk/27.1.12297006"
 TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/darwin-x86_64/bin"
 
-mkdir -p "$DIST" "$ROOT/android/app/src/main/jniLibs/arm64-v8a"
+# Cross-compilation also locks the host profile for build scripts and proc macros.
+TARGET_DIR="$ROOT/target/android"
+mkdir -p "$DIST" "$JNI_DIR/arm64-v8a"
 
 echo "==> [1/4] Cross-compiling Rust JNI libagentsdock_core.so (aarch64-linux-android)..."
 (
@@ -42,10 +53,11 @@ echo "==> [1/4] Cross-compiling Rust JNI libagentsdock_core.so (aarch64-linux-an
   export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android24-clang"
   export CARGO_TARGET_AARCH64_LINUX_ANDROID_AR="$TOOLCHAIN/llvm-ar"
   export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C link-arg=-Wl,-z,max-page-size=16384 --remap-path-prefix=${ROOT}=/workspace --remap-path-prefix=${CARGO_HOME_DIR}=/cargo --remap-path-prefix=${RUSTUP_HOME_DIR}=/rustup --remap-path-prefix=${HOME}=/src"
-  cargo build --profile release-client --target aarch64-linux-android -p agentsdock-android-jni
+  cargo build --target-dir "$TARGET_DIR" --profile "$PROFILE" --target aarch64-linux-android -p agentsdock-android-jni
 )
-SO_OUT="$MOBILE/modules/agentsdock-rust-core/android/src/main/jniLibs/arm64-v8a/libagentsdock_core.so"
-cp "$ROOT/target/aarch64-linux-android/release-client/libagentsdock_core.so" "$SO_OUT"
+SO_OUT="$JNI_DIR/arm64-v8a/libagentsdock_core.so"
+BUILT_SO="$TARGET_DIR/aarch64-linux-android/$PROFILE/libagentsdock_core.so"
+cmp -s "$BUILT_SO" "$SO_OUT" || cp "$BUILT_SO" "$SO_OUT"
 ls -lh "$SO_OUT"
 python3 - "$SO_OUT" <<'PY'
 import struct, sys
@@ -77,7 +89,10 @@ print(f'Verified 16 KB ELF alignment ({load_count} PT_LOAD segments >= 0x4000): 
 PY
 
 if [[ "${BUILD_SO_ONLY:-0}" == "1" ]]; then
-  cp "$SO_OUT" "$ROOT/android/app/src/main/jniLibs/arm64-v8a/libagentsdock_core.so"
+  if [[ "$PROFILE" == release-client ]]; then
+    mkdir -p "$ROOT/android/app/src/main/jniLibs/arm64-v8a"
+    cp "$SO_OUT" "$ROOT/android/app/src/main/jniLibs/arm64-v8a/libagentsdock_core.so"
+  fi
   echo "SUCCESS: Built and verified $SO_OUT (BUILD_SO_ONLY=1)"
   exit 0
 fi
@@ -109,7 +124,9 @@ for TEST in $TESTS; do
 done
 VERSION="$(node -p "require('./app.json').expo.version")"
 # load-bearing: gradle reads versionCode from the git-ignored generated build.gradle, which app.json edits do not reach.
-/usr/bin/sed -i '' -E "s/^([[:space:]]+versionCode) [0-9]+$/\1 $CODE/" "$GRADLE_FILE"
+if ! grep -Eq "^[[:space:]]+versionCode $CODE$" "$GRADLE_FILE"; then
+  /usr/bin/sed -i '' -E "s/^([[:space:]]+versionCode) [0-9]+$/\1 $CODE/" "$GRADLE_FILE"
+fi
 
 if [[ -n "${AGENTSDOCK_RELEASE_STORE_FILE:-}" ]]; then
   export AGENTSDOCK_ANDROID_KEYSTORE_PATH="$AGENTSDOCK_RELEASE_STORE_FILE"
@@ -125,8 +142,8 @@ fi
 
 echo "==> [3/4] Syncing WebView assets and building the React Native sideload UI with the Rust JNI library..."
 node "$MOBILE/scripts/sync-android-webview-assets.mjs"
-# React Native's bundle task omits app.json and Expo's inlined env from its cache inputs; --rerun forces a fresh bundle.
-(cd "$MOBILE/android" && ./gradlew --no-daemon -q -PreactNativeArchitectures=arm64-v8a :app:createBundleSideloadReleaseJsAndAssets --rerun :app:assembleSideloadRelease)
+(cd "$MOBILE/android" && ./gradlew --console=plain -PreactNativeArchitectures=arm64-v8a \
+  -PagentsDockJniDir="$JNI_DIR" --init-script "$ROOT/scripts/android_bundle_inputs.gradle" :app:assembleSideloadRelease)
 
 echo "==> [4/4] Verifying APK signature, manifest, bundle, and privacy..."
 BUILT_APK="$MOBILE/android/app/build/outputs/apk/sideload/release/app-sideload-release.apk"

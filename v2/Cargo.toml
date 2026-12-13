@@ -75,3 +75,15 @@ opt-level = "z"
 lto = "fat"
 codegen-units = 1
 strip = "symbols"
+
+# Local iteration retains release assertions and FFI unwinding without whole-program optimization.
+[profile.fast]
+inherits = "release"
+opt-level = 0
+lto = "off"
+codegen-units = 64
+incremental = true
+
+# Desktop and server often build concurrently. Cargo locks the profile directory.
+[profile.fast-client]
+inherits = "fast"

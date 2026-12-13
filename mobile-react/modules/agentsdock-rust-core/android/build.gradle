@@ -8,6 +8,10 @@ version = '2.0.0'
 
 android {
   namespace 'com.zhengyiluo.agentsdock.rustcore'
+  // Local fast builds must not replace the release binary checked into the module.
+  if (project.hasProperty('agentsDockJniDir')) {
+    sourceSets.main.jniLibs.srcDirs = [project.property('agentsDockJniDir')]
+  }
   defaultConfig {
     versionCode 1
     versionName '2.0.0'

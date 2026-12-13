@@ -74,6 +74,13 @@ From the repository root (requires Homebrew `openjdk@17`, Android command-line t
 
 The script cross-compiles the Rust JNI core (`libagentsdock_core.so`), rebuilds the React Native sideload APK, verifies its 16 KB ELF alignment, signature, version code, and bundle contents, and writes `v2/dist/AgentsDock-2.0.0-android-arm64.apk`. Pass `--bump` to increment `expo.android.versionCode` in `app.json` and the two contract tests that pin it. The default signing key matches build 200+ for in-place updates.
 
+For local Rust iteration, `./v2/scripts/build_android.sh --fast` writes the APK
+and JNI library under `v2/dist/fast/` and leaves the tracked release library
+untouched. Both build modes let Gradle reuse an unchanged bundle. Changes to
+`app.json`, Expo environment values, assets and dependencies trigger bundling.
+Android Cargo artifacts live in `v2/target/android/` so the desktop build can run
+at the same time.
+
 ## Local build output
 
 The standalone Apple-silicon simulator build is generated at:

@@ -32,6 +32,12 @@ For the local macOS `.pkg` installer (native Swift `WKWebView` + Rust desktop ho
 
 The script compiles `electron/out/renderer`, builds the Rust host and Swift shell, checks signatures and privacy paths, and writes `v2/dist/AgentsDock-2.0.0-mac-arm64.pkg`.
 
+Pass `--fast` for local Rust iteration. The app and installer go to `v2/dist/fast/`.
+Both modes reuse a verified renderer and keep separate Swift build directories.
+A changed Rust archive forces a relink even when Swift sources are unchanged.
+Run `python3 v2/scripts/test_build_cache.py` from the repository root to test
+renderer and Android bundle invalidation with both toolchains installed.
+
 On Windows 10/11 x64, use PowerShell 7 from the repository root:
 
 ```powershell

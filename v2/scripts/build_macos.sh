@@ -3,15 +3,24 @@
 #   v2/dist/AgentsDock.app (~25 MB, zero Chromium, zero Node.js)
 #   v2/dist/AgentsDock-2.0.0-mac-arm64.pkg (~9 MB)
 #
+# Use --fast to build the local variant under v2/dist/fast.
 # Reuses the compiled React 19 UI (electron/out/renderer/) inside Apple's native
 # WKWebView backed by embedded Rust agentsdock-desktop-host + agentsdock-core (ADK2 QUIC + SQLite WAL).
 set -euo pipefail
 # Force world-readable default modes even when invoked from restricted shells (e.g. umask 077).
 umask 022
 
+PROFILE=release-client
+case "$*" in
+  '') ;;
+  --fast) PROFILE=fast-client ;;
+  *) echo "Usage: $0 [--fast]" >&2; exit 2 ;;
+esac
+
 V2_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 REPO_ROOT="$(cd "$V2_ROOT/.." && pwd)"
 DIST="$V2_ROOT/dist"
+if [[ "$PROFILE" == fast-client ]]; then DIST="$DIST/fast"; fi
 APP_NAME="AgentsDock"
 APP_BUNDLE="$DIST/${APP_NAME}.app"
 PKG_PATH="$DIST/${APP_NAME}-2.0.0-mac-arm64.pkg"
@@ -27,36 +36,45 @@ if command -v rustup >/dev/null && rustup toolchain list | grep -q '^1\.98\.0'; 
   CARGO_CMD=(cargo +1.98.0)
 fi
 
-mkdir -p "$DIST"
+mkdir -p "$DIST" "$V2_ROOT/target"
 chmod 755 "$DIST"
 
 echo "==> [0/4] Building electron/out/renderer..."
-(cd "$REPO_ROOT/electron" && ./node_modules/.bin/electron-vite build)
+(cd "$REPO_ROOT/electron" && node scripts/build-wk-renderer.mjs)
 
-echo "==> [1/4] Building Rust agentsdock-desktop-host staticlib (--profile release-client)..."
+echo "==> [1/4] Building Rust agentsdock-desktop-host staticlib (--profile $PROFILE)..."
 (
   cd "$V2_ROOT"
-  MACOSX_DEPLOYMENT_TARGET=14.0 RUSTFLAGS="$REMAP" "${CARGO_CMD[@]}" build --profile release-client -p agentsdock-desktop-host
+  MACOSX_DEPLOYMENT_TARGET=14.0 RUSTFLAGS="$REMAP" "${CARGO_CMD[@]}" build --target-dir "$V2_ROOT/target" --profile "$PROFILE" -p agentsdock-desktop-host
 )
-ls -lh "$V2_ROOT/target/release-client/libagentsdock_desktop_host.a"
+HOST_ARCHIVE="$V2_ROOT/target/$PROFILE/libagentsdock_desktop_host.a"
+ls -lh "$HOST_ARCHIVE"
 
 echo "==> [2/4] Building Swift 6 WKWebView shell (AgentsDockWebView -> ${APP_NAME}, release)..."
-# SwiftPM does not track changes to the external Rust archive supplied via -l.
 SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/agentsdock-webview-pkg.XXXXXX")"
 trap 'rm -rf "$SCRATCH"' EXIT
+SWIFT_CACHE="$V2_ROOT/target/swift-$PROFILE"
+export AGENTSDOCK_DESKTOP_HOST_PROFILE="$PROFILE"
+BIN_DIR="$(cd "$V2_ROOT/macos" && swift build --scratch-path "$SWIFT_CACHE" -c release --show-bin-path)"
+EXEC_PATH="$BIN_DIR/AgentsDockWebView"
+# SwiftPM cannot see external archive content changes. Drop only the link product
+# on a mismatch, including when a previous relink was interrupted.
+ARCHIVE_HASH="$(shasum -a 256 "$HOST_ARCHIVE" | cut -d' ' -f1)"
+if [[ ! -f "$SWIFT_CACHE/host.sha256" || "$(<"$SWIFT_CACHE/host.sha256")" != "$ARCHIVE_HASH" ]]; then
+  rm -f "$EXEC_PATH" "$SWIFT_CACHE/host.sha256"
+fi
 (
   cd "$V2_ROOT/macos"
-  swift build --scratch-path "$SCRATCH/swift" -c release --product AgentsDockWebView
+  swift build --scratch-path "$SWIFT_CACHE" -c release --product AgentsDockWebView
 )
-BIN_DIR="$(cd "$V2_ROOT/macos" && swift build --scratch-path "$SCRATCH/swift" -c release --show-bin-path)"
-EXEC_PATH="$BIN_DIR/AgentsDockWebView"
 [[ -x "$EXEC_PATH" ]] || { echo "Missing compiled executable at $EXEC_PATH" >&2; exit 1; }
-strip -x "$EXEC_PATH" || true
+echo "$ARCHIVE_HASH" > "$SWIFT_CACHE/host.sha256"
 
 echo "==> [3/4] Assembling ${APP_NAME}.app bundle..."
 rm -rf "$APP_BUNDLE"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources/renderer"
 cp "$EXEC_PATH" "$APP_BUNDLE/Contents/MacOS/${APP_NAME}"
+strip -x "$APP_BUNDLE/Contents/MacOS/${APP_NAME}" || true
 chmod 755 "$APP_BUNDLE/Contents/MacOS/${APP_NAME}"
 cp -R "$RENDERER_OUT/." "$APP_BUNDLE/Contents/Resources/renderer/"
 if [[ -f "$REPO_ROOT/electron/build/AgentsDock.icns" ]]; then

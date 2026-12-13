@@ -1,5 +1,11 @@
 // swift-tools-version: 6.0
+import Foundation
 import PackageDescription
+
+// Never fall back to a previously built release archive for local fast builds.
+let desktopHostLinkFlags = ProcessInfo.processInfo.environment["AGENTSDOCK_DESKTOP_HOST_PROFILE"] == "fast-client"
+    ? ["-L../target/fast-client", "-lagentsdock_desktop_host"]
+    : ["-L../target/release-client", "-L../target/release", "-L../target/debug", "-lagentsdock_desktop_host"]
 
 let package = Package(
     name: "AgentsDockV2Mac",
@@ -47,7 +53,7 @@ let package = Package(
             dependencies: ["CAgentsDockDesktopHost"],
             path: "Sources/AgentsDockWebViewApp",
             linkerSettings: [
-                .unsafeFlags(["-L../target/release-client", "-L../target/release", "-L../target/debug", "-lagentsdock_desktop_host"]),
+                .unsafeFlags(desktopHostLinkFlags),
                 .linkedLibrary("z"),
                 .linkedLibrary("iconv"),
                 .linkedFramework("WebKit"),
