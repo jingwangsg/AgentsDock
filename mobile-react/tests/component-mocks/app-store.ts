@@ -14,6 +14,7 @@ function initialState(): AppState {
     workspaceAdopting: false,
     health: null,
     sessions: [],
+    groupChats: [],
     snapshots: {},
     uploads: {},
     activeSessionIds: new Set<string>(),

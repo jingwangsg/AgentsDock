@@ -1954,6 +1954,10 @@ export interface HealthCapabilities {
   session_prefetch_v1?: { available: boolean; version: number }
   /** GET /api/sessions/{id}?skeleton=true and /events?skeleton=true return output_blob previews expandable via /api/blobs/:sha256. */
   skeleton_events_v1?: { available: boolean; version?: number }
+  /** Rust native server; skips page_mode=semantic probe unless semantic_paging_v1 is also advertised. */
+  rust_native_v2?: { available: boolean; version?: number }
+  /** Server implements semantic timeline paging (page_mode=semantic). */
+  semantic_paging_v1?: { available: boolean; version?: number }
   /** The shared folder order (GET/PUT `path`), pushed as folder_order packets on summary stream v2. */
   folder_order_v1?: { available: boolean; version: number; path: string; stream_protocol: string }
   /** Cross-server group chats hosted on the hub or direct server. */

@@ -108,6 +108,31 @@ describe('Side chat panel', () => {
     expect(screen.getByText('Owned answer.')).toBeVisible()
   })
 
+  it('lets users draft while a clear is pending but enables Send and Enter only after it completes', async () => {
+    const initial = { session_id: session.id, side_chat_id: 'old', revision: 1, exchanges: [] }
+    const cleared = deferred<typeof initial>()
+    const submit = vi.fn().mockResolvedValue({ ...initial, side_chat_id: 'new', revision: 3 })
+    Object.assign(window.agentsDock, {
+      sideQuestions: { read: async () => initial, clear: () => cleared.promise, submit },
+      events: { on: vi.fn(() => () => undefined) }
+    })
+    useAppStore.setState({ health: { ok: true, capabilities: { side_questions: { ...capability, sync: true } } } })
+    await act(async () => { render(panel()) })
+    const input = screen.getByLabelText('Side message')
+    const send = screen.getByRole('button', { name: 'Send side message' })
+    act(() => controller.clear(scope, session.id))
+    expect(input).toBeEnabled()
+    fireEvent.change(input, { target: { value: 'New draft' } })
+    expect(send).toBeDisabled()
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(submit).not.toHaveBeenCalled()
+    await act(async () => cleared.resolve({ ...initial, side_chat_id: 'new', revision: 2 }))
+    expect(input).toHaveValue('New draft')
+    expect(send).toBeEnabled()
+    await act(async () => { fireEvent.keyDown(input, { key: 'Enter' }) })
+    expect(submit).toHaveBeenCalledExactlyOnceWith(scope, session.id, expect.objectContaining({ side_chat_id: 'new', question: 'New draft' }))
+  })
+
   it('requires no legacy snapshot-history flag for native followups', async () => {
     ask.mockImplementation((_scope, sessionId, input) => Promise.resolve({ request_id: input.request_id, session_id: sessionId, backend: 'codex', answer: 'First answer.' }))
     render(panel())

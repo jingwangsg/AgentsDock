@@ -14,6 +14,44 @@ private struct BridgeStartResponse: Decodable {
 }
 
 @MainActor
+final class AgentsDockWKWebView: WKWebView {
+    var onContextPaste: ((AnyObject?, Any?) -> Void)?
+
+    @MainActor
+    private final class PasteMenuProxy: NSObject {
+        weak var originalTarget: AnyObject?
+        let onPaste: (AnyObject?, Any?) -> Void
+
+        init(originalTarget: AnyObject?, onPaste: @escaping (AnyObject?, Any?) -> Void) {
+            self.originalTarget = originalTarget
+            self.onPaste = onPaste
+        }
+
+        @objc func handleContextPaste(_ sender: Any?) {
+            onPaste(originalTarget, sender)
+        }
+    }
+
+    private var pasteMenuProxies: [PasteMenuProxy] = []
+
+    override func willOpenMenu(_ menu: NSMenu, with event: NSEvent) {
+        pasteMenuProxies.removeAll()
+        if let hook = onContextPaste {
+            for item in menu.items {
+                if let action = item.action,
+                   action == #selector(NSText.paste(_:)) {
+                    let proxy = PasteMenuProxy(originalTarget: item.target, onPaste: hook)
+                    pasteMenuProxies.append(proxy)
+                    item.target = proxy
+                    item.action = #selector(PasteMenuProxy.handleContextPaste(_:))
+                }
+            }
+        }
+        super.willOpenMenu(menu, with: event)
+    }
+}
+
+@MainActor
 final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate, UNUserNotificationCenterDelegate {
     private var window: NSWindow?
     private var webView: WKWebView?
@@ -55,6 +93,13 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
     private var userDataDirURL: URL?
     private var webStorageFileURL: URL?
     private var persistedWebStorage: [String: String] = [:]
+    private struct PendingPasteSnapshot {
+        let changeCount: Int
+        let capturedAt: Date
+    }
+
+    private var pendingPasteSnapshotsByWebView: [ObjectIdentifier: [String: PendingPasteSnapshot]] = [:]
+    private static let pasteSnapshotTTL: TimeInterval = 2.0
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let env = ProcessInfo.processInfo.environment
@@ -261,7 +306,9 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
         clearPendingClose(for: winId)
         allowedCloseWindows.remove(winId)
         secondaryWindows.removeAll { $0 === closingWindow }
-        windowWebViews.removeValue(forKey: winId)
+        if let closed = windowWebViews.removeValue(forKey: winId) {
+            pendingPasteSnapshotsByWebView.removeValue(forKey: ObjectIdentifier(closed))
+        }
 
         if window === closingWindow {
             if let promoted = secondaryWindows.first(where: { windowWebViews[ObjectIdentifier($0)] != nil }) {
@@ -356,7 +403,10 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
             forURLScheme: "agentsdock-canvas"
         )
 
-        let wv = WKWebView(frame: frame, configuration: config)
+        let wv = AgentsDockWKWebView(frame: frame, configuration: config)
+        wv.onContextPaste = { [weak self, weak wv] target, sender in
+            self?.dispatchPaste(in: wv, to: target, from: sender)
+        }
         wv.autoresizingMask = [.width, .height]
         wv.navigationDelegate = self
         wv.uiDelegate = self
@@ -486,7 +536,9 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
         editMenu.addItem(.separator())
         editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
         editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
-        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        let pasteItem = NSMenuItem(title: "Paste", action: #selector(handlePasteMenuAction(_:)), keyEquivalent: "v")
+        pasteItem.target = self
+        editMenu.addItem(pasteItem)
         editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         editMenuItem.submenu = editMenu
         mainMenu.addItem(editMenuItem)
@@ -535,6 +587,41 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
 
         NSApp.mainMenu = mainMenu
         NSApp.windowsMenu = windowMenu
+    }
+
+    private func consumePasteSnapshot(_ key: ObjectIdentifier, actionID: String) -> Int? {
+        guard let snapshot = pendingPasteSnapshotsByWebView[key]?.removeValue(forKey: actionID) else { return nil }
+        if pendingPasteSnapshotsByWebView[key]?.isEmpty == true {
+            pendingPasteSnapshotsByWebView.removeValue(forKey: key)
+        }
+        guard Date().timeIntervalSince(snapshot.capturedAt) <= Self.pasteSnapshotTTL else { return nil }
+        return snapshot.changeCount
+    }
+
+    private func dispatchPaste(in webView: WKWebView?, to target: AnyObject?, from sender: Any?) {
+        let paste = #selector(NSText.paste(_:))
+        guard let webView else {
+            NSApp.sendAction(paste, to: target, from: sender)
+            return
+        }
+        let key = ObjectIdentifier(webView)
+        let id = UUID().uuidString
+        pendingPasteSnapshotsByWebView[key, default: [:]][id] = PendingPasteSnapshot(
+            changeCount: NSPasteboard.general.changeCount, capturedAt: Date()
+        )
+        // AppKit can accept Paste without producing a DOM event. Bracket that action in
+        // the web process so its snapshot can never be consumed by the next paste.
+        webView.evaluateJavaScript("window.__agentsDockPasteAction = '\(id)'", completionHandler: nil)
+        if !NSApp.sendAction(paste, to: target, from: sender) {
+            _ = consumePasteSnapshot(key, actionID: id)
+        }
+        webView.evaluateJavaScript("if (window.__agentsDockPasteAction === '\(id)') window.__agentsDockPasteAction = null") { [weak self] _, _ in
+            _ = self?.consumePasteSnapshot(key, actionID: id)
+        }
+    }
+
+    @objc private func handlePasteMenuAction(_ sender: Any?) {
+        dispatchPaste(in: activeWebView(), to: nil, from: sender)
     }
 
     @objc private func reloadWebView() {
@@ -1058,9 +1145,37 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
                 self.resolveNative(on: targetWebView, id: id, ok: true, result: paths)
             }
 
+        case "files:clipboard-change-count":
+            let count = (args.first as? String).flatMap {
+                consumePasteSnapshot(ObjectIdentifier(targetWebView), actionID: $0)
+            }
+            self.resolveNative(on: targetWebView, id: id, ok: true, result: count ?? NSNull())
+
         case "files:read-clipboard":
+            let explicitExpected = (args.first as? NSNumber)?.intValue
+            guard let expectedChangeCount = explicitExpected else {
+                self.resolveNative(
+                    on: targetWebView,
+                    id: id,
+                    ok: false,
+                    error: "Clipboard changed while pasting. Please paste again."
+                )
+                return
+            }
             let stagedDir = (userDataDirURL ?? FileManager.default.temporaryDirectory).appendingPathComponent("staged")
-            let items = Self.readClipboardFiles(from: NSPasteboard.general, stagedDir: stagedDir)
+            guard let items = Self.readClipboardFilesIfUnchanged(
+                from: NSPasteboard.general,
+                stagedDir: stagedDir,
+                expectedChangeCount: expectedChangeCount
+            ) else {
+                self.resolveNative(
+                    on: targetWebView,
+                    id: id,
+                    ok: false,
+                    error: "Could not paste all files. Check that the files are readable and copy them again."
+                )
+                return
+            }
             if self.hostHandle != 0 {
                 for item in items {
                     if let path = item["path"] {
@@ -1248,8 +1363,17 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
     /// Reads images or local files from `NSPasteboard` when `WKWebView` leaves `clipboardData.files`
     /// empty or unusable (e.g., `com.apple.flat-rtfd`, HTML inline data URIs, raw HEIC/WebP/BMP,
     /// extensionless/non-image Finder files, or stale `file-url` paired with valid PNG).
-    static func readClipboardFiles(from pasteboard: NSPasteboard, stagedDir: URL) -> [[String: String]] {
-        // 1. Existing readable regular file URLs (skip directories and stale/missing temp paths).
+    /// Returns `nil` when `expectedChangeCount` was captured at paste start and the pasteboard
+    /// changed before fallback ran, preventing silent upload of a newer clipboard item.
+    static func readClipboardFilesIfUnchanged(
+        from pasteboard: NSPasteboard,
+        stagedDir: URL,
+        expectedChangeCount: Int?
+    ) -> [[String: String]]? {
+        guard let expected = expectedChangeCount, pasteboard.changeCount == expected else {
+            return nil
+        }
+        // WKWebView may expose no files, so only the native reader can validate a Finder batch.
         if let urls = pasteboard.readObjects(
             forClasses: [NSURL.self],
             options: [.urlReadingFileURLsOnly: true]
@@ -1263,11 +1387,27 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
                     fileEntries.append(["path": url.path, "type": mimeTypeForFileURL(url)])
                 }
             }
-            if !fileEntries.isEmpty {
+            // A single expired screenshot URL can still carry raw image data.
+            if !fileEntries.isEmpty || urls.count > 1 {
+                guard fileEntries.count == urls.count,
+                      Set(urls.map(\.standardizedFileURL.path)).count == urls.count,
+                      pasteboard.changeCount == expected else { return nil }
                 return fileEntries
             }
         }
 
+        let items = stageClipboardImages(from: pasteboard, stagedDir: stagedDir)
+        if pasteboard.changeCount != expected {
+            // Only these generated files belong to this paste. A copied URL could also point into stagedDir.
+            for item in items {
+                if let path = item["path"] { try? FileManager.default.removeItem(atPath: path) }
+            }
+            return nil
+        }
+        return items
+    }
+
+    private static func stageClipboardImages(from pasteboard: NSPasteboard, stagedDir: URL) -> [[String: String]] {
         // 2. Direct raw image data on pasteboard items (PNG/JPEG/GIF/WebP preserved; TIFF/HEIC/BMP -> PNG).
         let directTypes: [(NSPasteboard.PasteboardType, String, String, Bool)] = [
             (.png, "image.png", "image/png", false),

@@ -57,7 +57,7 @@ import unicodedata
 import uuid
 import weakref
 from collections import OrderedDict, defaultdict, deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, AbstractContextManager, asynccontextmanager, contextmanager, nullcontext, suppress
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass
@@ -94204,6 +94204,28 @@ async def run_runtime_cli_update(backend: str) -> dict[str, Any]:
         raise HTTPException(409, remote_servers.CLI_UPDATE_RUNNING)
     async with RUNTIME_CLI_UPDATE_LOCK:
         env = codex_app_server_env() if backend == BACKEND_CODEX else runner_env()
+        home_lock_file = None
+        if os.name == "posix":
+            lock_home = Path(env.get("HOME") or str(Path.home()))
+            lock_dir = lock_home / ".cache" / "agentsdock-update"
+            lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            home_lock_file = (lock_dir / "cli-update.lock").open("a+b")
+            try:
+                fcntl.flock(home_lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                home_lock_file.close()
+                raise HTTPException(409, remote_servers.CLI_UPDATE_RUNNING) from None
+        try:
+            return await _run_runtime_cli_update_locked(backend, env)
+        finally:
+            if home_lock_file is not None:
+                with suppress(OSError):
+                    fcntl.flock(home_lock_file, fcntl.LOCK_UN)
+                home_lock_file.close()
+
+
+async def _run_runtime_cli_update_locked(backend: str, env: dict[str, str]) -> dict[str, Any]:
+    with nullcontext():
         if backend == BACKEND_CURSOR:
             env.setdefault("HOME", str(Path.home()))
             configured = CURSOR_BIN
@@ -94250,7 +94272,14 @@ async def run_runtime_cli_update(backend: str) -> dict[str, Any]:
             moved_launcher = launcher.with_name(".claude.moved-aside-by-agentsdock")
             os.replace(launcher, moved_launcher)
 
-        started: list[subprocess.Popen[str]] = []
+        started: Future[subprocess.Popen[str]] = Future()
+
+        def stop_update(spawn: Future[subprocess.Popen[str]]) -> None:
+            proc = spawn.result()
+            # An npm install left running would race the next update after the home lock releases.
+            if proc.returncode is None:
+                with suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
 
         def run_update() -> tuple[int, str]:
             # One stream keeps the CLI's own order, so the tail ends with its result line.
@@ -94259,23 +94288,23 @@ async def run_runtime_cli_update(backend: str) -> dict[str, Any]:
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
                 start_new_session=True,
             )
-            started.append(proc)
+            started.set_result(proc)
             try:
                 output = proc.communicate(timeout=RUNTIME_CLI_UPDATE_TIMEOUT_SECONDS)[0]
             except subprocess.TimeoutExpired:
-                # The whole group: an npm install left running would race the next update's install.
-                os.killpg(proc.pid, signal.SIGKILL)
+                stop_update(started)
                 proc.communicate()
                 raise
             return proc.returncode, output
 
+        worker = asyncio.create_task(asyncio.to_thread(run_update))
         try:
-            returncode, output = await asyncio.to_thread(run_update)
+            returncode, output = await asyncio.shield(worker)
         except asyncio.CancelledError:
-            # A cancelled update-all job must not leave an npm install racing the next update behind the released lock.
-            for proc in started:
-                with suppress(ProcessLookupError):
-                    os.killpg(proc.pid, signal.SIGKILL)
+            # Popen can still be in progress. The callback also runs if it already returned.
+            started.add_done_callback(stop_update)
+            with suppress(Exception):
+                await join_task_despite_caller_cancellation(worker)
             raise
         except subprocess.TimeoutExpired:
             raise HTTPException(500, f"{label} did not finish within {RUNTIME_CLI_UPDATE_TIMEOUT_SECONDS / 60:g} minutes.") from None

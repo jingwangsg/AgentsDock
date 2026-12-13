@@ -100,7 +100,7 @@ test('an editable HTML file keeps its editor mounted behind the page and renders
   assert.equal(editor().parent!.props.accessibilityElementsHidden, true)
 })
 
-test('the text view bounds apply to an HTML file unchanged', async () => {
+test('phone HTML files up to 8 MiB render in WebView while larger HTML files stay memory bounded', async () => {
   await open('big.html', { content: '<!doctype html><p>cut', truncated: true })
   assert.equal(byTestID('file-viewer-html'), undefined, 'a cut-off file is not rendered')
   assert.equal(byTestID('file-viewer-html-toggle'), undefined)
@@ -108,9 +108,31 @@ test('the text view bounds apply to an HTML file unchanged', async () => {
   assert.ok(shownText().includes('Showing a memory-bounded preview'))
 
   await act(async () => { tree!.unmount() })
-  await open('huge.html', { content: PAGE }, { size: 3 * 1024 * 1024 })
+  let requestedLimit = 0
+  await act(async () => {
+    tree = create(
+      <FilePreview
+        name="robota_v022_build_tower_l3_trajectory.html"
+        size={2_434_814}
+        layout="phone"
+        loadText={async limit => {
+          requestedLimit = limit
+          return { content: PAGE, truncated: false }
+        }}
+        onDownload={() => {}}
+      />,
+    )
+  })
+  // Frame 0 starts in loading state instead of flashing "No in-app preview for this file".
+  assert.equal(shownText().includes('No in-app preview for this file'), false)
+  await act(async () => { for (let turn = 0; turn < 10; turn += 1) await Promise.resolve() })
+  assert.equal(requestedLimit, 8 * 1024 * 1024, 'phone HTML preview requests the 8 MiB WebView budget')
+  assert.ok(byTestID('file-viewer-html'), 'a 2.32 MiB HTML file renders in WebView on phone')
+
+  await act(async () => { tree!.unmount() })
+  await open('huge.html', { content: PAGE }, { size: 9 * 1024 * 1024 })
   assert.equal(byTestID('file-viewer-html'), undefined)
-  assert.ok(shownText().includes('Preview is memory bounded'), 'a file the text view refuses is refused the same way')
+  assert.ok(shownText().includes('Preview is memory bounded'), 'HTML files over the 8 MiB bound remain refused')
 })
 
 test('other text files keep their views', async () => {
@@ -163,4 +185,122 @@ test('HTML preview displays a download progress bar and transfer speed while loa
   await act(async () => { for (let turn = 0; turn < 10; turn += 1) await Promise.resolve() })
   assert.equal(byTestID('download-progress-view'), undefined, 'progress view clears once loaded')
   assert.ok(byTestID('file-viewer-html'), 'HTML renders after download completes')
+})
+
+test('PDF preview loads unknown-size and x-pdf files into PdfDocumentView and bounds files over 64 MiB', async () => {
+  resetComponentStore()
+  let finish!: (uri: string) => void
+  await act(async () => {
+    tree = create(
+      <FilePreview
+        name="report.pdf"
+        contentType="application/x-pdf"
+        layout="phone"
+        loadLocalPreview={async () => await new Promise<string>(resolve => { finish = resolve })}
+        onDownload={() => {}}
+      />,
+    )
+  })
+  assert.equal(shownText().includes('No in-app preview for this file'), false, 'Frame 0 shows loading instead of unsupported fallback')
+  assert.ok(byTestID('download-progress-view'), 'PDF starts downloading immediately')
+
+  await act(async () => { finish('file:///cache/report.pdf') })
+  await act(async () => { for (let turn = 0; turn < 10; turn += 1) await Promise.resolve() })
+  assert.ok(byTestID('file-viewer-pdf'), 'PdfDocumentView mounts once local PDF is ready')
+
+  await act(async () => { tree!.unmount() })
+  let called = false
+  await act(async () => {
+    tree = create(
+      <FilePreview
+        name="huge.pdf"
+        size={65 * 1024 * 1024}
+        layout="phone"
+        loadLocalPreview={async () => { called = true; return 'file:///cache/huge.pdf' }}
+        onDownload={() => {}}
+      />,
+    )
+  })
+  await act(async () => { for (let turn = 0; turn < 10; turn += 1) await Promise.resolve() })
+  assert.equal(called, false, 'PDFs above the 64 MiB limit do not start downloading')
+  assert.ok(shownText().includes('Preview is memory bounded'), 'oversized PDFs show a clear size-limit notice')
+  assert.ok(shownText().includes('64 MiB PDF preview limit'))
+})
+
+test('FilePreview keeps unsaved dirty draft and avoids re-reading when saveText callback identity changes (R1-17)', async () => {
+  resetComponentStore()
+  let loadCalls = 0
+  let dirtyState = false
+  const rev = 'a'.repeat(64)
+  const loadText = async () => {
+    loadCalls += 1
+    return { content: 'initial content\n', truncated: false, revision: rev, writable: true }
+  }
+  const saveTextV1 = async (content: string) => ({ content, truncated: false, revision: 'b'.repeat(64), writable: true })
+  const saveTextV2 = async (content: string) => ({ content, truncated: false, revision: 'c'.repeat(64), writable: true })
+  await act(async () => {
+    tree = create(
+      <FilePreview
+        name="notes.txt"
+        path="notes.txt"
+        contentType="text/plain"
+        layout="phone"
+        loadText={loadText}
+        saveText={saveTextV1}
+        onDirtyChange={next => { dirtyState = next }}
+        onDownload={() => {}}
+      />,
+    )
+  })
+  await act(async () => { for (let turn = 0; turn < 10; turn += 1) await Promise.resolve() })
+  assert.equal(loadCalls, 1)
+  assert.equal(dirtyState, false)
+
+  // Edit the text inside the real MobileCodeEditor so draft becomes dirty.
+  const editorNode = tree!.root.findAll(node => node.type === 'MobileCodeEditor')[0]
+  assert.ok(editorNode, 'expected MobileCodeEditor inside FilePreview')
+  await act(async () => { editorNode.props.onChange('initial content\nunsaved local edit\n') })
+  assert.equal(dirtyState, true)
+
+  // Re-render with a brand new saveText function identity (and new onDirtyChange identity).
+  await act(async () => {
+    tree!.update(
+      <FilePreview
+        name="notes.txt"
+        path="notes.txt"
+        size={7}
+        contentType="text/plain"
+        layout="phone"
+        loadText={loadText}
+        saveText={saveTextV2}
+        onDirtyChange={next => { dirtyState = next }}
+        onDownload={() => {}}
+      />,
+    )
+  })
+  await act(async () => { for (let turn = 0; turn < 10; turn += 1) await Promise.resolve() })
+  assert.equal(loadCalls, 1, 'changing saveText callback identity must not trigger a second loadText read')
+  assert.equal(dirtyState, true, 'changing saveText callback identity must preserve dirty=true draft state')
+
+  for (const size of [8, 3 * 1024 * 1024, 8]) {
+    await act(async () => {
+      tree!.update(
+        <FilePreview
+          name="notes.txt"
+          path="notes.txt"
+          size={size}
+          contentType="text/plain"
+          layout="phone"
+          loadText={loadText}
+          saveText={saveTextV2}
+          onDirtyChange={next => { dirtyState = next }}
+          onDownload={() => {}}
+        />,
+      )
+    })
+    await act(async () => { for (let turn = 0; turn < 10; turn += 1) await Promise.resolve() })
+    assert.equal(loadCalls, 1, 'size metadata change must not reload FilePreview over an active draft')
+    assert.equal(dirtyState, true, 'size metadata change must keep dirty=true unsaved draft intact')
+    assert.equal(tree!.root.findAll(node => node.type === 'MobileCodeEditor')[0], editorNode, 'keep the original editor across remote size changes')
+  }
 })

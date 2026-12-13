@@ -547,6 +547,10 @@ export class SideChatController {
       this.optimistic.delete(key)
       this.clearing.delete(key)
       this.applySynced(scope, sessionId, result)
+      // Clearing completion is independent of content revision: if a newer GET (e.g. rev3)
+      // landed before clear (rev2) returned, applySynced keeps rev3 and we must still release
+      // the clearing lock so Send/Clear are never permanently disabled.
+      this.update(scope, sessionId, state => state.clearing ? { ...state, clearing: false } : state)
     } catch {
       this.clearing.delete(key)
       if (this.epoch === epoch && this.current(scope)) {
@@ -555,7 +559,8 @@ export class SideChatController {
         this.update(scope, sessionId, state => ({ ...state, clearing: false, error: 'side_chat_sync_failed' }))
       }
     } finally {
-      if (this.clearing.delete(key) && this.epoch === epoch && this.snapshots.has(key)) {
+      this.clearing.delete(key)
+      if (this.epoch === epoch && this.snapshots.has(key)) {
         this.update(scope, sessionId, state => state.clearing ? { ...state, clearing: false } : state)
       }
     }

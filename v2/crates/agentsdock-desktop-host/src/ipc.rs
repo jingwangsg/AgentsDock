@@ -2170,27 +2170,32 @@ async fn dispatch_servers_and_hub(state: &Arc<DesktopHostState>, channel: &str, 
     }
 }
 
+async fn create_session_on_server(state: &DesktopHostState, path: &str, input: Value) -> Result<Value> {
+    let pid = state.active_profile_id();
+    let profile = state.bound_profile(&pid)?;
+    let response = state.hub_json(Some(&pid), Method::POST, path, Some(input), HubAuthMode::Bearer).await?;
+    let session = response.get("session").cloned().unwrap_or(response);
+    if state.endpoint_matches(&profile) {
+        state.upsert_session_summary(&pid, &session);
+    }
+    Ok(session)
+}
+
 async fn dispatch_sessions_and_workspace(state: &Arc<DesktopHostState>, channel: &str, args: &[Value]) -> Result<Value> {
     match channel {
         // ── Sessions ────────────────────────────────────────────────────────────────────────
         "sessions:list" => {
             let pid = state.active_profile_id();
-            let resp = state
-                .hub_json_revalidated(None, "/api/sessions?summary=true", HubAuthMode::Bearer)
-                .await?;
-            let sessions = resp.get("sessions").cloned().unwrap_or_else(|| json!([]));
-            if let Some(arr) = sessions.as_array() {
-                state.set_runtime_sessions(&pid, arr.clone());
-            }
-            Ok(sessions)
+            let profile = state.bound_profile(&pid)?;
+            state.reconcile_summary_list(&profile, state.profile_generation(), false).await?;
+            Ok(Value::Array(state.get_runtime_sessions(&pid)))
         }
         "sessions:list-with-provider-ids" => {
             let resp = state.hub_json(None, Method::GET, "/api/sessions", None, HubAuthMode::Bearer).await?;
             Ok(resp.get("sessions").cloned().unwrap_or_else(|| json!([])))
         }
         "sessions:create" => {
-            let resp = state.hub_json(None, Method::POST, "/api/sessions", Some(arg_val(args, 0)), HubAuthMode::Bearer).await?;
-            Ok(resp.get("session").cloned().unwrap_or(resp))
+            create_session_on_server(state, "/api/sessions", arg_val(args, 0)).await
         }
         "sessions:resume" => {
             let mut input = arg_val(args, 0);
@@ -2210,8 +2215,7 @@ async fn dispatch_sessions_and_workspace(state: &Arc<DesktopHostState>, channel:
                     obj.insert("import_history".to_string(), Value::Bool(import_hist));
                 }
             }
-            let resp = state.hub_json(None, Method::POST, "/api/sessions", Some(input), HubAuthMode::Bearer).await?;
-            Ok(resp.get("session").cloned().unwrap_or(resp))
+            create_session_on_server(state, "/api/sessions", input).await
         }
         "sessions:update" => {
             let sid = arg_str(args, 0);
@@ -2265,41 +2269,48 @@ async fn dispatch_sessions_and_workspace(state: &Arc<DesktopHostState>, channel:
         }
         "sessions:remove" => {
             let sid = arg_str(args, 0);
-            let (status, parsed) = state
-                .hub_json_with_status(None, Method::DELETE, &format!("/api/sessions/{}", pct_encode(sid)), None, HubAuthMode::Bearer)
-                .await?;
-            // Treat HTTP 404 as idempotent deletion so ghost sessions already deleted on another
-            // device clean up local state/cache instead of remaining stuck behind a Not Found error.
-            let deleted = if status == 404 {
+            let pid = state.active_profile_id();
+            let gen = state.profile_generation();
+            let profile = state.bound_profile(&pid)?;
+            let (status, parsed) = state.request_profile_json(
+                &profile, Method::DELETE, &format!("/api/sessions/{}", pct_encode(sid)),
+                None, HubAuthMode::Bearer, None, None,
+            ).await?;
+            if !state.endpoint_matches(&profile) {
+                return Err(anyhow!(STALE_WORKSPACE_SCOPE_ERROR));
+            }
+            // Treat HTTP 404 as idempotent deletion ONLY when the server explicitly reports
+            // the session itself is missing — never when a proxy/route returns `remote_not_found`.
+            let deleted = if status == 404 && is_session_not_found_404(&parsed) {
                 true
             } else if (200..300).contains(&status) {
-                parsed.get("deleted").and_then(|v| v.as_bool()) != Some(false)
+                // Python acknowledges a replayed DELETE with {ok:true, deleted:false}.
+                parsed.get("deleted").and_then(Value::as_bool) != Some(false)
+                    || (status == 200 && parsed.get("ok").and_then(Value::as_bool) == Some(true))
             } else {
                 return Err(anyhow!("{}", DesktopHostState::format_hub_error(status, &parsed)));
             };
             if deleted {
-                let pid = state.active_profile_id();
                 state.remove_local_session(&pid, sid);
-                let ident = state.profile_by_id(&pid).and_then(|p| p.server_identity);
-                let snapshot = state.get_runtime_sessions(&pid);
-                state.emit(
-                    "server:sessions",
-                    json!({
-                        "profileId": pid,
-                        "profileGeneration": state.profile_generation(),
-                        "serverIdentity": ident,
-                        "sessions": snapshot,
-                    }),
-                );
+                if state.profile_generation() == gen && state.active_profile_id() == pid {
+                    let ident = state.profile_by_id(&pid).and_then(|p| p.server_identity);
+                    let snapshot = state.get_runtime_sessions(&pid);
+                    state.emit(
+                        "server:sessions",
+                        json!({
+                            "profileId": pid,
+                            "profileGeneration": gen,
+                            "serverIdentity": ident,
+                            "sessions": snapshot,
+                        }),
+                    );
+                }
             }
             Ok(Value::Bool(deleted))
         }
         "sessions:fork" => {
             let sid = arg_str(args, 0);
-            let resp = state
-                .hub_json(None, Method::POST, &format!("/api/sessions/{}/fork", pct_encode(sid)), Some(json!({})), HubAuthMode::Bearer)
-                .await?;
-            Ok(resp.get("session").cloned().unwrap_or(resp))
+            create_session_on_server(state, &format!("/api/sessions/{}/fork", pct_encode(sid)), json!({})).await
         }
         "sessions:rewind" => {
             let sid = arg_str(args, 0);
@@ -2621,6 +2632,8 @@ async fn dispatch_sessions_and_workspace(state: &Arc<DesktopHostState>, channel:
             let sid = arg_str(args, 0);
             let pid = state.active_profile_id();
             let gen = state.profile_generation();
+            let profile = state.bound_profile(&pid)?;
+            let epoch = state.session_epoch(&pid, sid);
             state.set_selected_session(Some(sid.to_string()));
             let use_skeleton = state.profile_supports_skeleton(&pid);
             let skeleton_q = if use_skeleton { "&skeleton=true" } else { "" };
@@ -2630,34 +2643,79 @@ async fn dispatch_sessions_and_workspace(state: &Arc<DesktopHostState>, channel:
             );
             // Overlap the live session WS handshake with the initial HTTP tail fetch whenever
             // `sessions?summary=true` already gave a positive `latest_event_seq`, cutting cold
-            // open `Syncing` latency from RTT(HTTP)+RTT(WS) to max(HTTP, WS).
+            // open `Syncing` latency from RTT(HTTP)+RTT(WS) to max(HTTP, WS) without ever
+            // letting a stalled WS upgrade block the HTTP first paint.
             let (known_latest_seq, _) = state.known_session_cursor(&pid, sid);
             let parallel_ws_cursor = known_latest_seq.filter(|&n| n > 0);
-            let parallel_ws_req = parallel_ws_cursor.and_then(|cursor| {
-                let profile = state.profile_by_id(&pid)?;
-                build_session_ws_req(&profile, sid, cursor, use_skeleton)
+            let parallel_ws_handle = parallel_ws_cursor.and_then(|cursor| {
+                let ws_req = build_session_ws_req(&profile, sid, cursor, use_skeleton)?;
+                Some(tokio::spawn(async move {
+                    tokio::time::timeout(
+                        crate::state::WS_HANDSHAKE_TIMEOUT,
+                        tokio_tungstenite::connect_async(ws_req),
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .map(|(ws, _)| ws)
+                }))
             });
-            let (mut snap, mut preconnected_ws) = if let Some(ws_req) = parallel_ws_req {
-                let (snap_res, ws_res) = tokio::join!(
-                    state.hub_json(None, Method::GET, &tail_path, None, HubAuthMode::Bearer),
-                    tokio_tungstenite::connect_async(ws_req),
-                );
-                (snap_res?, ws_res.ok().map(|(ws, _)| ws))
-            } else {
-                let snap = state
-                    .hub_json(None, Method::GET, &tail_path, None, HubAuthMode::Bearer)
-                    .await?;
-                (snap, None)
+            let snap_res = state
+                .hub_json(Some(&pid), Method::GET, &tail_path, None, HubAuthMode::Bearer)
+                .await;
+            let mut snap = match snap_res {
+                Ok(s) => s,
+                Err(e) => {
+                    if let Some(h) = parallel_ws_handle {
+                        h.abort();
+                    }
+                    return Err(e);
+                }
             };
             let latest_seq = normalize_timeline_snapshot(&mut snap, None, true);
-            if parallel_ws_cursor.is_some_and(|cursor| latest_seq < cursor) {
-                // History rewound between summary listing and tail open; reconnect at `latest_seq`.
-                preconnected_ws = None;
+            // Never cache or register A's preconnected WS under B if profile switched mid-flight.
+            if state.profile_generation() != gen || state.active_profile_id() != pid {
+                if let Some(h) = parallel_ws_handle {
+                    h.abort();
+                }
+                return Ok(snap);
+            }
+            let mut preconnected_ws = if let Some(mut h) = parallel_ws_handle {
+                if parallel_ws_cursor.is_some_and(|cursor| latest_seq < cursor) {
+                    // History rewound between summary listing and tail open; reconnect at `latest_seq`.
+                    h.abort();
+                    None
+                } else {
+                    match tokio::time::timeout(crate::state::PRECONNECT_WS_GRACE, &mut h).await {
+                        Ok(Ok(ws)) => ws,
+                        _ => {
+                            h.abort();
+                            None
+                        }
+                    }
+                }
+            } else {
+                None
+            };
+            if state.profile_generation() != gen || state.active_profile_id() != pid {
+                drop(preconnected_ws.take());
+                return Ok(snap);
+            }
+            let _read = state.session_read_guard(&pid, sid, epoch)?;
+            if !state.endpoint_matches(&profile) {
+                return Err(anyhow!(STALE_WORKSPACE_SCOPE_ERROR));
             }
             state.set_cached_timeline(&pid, sid, snap.clone());
             // load-bearing: Electron renderer's `app-store.ts` assumes `timeline:open` activates
             // the live session event stream (needed for `history_rewound` & live turn updates).
-            state.subscribe_session_ws_preconnected(sid.to_string(), Some(latest_seq), preconnected_ws);
+            state.subscribe_session_ws_preconnected_scoped(
+                pid.clone(),
+                gen,
+                state.profile_by_id(&pid).and_then(|p| p.server_identity),
+                sid.to_string(),
+                Some(latest_seq),
+                preconnected_ws,
+            );
             if use_skeleton {
                 // `skeleton=true` omits inline `files` on GET /api/sessions/:id; hydrate asynchronously
                 // via ETag-revalidated `/files` just like mobile and Electron `refreshTimelineFiles`.
@@ -2670,30 +2728,32 @@ async fn dispatch_sessions_and_workspace(state: &Arc<DesktopHostState>, channel:
             let sid = arg_str(args, 0);
             let before = arg_u64(args, 1);
             let pid = state.active_profile_id();
-            // Cap compact older pages to 240 raw rows (matching mobile `LEGACY_OLDER_LIMIT`):
-            // large enough for 1-page history bootstrap even with streaming delta chunks, while
-            // keeping heavy chats fast and fitting cleanly inside `MAX_CACHED_EVENTS` (500).
-            const COMPACT_OLDER_EVENT_LIMIT: u64 = 240;
+            let gen = state.profile_generation();
+            let epoch = state.session_epoch(&pid, sid);
+            // Cap older pages to 240 rows while keeping `visible=true` + `skeleton=true` (never
+            // `compact=true`) so native reasoning, tool trace expanders, code diffs, and
+            // `turn_checkpoint` revert metadata survive paging and cache reloads.
+            const OLDER_EVENT_LIMIT: u64 = 240;
             let limit = arg_u64(args, 2)
                 .unwrap_or(120)
-                .clamp(1, COMPACT_OLDER_EVENT_LIMIT);
+                .clamp(1, OLDER_EVENT_LIMIT);
             let q = build_query(&[
                 ("before", before.map(|n| n.to_string())),
                 ("limit", Some(limit.to_string())),
                 ("tail", Some("true".to_string())),
                 ("visible", Some("true".to_string())),
-                // load-bearing: `agentsdock-server-rs` has no semantic paging yet; compact older
-                // pages match `mobile-react` and avoid pulling 1-2 MB of historical tool payloads
-                // across 4 serial bootstrap pages over slow remote tunnels.
-                ("compact", Some("true".to_string())),
                 ("skeleton", state.profile_supports_skeleton(&pid).then(|| "true".to_string())),
             ]);
             let page = state
-                .hub_json(None, Method::GET, &format!("/api/sessions/{}{q}", pct_encode(sid)), None, HubAuthMode::Bearer)
+                .hub_json(Some(&pid), Method::GET, &format!("/api/sessions/{}{q}", pct_encode(sid)), None, HubAuthMode::Bearer)
                 .await?;
             let normalized = normalize_timeline_page(page);
-            if channel == "timeline:older" {
+            if channel == "timeline:older"
+                && state.profile_generation() == gen
+                && state.active_profile_id() == pid
+            {
                 if let Some(before_seq) = before {
+                    let _read = state.session_read_guard(&pid, sid, epoch)?;
                     state.prepend_cached_timeline(&pid, sid, before_seq, &normalized);
                 }
             }
@@ -2901,11 +2961,19 @@ async fn dispatch_sessions_and_workspace(state: &Arc<DesktopHostState>, channel:
         }
         "turns:stop" => {
             let sid = arg_str(args, 0);
-            let mut resp = state
-                .hub_json(None, Method::POST, &format!("/api/sessions/{}/stop", pct_encode(sid)), Some(json!({})), HubAuthMode::Bearer)
-                .await?;
             let pid = state.active_profile_id();
             let gen = state.profile_generation();
+            let profile = state.bound_profile(&pid)?;
+            let (status, mut resp) = state.request_profile_json(
+                &profile, Method::POST, &format!("/api/sessions/{}/stop", pct_encode(sid)),
+                Some(json!({})), HubAuthMode::Bearer, None, None,
+            ).await?;
+            if !(200..300).contains(&status) {
+                return Err(anyhow!("{}", DesktopHostState::format_hub_error(status, &resp)));
+            }
+            if !state.endpoint_matches(&profile) {
+                return Err(anyhow!(STALE_WORKSPACE_SCOPE_ERROR));
+            }
             let mut needs_idle_verify = false;
             if let Some(obj) = resp.as_object_mut() {
                 if !obj.get("stopped").is_some_and(|v| v.is_boolean()) {
@@ -2928,10 +2996,15 @@ async fn dispatch_sessions_and_workspace(state: &Arc<DesktopHostState>, channel:
                 }
             }
             if needs_idle_verify {
-                if let Ok(health) = state
-                    .hub_json(Some(&pid), Method::GET, "/api/health", None, HubAuthMode::Bearer)
-                    .await
-                {
+                if let Ok((200..=299, health)) = state.request_profile_json(
+                    &profile, Method::GET, "/api/health", None, HubAuthMode::Bearer, None, None,
+                ).await {
+                    if !state.endpoint_matches(&profile)
+                        || (profile.server_identity.is_some()
+                            && health.get("server_identity").and_then(Value::as_str) != profile.server_identity.as_deref())
+                    {
+                        return Err(anyhow!(STALE_WORKSPACE_SCOPE_ERROR));
+                    }
                     let is_active = crate::state::health_contains_active_session(&health, sid);
                     state.set_runtime_health(&pid, health.clone());
                     if state.profile_generation() == gen && state.active_profile_id() == pid {
@@ -4805,4 +4878,27 @@ async fn dispatch_providers_and_collab(state: &Arc<DesktopHostState>, channel: &
 
         _ => Err(anyhow!("Unsupported IPC channel: {channel}")),
     }
+}
+
+/// Returns true only when an HTTP 404 payload explicitly indicates the target session itself
+/// is missing (never when a proxy/route returns `remote_not_found` or another 404 code).
+fn is_session_not_found_404(parsed: &Value) -> bool {
+    let Some(detail) = parsed.get("detail") else {
+        return false;
+    };
+    if let Some(s) = detail.as_str() {
+        let lower = s.trim().to_ascii_lowercase();
+        return matches!(lower.as_str(), "not found" | "session not found");
+    }
+    if let Some(obj) = detail.as_object() {
+        if let Some(code) = obj.get("code").and_then(|v| v.as_str()) {
+            let lower = code.trim().to_ascii_lowercase();
+            return matches!(lower.as_str(), "session_not_found" | "not_found");
+        }
+        if let Some(msg) = obj.get("message").and_then(|v| v.as_str()) {
+            let lower = msg.trim().to_ascii_lowercase();
+            return matches!(lower.as_str(), "not found" | "session not found");
+        }
+    }
+    false
 }

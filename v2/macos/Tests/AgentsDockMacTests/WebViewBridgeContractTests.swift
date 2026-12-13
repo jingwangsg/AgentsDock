@@ -115,7 +115,9 @@ final class WebViewBridgeContractTests: XCTestCase {
           readyState: 'loading',
           visibilityState: 'visible',
           documentElement: {},
-          addEventListener: function() {},
+          addEventListener: function(type, fn) {
+            if (type === 'paste') this.capturePaste = fn;
+          },
           querySelectorAll: function() { return []; },
           createElement: makeMockElement
         };
@@ -1021,10 +1023,32 @@ final class WebViewBridgeContractTests: XCTestCase {
         XCTAssertTrue(mainSrc.contains("case \"native:web-storage:clear\":"))
     }
 
+    func testPasteDispatchSkipsAnActionWithoutAnEventAndNeverReusesAnID() throws {
+        let ctx = try makePreloadContext()
+        let out = try runAsyncJS(ctx, body: """
+          window.__mockNative = (_, args) => ({ ok: true, result: Number(args[0]) });
+          window.__agentsDockPasteAction = '1';
+          const counts = [];
+          for (const id of ['2', '3', '4', '5']) {
+            window.__agentsDockPasteAction = id;
+            document.capturePaste();
+            counts.push(await window.agentsDock.files.clipboardChangeCount());
+            document.capturePaste();
+            if (await window.agentsDock.files.clipboardChangeCount() !== null) throw Error('reused action');
+          }
+          return { counts, nativeCalls: window.__nativeCalls.length };
+        """)
+        XCTAssertEqual(out["counts"] as? [Int], [2, 3, 4, 5])
+        XCTAssertEqual(out["nativeCalls"] as? Int, 4)
+    }
+
     func testStageClipboardFilesUsesNativeReadClipboardAndPreservesMimeType() throws {
         let ctx = try makePreloadContext()
         let out = try runAsyncJS(ctx, body: """
           window.__mockNative = function(ch) {
+            if (ch === 'files:clipboard-change-count') {
+              return { ok: true, result: 7 };
+            }
             if (ch === 'files:read-clipboard') {
               return { ok: true, result: [{ path: '/tmp/staged_shot.png', type: 'image/png' }] };
             }
@@ -1036,15 +1060,29 @@ final class WebViewBridgeContractTests: XCTestCase {
             }
             return { ok: false, error: 'unexpected' };
           };
-          const refs = await window.agentsDock.files.stageClipboardFiles();
+          window.__agentsDockPasteAction = 'normal';
+          document.capturePaste();
+          // Native DOM events can run a microtask checkpoint between capture and React's handler.
+          await Promise.resolve();
+          const count = await window.agentsDock.files.clipboardChangeCount();
+          const refs = await window.agentsDock.files.stageClipboardFiles(count);
           return {
+            count,
+            secondReadWasEmpty: await window.agentsDock.files.clipboardChangeCount() === null,
             refs,
             nativeChannels: window.__nativeCalls.map(c => c.channel),
+            nativeArgs: window.__nativeCalls.map(c => c.args),
             ipcChannels: window.__ipcCalls.map(c => c.channel)
           };
         """)
-        XCTAssertEqual(out["nativeChannels"] as? [String], ["files:read-clipboard"])
+        XCTAssertEqual(out["count"] as? Int, 7)
+        XCTAssertEqual(out["secondReadWasEmpty"] as? Bool, true)
+        XCTAssertEqual(out["nativeChannels"] as? [String], ["files:clipboard-change-count", "files:read-clipboard"])
         XCTAssertEqual(out["ipcChannels"] as? [String], ["files:stage-native-batch"])
+        let nativeArgs = try XCTUnwrap(out["nativeArgs"] as? [[Any]])
+        XCTAssertEqual(nativeArgs.count, 2)
+        XCTAssertEqual(nativeArgs[0].first as? String, "normal")
+        XCTAssertEqual(nativeArgs[1].first as? Int, 7)
         let refs = try XCTUnwrap(out["refs"] as? [[String: Any]])
         XCTAssertEqual(refs.count, 1)
         XCTAssertEqual(refs[0]["path"] as? String, "/tmp/staged_shot.png")
@@ -1055,13 +1093,77 @@ final class WebViewBridgeContractTests: XCTestCase {
             encoding: .utf8
         )
         for expected in [
+            "case \"files:clipboard-change-count\":",
             "case \"files:read-clipboard\":",
-            "readClipboardFiles(from: NSPasteboard.general",
+            "pendingPasteSnapshotsByWebView",
+            "consumePasteSnapshot(",
+            "readClipboardFilesIfUnchanged(",
+            "guard let expected = expectedChangeCount, pasteboard.changeCount == expected",
+            "if pasteboard.changeCount != expected {",
+            "AgentsDockWKWebView",
+            "Clipboard changed while pasting. Please paste again.",
             "NSImage(pasteboard: pasteboard)",
             "data:image/(png|jpe?g|gif|webp);base64",
             "forType: .rtfd",
         ] {
             XCTAssertTrue(mainSrc.contains(expected), "main.swift missing \(expected)")
         }
+        XCTAssertFalse(
+            mainSrc.contains("freshCaptured ?? NSPasteboard.general.changeCount"),
+            "files:clipboard-change-count must never fall back to live NSPasteboard.general.changeCount (R2-01)"
+        )
+
+        // Preload bridge must reject stageClipboardFiles(null) before invoking native files:read-clipboard.
+        let nullReject = try runAsyncJS(ctx, body: """
+          window.__nativeCalls = [];
+          let nullErr = '';
+          try {
+            await window.agentsDock.files.stageClipboardFiles(null);
+          } catch (e) {
+            nullErr = String(e && e.message ? e.message : e);
+          }
+          return { nullErr, nativeCallCount: window.__nativeCalls.length };
+        """)
+        XCTAssertTrue((nullReject["nullErr"] as? String)?.contains("Clipboard changed while pasting") == true)
+        XCTAssertEqual(nullReject["nativeCallCount"] as? Int, 0)
+    }
+
+    func testInvokeTimesOutHungBridgeFetch() throws {
+        let ctx = try makePreloadContext()
+        let out = try runAsyncJS(ctx, body: """
+          const recorded = {};
+          let aborted = false;
+          globalThis.AbortController = function() {
+            this.signal = { aborted: false };
+            this.abort = () => { aborted = true; this.signal.aborted = true; };
+          };
+          globalThis.clearTimeout = function() {};
+          globalThis.setTimeout = function(fn, ms) {
+            recorded.last = ms;
+            Promise.resolve().then(fn);
+            return 1;
+          };
+          window.__mockFetchResponse = function() {
+            return new Promise(() => {});
+          };
+          async function measure(label, call) {
+            try { await call(); } catch (e) { recorded[label + '_err'] = String(e && e.message ? e.message : e); }
+            recorded[label] = recorded.last;
+          }
+          await measure('timeline_open', () => window.agentsDock.timeline.open('s1'));
+          await measure('update_cli', () => window.agentsDock.servers.updateCli('p1', 'codex'));
+          await measure('update_all', () => window.agentsDock.remoteServers.updateAll(false));
+          await measure('move', () => window.agentsDock.remoteServers.move('p1', {}));
+          await measure('restart_hub', () => window.agentsDock.hub.restartLocalServer(false));
+          return { recorded, aborted };
+        """)
+        let recorded = try XCTUnwrap(out["recorded"] as? [String: Any])
+        XCTAssertEqual(recorded["timeline_open"] as? Int, 45000)
+        XCTAssertGreaterThanOrEqual(recorded["update_cli"] as? Int ?? 0, 660_000, "servers:update-cli must exceed 11m CLI_UPDATE_TIMEOUT")
+        XCTAssertGreaterThanOrEqual(recorded["update_all"] as? Int ?? 0, 1_800_000, "remote-servers:update-all must exceed 30m deploy window")
+        XCTAssertEqual(recorded["move"] as? Int, 2_100_000)
+        XCTAssertGreaterThanOrEqual(recorded["restart_hub"] as? Int ?? 0, 2_700_000, "hub:restart-local-server must exceed 45m rebuild window")
+        XCTAssertEqual(out["aborted"] as? Bool, true)
+        XCTAssertTrue((recorded["timeline_open_err"] as? String)?.contains("IPC timed out") == true)
     }
 }

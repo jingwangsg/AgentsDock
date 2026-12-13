@@ -25,6 +25,9 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 pub(crate) type SessionWsStream =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
+pub(crate) const WS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const PRECONNECT_WS_GRACE: Duration = Duration::from_millis(250);
+
 pub(crate) fn build_session_ws_req(
     profile: &StoredProfile,
     sid: &str,
@@ -264,6 +267,8 @@ pub struct DesktopHostState {
     selected_session_id: RwLock<Option<String>>,
     canvas_runtime_cache: RwLock<HashMap<String, (String, String)>>,
     cache_tick: AtomicU64,
+    session_revisions: Mutex<HashMap<String, u64>>,
+    session_deletions: RwLock<HashMap<(String, String), u64>>,
     timeline_cache: RwLock<HashMap<(String, String), (u64, Value)>>,
     etag_cache: Mutex<HashMap<String, (String, Value, u64)>>,
     blob_cache: Mutex<HashMap<(String, String), (Value, u64)>>,
@@ -416,6 +421,8 @@ impl DesktopHostState {
             selected_session_id: RwLock::new(None),
             canvas_runtime_cache: RwLock::new(HashMap::new()),
             cache_tick: AtomicU64::new(1),
+            session_revisions: Mutex::new(HashMap::new()),
+            session_deletions: RwLock::new(HashMap::new()),
             timeline_cache: RwLock::new(HashMap::new()),
             etag_cache: Mutex::new(HashMap::new()),
             blob_cache: Mutex::new(HashMap::new()),
@@ -550,6 +557,26 @@ impl DesktopHostState {
             .iter()
             .find(|p| p.id == id)
             .cloned()
+    }
+
+    pub(crate) fn bound_profile(&self, pid: &str) -> Result<StoredProfile> {
+        let mut profile = self.profile_by_id(pid).ok_or_else(|| anyhow!("Unknown profile {pid}"))?;
+        if profile.server_identity.is_none() {
+            profile.server_identity = self.runtimes.read().get(pid)
+                .and_then(|rt| rt.health.as_ref())
+                .and_then(|h| h.get("server_identity")?.as_str())
+                .map(String::from);
+        }
+        Ok(profile)
+    }
+
+    // A switch can leave the original endpoint valid. Editing that profile in place cannot.
+    pub(crate) fn endpoint_matches(&self, profile: &StoredProfile) -> bool {
+        self.bound_profile(&profile.id).is_ok_and(|current| {
+            current.server_url == profile.server_url
+                && current.server_identity == profile.server_identity
+                && current.access_token == profile.access_token
+        })
     }
 
     pub fn all_profiles(&self) -> Vec<StoredProfile> {
@@ -1214,6 +1241,8 @@ impl DesktopHostState {
     }
 
     pub fn set_runtime_sessions(&self, profile_id: &str, sessions: Vec<Value>) {
+        let mut revisions = self.session_revisions.lock();
+        *revisions.entry(profile_id.to_owned()).or_default() += 1;
         let mut rts = self.runtimes.write();
         let rt = rts.entry(profile_id.to_string()).or_default();
         rt.sessions = sessions;
@@ -1610,9 +1639,53 @@ impl DesktopHostState {
                 return;
             };
 
-            if let Some(sess) = delta_obj.get("session") {
-                if !sess.is_null() {
-                    existing_obj.insert("session".to_string(), sess.clone());
+            let existing_rev = existing_obj
+                .get("session")
+                .and_then(|s| s.get("history_revision"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let delta_rev = delta_obj
+                .get("session")
+                .and_then(|s| s.get("history_revision"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(existing_rev);
+            let delta_end_seq = delta_obj
+                .get("latest_seq")
+                .and_then(|v| v.as_u64())
+                .into_iter()
+                .chain(
+                    delta_obj
+                        .get("events")
+                        .and_then(|v| v.as_array())
+                        .and_then(|a| json_events_max_end_seq(a)),
+                )
+                .max()
+                .unwrap_or(after);
+            let stale_http_session = delta_rev <= existing_rev && delta_end_seq < existing_end_seq;
+
+            if !stale_http_session {
+                if let Some(sess) = delta_obj.get("session") {
+                    if !sess.is_null() {
+                        let mut next_sess = sess.clone();
+                        // If cached events at `existing_end_seq` already reflect a live WS
+                        // activity edge (e.g. `turn_finished`) at the same seq, preserve it.
+                        if delta_end_seq == existing_end_seq {
+                            let existing_running = existing_obj
+                                .get("session")
+                                .and_then(|s| s.get("running"))
+                                .and_then(|v| v.as_bool());
+                            let cached_edge = existing_obj
+                                .get("events")
+                                .and_then(|v| v.as_array())
+                                .and_then(|a| a.iter().rev().find_map(event_turn_activity));
+                            if let (Some(edge), Some(obj)) = (cached_edge, next_sess.as_object_mut()) {
+                                if existing_running == Some(edge) {
+                                    obj.insert("running".to_string(), Value::Bool(edge));
+                                }
+                            }
+                        }
+                        existing_obj.insert("session".to_string(), next_sess);
+                    }
                 }
             }
             if let Some(total) = delta_obj.get("eventsTotal") {
@@ -1831,57 +1904,146 @@ impl DesktopHostState {
         }
     }
 
-    /// Removes a deleted session from live streams, in-memory runtime list, timeline cache,
-    /// SQLite WAL cache, and revalidated `/api/sessions` ETag cache.
-    pub fn remove_local_session(&self, profile_id: &str, session_id: &str) {
-        self.disconnect_terminal(profile_id, session_id);
-        self.unsubscribe_session_ws(session_id);
-        self.invalidate_cached_timeline(profile_id, session_id);
-        self.browser_proxy.dispose_session(session_id);
-        {
-            let store = self.local_store.lock();
-            let _ = store.delete_session(profile_id, session_id);
-        }
-        {
-            let mut rts = self.runtimes.write();
-            let rt = rts.entry(profile_id.to_string()).or_default();
-            rt.sessions
-                .retain(|s| s.get("id").and_then(|v| v.as_str()) != Some(session_id));
-            rt.cached_unread_count = rt
-                .sessions
-                .iter()
-                .filter(|s| s.get("unread_count").and_then(|u| u.as_u64()).unwrap_or(0) > 0)
-                .count();
-        }
-        let prefix = format!("{profile_id}|");
-        self.etag_cache
-            .lock()
-            .retain(|k, _| !(k.starts_with(&prefix) && k.contains("/api/sessions")));
+    pub(crate) fn session_epoch(&self, pid: &str, sid: &str) -> u64 {
+        self.session_deletions.read().get(&(pid.to_owned(), sid.to_owned())).copied().unwrap_or(0)
     }
 
-    /// Prunes cached SQLite sessions & timeline snapshots absent from an authoritative summary list.
-    pub fn prune_stale_local_sessions(&self, profile_id: &str, live_sessions: &[Value]) {
-        let live_ids: HashSet<&str> = live_sessions
-            .iter()
-            .filter_map(|v| v.get("id").and_then(|id| id.as_str()))
-            .collect();
-        let stale_ids: Vec<String> = {
-            let store = self.local_store.lock();
-            let stale = store
-                .list_sessions(profile_id)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|s| !live_ids.contains(s.id.as_str()))
-                .map(|s| s.id)
-                .collect::<Vec<_>>();
-            for sid in &stale {
-                let _ = store.delete_session(profile_id, sid);
-            }
-            stale
-        };
-        for sid in stale_ids {
-            self.invalidate_cached_timeline(profile_id, &sid);
+    // Keep deletion mutually exclusive with the synchronous cache + subscription commit.
+    // The network wait never holds this guard, and a different chat's deletion cannot cancel the read.
+    pub(crate) fn session_read_guard(
+        &self, pid: &str, sid: &str, epoch: u64,
+    ) -> Result<parking_lot::RwLockReadGuard<'_, HashMap<(String, String), u64>>> {
+        let guard = self.session_deletions.read();
+        if guard.get(&(pid.to_owned(), sid.to_owned())).copied().unwrap_or(0) != epoch {
+            return Err(anyhow!("Session deleted while loading timeline"));
         }
+        Ok(guard)
+    }
+
+    fn session_revision(&self, pid: &str) -> u64 {
+        self.session_revisions.lock().get(pid).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn upsert_session_summary(&self, pid: &str, session: &Value) -> bool {
+        let Some(sid) = session.get("id").and_then(Value::as_str).filter(|v| !v.is_empty()) else {
+            return false;
+        };
+        let mut revisions = self.session_revisions.lock();
+        {
+            let mut runtimes = self.runtimes.write();
+            let rt = runtimes.entry(pid.to_owned()).or_default();
+            let unread = |s: &Value| usize::from(s["unread_count"].as_u64().unwrap_or(0) > 0);
+            if let Some(row) = rt.sessions.iter_mut().find(|s| s["id"] == sid) {
+                if row == session {
+                    return false;
+                }
+                rt.cached_unread_count = rt.cached_unread_count.saturating_sub(unread(row));
+                *row = session.clone();
+            } else {
+                rt.sessions.insert(0, session.clone());
+            }
+            rt.cached_unread_count += unread(session);
+        }
+        *revisions.entry(pid.to_owned()).or_default() += 1;
+        if let Ok(parsed) = serde_json::from_value::<Session>(session.clone()) {
+            let _ = self.local_store.lock().upsert_session(pid, &parsed);
+        }
+        true
+    }
+
+    pub fn remove_local_session(&self, pid: &str, sid: &str) {
+        self.remove_local_sessions(pid, HashSet::from([sid.to_owned()]));
+    }
+
+    fn remove_local_sessions(&self, pid: &str, ids: HashSet<String>) {
+        let mut revisions = self.session_revisions.lock();
+        *revisions.entry(pid.to_owned()).or_default() += 1;
+        {
+            let mut runtimes = self.runtimes.write();
+            let rt = runtimes.entry(pid.to_owned()).or_default();
+            rt.sessions.retain(|s| !s["id"].as_str().is_some_and(|id| ids.contains(id)));
+            rt.cached_unread_count = rt.sessions.iter().filter(|s| s["unread_count"].as_u64().unwrap_or(0) > 0).count();
+        }
+        self.persist_session_changes(pid, &[], ids);
+    }
+
+    fn persist_session_changes(&self, pid: &str, upserts: &[Session], deleted: HashSet<String>) {
+        if !deleted.is_empty() {
+            let mut epochs = self.session_deletions.write();
+            let active = self.active_profile_id() == pid;
+            for port in self.list_ports_for_profile(pid) {
+                if deleted.contains(&port.session_id) {
+                    self.stop_port_forward(pid, self.profile_generation(), &port.session_id, port.remote_port);
+                }
+            }
+            for sid in &deleted {
+                let key = (pid.to_owned(), sid.clone());
+                *epochs.entry(key.clone()).or_default() += 1;
+                self.warmed_chats.lock().remove(&key);
+                self.files_refreshed_at.lock().remove(&key);
+                self.disconnect_terminal(pid, sid);
+                self.unsubscribe_session_ws_for_profile(pid, sid);
+                self.invalidate_cached_timeline(pid, sid);
+                if active {
+                    self.browser_proxy.dispose_session(sid);
+                }
+            }
+            let prefix = format!("{pid}|");
+            self.etag_cache.lock().retain(|k, _| !(k.starts_with(&prefix) && k.contains("/api/sessions")));
+        }
+        if !upserts.is_empty() || !deleted.is_empty() {
+            let ids: Vec<_> = deleted.into_iter().collect();
+            if let Err(err) = self.local_store.lock().reconcile_sessions(pid, upserts, &ids) {
+                tracing::warn!(%err, "Could not persist session list");
+            }
+        }
+    }
+
+    fn apply_session_list(&self, pid: &str, expected: u64, incoming: Option<Vec<Value>>, lsn: Option<u64>) -> bool {
+        // The request may finish after a create/delete or a live summary. The revision check
+        // and the SQLite + runtime updates must be serialized with those mutations.
+        let mut revisions = self.session_revisions.lock();
+        let revision = revisions.entry(pid.to_owned()).or_default();
+        if *revision != expected {
+            return false;
+        }
+        let disk = self.local_store.lock().list_sessions(pid).unwrap_or_default();
+        let sessions = if let Some(rows) = incoming {
+            let mut stale: HashMap<_, _> = disk.into_iter().map(|s| (s.id.clone(), s)).collect();
+            let mut upserts = Vec::new();
+            let mut live = HashSet::new();
+            for row in &rows {
+                let Some(id) = row["id"].as_str().filter(|id| !id.is_empty()) else { return false };
+                live.insert(id);
+                let previous = stale.remove(id);
+                if let Ok(parsed) = serde_json::from_value::<Session>(row.clone()) {
+                    if previous.as_ref() != Some(&parsed) {
+                        upserts.push(parsed);
+                    }
+                }
+            }
+            let mut deleted: HashSet<_> = stale.into_keys().collect();
+            if let Some(rt) = self.runtimes.read().get(pid) {
+                deleted.extend(rt.sessions.iter().filter_map(|s| s["id"].as_str())
+                    .filter(|sid| !live.contains(sid)).map(str::to_owned));
+            }
+            self.persist_session_changes(pid, &upserts, deleted);
+            rows
+        } else {
+            disk.into_iter().filter_map(|s| serde_json::to_value(s).ok()).collect()
+        };
+        let mut runtimes = self.runtimes.write();
+        let rt = runtimes.entry(pid.to_owned()).or_default();
+        if let Some(lsn) = lsn {
+            rt.server_global_lsn = lsn;
+        }
+        if rt.sessions == sessions {
+            return false;
+        }
+        *revision += 1;
+        rt.cached_unread_count = sessions.iter().filter(|s| s["unread_count"].as_u64().unwrap_or(0) > 0).count();
+        rt.sessions = sessions;
+        true
     }
 
     pub fn get_cached_canvas(&self, profile_id: &str, session_id: &str, name: &str) -> Option<Value> {
@@ -2009,6 +2171,19 @@ impl DesktopHostState {
                 .ok_or_else(|| anyhow!("Unknown profile {pid}"))?,
             None => self.active_profile()?,
         };
+        self.request_profile_json(&profile, method, path, body, auth_mode, extra_headers, timeout).await
+    }
+
+    pub(crate) async fn request_profile_json(
+        &self,
+        profile: &StoredProfile,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+        auth_mode: HubAuthMode,
+        extra_headers: Option<&[(&str, &str)]>,
+        timeout: Option<Duration>,
+    ) -> Result<(u16, Value)> {
         let url = format!("{}{}", profile.server_url.trim_end_matches('/'), path);
         let mut req = self.http.request(method, &url);
         if let Some(dur) = timeout {
@@ -2617,6 +2792,7 @@ impl DesktopHostState {
         let _interactive_guard = self.begin_interactive_op();
         let is_remote_proxy = profile.server_url.contains("/api/remote/");
 
+        let session_revision = self.session_revision(&pid);
         let (prev_sessions, prev_lsn, quic_in_backoff, prev_quic_failures, remotes_reconcile_due) = {
             let rts = self.runtimes.read();
             let rt = rts.get(&pid);
@@ -2704,31 +2880,7 @@ impl DesktopHostState {
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
                 }
-                // Apply sessions after `server_identity` is recorded so `prune_stale_local_sessions`
-                // invalidates timeline snapshots under the canonical identity scope.
-                let mut sessions_json: Vec<Value> = Vec::new();
-                if let Ok(resp) = sessions_res {
-                    if let Some(arr) = resp.get("sessions").and_then(|v| v.as_array()) {
-                        sessions_json = arr.clone();
-                        {
-                            let store = self.local_store.lock();
-                            for v in arr {
-                                if let Ok(s) = serde_json::from_value::<Session>(v.clone()) {
-                                    let _ = store.upsert_session(&pid, &s);
-                                }
-                            }
-                        }
-                        self.prune_stale_local_sessions(&pid, arr);
-                    }
-                } else {
-                    let store = self.local_store.lock();
-                    if let Ok(cached) = store.list_sessions(&pid) {
-                        sessions_json = cached
-                            .into_iter()
-                            .filter_map(|s| serde_json::to_value(s).ok())
-                            .collect();
-                    }
-                }
+                let sessions_json = sessions_res.ok().and_then(|v| v["sessions"].as_array().cloned());
                 (sessions_json, prev_lsn, false, false, jobs_res, folder_res, catalog_res)
             } else {
                 // 1. Fetch live /api/health (preserving HTTP 401/403 vs unreachable errors for UI status).
@@ -2888,27 +3040,19 @@ impl DesktopHostState {
                                     } else {
                                         HashMap::new()
                                     };
-                                    {
-                                        let store = self.local_store.lock();
-                                        for del_id in &delta.session_deletes {
-                                            by_id.remove(del_id);
-                                            let _ = store.delete_session(&pid, del_id);
-                                        }
-                                        for raw in delta.session_upserts_json {
-                                            if let Ok(v) = serde_json::from_slice::<Value>(&raw) {
-                                                if let Ok(s) = serde_json::from_value::<Session>(v.clone()) {
-                                                    let _ = store.upsert_session(&pid, &s);
-                                                }
-                                                if let Some(id) = v.get("id").and_then(|x| x.as_str()) {
-                                                    by_id.insert(id.to_string(), v);
-                                                } else {
-                                                    sessions_json.push(v);
-                                                }
-                                            }
-                                        }
-                                    }
                                     for del_id in &delta.session_deletes {
-                                        self.invalidate_cached_timeline(&pid, del_id);
+                                        by_id.remove(del_id);
+                                    }
+                                    for raw in delta.session_upserts_json {
+                                        let row = serde_json::from_slice::<Value>(&raw).ok();
+                                        let Some(v) = row.filter(|s| s["id"].as_str().is_some_and(|id| !id.is_empty())) else {
+                                            // An incomplete snapshot cannot authorize deleting missing rows.
+                                            quic_succeeded = false;
+                                            quic_failed = true;
+                                            synced_lsn = prev_lsn;
+                                            break;
+                                        };
+                                        by_id.insert(v["id"].as_str().unwrap().to_owned(), v);
                                     }
                                     sessions_json.extend(by_id.into_values());
                                     sessions_json.sort_by(|a, b| {
@@ -2923,34 +3067,13 @@ impl DesktopHostState {
                             }
                         }
                     }
-                    if !quic_succeeded {
-                        if let Ok(resp) = self
-                            .hub_json_revalidated(Some(&pid), "/api/sessions?summary=true", HubAuthMode::Bearer)
-                            .await
-                        {
-                            if let Some(arr) = resp.get("sessions").and_then(|v| v.as_array()) {
-                                sessions_json = arr.clone();
-                                {
-                                    let store = self.local_store.lock();
-                                    for v in arr {
-                                        if let Ok(s) = serde_json::from_value::<Session>(v.clone()) {
-                                            let _ = store.upsert_session(&pid, &s);
-                                        }
-                                    }
-                                }
-                                self.prune_stale_local_sessions(&pid, arr);
-                            }
-                        } else {
-                            // Offline fallback: read from local SQLite WAL cache
-                            let store = self.local_store.lock();
-                            if let Ok(cached) = store.list_sessions(&pid) {
-                                sessions_json = cached
-                                    .into_iter()
-                                    .filter_map(|s| serde_json::to_value(s).ok())
-                                    .collect();
-                            }
-                        }
-                    }
+                    let sessions_json = if quic_succeeded {
+                        // LSN zero is an authoritative full snapshot with no deletion tombstones.
+                        Some(sessions_json)
+                    } else {
+                        self.hub_json_revalidated(Some(&pid), "/api/sessions?summary=true", HubAuthMode::Bearer)
+                            .await.ok().and_then(|v| v["sessions"].as_array().cloned())
+                    };
                     (sessions_json, synced_lsn, quic_succeeded, quic_failed)
                 };
 
@@ -2991,10 +3114,10 @@ impl DesktopHostState {
             }
         };
         let runtime_catalog = catalog_res.ok();
-        let unread_count = sessions_json
-            .iter()
-            .filter(|s| s.get("unread_count").and_then(|u| u.as_u64()).unwrap_or(0) > 0)
-            .count();
+        if self.profile_generation() != gen || self.active_profile_id() != pid {
+            return Err(anyhow!("Server changed during bootstrap"));
+        }
+        self.apply_session_list(&pid, session_revision, sessions_json, Some(synced_lsn));
 
         let conn_state = if health.is_some() { "online" } else { "cached" }.to_string();
         let last_conn_error = if health.is_some() {
@@ -3023,9 +3146,6 @@ impl DesktopHostState {
                 rt.quic_consecutive_failures = next_failures;
                 rt.quic_backoff_until = Some(Instant::now() + Duration::from_secs(secs));
             }
-            rt.server_global_lsn = synced_lsn;
-            rt.cached_unread_count = unread_count;
-            rt.sessions = sessions_json.clone();
             rt.jobs = jobs.clone();
             rt.runtime_catalog = runtime_catalog.clone();
             rt.folder_order = folder_order.clone();
@@ -3062,7 +3182,7 @@ impl DesktopHostState {
             "settings": self.public_settings(),
             "mailHints": Value::Null,
             "health": health,
-            "sessions": sessions_json,
+            "sessions": self.get_runtime_sessions(&pid),
             "jobs": jobs,
             "runtimeCatalog": runtime_catalog,
             "selectedSessionId": selected,
@@ -3074,6 +3194,24 @@ impl DesktopHostState {
             "profiles": self.public_profiles(),
             "profileGeneration": gen,
         }))
+    }
+
+    pub(crate) async fn reconcile_summary_list(&self, profile: &StoredProfile, gen: u64, emit: bool) -> Result<()> {
+        let pid = &profile.id;
+        let revision = self.session_revision(pid);
+        let response = self.hub_json_revalidated(Some(pid), "/api/sessions?summary=true", HubAuthMode::Bearer).await?;
+        if self.profile_generation() != gen || self.active_profile_id() != *pid || !self.endpoint_matches(profile) {
+            return Err(anyhow!("Server profile changed during list reconciliation"));
+        }
+        let sessions = response["sessions"].as_array().ok_or_else(|| anyhow!("Missing sessions list"))?;
+        if self.apply_session_list(pid, revision, Some(sessions.clone()), None) && emit {
+            self.sync_runtime_health_from_sessions(pid, gen, sessions, true);
+            self.emit("server:sessions", json!({
+                "profileId": pid, "profileGeneration": gen, "serverIdentity": profile.server_identity,
+                "sessions": self.get_runtime_sessions(pid),
+            }));
+        }
+        Ok(())
     }
 
     /// Connect live real-time event streams to the active Hub: runs `/api/session-summaries/events`
@@ -3188,36 +3326,9 @@ impl DesktopHostState {
                             if state_quic.profile_generation() != gen || state_quic.active_profile_id() != pid {
                                 break;
                             }
-                            let ident = state_quic.profile_by_id(&pid).and_then(|p| p.server_identity);
                             match ev.kind.as_str() {
                                 "session_summary" | "global_lsn" => {
-                                    if let Ok(resp) = state_quic
-                                        .hub_json(Some(&pid), reqwest::Method::GET, "/api/sessions?summary=true", None, HubAuthMode::Bearer)
-                                        .await
-                                    {
-                                        if let Some(arr) = resp.get("sessions").and_then(|v| v.as_array()) {
-                                            let unread = arr
-                                                .iter()
-                                                .filter(|s| s.get("unread_count").and_then(|u| u.as_u64()).unwrap_or(0) > 0)
-                                                .count();
-                                            {
-                                                let mut rts = state_quic.runtimes.write();
-                                                let rt = rts.entry(pid.clone()).or_default();
-                                                rt.sessions = arr.clone();
-                                                rt.cached_unread_count = unread;
-                                            }
-                                            state_quic.sync_runtime_health_from_sessions(&pid, gen, arr, true);
-                                            state_quic.emit(
-                                                "server:sessions",
-                                                json!({
-                                                    "profileId": pid,
-                                                    "profileGeneration": gen,
-                                                    "serverIdentity": ident,
-                                                    "sessions": arr,
-                                                }),
-                                            );
-                                        }
-                                    }
+                                    let _ = state_quic.reconcile_summary_list(&profile, gen, true).await;
                                 }
                                 // load-bearing: session-scoped timeline events flow through `subscribe_session_ws`
                                 // with `activeSession` & `activeRunId`; never emit unscoped `timeline_event` frames here.
@@ -3262,7 +3373,7 @@ impl DesktopHostState {
                         backoff_ms = WS_RETRY_INITIAL_MS;
                         continue;
                     }
-                    let Ok(profile) = state_ws.active_profile() else {
+                    let Ok(mut profile) = state_ws.bound_profile(&state_ws.active_profile_id()) else {
                         let _ = ws_state_tx.send_replace(WsLinkState::Failed);
                         tokio::select! {
                             _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {
@@ -3283,6 +3394,7 @@ impl DesktopHostState {
                     if let Ok(mut req) = ws_url.into_client_request() {
                         let proto_header = ws_protocol_header(
                             &[
+                                "agentsdock-session-summaries-v4",
                                 "agentsdock-session-summaries-v3",
                                 "agentsdock-session-summaries-v2",
                                 "agentsdock-session-summaries-v1",
@@ -3297,40 +3409,53 @@ impl DesktopHostState {
                                 req.headers_mut().insert("Authorization", hv);
                             }
                         }
-                        if let Ok((mut ws, _)) = tokio_tungstenite::connect_async(req).await {
+                        let connected = async {
+                            let (ws, _) = tokio::time::timeout(WS_HANDSHAKE_TIMEOUT, tokio_tungstenite::connect_async(req))
+                                .await.ok()?.ok()?;
+                            if needs_health_reconcile {
+                                // Never apply a replacement server's list to the previous server's cache.
+                                let health = state_ws.hub_json(Some(&pid), reqwest::Method::GET, "/api/health", None, HubAuthMode::Bearer)
+                                    .await.ok()?;
+                                let identity = health.get("server_identity").and_then(Value::as_str);
+                                if state_ws.profile_generation() != gen || state_ws.active_profile_id() != pid
+                                    || !state_ws.endpoint_matches(&profile)
+                                    || (profile.server_identity.is_some() && profile.server_identity.as_deref() != identity)
+                                {
+                                    return None;
+                                }
+                                if profile.server_identity.is_none() {
+                                    profile.server_identity = identity.map(String::from);
+                                }
+                                if state_ws.get_runtime_health(&pid).as_ref() != Some(&health) {
+                                    state_ws.set_runtime_health(&pid, health.clone());
+                                    state_ws.emit("server:connection", json!({
+                                        "profileId": pid, "profileGeneration": gen, "serverIdentity": profile.server_identity,
+                                        "connected": true, "connectionState": "online", "health": health,
+                                    }));
+                                }
+                            }
+                            // A delete can land between the bootstrap snapshot and subscribing.
+                            // Revalidate once after the upgrade, including the initial connection.
+                            let bootstrapped = state_ws.runtimes.read().get(&pid)
+                                .is_some_and(|rt| rt.health.is_some() && rt.last_bootstrap_at.is_some() && rt.last_bootstrap_gen == gen);
+                            if needs_health_reconcile || bootstrapped {
+                                state_ws.reconcile_summary_list(&profile, gen, true).await.ok()?;
+                            }
+                            Some(ws)
+                        }.await;
+                        if let Some(mut ws) = connected {
                             was_connected = true;
                             opened_at = Instant::now();
                             let _ = ws_state_tx.send_replace(WsLinkState::Connected);
-                            if needs_health_reconcile {
-                                needs_health_reconcile = false;
-                                if let Ok(fresh_health) = state_ws
-                                    .hub_json(Some(&pid), reqwest::Method::GET, "/api/health", None, HubAuthMode::Bearer)
-                                    .await
-                                {
-                                    if state_ws.profile_generation() == gen && state_ws.active_profile_id() == pid {
-                                        let changed = state_ws.get_runtime_health(&pid).as_ref() != Some(&fresh_health);
-                                        state_ws.set_runtime_health(&pid, fresh_health.clone());
-                                        if changed {
-                                            let ident = state_ws.profile_by_id(&pid).and_then(|p| p.server_identity);
-                                            state_ws.emit(
-                                                "server:connection",
-                                                json!({
-                                                    "profileId": pid,
-                                                    "profileGeneration": gen,
-                                                    "serverIdentity": ident,
-                                                    "connected": true,
-                                                    "connectionState": "online",
-                                                    "health": fresh_health,
-                                                }),
-                                            );
-                                        }
-                                    }
-                                }
-                            }
                             const SESSIONS_COALESCE_MS: u64 = 80;
                             let mut sessions_dirty = false;
                             let mut sessions_flush_at: Option<tokio::time::Instant> = None;
-                            let flush_sessions = |state_ws: &Arc<DesktopHostState>, pid: &str, gen: u64| {
+                            let mut deleted = HashSet::new();
+                            let flush_sessions = |deleted: &mut HashSet<String>| {
+                                if !deleted.is_empty() {
+                                    state_ws.remove_local_sessions(&pid, std::mem::take(deleted));
+                                }
+                                let pid = pid.as_str();
                                 let ident = state_ws.profile_by_id(pid).and_then(|p| p.server_identity);
                                 let snapshot = {
                                     let rts = state_ws.runtimes.read();
@@ -3350,7 +3475,7 @@ impl DesktopHostState {
                                 let msg_res = tokio::select! {
                                     _ = ws_power_rx.wait_for(|&s| s) => {
                                         if sessions_dirty {
-                                            flush_sessions(&state_ws, &pid, gen);
+                                            flush_sessions(&mut deleted);
                                         }
                                         break;
                                     }
@@ -3365,7 +3490,7 @@ impl DesktopHostState {
                                         if sessions_dirty {
                                             sessions_dirty = false;
                                             if state_ws.profile_generation() == gen && state_ws.active_profile_id() == pid {
-                                                flush_sessions(&state_ws, &pid, gen);
+                                                flush_sessions(&mut deleted);
                                             }
                                         }
                                         continue;
@@ -3374,7 +3499,7 @@ impl DesktopHostState {
                                         Some(m) => m,
                                         None => {
                                             if sessions_dirty && state_ws.profile_generation() == gen && state_ws.active_profile_id() == pid {
-                                                flush_sessions(&state_ws, &pid, gen);
+                                                flush_sessions(&mut deleted);
                                             }
                                             break;
                                         }
@@ -3391,7 +3516,7 @@ impl DesktopHostState {
                                     Ok(WsMessage::Pong(_)) | Ok(WsMessage::Binary(_)) => continue,
                                     Ok(WsMessage::Close(_)) | Err(_) => {
                                         if sessions_dirty && state_ws.profile_generation() == gen && state_ws.active_profile_id() == pid {
-                                            flush_sessions(&state_ws, &pid, gen);
+                                            flush_sessions(&mut deleted);
                                         }
                                         break;
                                     }
@@ -3400,111 +3525,38 @@ impl DesktopHostState {
                                 };
                                 let Ok(val) = serde_json::from_str::<Value>(&txt) else { continue };
                                 let kind = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                                let ident = state_ws.profile_by_id(&pid).and_then(|p| p.server_identity);
+                                let packet_identity = val.get("server_identity").and_then(Value::as_str);
+                                let ident = &profile.server_identity;
+                                let wrong_server = match (ident.as_deref(), packet_identity) {
+                                    (Some(expected), Some(incoming)) => expected != incoming,
+                                    _ => kind == "session_deleted",
+                                };
+                                if wrong_server || !state_ws.endpoint_matches(&profile) {
+                                    // Reconnect through health validation before trusting any new membership.
+                                    break;
+                                }
                                 match kind {
                                     "session_summary" => {
-                                        if let Some(sess) = val.get("session").cloned() {
-                                            let sid = sess.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                                            let changed = {
-                                                let mut rts = state_ws.runtimes.write();
-                                                let rt = rts.entry(pid.clone()).or_default();
-                                                let mut diff = false;
-                                                if !sid.is_empty() {
-                                                    if let Some(slot) = rt.sessions.iter_mut().find(|s| s.get("id").and_then(|v| v.as_str()) == Some(sid.as_str())) {
-                                                        if *slot != sess {
-                                                            *slot = sess.clone();
-                                                            diff = true;
-                                                        }
-                                                    } else {
-                                                        rt.sessions.insert(0, sess.clone());
-                                                        diff = true;
-                                                    }
-                                                }
-                                                if diff {
-                                                    rt.cached_unread_count = rt
-                                                        .sessions
-                                                        .iter()
-                                                        .filter(|s| s.get("unread_count").and_then(|u| u.as_u64()).unwrap_or(0) > 0)
-                                                        .count();
-                                                }
-                                                diff
-                                            };
-                                            if changed {
-                                                state_ws.sync_runtime_health_from_sessions(&pid, gen, std::slice::from_ref(&sess), true);
-                                                if let Ok(parsed) = serde_json::from_value::<Session>(sess) {
-                                                    let _ = state_ws.local_store.lock().upsert_session(&pid, &parsed);
-                                                }
+                                        if let Some(sess) = val.get("session") {
+                                            if let Some(sid) = sess["id"].as_str() {
+                                                deleted.remove(sid);
+                                            }
+                                            if state_ws.upsert_session_summary(&pid, sess) {
+                                                state_ws.sync_runtime_health_from_sessions(&pid, gen, std::slice::from_ref(sess), true);
                                                 sessions_dirty = true;
-                                                if sessions_flush_at.is_none() {
-                                                    sessions_flush_at = Some(
-                                                        tokio::time::Instant::now()
-                                                            + Duration::from_millis(SESSIONS_COALESCE_MS),
-                                                    );
-                                                }
                                             }
                                         }
                                     }
-                                    "session_deleted" => {
-                                        let del_id = val.get("session_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                                        if !del_id.is_empty() {
-                                            state_ws.remove_local_session(&pid, &del_id);
-                                            sessions_dirty = false;
-                                            sessions_flush_at = None;
-                                            flush_sessions(&state_ws, &pid, gen);
-                                        } else if let Ok(resp) = state_ws
-                                            .hub_json_revalidated(Some(&pid), "/api/sessions?summary=true", HubAuthMode::Bearer)
-                                            .await
-                                        {
-                                            if let Some(arr) = resp.get("sessions").and_then(|v| v.as_array()) {
-                                                state_ws.prune_stale_local_sessions(&pid, arr);
-                                                let changed = {
-                                                    let mut rts = state_ws.runtimes.write();
-                                                    let rt = rts.entry(pid.clone()).or_default();
-                                                    let diff = rt.sessions != *arr;
-                                                    if diff {
-                                                        rt.sessions = arr.clone();
-                                                        rt.cached_unread_count = rt
-                                                            .sessions
-                                                            .iter()
-                                                            .filter(|s| s.get("unread_count").and_then(|u| u.as_u64()).unwrap_or(0) > 0)
-                                                            .count();
-                                                    }
-                                                    diff
-                                                };
-                                                if changed {
-                                                    sessions_dirty = false;
-                                                    sessions_flush_at = None;
-                                                    flush_sessions(&state_ws, &pid, gen);
-                                                }
-                                            }
-                                        }
+                                    "session_deleted" if val["session_id"].as_str().is_some_and(|s| !s.is_empty()) => {
+                                        deleted.insert(val["session_id"].as_str().unwrap().to_owned());
+                                        sessions_dirty = true;
                                     }
-                                    "session_updated" | "session_created" | "sessions_changed" => {
-                                        if let Ok(resp) = state_ws
-                                            .hub_json_revalidated(Some(&pid), "/api/sessions?summary=true", HubAuthMode::Bearer)
-                                            .await
-                                        {
-                                            if let Some(arr) = resp.get("sessions").and_then(|v| v.as_array()) {
-                                                let changed = {
-                                                    let mut rts = state_ws.runtimes.write();
-                                                    let rt = rts.entry(pid.clone()).or_default();
-                                                    let diff = rt.sessions != *arr;
-                                                    if diff {
-                                                        rt.sessions = arr.clone();
-                                                    }
-                                                    diff
-                                                };
-                                                if changed {
-                                                    state_ws.sync_runtime_health_from_sessions(&pid, gen, arr, true);
-                                                    sessions_dirty = true;
-                                                    if sessions_flush_at.is_none() {
-                                                        sessions_flush_at = Some(
-                                                            tokio::time::Instant::now()
-                                                                + Duration::from_millis(SESSIONS_COALESCE_MS),
-                                                        );
-                                                    }
-                                                }
-                                            }
+                                    "session_deleted" | "session_updated" | "session_created" | "sessions_changed" => {
+                                        if !deleted.is_empty() {
+                                            state_ws.remove_local_sessions(&pid, std::mem::take(&mut deleted));
+                                        }
+                                        if state_ws.reconcile_summary_list(&profile, gen, true).await.is_err() {
+                                            break;
                                         }
                                     }
                                     "group_chat_summary" => {
@@ -3570,6 +3622,9 @@ impl DesktopHostState {
                                         }
                                     }
                                     _ => {}
+                                }
+                                if sessions_dirty && sessions_flush_at.is_none() {
+                                    sessions_flush_at = Some(tokio::time::Instant::now() + Duration::from_millis(SESSIONS_COALESCE_MS));
                                 }
                             }
                         }
@@ -3697,6 +3752,8 @@ impl DesktopHostState {
         after: u64,
     ) -> Result<ReconciledTimeline> {
         let _interactive_guard = self.begin_interactive_op();
+        let epoch = self.session_epoch(pid, sid);
+        let profile = self.bound_profile(pid)?;
         let cached_before = self.get_cached_timeline(pid, sid);
         let cached_history_rev = cached_before
             .as_ref()
@@ -3784,21 +3841,27 @@ impl DesktopHostState {
         } else {
             normalized_latest.max(after)
         };
-        let running = snap
-            .get("session")
-            .and_then(|s| s.get("running"))
-            .and_then(|v| v.as_bool())
-            .or_else(|| {
-                snap.get("events")
-                    .and_then(|v| v.as_array())
-                    .and_then(|events| events.iter().rev().find_map(event_turn_activity))
-            });
-
+        let _read = self.session_read_guard(pid, sid, epoch)?;
+        if !self.endpoint_matches(&profile) {
+            return Err(anyhow!("Server changed during timeline reconciliation"));
+        }
         if is_replace {
             self.set_cached_timeline(pid, sid, snap.clone());
         } else {
             self.merge_cached_timeline(pid, sid, after, &snap);
+            // The merge resolves equal-sequence HTTP/WS races. Publish the same activity to
+            // health and the renderer, without cloning the full timeline a second time.
+            let cache = self.timeline_cache.read();
+            let merged = cache.get(&(pid.to_owned(), sid.to_owned())).and_then(|(_, c)| c.get("session"));
+            if let (Some(session), Some(obj)) = (merged, snap.as_object_mut()) {
+                obj.insert("session".into(), session.clone());
+            }
         }
+        let running = snap.get("session")
+            .and_then(|s| s.get("running"))
+            .and_then(Value::as_bool)
+            .or_else(|| snap.get("events").and_then(Value::as_array)
+                .and_then(|events| events.iter().rev().find_map(event_turn_activity)));
 
         Ok(ReconciledTimeline {
             snapshot: snap,
@@ -3828,16 +3891,25 @@ impl DesktopHostState {
     }
 
     pub fn subscribe_session_ws(self: &Arc<Self>, session_id: String, after: Option<u64>) {
-        self.spawn_session_timeline_stream(session_id, after, false, None);
+        self.spawn_session_timeline_stream(session_id, after, false, None, None);
     }
 
-    pub(crate) fn subscribe_session_ws_preconnected(
+    pub(crate) fn subscribe_session_ws_preconnected_scoped(
         self: &Arc<Self>,
+        expected_pid: String,
+        expected_gen: u64,
+        expected_identity: Option<String>,
         session_id: String,
         after: Option<u64>,
         preconnected_ws: Option<SessionWsStream>,
     ) {
-        self.spawn_session_timeline_stream(session_id, after, false, preconnected_ws);
+        self.spawn_session_timeline_stream(
+            session_id,
+            after,
+            false,
+            preconnected_ws,
+            Some((expected_pid, expected_gen, expected_identity)),
+        );
     }
 
     pub fn subscribe_session_timeline(self: &Arc<Self>, session_id: String, after: Option<u64>) {
@@ -3859,7 +3931,10 @@ impl DesktopHostState {
                     && entry.connected.load(Ordering::SeqCst)
                     && !self.is_power_suspended()
                     && (known_history_rev == 0 || known_history_rev <= parked_rev)
-                    && known_latest_seq.is_none_or(|latest| latest <= parked_seq.saturating_add(PARALLEL_STREAM_MAX_KNOWN_LAG));
+                    && parked_seq.saturating_sub(requested_after) <= TIMELINE_DELTA_LIMIT
+                    && known_latest_seq.is_none_or(|latest| {
+                        latest <= parked_seq || latest.saturating_sub(requested_after) <= PARALLEL_STREAM_MAX_KNOWN_LAG
+                    });
                 if can_promote {
                     entry.foreground.store(true, Ordering::SeqCst);
                     Some(parked_seq)
@@ -3877,6 +3952,14 @@ impl DesktopHostState {
             // straight to latest with zero `syncing` flash.
             if parked_seq > requested_after {
                 if let Some(mut cached) = self.get_cached_timeline(&pid, &session_id) {
+                    // A merged row may straddle the renderer cursor. Keep its complete text.
+                    if let Some(events) = cached.get_mut("events").and_then(Value::as_array_mut) {
+                        events.retain(|event| {
+                            event.get("merged_through_seq").and_then(Value::as_u64)
+                                .into_iter().chain(event.get("seq").and_then(Value::as_u64))
+                                .max().is_none_or(|seq| seq > requested_after)
+                        });
+                    }
                     if let Some(running) = cached
                         .get("session")
                         .and_then(|s| s.get("running"))
@@ -3921,8 +4004,27 @@ impl DesktopHostState {
                     if state.profile_generation() != gen || state.active_profile_id() != pid {
                         return;
                     }
-                    if let Some(running) = reconciled.running {
-                        state.sync_runtime_health_activity(&pid, gen, &[(&sid, running, None)], true);
+                    let live_advanced_past_http = if !reconciled.authoritative {
+                        let resp_rev = reconciled
+                            .snapshot
+                            .get("session")
+                            .and_then(|s| s.get("history_revision"))
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0);
+                        let streams = state.session_streams.lock();
+                        streams.get(&sid).is_some_and(|entry| {
+                            entry.profile_id == pid
+                                && entry.profile_gen == gen
+                                && (resp_rev == 0 || resp_rev <= entry.history_revision.load(Ordering::SeqCst))
+                                && entry.latest_seq.load(Ordering::SeqCst) > reconciled.latest_seq
+                        })
+                    } else {
+                        false
+                    };
+                    if !live_advanced_past_http {
+                        if let Some(running) = reconciled.running {
+                            state.sync_runtime_health_activity(&pid, gen, &[(&sid, running, None)], true);
+                        }
                     }
                     let has_delta_events = reconciled
                         .snapshot
@@ -3946,14 +4048,20 @@ impl DesktopHostState {
                     }
                     if reconciled.authoritative {
                         // History diverged or overflowed mid-background; restart stream at reconciled cursor.
-                        state.spawn_session_timeline_stream(sid, Some(reconciled.latest_seq), false, None);
+                        state.spawn_session_timeline_stream(
+                            sid,
+                            Some(reconciled.latest_seq),
+                            false,
+                            None,
+                            Some((pid, gen, ident)),
+                        );
                     }
                 }
             });
             return;
         }
 
-        self.spawn_session_timeline_stream(session_id, after, true, None);
+        self.spawn_session_timeline_stream(session_id, after, true, None, None);
     }
 
     fn spawn_session_timeline_stream(
@@ -3962,11 +4070,21 @@ impl DesktopHostState {
         after: Option<u64>,
         reconcile_initial: bool,
         initial_ws: Option<SessionWsStream>,
+        expected_scope: Option<(String, u64, Option<String>)>,
     ) {
-        self.unsubscribe_session_ws(&session_id);
         let Ok(initial_profile) = self.active_profile() else { return };
         let pid = initial_profile.id.clone();
         let gen = self.profile_generation();
+        if let Some((ref expected_pid, expected_gen, ref expected_ident)) = expected_scope {
+            if pid != *expected_pid
+                || gen != expected_gen
+                || (expected_ident.is_some() && initial_profile.server_identity != *expected_ident)
+            {
+                drop(initial_ws);
+                return;
+            }
+        }
+        self.unsubscribe_session_ws_for_profile(&pid, &session_id);
         let initial_history_rev = self
             .get_cached_timeline(&pid, &session_id)
             .and_then(|c| c.get("session").and_then(|s| s.get("history_revision")).and_then(|v| v.as_u64()))
@@ -4066,22 +4184,33 @@ impl DesktopHostState {
                         None
                     };
 
-                    let reconciled_res = if let Some(ws_cursor) = parallel_ws_cursor {
-                        if let Some(ws_req) = build_session_ws_req(&profile, &sid, ws_cursor, use_skeleton) {
-                            let (rec, ws_res) = tokio::join!(
-                                state.reconcile_timeline_http(&pid, &sid, last_seq),
+                    let parallel_ws_handle = parallel_ws_cursor.and_then(|ws_cursor| {
+                        let ws_req = build_session_ws_req(&profile, &sid, ws_cursor, use_skeleton)?;
+                        Some(tokio::spawn(async move {
+                            tokio::time::timeout(
+                                WS_HANDSHAKE_TIMEOUT,
                                 tokio_tungstenite::connect_async(ws_req),
-                            );
-                            if let Ok((ws, _)) = ws_res {
-                                preconnected_ws = Some(ws);
+                            )
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                            .map(|(ws, _)| ws)
+                        }))
+                    });
+                    let reconciled_res = state.reconcile_timeline_http(&pid, &sid, last_seq).await;
+                    if let Some(mut h) = parallel_ws_handle {
+                        if reconciled_res.is_ok()
+                            && state.profile_generation() == gen
+                            && state.active_profile_id() == pid
+                        {
+                            match tokio::time::timeout(PRECONNECT_WS_GRACE, &mut h).await {
+                                Ok(Ok(Some(ws))) => preconnected_ws = Some(ws),
+                                _ => h.abort(),
                             }
-                            rec
                         } else {
-                            state.reconcile_timeline_http(&pid, &sid, last_seq).await
+                            h.abort();
                         }
-                    } else {
-                        state.reconcile_timeline_http(&pid, &sid, last_seq).await
-                    };
+                    }
 
                     match reconciled_res {
                         Ok(reconciled) => {
@@ -4146,7 +4275,14 @@ impl DesktopHostState {
                     let Some(req) = build_session_ws_req(&profile, &sid, last_seq, use_skeleton) else {
                         break;
                     };
-                    tokio_tungstenite::connect_async(req).await.map(|(ws, _)| ws)
+                    match tokio::time::timeout(WS_HANDSHAKE_TIMEOUT, tokio_tungstenite::connect_async(req)).await {
+                        Ok(Ok((ws, _))) => Ok(ws),
+                        Ok(Err(e)) => Err(e),
+                        Err(_) => Err(tokio_tungstenite::tungstenite::Error::Io(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "WebSocket handshake timed out",
+                        ))),
+                    }
                 };
 
                 match ws_connect_res {
@@ -4510,6 +4646,15 @@ impl DesktopHostState {
         }
     }
 
+    pub fn unsubscribe_session_ws_for_profile(&self, profile_id: &str, session_id: &str) {
+        let mut streams = self.session_streams.lock();
+        if streams.get(session_id).is_some_and(|s| s.profile_id == profile_id) {
+            if let Some(s) = streams.remove(session_id) {
+                s.abort.abort();
+            }
+        }
+    }
+
     /// Background chat warmer (aligned with mobile `warmChat` / Electron `chat-warming.ts`):
     /// quietly brings up to 30 recent chats into RAM + SQLite cache using `prefetch=true` (and
     /// `skeleton=true` when supported) under an adaptive leaky-bucket byte budget, pausing while
@@ -4686,6 +4831,7 @@ impl DesktopHostState {
                             pct_encode(&sid)
                         )
                     };
+                    let epoch = state.session_epoch(&pid, &sid);
                     let started = Instant::now();
                     match state
                         .hub_json(Some(&pid), reqwest::Method::GET, &path, None, HubAuthMode::Bearer)
@@ -4706,6 +4852,7 @@ impl DesktopHostState {
                             if state.profile_generation() != gen || state.active_profile_id() != pid {
                                 break;
                             }
+                            let Ok(_read) = state.session_read_guard(&pid, &sid, epoch) else { continue };
                             let reached_seq = normalize_timeline_snapshot(&mut page, cached.as_ref(), is_tail);
                             if is_tail {
                                 state.set_cached_timeline(&pid, &sid, page.clone());
@@ -6540,7 +6687,9 @@ pub fn ws_protocol_header(protocols: &[&str], token: &str) -> String {
     if !tok.is_empty() {
         parts.push(format!("agentsdock-token.{}", base64url_encode(tok.as_bytes())));
     }
-    parts.join(", ")
+    // load-bearing: join with "," (no whitespace) because tungstenite matches server-selected
+    // subprotocols against `Sec-WebSocket-Protocol` tokens without trimming leading spaces.
+    parts.join(",")
 }
 
 /// Stateful streaming UTF-8 decoder that carries trailing incomplete multi-byte sequences
@@ -7438,28 +7587,43 @@ pub(crate) fn reduce_cached_queued_turns_event(turns: &mut Vec<Value>, ev: &Valu
         return;
     }
 
-    if let Some(positions) = ev.get("positions").and_then(|v| v.as_array()) {
-        if !positions.is_empty() {
-            let mut pos_map: HashMap<&str, Value> = HashMap::new();
-            for entry in positions {
-                if let (Some(id), Some(pos)) = (
-                    entry.get("queued_id").and_then(|v| v.as_str()),
-                    entry.get("position"),
-                ) {
-                    pos_map.insert(id, pos.clone());
-                }
+    if let Some(positions) = ev.get("positions").and_then(|v| v.as_array()).filter(|a| !a.is_empty()) {
+        let mut pos_map: HashMap<&str, Value> = HashMap::new();
+        for entry in positions {
+            if let (Some(id), Some(pos)) = (
+                entry.get("queued_id").and_then(|v| v.as_str()),
+                entry.get("position"),
+            ) {
+                pos_map.insert(id, pos.clone());
             }
-            for item in turns.iter_mut() {
-                if let Some(obj) = item.as_object_mut() {
-                    if let Some(id) = obj.get("queued_id").and_then(|v| v.as_str()) {
-                        if let Some(pos) = pos_map.get(id) {
-                            obj.insert("position".to_string(), pos.clone());
-                        }
+        }
+        for item in turns.iter_mut() {
+            if let Some(obj) = item.as_object_mut() {
+                if let Some(id) = obj.get("queued_id").and_then(|v| v.as_str()) {
+                    if let Some(pos) = pos_map.get(id) {
+                        obj.insert("position".to_string(), pos.clone());
                     }
                 }
             }
-            sort_by_position(turns);
         }
+        sort_by_position(turns);
+    } else if let Some(queued_ids) = ev.get("queued_ids").and_then(|v| v.as_array()).filter(|a| !a.is_empty()) {
+        let mut pos_map: HashMap<&str, usize> = HashMap::new();
+        for (idx, entry) in queued_ids.iter().enumerate() {
+            if let Some(id) = entry.as_str() {
+                pos_map.insert(id, idx);
+            }
+        }
+        for item in turns.iter_mut() {
+            if let Some(obj) = item.as_object_mut() {
+                if let Some(id) = obj.get("queued_id").and_then(|v| v.as_str()) {
+                    if let Some(&pos) = pos_map.get(id) {
+                        obj.insert("position".to_string(), json!(pos));
+                    }
+                }
+            }
+        }
+        sort_by_position(turns);
     }
 }
 

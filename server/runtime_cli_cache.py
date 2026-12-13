@@ -32,23 +32,28 @@ def vendor_curl(real_curl, cache, args):
     if index == len(args):
         os.execv(real_curl, [real_curl, *args])
     destination = args[index]
-    cache.mkdir(mode=0o700, exist_ok=True)
+    cache.mkdir(mode=0o700, parents=True, exist_ok=True)
     partial = cache / ("-".join(match.groups()) + ".part")
+    # Keep the lock alongside `cache` so completed downloads leave `cache` empty and waiters never race an unlinked inode.
+    lock_path = cache.parent / f".{cache.name}.lock"
     args[index] = str(partial)
-    resume = partial.exists() and partial.stat().st_size > 0
-    if resume:
-        transfer = subprocess.run([real_curl, "-C", "-", "-w", "%{http_code}", *args], stdout=subprocess.PIPE)
-        result = transfer.returncode
-    else:
-        result = subprocess.run([real_curl, *args]).returncode
-    if resume and (result == 33 or (result == 22 and transfer.stdout.strip() == b"416")):
-        # A mirror may reject the old offset. Let it serve the complete archive once.
-        partial.unlink(missing_ok=True)
-        result = subprocess.run([real_curl, *args]).returncode
-    if result == 0:
-        # The native installer verifies the archive digest before extraction.
-        shutil.move(str(partial), destination)
-    return result
+    # Serialize concurrent curl wrappers targeting the same versioned archive on shared $HOME.
+    with lock_path.open("a+b") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        resume = partial.exists() and partial.stat().st_size > 0
+        if resume:
+            transfer = subprocess.run([real_curl, "-C", "-", "-w", "%{http_code}", *args], stdout=subprocess.PIPE)
+            result = transfer.returncode
+        else:
+            result = subprocess.run([real_curl, *args]).returncode
+        if resume and (result == 33 or (result == 22 and transfer.stdout.strip() == b"416")):
+            # A mirror may reject the old offset. Let it serve the complete archive once.
+            partial.unlink(missing_ok=True)
+            result = subprocess.run([real_curl, *args]).returncode
+        if result == 0:
+            # The native installer verifies the archive digest before extraction.
+            shutil.move(str(partial), destination)
+        return result
 
 
 def signed_by(path, team, identifier):

@@ -660,7 +660,8 @@ export interface AgentsDockAPI {
     stageNativeFile(file: File): Promise<NativeFileRef | null>
     stageNativeFiles?(files: File[]): Promise<Array<NativeFileRef | null>>
     stageClipboardImage(data: ArrayBuffer, name: string, type: string): Promise<NativeFileRef>
-    stageClipboardFiles?(): Promise<NativeFileRef[]>
+    clipboardChangeCount?(): Promise<number | null>
+    stageClipboardFiles?(expectedChangeCount?: number | null): Promise<NativeFileRef[]>
     stageTextAttachment(content: string, name: string): Promise<NativeFileRef>
     upload(sessionId: string, paths: string[]): Promise<AgentFile[]>
     list(sessionId: string, offset?: number, limit?: number, contentPrefix?: string): Promise<FilesPage>

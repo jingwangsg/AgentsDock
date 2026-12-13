@@ -704,6 +704,32 @@ class GeminiHubDirectKeyCacheTests(unittest.IsolatedAsyncioTestCase):
         # No credential file is written to disk.
         self.assertEqual(sorted(p.name for p in self.install.iterdir()), [".hub-provider-proof"])
 
+    async def test_transient_hub_forward_failure_keeps_the_grant_until_an_explicit_denial(self):
+        relay = await self.start_relay()
+        grant = {"accessToken": "relay", "port": 44123, "supportsAntigravity": True, "directKey": "nvapi-key-1"}
+        issue = AsyncMock(side_effect=[
+            OSError("private forward failure"), grant, TimeoutError("private timeout"),
+            auth.HubTransportError("private relay error"), auth.HubLoginError("revoked"),
+        ])
+        forward = asyncio.create_task(auth.forward_requests(relay, "d" * 64, issue))
+        try:
+            await wait_until(lambda: self.path.is_socket(), 5)
+            with patch.object(server, "HUB_PROVIDER_INSTALL", self.install):
+                with self.assertRaisesRegex(auth.HubTransportError, "^Hub provider login is unavailable"):
+                    await asyncio.to_thread(server.resolve_hub_gemini_route)
+                for _ in range(3):
+                    route = await asyncio.to_thread(server.resolve_hub_gemini_route, require_antigravity=True)
+                    self.assertEqual(route["direct_key"], grant["directKey"])
+                    self.assertEqual(route["relay"], ("http://127.0.0.1:44123", "relay"))
+                with self.assertRaises(auth.HubLoginError) as denied:
+                    await asyncio.to_thread(server.resolve_hub_gemini_route)
+                self.assertNotIsInstance(denied.exception, auth.HubTransportError)
+                self.assertEqual(server.GEMINI_HUB_DIRECT_KEY_CACHE, {})
+                self.assertEqual(server.GEMINI_HUB_RELAY_CACHE, {})
+        finally:
+            await self.end_relay(relay)
+            await asyncio.wait_for(forward, 3)
+
     async def test_evicts_cached_direct_key_when_hub_omits_it_or_denies_grant(self):
         responses = iter([
             {"accessToken": "relay-1", "port": 44123, "supportsAntigravity": True, "directKey": "nvapi-key-1"},

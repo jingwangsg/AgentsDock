@@ -121,6 +121,7 @@ import {
   snapshotMapWith,
 } from '../lib/timeline-memory'
 import {
+  loadCachedModelChoices,
   loadCachedSessions,
   cachedServerSummary,
   deleteProfileToken,
@@ -133,6 +134,7 @@ import {
   prepareSnapshotCacheGeneration,
   purgeCacheNamespace,
   removeSnapshot,
+  saveCachedModelChoices,
   saveCachedSessions,
   savePins,
   saveProfileSettings,
@@ -160,7 +162,15 @@ import {
 const MIN_API_CONTRACT = 8
 const SEMANTIC_PAGING_API_CONTRACT = 9
 const TAIL_LIMIT = 240
+// Keep cold legacy tail pages compact on mobile/cellular links (3-4x smaller than TAIL_LIMIT)
+// while preserving TAIL_LIMIT for forward `after=` delta reconciliation; older history pages
+// load on demand with compact=true.
+const LEGACY_COLD_TAIL_LIMIT = 60
 const SEMANTIC_TAIL_LIMIT = 20
+// Wait briefly for an in-flight /subagents prefetch so fast LAN opens still commit atomically
+// without layout shift, while slow cellular/tunnel /subagents reads never hold up first paint.
+const SUBAGENT_PREFETCH_GRACE_MS = 150
+const SUBAGENT_PREFETCH_PENDING = Symbol('subagent-prefetch-pending')
 // Maximum known sequence lag (and immediate WS event budget while HTTP reconcile is in flight)
 // for racing a cached timeline WebSocket against HTTP. Larger gaps wait for one-shot HTTP
 // delta/tail reconciliation so historical tool calls never visibly tick upward one by one.
@@ -283,9 +293,111 @@ const queueSnapshotRefreshInFlight = new Map<string, { dirty: boolean }>()
 const queuedDeliverySkipTokens = new Map<string, symbol>()
 const olderPageInFlight = new Map<string, Promise<number>>()
 const subagentsRefreshInFlight = new Map<string, Promise<void>>()
+let subagentFetchSeqCounter = 0
+const subagentFetchLatestToken = new Map<string, number>()
+function nextSubagentFetchToken(sessionId: string): number {
+  subagentFetchSeqCounter += 1
+  subagentFetchLatestToken.set(sessionId, subagentFetchSeqCounter)
+  return subagentFetchSeqCounter
+}
 let subagentPoll: { sessionId: string; timer: ReturnType<typeof setInterval> } | null = null
 const filePageInFlight = new Map<string, Promise<void>>()
 const sessionMutations = new SessionMutationReconciler()
+let sessionMembershipSeq = 0
+const sessionDeletedAtSeq = new Map<string, number>()
+const sessionCreatedAtSeq = new Map<string, number>()
+
+function markSessionMembershipDeleted(sessionId: string): void {
+  sessionMembershipSeq += 1
+  sessionDeletedAtSeq.set(sessionId, sessionMembershipSeq)
+  sessionCreatedAtSeq.delete(sessionId)
+  pendingSummaryBatch.delete(sessionId)
+  subagentFetchLatestToken.delete(sessionId)
+  subagentsRefreshInFlight.delete(sessionId)
+  stopTimelineStream(sessionId)
+  if (pendingLiveSnapshotSave?.snapshot.session.id === sessionId) {
+    clearTimeout(pendingLiveSnapshotSave.timer)
+    pendingLiveSnapshotSave = null
+  }
+}
+
+function markSessionMembershipCreated(sessionId: string): void {
+  sessionMembershipSeq += 1
+  sessionCreatedAtSeq.set(sessionId, sessionMembershipSeq)
+  sessionDeletedAtSeq.delete(sessionId)
+}
+
+function clearSessionMembershipTracking(): void {
+  sessionMembershipSeq += 1
+  sessionDeletedAtSeq.clear()
+  sessionCreatedAtSeq.clear()
+}
+
+function removeSessionData(state: AppState, removed: Set<string>, sessions: Session[], active: Set<string>) {
+  const snapshots = { ...state.snapshots }
+  const drafts = { ...state.drafts }
+  const chatReferencesBySession = removeChatReferencesForSession(state.chatReferencesBySession, removed)
+  const teamReferencesBySession = { ...state.teamReferencesBySession }
+  const uploads = { ...state.uploads }
+  const uploadPending = { ...state.uploadPending }
+  const uploadFailed = { ...state.uploadFailed }
+  const subagentsBySession = { ...state.subagentsBySession }
+  const subagentSnapshotMetaBySession = { ...state.subagentSnapshotMetaBySession }
+  const activeSessionIds = new Set(active)
+  for (const id of removed) {
+    delete snapshots[id]
+    delete drafts[id]
+    delete teamReferencesBySession[id]
+    delete uploads[id]
+    delete uploadPending[id]
+    delete uploadFailed[id]
+    delete subagentsBySession[id]
+    delete subagentSnapshotMetaBySession[id]
+    activeSessionIds.delete(id)
+  }
+  const selectedSessionId = state.selectedSessionId && removed.has(state.selectedSessionId)
+    ? firstListedSession(sessions)?.id ?? null : state.selectedSessionId
+  return {
+    sessions, snapshots, drafts, chatReferencesBySession, teamReferencesBySession,
+    uploads, uploadPending, uploadFailed, subagentsBySession, subagentSnapshotMetaBySession,
+    activeSessionIds, selectedSessionId,
+    historyWindow: state.historyWindow && removed.has(state.historyWindow.sessionId) ? null : state.historyWindow,
+  }
+}
+
+async function applyLocalSessionRemovals(
+  scope: ConnectionScope,
+  removed: Set<string>,
+  set: (value: Partial<AppState>) => void,
+  get: () => AppState,
+): Promise<void> {
+  if (!connectionIsCurrent(scope)) return
+  const state = get()
+  const sessions = state.sessions.filter(value => !removed.has(value.id))
+  const selectedRemoved = state.selectedSessionId && removed.has(state.selectedSessionId)
+  const cleanup = Promise.all(Array.from(removed, id => removeSnapshot(scope.namespace, id))).catch(error => {
+    if (connectionIsCurrent(scope)) set({ error: errorMessage(error) })
+  })
+  if (sessions.length !== state.sessions.length || selectedRemoved
+      || Array.from(removed).some(id => state.snapshots[id] || state.subagentsBySession[id] || state.drafts[id] || state.uploads[id])) {
+    const next = removeSessionData(state, removed, sessions, state.activeSessionIds)
+    set({
+      ...next,
+      profiles: updateProfileRuntime(state.profiles, scope.profileId, { cachedUnreadCount: unreadCount(sessions) }),
+    })
+    if (!scope.namespaceAdopting) void saveCachedSessions(scope.namespace, sessions).catch(() => undefined)
+    scheduleCurrentWorkspaceSave(get)
+    void updateBadge(get())
+    // Publish the successor before yielding to storage. A later tap must win,
+    // including when persistence is slow or fails.
+    if (selectedRemoved) {
+      selectionEpoch += 1
+      if (next.selectedSessionId) await get().selectSession(next.selectedSessionId, scope.generation, { preserveSurface: true })
+      else set({ liveConnected: false, syncSessionId: null, syncStatus: 'idle', syncError: null, lastTimelineSyncAt: null })
+    }
+  }
+  await cleanup
+}
 
 const SEND_IN_FLIGHT_SERVER_MUTATION_MESSAGE = 'A message is still sending. Wait for it to finish before switching or changing the active server.'
 const SESSION_REWIND_UNAVAILABLE_MESSAGE = 'Update AgentsServer to edit earlier turns or restore checkpoints in this chat.'
@@ -337,6 +449,8 @@ interface ConnectionScope {
   readonly generation: number
   namespace: string
   namespaceAdopting: boolean
+  pendingDeletions?: Set<string>
+  catalogRead?: { revision: number; promise: Promise<void> }
   jobsMutationRevision: number
   readonly client: AgentServerClient
 }
@@ -750,6 +864,15 @@ async function timelineSeekPage(
 }
 
 function supportsSemanticTimelinePaging(health: Health | null, targetClient: AgentServerClient): boolean {
+  // load-bearing: `agentsdock-server-rs` advertises api_contract_version >= 9 (`rust_native_v2`)
+  // without implementing `page_mode=semantic`; skip the wasted probe RTT unless it explicitly
+  // advertises `semantic_paging_v1`.
+  if (
+    health?.capabilities?.rust_native_v2?.available === true
+    && health?.capabilities?.semantic_paging_v1?.available !== true
+  ) {
+    return false
+  }
   return (health?.api_contract_version ?? 0) >= SEMANTIC_PAGING_API_CONTRACT
     && targetClient.semanticPagingSupported !== false
 }
@@ -769,7 +892,7 @@ async function fetchTimelineTail(
       return { page, semanticPaging: page.semantic_paging === true }
     }
   }
-  return { page: await scope.client.sessionPage(sessionId, { limit: TAIL_LIMIT, tail: true, visible: true, prefetch }), semanticPaging: false }
+  return { page: await scope.client.sessionPage(sessionId, { limit: LEGACY_COLD_TAIL_LIMIT, tail: true, visible: true, prefetch }), semanticPaging: false }
 }
 
 /**
@@ -887,6 +1010,7 @@ interface AppState {
   token: string
   health: Health | null
   runtime: RuntimeCatalog | null
+  cachedModelChoices: RuntimeCatalog | null
   sessions: Session[]
   /** See LiveChatTitleSource; filled by rememberRemoteChatTitles from the hub's chat list. */
   remoteChatTitles: Record<string, string>
@@ -1023,6 +1147,7 @@ interface AppState {
   retryConnection(): Promise<void>
   cancelPendingServerUpdate(expectedGeneration?: number): Promise<boolean>
   refreshRuntime(): Promise<void>
+  loadModelChoices(force: boolean): Promise<void>
   refreshSessions(expectedGeneration?: number): Promise<void>
   rememberRemoteChatTitles(servers: readonly CrossServerChats[]): void
   refreshSurfaces(expectedGeneration?: number): Promise<void>
@@ -1160,6 +1285,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   token: '',
   health: null,
   runtime: null,
+  cachedModelChoices: null,
   sessions: [],
   remoteChatTitles: {},
   selectedSessionId: null,
@@ -1238,12 +1364,13 @@ export const useAppStore = create<AppState>((set, get) => ({
           }
         }
         const namespace = profileNamespace(activeProfile)
-        const [token, sessions, pins, workspace, profiles] = await Promise.all([
+        const [token, sessions, pins, workspace, profiles, cachedModelChoices] = await Promise.all([
           loadProfileToken(activeProfile.id, activeProfile.credentialVersion),
           loadCachedSessions(namespace),
           loadPins(namespace),
           loadWorkspacePreferences(namespace),
           hydratePublicProfiles(settings.profiles, activeProfile.id),
+          loadCachedModelChoices(namespace),
         ])
         const scope = installConnection(activeProfile.id, activeProfile.serverURL, token, namespace, set)
         const selected = workspace.selectedSessionId && sessions.some(value => value.id === workspace.selectedSessionId)
@@ -1256,6 +1383,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           profileGeneration: scope.generation,
           serverURL: activeProfile.serverURL,
           serverConfigured: activeProfile.serverConfigured,
+          cachedModelChoices,
           token,
           sessions,
           // Tabs belong to the server; the first chat-list refresh for this profile loads them.
@@ -1840,27 +1968,36 @@ export const useAppStore = create<AppState>((set, get) => ({
     healthFailureCount = 0
     scope.client.nudgeStreams()
     if (!usesSecondAddress(scope) && hubProxyRemoteId(get().serverURL) === null) learnConnectProof(scope.profileId, health)
+    set(state => ({
+      connected: true,
+      // Identity and credentials are authoritative once health validation
+      // succeeds. Do not keep the composer disabled while the independent
+      // session-list refresh finishes (it may be slow on a busy server).
+      connecting: false,
+      serverConfigured: true,
+      health,
+      activeSessionIds: reconcileHealthActiveSessions(health, state.activeSessionIds, activeRevisionAtRequest, activeSessionRevision),
+      profiles: updateProfileRuntime(state.profiles, scope.profileId, {
+        connectionState: 'online',
+        lastConnectionError: null,
+        lastConnectionCheckedAt: Date.now(),
+        serverVersion: healthVersion(health),
+      }),
+    }))
+    // Start the first catalog read alongside chat sync. A sheet opened during sync
+    // can then share it without waiting behind the timeline or forcing CLI probes.
+    const cachedRuntime = get().runtime
+    const geminiCatalogIncomplete = geminiBackendSupported(health)
+      && (!cachedRuntime?.backends.gemini?.available || !cachedRuntime.backends.gemini.models.some(option => option.value))
+    if (!cachedRuntime || !health.server_instance_id || runtimeServerInstance !== health.server_instance_id || geminiCatalogIncomplete) {
+      void reloadRuntimeIfUnchanged(get, set, cachedRuntime)
+    }
     const releaseSyncPriority = scope.client.enterSyncPriority()
     try {
-      set(state => ({
-        connected: true,
-        // Identity and credentials are authoritative once health validation
-        // succeeds. Do not keep the composer disabled while the independent
-        // session-list refresh finishes (it may be slow on a busy server).
-        connecting: false,
-        serverConfigured: true,
-        health,
-        activeSessionIds: reconcileHealthActiveSessions(health, state.activeSessionIds, activeRevisionAtRequest, activeSessionRevision),
-        profiles: updateProfileRuntime(state.profiles, scope.profileId, {
-          connectionState: 'online',
-          lastConnectionError: null,
-          lastConnectionCheckedAt: Date.now(),
-          serverVersion: healthVersion(health),
-        }),
-      }))
       requestNotificationPermissionOnce()
       void reconcileHubRemoteServers(scope, set, get)
       const sessionRead = sessionMutations.captureRead()
+      const membershipSeqAtRead = sessionMembershipSeq
       const sessionsRequest = Promise.allSettled([scope.client.sessions()] as const)
       reconnectSessionsInFlight = sessionsRequest
       void sessionsRequest.finally(() => { if (reconnectSessionsInFlight === sessionsRequest) reconnectSessionsInFlight = null })
@@ -1884,33 +2021,28 @@ export const useAppStore = create<AppState>((set, get) => ({
         forceValidationOffline(scope, errorMessage(sessionsResult.reason), set)
         return
       }
-      const incomingSessions = sessionsResult.status === 'fulfilled' ? sessionsResult.value : get().sessions
-      let selected = get().selectedSessionId
-      if (sessionsResult.status === 'fulfilled' && (!selected || !incomingSessions.some(value => value.id === selected))) {
-        selected = firstListedSession(incomingSessions)?.id ?? null
-      }
-      let sessions = incomingSessions
-      set(state => {
-        sessions = sessionsResult.status === 'fulfilled'
-          ? mergeSessionState(incomingSessions, state.sessions, sessionRead)
-          : state.sessions
-        return {
-          connected: true,
-          connecting: false,
-          health,
-          sessions,
-          profiles: updateProfileRuntime(state.profiles, scope.profileId, {
-            connectionState: sessionsResult.status === 'fulfilled' ? 'online' : 'degraded',
-            cachedUnreadCount: unreadCount(sessions),
-            lastConnectionError: sessionsResult.status === 'rejected' ? errorMessage(sessionsResult.reason) : null,
-            lastConnectionCheckedAt: Date.now(),
-            serverVersion: healthVersion(health),
-          }),
-          activeSessionIds: reconcileHealthActiveSessions(health, state.activeSessionIds, activeRevisionAtRequest, activeSessionRevision),
-          selectedSessionId: selected,
-          error: sessionsResult.status === 'rejected' ? errorMessage(sessionsResult.reason) : null,
-        }
-      })
+      const { sessions: current, selectedSessionId: selectedAtResponse } = get()
+      const sessions = sessionsResult.status === 'fulfilled'
+        ? mergeSessionState(sessionsResult.value, current, sessionRead, membershipSeqAtRead)
+        : current
+      const selected = sessionsResult.status === 'fulfilled' && !sessions.some(value => value.id === selectedAtResponse)
+        ? firstListedSession(sessions)?.id ?? null : selectedAtResponse
+      set(state => ({
+        connected: true,
+        connecting: false,
+        health,
+        sessions,
+        profiles: updateProfileRuntime(state.profiles, scope.profileId, {
+          connectionState: sessionsResult.status === 'fulfilled' ? 'online' : 'degraded',
+          cachedUnreadCount: unreadCount(sessions),
+          lastConnectionError: sessionsResult.status === 'rejected' ? errorMessage(sessionsResult.reason) : null,
+          lastConnectionCheckedAt: Date.now(),
+          serverVersion: healthVersion(health),
+        }),
+        activeSessionIds: reconcileHealthActiveSessions(health, state.activeSessionIds, activeRevisionAtRequest, activeSessionRevision),
+        selectedSessionId: selected,
+        error: sessionsResult.status === 'rejected' ? errorMessage(sessionsResult.reason) : null,
+      }))
       void updateBadge(get())
       const saves: Promise<void>[] = [saveCurrentWorkspace(get)]
       if (sessionsResult.status === 'fulfilled') saves.push(saveCachedSessions(scope.namespace, sessions))
@@ -1922,7 +2054,8 @@ export const useAppStore = create<AppState>((set, get) => ({
           const message = errorMessage(initialSelectionError)
           set({ error: message, loadingSessionId: null, liveConnected: false, syncSessionId: selected, syncStatus: 'error', syncError: message })
         }
-      } else if (selected) {
+      } else if (selected && selected !== selectedAtResponse) {
+        // A selection made while the list was loading already owns its timeline request.
         try {
           await get().selectSession(selected, undefined, { preserveSurface: true })
         } catch (error) {
@@ -1930,29 +2063,15 @@ export const useAppStore = create<AppState>((set, get) => ({
           const message = errorMessage(error)
           set({ error: message, loadingSessionId: null, liveConnected: false, syncSessionId: selected, syncStatus: 'error', syncError: message })
         }
-      } else {
+      } else if (!selected) {
         stopSelectedStream()
         set({ syncSessionId: null, syncStatus: 'idle', syncError: null, lastTimelineSyncAt: null })
       }
       // Critical chat list + open chat timeline are done: release background reads now.
       releaseSyncPriority()
-      // The catalog takes the server seconds to build (it probes the CLIs) and changes only with them: kept across
-      // reconnects to the same server process, read again after a restart. RuntimeHealth's Refresh rechecks the CLIs.
-      const cachedRuntime = get().runtime
-      const geminiCatalogIncomplete = geminiBackendSupported(health)
-        && (!cachedRuntime?.backends.gemini?.available || !cachedRuntime.backends.gemini.models.some(option => option.value))
-      const heldRuntime = health.server_instance_id && runtimeServerInstance === health.server_instance_id
-        && !geminiCatalogIncomplete ? cachedRuntime : null
-      const optionalRequests = Promise.allSettled([heldRuntime ?? scope.client.runtimeCatalog(), scope.client.jobs()] as const)
-      void optionalRequests.then(([runtimeResult, jobsResult]) => {
-        if (NativeAppState.currentState !== 'active' || !connectionIsCurrent(scope)) return
-        if (!validatedRevisionIsCurrent(scope, acceptedValidationRevision)) return
-        if (runtimeResult.status === 'fulfilled') runtimeServerInstance = health.server_instance_id
-        set(state => ({
-          runtime: runtimeResult.status === 'fulfilled' ? runtimeResult.value : state.runtime,
-          jobs: jobsResult.status === 'fulfilled' ? jobsResult.value : state.jobs,
-        }))
-      })
+      void scope.client.jobs().then(jobs => {
+        if (NativeAppState.currentState === 'active' && validatedRevisionIsCurrent(scope, acceptedValidationRevision)) set({ jobs })
+      }).catch(() => undefined)
       // Read tabs now rather than at the next chat-list poll, a minute away; skip unchanged revisions.
       if (health.surfaces_revision !== undefined && health.surfaces_revision !== get().surfacesRevision) {
         void get().refreshSurfaces(scope.generation)
@@ -2063,43 +2182,12 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
 
+  async loadModelChoices(force) {
+    return reloadRuntimeIfUnchanged(get, set, get().runtime, force)
+  },
+
   async refreshRuntime() {
-    if (NativeAppState.currentState !== 'active' || !get().connected) return
-    const scope = captureConnection()
-    const activeRevisionAtRequest = activeSessionRevision
-    const healthValidationRevision = scope.client.validationRevision
-    try {
-      const health = await scope.client.health()
-      if (NativeAppState.currentState !== 'active' || !connectionIsCurrent(scope)) return
-      await acceptHealthIdentity(scope, health, healthValidationRevision, set, get)
-      if (NativeAppState.currentState !== 'active' || !connectionIsCurrent(scope)) return
-      const acceptedValidationRevision = scope.client.validationRevision
-      const runtime = await scope.client.runtimeCatalog(true)
-      if (NativeAppState.currentState !== 'active' || !validatedRevisionIsCurrent(scope, acceptedValidationRevision)) return
-      runtimeServerInstance = health.server_instance_id
-      // Sync freshly probed backend diagnostics onto the pre-refresh health snapshot so
-      // tapping Recheck never leaves a stale health diagnostic overriding the refreshed catalog.
-      const refreshedRuntimes = { ...(health.runtimes ?? {}) }
-      for (const [backend, entry] of Object.entries(runtime.backends ?? {})) {
-        if (entry?.diagnostic) refreshedRuntimes[backend] = entry.diagnostic
-      }
-      const nextHealth = Object.keys(refreshedRuntimes).length ? { ...health, runtimes: refreshedRuntimes } : health
-      set(state => ({
-        runtime,
-        health: nextHealth,
-        activeSessionIds: reconcileHealthActiveSessions(nextHealth, state.activeSessionIds, activeRevisionAtRequest, activeSessionRevision),
-        error: null,
-      }))
-    } catch (error) {
-      if (NativeAppState.currentState !== 'active') return
-      if (isStaleConnectionError(error, scope)) return
-      const message = errorMessage(error)
-      if (!isDefinitiveValidationFailure(error, message)) {
-        set({ error: message })
-        return
-      }
-      forceValidationOffline(scope, message, set)
-    }
+    return get().loadModelChoices(true)
   },
 
   rememberRemoteChatTitles(servers) {
@@ -2161,6 +2249,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       if (!get().liveConnected) scope.client.nudgeStreams()
       let sessions: Session[]
       const sessionRead = sessionMutations.captureRead()
+      const membershipSeqAtRead = sessionMembershipSeq
       try {
         sessions = await scope.client.sessions()
       } catch (error) {
@@ -2197,18 +2286,48 @@ export const useAppStore = create<AppState>((set, get) => ({
         reloadRuntimeIfUnchanged(get, set, previous.runtime)
       }
       const activeBeforePoll = previous.activeSessionIds
+      let removedByAuthoritativeList: string[] = []
+      let selectedRemovedByList = false
+      let nextSelectedAfterListRemoval: string | null = null
       set(state => {
-        const merged = mergeSessionState(sessions, state.sessions, sessionRead)
+        const merged = mergeSessionState(sessions, state.sessions, sessionRead, membershipSeqAtRead)
         mergedSessions = merged
         sessionsChanged = merged !== state.sessions
+        const mergedIds = new Set(merged.map(item => item.id))
+        removedByAuthoritativeList = state.sessions
+          .filter(existing => !mergedIds.has(existing.id))
+          .map(existing => existing.id)
+        if (!removedByAuthoritativeList.length) {
+          return {
+            connected: true,
+            sessions: merged,
+            health,
+            profiles: updateProfileRuntime(state.profiles, scope.profileId, { connectionState: 'online', cachedUnreadCount: unreadCount(merged), lastConnectionError: null, lastConnectionCheckedAt: Date.now(), serverVersion: healthVersion(health) }),
+            activeSessionIds: reconcileHealthActiveSessions(health, state.activeSessionIds, activeRevisionAtRequest, activeSessionRevision),
+          }
+        }
+        const removeSet = new Set(removedByAuthoritativeList)
+        selectedRemovedByList = Boolean(state.selectedSessionId && removeSet.has(state.selectedSessionId))
+        const active = reconcileHealthActiveSessions(health, state.activeSessionIds, activeRevisionAtRequest, activeSessionRevision)
+        const next = removeSessionData(state, removeSet, merged, active)
+        nextSelectedAfterListRemoval = next.selectedSessionId
         return {
+          ...next,
           connected: true,
-          sessions: merged,
           health,
           profiles: updateProfileRuntime(state.profiles, scope.profileId, { connectionState: 'online', cachedUnreadCount: unreadCount(merged), lastConnectionError: null, lastConnectionCheckedAt: Date.now(), serverVersion: healthVersion(health) }),
-          activeSessionIds: reconcileHealthActiveSessions(health, state.activeSessionIds, activeRevisionAtRequest, activeSessionRevision),
         }
       })
+      if (removedByAuthoritativeList.length) {
+        if (selectedRemovedByList) selectionEpoch += 1
+        for (const id of removedByAuthoritativeList) {
+          markSessionMembershipDeleted(id)
+          void removeSnapshot(scope.namespace, id).catch(error => {
+            if (connectionIsCurrent(scope)) set({ error: errorMessage(error) })
+          })
+        }
+        scheduleCurrentWorkspaceSave(get)
+      }
       // Any device creating, changing, or closing a tab moves the revision; an unchanged one spares the list fetch.
       // Compare with the list's own revision: connecting and the runtime refresh store health without reading tabs.
       if (health.surfaces_revision !== undefined && health.surfaces_revision !== get().surfacesRevision) void get().refreshSurfaces(scope.generation)
@@ -2235,17 +2354,25 @@ export const useAppStore = create<AppState>((set, get) => ({
         void saveCachedSessions(scope.namespace, mergedSessions)
         void updateBadge(get())
       }
-      const selectedId = get().selectedSessionId
-      if (selectedId && NativeAppState.currentState === 'active') {
-        const remote = sessions.find(value => value.id === selectedId)
-        const localSeq = Math.max(
-          get().snapshots[selectedId]?.latestSeq ?? 0,
-          streamLatestSeqFor(selectedId),
-        )
-        const remoteSeq = remote?.latest_event_seq ?? 0
-        const streamExists = hasSelectedStream(selectedId)
-        if (remoteSeq > localSeq) void get().syncSelectedSession('server-ahead')
-        else if (!streamExists && (!get().liveConnected || ['reconnecting', 'error', 'offline', 'cached'].includes(get().syncStatus))) void get().syncSelectedSession('recovery')
+      if (selectedRemovedByList) {
+        if (nextSelectedAfterListRemoval) {
+          void get().selectSession(nextSelectedAfterListRemoval, scope.generation, { preserveSurface: true })
+        } else {
+          set({ liveConnected: false, syncSessionId: null, syncStatus: 'idle', syncError: null, lastTimelineSyncAt: null })
+        }
+      } else {
+        const selectedId = get().selectedSessionId
+        if (selectedId && NativeAppState.currentState === 'active') {
+          const remote = mergedSessions.find(value => value.id === selectedId)
+          const localSeq = Math.max(
+            get().snapshots[selectedId]?.latestSeq ?? 0,
+            streamLatestSeqFor(selectedId),
+          )
+          const remoteSeq = remote?.latest_event_seq ?? 0
+          const streamExists = hasSelectedStream(selectedId)
+          if (remoteSeq > localSeq) void get().syncSelectedSession('server-ahead')
+          else if (!streamExists && (!get().liveConnected || ['reconnecting', 'error', 'offline', 'cached'].includes(get().syncStatus))) void get().syncSelectedSession('recovery')
+        }
       }
     })()
     refreshSessionsInFlight = { scope, promise: operation }
@@ -2830,7 +2957,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       }
       try {
         let fullTailSemanticPaging: boolean | null = existingAtStart?.semanticPaging ?? null
-        const subagentsPromise = fullTail && shouldRefreshSubagents && !get().workspaceAdopting
+        const subagentsFetchToken = fullTail && shouldRefreshSubagents && !get().workspaceAdopting
+          ? nextSubagentFetchToken(sessionId)
+          : null
+        const subagentsPromise = subagentsFetchToken != null
           ? scope.client.subagents(sessionId).catch(() => null)
           : null
         let page: TimelinePage
@@ -2843,7 +2973,24 @@ export const useAppStore = create<AppState>((set, get) => ({
           ({ page, semanticPaging: fullTailSemanticPaging } = await fetchTimelineTail(scope, sessionId, supportsSemanticPaging))
           fetchedFullTail = true
         }
-        const prefetchedSubagents = subagentsPromise ? await subagentsPromise : null
+        let prefetchedSubagents: Awaited<ReturnType<AgentServerClient['subagents']>> | null = null
+        let subagentsSettled = !subagentsPromise
+        if (subagentsPromise) {
+          let graceTimer: ReturnType<typeof setTimeout> | null = null
+          const grace = new Promise<typeof SUBAGENT_PREFETCH_PENDING>(resolve => {
+            graceTimer = setTimeout(() => resolve(SUBAGENT_PREFETCH_PENDING), SUBAGENT_PREFETCH_GRACE_MS)
+            ;(graceTimer as { unref?: () => void }).unref?.()
+          })
+          try {
+            const raced = await Promise.race([subagentsPromise, grace])
+            if (raced !== SUBAGENT_PREFETCH_PENDING) {
+              prefetchedSubagents = raced
+              subagentsSettled = true
+            }
+          } finally {
+            if (graceTimer) clearTimeout(graceTimer)
+          }
+        }
         if (NativeAppState.currentState !== 'active' || !connectionIsCurrent(scope) || epoch !== selectionEpoch || get().selectedSessionId !== sessionId) return
 
         const current = get().snapshots[sessionId]
@@ -2881,10 +3028,15 @@ export const useAppStore = create<AppState>((set, get) => ({
           selectedStream.reconciledThrough = Math.max(selectedStream.reconciledThrough ?? 0, pageThrough)
         }
         set(state => {
-          const subagentsBySession = prefetchedSubagents
-            ? withSubagentStates(state.subagentsBySession, sessionId, prefetchedSubagents.subagents)
+          const canApplyPrefetchedSubagents = Boolean(
+            prefetchedSubagents
+            && subagentsFetchToken != null
+            && subagentFetchLatestToken.get(sessionId) === subagentsFetchToken,
+          )
+          const subagentsBySession = canApplyPrefetchedSubagents
+            ? withSubagentStates(state.subagentsBySession, sessionId, prefetchedSubagents!.subagents)
             : state.subagentsBySession
-          const nextMeta = prefetchedSubagents ? subagentSnapshotMeta(prefetchedSubagents) : null
+          const nextMeta = canApplyPrefetchedSubagents ? subagentSnapshotMeta(prefetchedSubagents!) : null
           const prevMeta = state.subagentSnapshotMetaBySession[sessionId]
           const metaUnchanged = !nextMeta || Boolean(
             prevMeta
@@ -2924,6 +3076,42 @@ export const useAppStore = create<AppState>((set, get) => ({
         else if (get().syncStatus === 'reconnecting') scope.client.nudgeStreams()
         releaseSyncPriority()
         scheduleLiveSnapshotSave(scope, next, true)
+        if (subagentsPromise && !subagentsSettled && subagentsFetchToken != null) {
+          const committedHistoryRevision = next.historyRevision ?? 0
+          void subagentsPromise.then(delayed => {
+            if (!delayed || !connectionIsCurrent(scope)) return
+            if (subagentFetchLatestToken.get(sessionId) !== subagentsFetchToken) return
+            const liveState = get()
+            const latestSnap = liveState.snapshots[sessionId]
+            // Never re-populate subagents for a deleted session or superseded read.
+            if (!latestSnap || !liveState.sessions.some(value => value.id === sessionId)) return
+            if ((latestSnap.historyRevision ?? 0) !== committedHistoryRevision) return
+            set(state => {
+              if (subagentFetchLatestToken.get(sessionId) !== subagentsFetchToken) return {}
+              const snapNow = state.snapshots[sessionId]
+              if (!snapNow || !state.sessions.some(value => value.id === sessionId)) return {}
+              if ((snapNow.historyRevision ?? 0) !== committedHistoryRevision) return {}
+              const subagentsBySession = withSubagentStates(state.subagentsBySession, sessionId, delayed.subagents)
+              const nextMeta = subagentSnapshotMeta(delayed)
+              const prevMeta = state.subagentSnapshotMetaBySession[sessionId]
+              const metaUnchanged = Boolean(
+                prevMeta
+                && prevMeta.complete === nextMeta.complete
+                && prevMeta.truncatedFloorSeq === nextMeta.truncatedFloorSeq,
+              )
+              if (subagentsBySession === state.subagentsBySession && metaUnchanged) return {}
+              return {
+                ...(subagentsBySession === state.subagentsBySession ? {} : { subagentsBySession }),
+                ...(metaUnchanged ? {} : {
+                  subagentSnapshotMetaBySession: {
+                    ...state.subagentSnapshotMetaBySession,
+                    [sessionId]: nextMeta,
+                  },
+                }),
+              }
+            })
+          })
+        }
         if (shouldRefreshSubagents) {
           void get().refreshFiles(sessionId)
           if (!subagentsPromise) void get().refreshSubagents(sessionId)
@@ -3581,13 +3769,22 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (inFlight) return inFlight
     const scope = captureConnection()
     if (!get().connected || get().workspaceAdopting) return
+    const fetchToken = nextSubagentFetchToken(sessionId)
+    const startingHistoryRevision = get().snapshots[sessionId]?.historyRevision ?? 0
     let promise: Promise<void> | null = null
     promise = (async () => {
       try {
         const snapshot = await scope.client.subagents(sessionId)
         if (!connectionIsCurrent(scope)) return
+        if (subagentFetchLatestToken.get(sessionId) !== fetchToken) return
         // An unchanged snapshot (a 304) adds nothing newer: no store write, so no subscriber runs.
         set(state => {
+          if (subagentFetchLatestToken.get(sessionId) !== fetchToken) return state
+          if (!state.sessions.some(value => value.id === sessionId)) return state
+          const currentSnap = state.snapshots[sessionId]
+          if (!currentSnap || (currentSnap.historyRevision ?? 0) !== startingHistoryRevision) {
+            return state
+          }
           const subagentsBySession = withSubagentStates(state.subagentsBySession, sessionId, snapshot.subagents)
           const nextMeta = subagentSnapshotMeta(snapshot)
           const prevMeta = state.subagentSnapshotMetaBySession[sessionId]
@@ -4310,8 +4507,10 @@ export const useAppStore = create<AppState>((set, get) => ({
     const scope = validatedConnectionOrReport(get, set, expectedGeneration)
     if (!scope) return false
     try {
+      const membership = sessionMembershipSeq
       const session = await scope.client.createSession(input)
-      if (!connectionIsCurrent(scope)) return false
+      if (!connectionIsCurrent(scope) || (sessionDeletedAtSeq.get(session.id) ?? 0) > membership) return false
+      markSessionMembershipCreated(session.id)
       set(state => ({
         // load-bearing: Rust v2 servers broadcast session_summary before POST /api/sessions
         // finishes (and a concurrent list refresh can land first), so upsert by ID instead
@@ -4393,13 +4592,17 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (forkSessionInFlight.has(inFlightKey)) return
     forkSessionInFlight.add(inFlightKey)
     try {
+      const read = sessionMutations.captureRead()
+      const membership = sessionMembershipSeq
       const response = await scope.client.forkSession(sessionId)
-      if (!connectionIsCurrent(scope)) return
+      if (!connectionIsCurrent(scope) || (sessionDeletedAtSeq.get(response.session.id) ?? 0) > membership) return
+      markSessionMembershipCreated(response.session.id)
       set(state => {
-        if (response.sessions) return { sessions: response.sessions }
-        // load-bearing: Rust v2 /fork returns `{ session }` after broadcasting session_summary,
-        // so deduplicate by ID before placing the forked chat after its parent.
-        return { sessions: upsertSession(state.sessions, response.session, sessionId) }
+        const sessions = response.sessions
+          ? mergeSessionState(response.sessions, state.sessions, read, membership)
+          : state.sessions
+        // The HTTP result includes provider settings omitted by an earlier summary.
+        return { sessions: upsertSession(sessions, response.session, response.sessions ? undefined : sessionId) }
       })
       await get().selectSession(response.session.id, scope.generation)
     } catch (error) { if (!isStaleConnectionError(error, scope)) set({ error: errorMessage(error) }) }
@@ -4575,61 +4778,20 @@ export const useAppStore = create<AppState>((set, get) => ({
     try {
       await scope.client.deleteSession(sessionId)
       if (!connectionIsCurrent(scope)) return
-      pendingSummaryBatch.delete(sessionId)
-      const deletedSelectedSession = get().selectedSessionId === sessionId
-      stopTimelineStream(sessionId)
-      if (deletedSelectedSession) {
-        selectionEpoch += 1
-      }
-      await removeSnapshot(scope.namespace, sessionId)
-      if (!connectionIsCurrent(scope)) return
-      pendingSummaryBatch.delete(sessionId)
-      const sessions = get().sessions.filter(value => value.id !== sessionId)
-      const next = deletedSelectedSession ? firstListedSession(sessions)?.id ?? null : get().selectedSessionId
-      set(state => {
-        const snapshots = { ...state.snapshots }
-        const drafts = { ...state.drafts }
-        const chatReferencesBySession = removeChatReferencesForSession(state.chatReferencesBySession, sessionId)
-        const teamReferencesBySession = { ...state.teamReferencesBySession }
-        delete teamReferencesBySession[sessionId]
-        const uploads = { ...state.uploads }
-        const uploadPending = { ...state.uploadPending }
-        const uploadFailed = { ...state.uploadFailed }
-        delete snapshots[sessionId]
-        delete drafts[sessionId]
-        delete uploads[sessionId]
-        delete uploadPending[sessionId]
-        delete uploadFailed[sessionId]
-        const subagentsBySession = { ...state.subagentsBySession }
-        delete subagentsBySession[sessionId]
-        const subagentSnapshotMetaBySession = { ...state.subagentSnapshotMetaBySession }
-        delete subagentSnapshotMetaBySession[sessionId]
-        return {
-          sessions,
-          snapshots,
-          subagentsBySession,
-          subagentSnapshotMetaBySession,
-          drafts,
-          chatReferencesBySession,
-          teamReferencesBySession,
-          uploads,
-          uploadPending,
-          uploadFailed,
-          selectedSessionId: next,
-          historyWindow: state.historyWindow?.sessionId === sessionId ? null : state.historyWindow,
-        }
-      })
-      scheduleCurrentWorkspaceSave(get)
-      if (deletedSelectedSession && next) await get().selectSession(next, undefined, { preserveSurface: true })
-      else if (deletedSelectedSession) {
-        set({ liveConnected: false, syncSessionId: null, syncStatus: 'idle', syncError: null, lastTimelineSyncAt: null })
-      }
+      markSessionMembershipDeleted(sessionId)
+      scope.pendingDeletions?.delete(sessionId)
+      await applyLocalSessionRemovals(scope, new Set([sessionId]), set, get)
     } catch (error) { if (!isStaleConnectionError(error, scope)) set({ error: errorMessage(error) }) }
   },
   async reorderSession(sessionId, targetId, placement, expectedGeneration, targetFolder) {
     const scope = validatedConnectionOrReport(get, set, expectedGeneration)
     if (!scope) return
-    try { const sessions = await scope.client.reorderSession(sessionId, targetId, placement, targetFolder); if (connectionIsCurrent(scope)) set({ sessions }) }
+    const read = sessionMutations.captureRead()
+    const membership = sessionMembershipSeq
+    try {
+      const sessions = await scope.client.reorderSession(sessionId, targetId, placement, targetFolder)
+      if (connectionIsCurrent(scope)) set(state => ({ sessions: mergeSessionState(sessions, state.sessions, read, membership) }))
+    }
     catch (error) { if (!isStaleConnectionError(error, scope)) set({ error: errorMessage(error) }) }
   },
   async markRead(sessionId, expectedGeneration) {
@@ -5432,11 +5594,12 @@ async function prepareServerProfileActivation(
     const previousScope = captureConnection()
     if (get().initialized && get().activeProfileId === previousScope.profileId) await saveCurrentWorkspace(get)
     const namespace = profileNamespace(profile)
-    const [token, sessions, pins, workspace] = await Promise.all([
+    const [token, sessions, pins, workspace, cachedModelChoices] = await Promise.all([
       loadProfileToken(profileId, profile.credentialVersion),
       loadCachedSessions(namespace),
       loadPins(namespace),
       loadWorkspacePreferences(namespace),
+      loadCachedModelChoices(namespace),
     ])
     const selected = workspace.selectedSessionId && sessions.some(value => value.id === workspace.selectedSessionId)
       ? workspace.selectedSessionId
@@ -5455,8 +5618,10 @@ async function prepareServerProfileActivation(
     syncInFlight = null
     olderPageInFlight.clear()
     subagentsRefreshInFlight.clear()
+    subagentFetchLatestToken.clear()
     clearCodeReviewFallbacks()
     sessionMutations.clear()
+    clearSessionMembershipTracking()
     foregroundRepairInFlight = null
     if (readReceiptTimer) clearTimeout(readReceiptTimer)
     readReceiptTimer = null
@@ -5486,6 +5651,7 @@ async function prepareServerProfileActivation(
       liveConnected: false,
       health: null,
       runtime: null,
+      cachedModelChoices,
       sessions,
       surfaces: [],
       surfacesRevision: null,
@@ -5899,10 +6065,11 @@ async function acceptHealthIdentity(
       assertHealthValidationCurrent(scope, healthValidationRevision)
       if (!connectionIsCurrent(scope)) return
       scope.namespace = targetNamespace
-      const [sessions, pins, workspace] = await Promise.all([
+      const [sessions, pins, workspace, cachedModelChoices] = await Promise.all([
         loadCachedSessions(targetNamespace),
         loadPins(targetNamespace),
         loadWorkspacePreferences(targetNamespace),
+        loadCachedModelChoices(targetNamespace),
       ])
       if (!connectionIsCurrent(scope)) return
       const selected = workspace.selectedSessionId && sessions.some(value => value.id === workspace.selectedSessionId)
@@ -5911,6 +6078,8 @@ async function acceptHealthIdentity(
       const snapshot = selected ? await loadSnapshot(targetNamespace, selected) : null
       if (!connectionIsCurrent(scope)) return
       subagentsRefreshInFlight.clear()
+      subagentFetchLatestToken.clear()
+      clearSessionMembershipTracking()
       surfaceFieldSeqs.clear()
       clearAllTerminalStatuses()
       set(state => ({
@@ -5925,6 +6094,8 @@ async function acceptHealthIdentity(
           : value),
         serverConfigured: true,
         sessions,
+        runtime: null,
+        cachedModelChoices,
         surfaces: [],
         surfacesRevision: null,
         selectedSurfaceId: null,
@@ -6590,22 +6761,63 @@ function stopForegroundRefreshTimer(): void {
   refreshTimer = null
 }
 
-/**
- * A catalog dropped at connect (the app left the foreground mid-request, or the request failed) would
- * keep every chat on "Server model" and the model picker disabled until a reconnect. Silent, like the
- * connect path's catalog load: a background retry must not raise the error banner.
- */
-function reloadRuntimeIfUnchanged(get: () => AppState, set: (value: Partial<AppState>) => void, previous: RuntimeCatalog | null = null): void {
-  if (!get().connected || get().runtime !== previous) return
+async function reloadRuntimeIfUnchanged(
+  get: () => AppState,
+  set: (value: Partial<AppState> | ((state: AppState) => Partial<AppState>)) => void,
+  previous: RuntimeCatalog | null = null,
+  force = false,
+): Promise<void> {
+  if (!get().connected || NativeAppState.currentState !== 'active' || get().runtime !== previous) return
   const scope = captureConnection()
-  void scope.client.runtimeCatalog().then(runtime => {
-    if (!connectionIsCurrent(scope) || !scope.client.isValidated || NativeAppState.currentState !== 'active' || get().runtime !== previous) return
-    runtimeServerInstance = get().health?.server_instance_id
-    set({ runtime })
-  }).catch(() => undefined)
+  const revision = scope.client.validationRevision
+  if (!force && scope.catalogRead?.revision === revision) return scope.catalogRead.promise
+  const current = () => scope.catalogRead?.promise === promise && connectionIsCurrent(scope) && NativeAppState.currentState === 'active'
+  const activeRevisionAtRequest = activeSessionRevision
+  const promise: Promise<void> = (async () => {
+    try {
+      const health = force ? await scope.client.health() : null
+      if (health) {
+        if (!current()) return
+        await acceptHealthIdentity(scope, health, revision, set, get)
+        if (!current()) return
+      }
+      const acceptedRevision = scope.client.validationRevision
+      const runtime = await scope.client.runtimeCatalog(force)
+      // A newer Retry owns both live and persisted choices, even on the same connection.
+      if (!current() || !validatedRevisionIsCurrent(scope, acceptedRevision) || get().runtime !== previous) return
+      runtimeServerInstance = (health ?? get().health)?.server_instance_id
+      void saveCachedModelChoices(scope.namespace, runtime).catch(() => undefined)
+      if (!health) {
+        set({ runtime, cachedModelChoices: null })
+        return
+      }
+      // A recheck's diagnostic is newer than the health snapshot taken before probing.
+      const refreshedRuntimes = { ...(health.runtimes ?? {}) }
+      for (const [backend, entry] of Object.entries(runtime.backends ?? {})) {
+        if (entry?.diagnostic) refreshedRuntimes[backend] = entry.diagnostic
+      }
+      const nextHealth = Object.keys(refreshedRuntimes).length ? { ...health, runtimes: refreshedRuntimes } : health
+      set(state => ({
+        runtime,
+        cachedModelChoices: null,
+        health: nextHealth,
+        activeSessionIds: reconcileHealthActiveSessions(nextHealth, state.activeSessionIds, activeRevisionAtRequest, activeSessionRevision),
+        error: null,
+      }))
+    } catch (error) {
+      if (!force || !current() || isStaleConnectionError(error, scope)) return
+      const message = errorMessage(error)
+      if (isDefinitiveValidationFailure(error, message)) forceValidationOffline(scope, message, set)
+      else set({ error: message })
+    }
+  })()
+  scope.catalogRead = { revision, promise }
+  try { await promise } finally {
+    if (scope.catalogRead?.promise === promise) scope.catalogRead = undefined
+  }
 }
 
-function startForegroundRefreshTimer(get: () => AppState, set: (value: Partial<AppState>) => void): void {
+function startForegroundRefreshTimer(get: () => AppState, set: (value: Partial<AppState> | ((state: AppState) => Partial<AppState>)) => void): void {
   if (refreshTimer || NativeAppState.currentState !== 'active') return
   refreshTimer = setInterval(() => {
     if (NativeAppState.currentState !== 'active' || !shouldAutoConnectServer(get())) return
@@ -6697,6 +6909,7 @@ function syncFailureIsTransient(error: unknown): boolean {
     return true
   }
   if (error instanceof AgentServerClientDisposedError || error instanceof AgentServerClientUnvalidatedError) return false
+  if (error instanceof Error && error.name === 'TimeoutError') return true
   const message = errorMessage(error).toLowerCase()
   return /network|timeout|timed out|connection|fetch failed|socket|temporar|offline|unreachable/.test(message)
 }
@@ -6925,7 +7138,10 @@ function applyLiveEvent(scope: ConnectionScope, event: Event, set: (value: Parti
     ].includes(event.type)
   ) scheduleSessionRowRefresh(scope, sessionId, set, get)
   if (event.type === 'history_rewound') {
-    // The removed turns' children are gone server-side; refetch rather than guess which ids they were.
+    // The removed turns' children are gone server-side; invalidate any pre-rewind in-flight
+    // fetch and refetch cleanly for the new history revision (R2-16).
+    nextSubagentFetchToken(sessionId)
+    subagentsRefreshInFlight.delete(sessionId)
     set(state => {
       const subagentsBySession = { ...state.subagentsBySession }
       delete subagentsBySession[sessionId]
@@ -7220,6 +7436,40 @@ function startSessionSummaryStream(): void {
       opened = true
     },
     onSession: incoming => applyPushedSessionSummary(scope, incoming),
+    onSessionDeleted: (deletedSessionId, packetIdentity) => {
+      if (!connectionIsCurrent(scope) || !get().connected || !scope.client.isValidated) return
+      const expectedIdentity = scope.client.serverIdentity ?? get().health?.server_identity ?? null
+      if (expectedIdentity && packetIdentity !== expectedIdentity) {
+        // Identity mismatch or unauthenticated deletion frame: never touch local cache; revalidate first (R2-05).
+        void get().refreshSessions(scope.generation)
+        return
+      }
+      if (!deletedSessionId) {
+        // Lagged/no-ID deletion notice: if a list poll started before this notice, run a follow-up refresh
+        // once it finishes so the authoritative list diff cleans up deleted sessions (R2-04).
+        const existingRefresh = refreshSessionsInFlight?.scope === scope ? refreshSessionsInFlight.promise : null
+        if (existingRefresh) {
+          void existingRefresh.finally(() => {
+            if (connectionIsCurrent(scope) && get().connected) void get().refreshSessions(scope.generation)
+          })
+        } else {
+          void get().refreshSessions(scope.generation)
+        }
+        return
+      }
+      // Invalidate delayed reads immediately, then coalesce list and cache work
+      // over the same 40 ms as incoming summaries.
+      markSessionMembershipDeleted(deletedSessionId)
+      if (!scope.pendingDeletions) {
+        scope.pendingDeletions = new Set()
+        setTimeout(() => {
+          const removed = scope.pendingDeletions
+          scope.pendingDeletions = undefined
+          if (removed?.size) void applyLocalSessionRemovals(scope, removed, useAppStore.setState, get)
+        }, 40)
+      }
+      scope.pendingDeletions.add(deletedSessionId)
+    },
     onFolderOrder: pushed => {
       if (NativeAppState.currentState === 'active' && pushed.server_identity === get().health?.server_identity) adoptFolderOrder(scope, pushed)
     },
@@ -7301,6 +7551,7 @@ function flushPendingSummaryBatch(scope: ConnectionScope): void {
         && (incoming.latest_agent_event_seq ?? 0) > (before?.latest_agent_event_seq ?? 0)
       if (background && (!backgroundTurnIds.has(incoming.id) || !newTerminal)) continue
       const next = before ? sessionMutations.reconcileIncoming(before, incoming, sessionRead) : incoming
+      if (!before) markSessionMembershipCreated(incoming.id)
       if (!before || next !== before) {
         byId.set(incoming.id, next)
         changed = true
@@ -7354,6 +7605,7 @@ function applyPushedSessionSummary(scope: ConnectionScope, incoming: Session): v
   const get = useAppStore.getState
   if (!connectionIsCurrent(scope) || !get().connected || !scope.client.isValidated) return
   const state = get()
+  if (sessionDeletedAtSeq.has(incoming.id)) return
   const before = state.sessions.find(session => session.id === incoming.id)
   const transition = classifyPushedSessionSummary(incoming, before)
   const background = NativeAppState.currentState !== 'active'
@@ -7917,7 +8169,15 @@ function mergeSessionState(
   incoming: Session[],
   current: Session[],
   read: SessionReadToken,
+  membershipSeqAtRead: number,
 ): Session[] {
+  // Both reconnect and refresh can finish after a local or live creation/deletion.
+  if (membershipSeqAtRead !== sessionMembershipSeq) {
+    incoming = incoming.filter(item => (sessionDeletedAtSeq.get(item.id) ?? 0) <= membershipSeqAtRead)
+    const ids = new Set(incoming.map(item => item.id))
+    const created = current.filter(item => !ids.has(item.id) && (sessionCreatedAtSeq.get(item.id) ?? 0) > membershipSeqAtRead)
+    if (created.length) incoming = [...created, ...incoming]
+  }
   const currentById = new Map(current.map(value => [value.id, value]))
   const merged = incoming.map(value => {
     const previous = currentById.get(value.id)

@@ -117,12 +117,16 @@ const sessionsById = new Map<string, Session>([
   ['chat-cold-2', sessionOf('chat-cold-2', 30)],
 ])
 let pageDelayMs = 0
+let advertiseRustNative = false
+let advertiseSummaryEvents = false
 let holdSessionPage: { sessionId: string; release: () => void; promise: Promise<void> } | null = null
+let holdSessionsList: { release: () => void; promise: Promise<void> } | null = null
 let pageQueuedTurnsOverride: Record<string, Array<{ queued_id: string; prompt: string; file_ids: string[]; created_at: string; position: number }>> = {}
 
 const server = createServer((req: IncomingMessage, res: ServerResponse) => {
   const url = new URL(req.url ?? '/', 'http://127.0.0.1')
-  requests.push({ method: req.method ?? 'GET', pathname: url.pathname, query: url.searchParams })
+  const pathname = url.pathname.replace(/^\/api\/remote\/[^/]+/, '') || '/'
+  requests.push({ method: req.method ?? 'GET', pathname, query: url.searchParams })
   const send = (status: number, body: unknown) => {
     const json = JSON.stringify(body)
     res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': String(Buffer.byteLength(json)) })
@@ -131,27 +135,48 @@ const server = createServer((req: IncomingMessage, res: ServerResponse) => {
   if (req.headers['x-zenithdock-token'] !== 'tok-reopen' && req.headers['x-agentsdock-token'] !== 'tok-reopen') {
     return send(401, { detail: 'unauthorized' })
   }
-  if (url.pathname === '/api/health') {
+  if (pathname === '/api/health') {
     // Rust server wire contract: api_contract_version 28 (>= 9) without page_mode=semantic support.
     return send(200, {
       ok: true,
-      server_identity: 'srv-reopen',
+      server_identity: advertiseRustNative ? 'srv-reopen-rust' : 'srv-reopen',
       server_instance_id: 'inst-reopen-1',
       api_contract_version: 28,
       active: [],
-      capabilities: { websocket_auth_v1: { available: true } },
+      capabilities: {
+        websocket_auth_v1: { available: true },
+        ...(advertiseSummaryEvents ? { session_summary_events_v1: { available: true } } : {}),
+        ...(advertiseRustNative ? { rust_native_v2: { available: true, version: 1 } } : {}),
+      },
     })
   }
-  if (url.pathname === '/api/sessions') return send(200, { sessions: [...sessionsById.values()] })
-  if (url.pathname === '/api/runtime/catalog') return send(200, { backends: { cursor: { available: true } } })
-  if (url.pathname === '/api/jobs') return send(200, { jobs: [] })
-  const filesMatch = /^\/api\/sessions\/([^/]+)\/files$/.exec(url.pathname)
+  if (pathname === '/api/sessions') {
+    const snap = [...sessionsById.values()]
+    if (holdSessionsList) {
+      const gate = holdSessionsList
+      void gate.promise.then(() => send(200, { sessions: snap }))
+      return
+    }
+    return send(200, { sessions: snap })
+  }
+  if (pathname === '/api/sessions/chat-rust-cold/fork' && req.method === 'POST') {
+    const fork = sessionOf('chat-fork', 5)
+    sessionsById.set(fork.id, fork)
+    return send(200, { session: fork })
+  }
+  if (pathname === '/api/sessions/chat-rust-cold/order' && req.method === 'POST') {
+    const sessions = [...sessionsById.values()]
+    return void holdSessionsList!.promise.then(() => send(200, { sessions }))
+  }
+  if (pathname === '/api/runtime/catalog') return send(200, { backends: { cursor: { available: true } } })
+  if (pathname === '/api/jobs') return send(200, { jobs: [] })
+  const filesMatch = /^\/api\/sessions\/([^/]+)\/files$/.exec(pathname)
   if (filesMatch) return send(200, { files: [], total: 0, offset: 0, limit: 60, has_more: false })
-  const subagentsMatch = /^\/api\/sessions\/([^/]+)\/subagents$/.exec(url.pathname)
+  const subagentsMatch = /^\/api\/sessions\/([^/]+)\/subagents$/.exec(pathname)
   if (subagentsMatch) {
     return send(200, { session_id: decodeURIComponent(subagentsMatch[1]), subagents: [], count: 0, active_count: 0, latest_seq: null })
   }
-  const readMatch = /^\/api\/sessions\/([^/]+)\/read$/.exec(url.pathname)
+  const readMatch = /^\/api\/sessions\/([^/]+)\/read$/.exec(pathname)
   if (readMatch && req.method === 'POST') {
     const id = decodeURIComponent(readMatch[1])
     const sess = sessionsById.get(id)!
@@ -159,7 +184,7 @@ const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     sessionsById.set(id, updated)
     return send(200, { session: updated })
   }
-  const pageMatch = /^\/api\/sessions\/([^/]+)$/.exec(url.pathname)
+  const pageMatch = /^\/api\/sessions\/([^/]+)$/.exec(pathname)
   if (pageMatch && req.method === 'GET') {
     const id = decodeURIComponent(pageMatch[1])
     const sess = sessionsById.get(id)
@@ -424,6 +449,7 @@ try {
   const cold2Reqs = requests.slice(markCold2).filter(r => r.pathname === '/api/sessions/chat-cold-2')
   assert.equal(cold2Reqs.length, 1, 'subsequent cold opens skip semantic probe once server is known non-semantic')
   assert.equal(cold2Reqs[0]?.query.get('page_mode'), null)
+  assert.equal(cold2Reqs[0]?.query.get('limit'), '60', 'legacy cold tail uses compact 60-event mobile page limit')
 
   // Background (clears warm streams) then return and reopen chat-rewound: must use delta (after=40), NOT full tail!
   appState.__emitAppState('background')
@@ -535,7 +561,189 @@ try {
     'buffered WS events newer than HTTP page (seq 61..62) are folded into the single HTTP reconcile commit',
   )
 
+  // ── Scenario 8: Fresh Rust server (`rust_native_v2`) skips wasted semantic probe on first cold open ──
+  advertiseRustNative = true
+  sessionsById.set('chat-rust-cold', sessionOf('chat-rust-cold', 120))
+  await cache.saveProfileToken('remote-rust', 1, 'tok-reopen')
+  useAppStore.setState(state => ({
+    profiles: [
+      ...state.profiles,
+      {
+        id: 'remote-rust',
+        name: 'rtx6000_dev_64g_tools',
+        serverURL: `${serverURL}/api/remote/rtx6000`,
+        serverIdentity: 'srv-reopen-rust',
+        serverConfigured: true,
+        credentialVersion: 1,
+        createdAt: timestamp,
+        updatedAt: timestamp,
+        hasAccessToken: true,
+        connectionState: 'cached',
+        cachedUnreadCount: 0,
+      },
+    ],
+  }))
+  let releaseRustList!: () => void
+  holdSessionsList = { promise: new Promise(resolve => { releaseRustList = resolve }), release: () => releaseRustList() }
+  await useAppStore.getState().switchServerProfile('remote-rust')
+  await waitFor(() => useAppStore.getState().connected && useAppStore.getState().health?.capabilities?.rust_native_v2?.available === true, 'rust_native_v2 profile did not connect')
+  const markRustCold = requests.length
+  // Let the reconnect list arrive between the user's tap and the first page.
+  let releaseRustPage!: () => void
+  holdSessionPage = { sessionId: 'chat-rust-cold', promise: new Promise(resolve => { releaseRustPage = resolve }), release: () => releaseRustPage() }
+  const opening = useAppStore.getState().selectSession('chat-rust-cold')
+  await waitFor(() => requests.some(r => r.pathname === '/api/sessions/chat-rust-cold'), 'first timeline request did not start')
+  holdSessionsList.release()
+  holdSessionsList = null
+  await waitFor(() => useAppStore.getState().sessions.some(s => s.id === 'chat-rust-cold'), 'reconnect list did not arrive')
+  holdSessionPage.release()
+  holdSessionPage = null
+  await opening
+  await waitFor(() => useAppStore.getState().selectedSessionId === 'chat-rust-cold' && useAppStore.getState().syncStatus === 'live', 'chat-rust-cold did not load')
+  const rustColdReqs = requests.slice(markRustCold).filter(r => r.pathname === '/api/sessions/chat-rust-cold')
+  assert.equal(rustColdReqs.length, 1, 'fresh rust_native_v2 server must skip page_mode=semantic probe on very first cold open')
+  assert.equal(rustColdReqs[0]?.query.get('page_mode'), null)
+  assert.equal(rustColdReqs[0]?.query.get('limit'), '60')
+  assert.equal(useAppStore.getState().snapshots['chat-rust-cold']?.events.length, 60)
+
+  // A fork may be admitted before a push or an earlier full list reaches the phone.
+  let releaseLists!: () => void
+  holdSessionsList = { promise: new Promise(resolve => { releaseLists = resolve }), release: () => releaseLists() }
+  const beforeFork = requests.length
+  const staleList = useAppStore.getState().refreshSessions()
+  const staleOrder = useAppStore.getState().reorderSession('chat-rust-cold', 'chat-1', 'before')
+  await waitFor(() => requests.slice(beforeFork).filter(r => r.pathname === '/api/sessions' || r.pathname.endsWith('/chat-rust-cold/order')).length === 2, 'list reads did not start')
+  await useAppStore.getState().forkSession('chat-rust-cold')
+  assert.equal(useAppStore.getState().selectedSessionId, 'chat-fork')
+  useAppStore.getState().setDraft('Keep this draft')
+  holdSessionsList.release()
+  holdSessionsList = null
+  await Promise.all([staleList, staleOrder])
+  assert.equal(useAppStore.getState().drafts['chat-fork'], 'Keep this draft')
+  assert.equal(useAppStore.getState().selectedSessionId, 'chat-fork')
+  assert.equal(useAppStore.getState().sessions.filter(s => s.id === 'chat-fork').length, 1)
+
+  // ── Scenario 9 (R2-04, R2-05, R2-06): Summary WS deletion switching, server_identity verification, and stale GET guard ──
+  advertiseSummaryEvents = true
+  advertiseRustNative = false
+  sessionsById.set('chat-del-1', sessionOf('chat-del-1', 5))
+  sessionsById.set('chat-del-2', sessionOf('chat-del-2', 5))
+  sessionsById.set('chat-del-keep', sessionOf('chat-del-keep', 5))
+  await useAppStore.getState().switchServerProfile('remote-oci')
+  await waitFor(
+    () => useAppStore.getState().connected
+      && ControlledWebSocket.instances.some(ws => !ws.closed && ws.url.includes('/api/session-summaries/events')),
+    'summary WS did not open on p-reopen',
+  )
+  const summaryWs = ControlledWebSocket.instances.filter(ws => !ws.closed && ws.url.includes('/api/session-summaries/events')).at(-1)!
+  await useAppStore.getState().selectSession('chat-del-1')
+  await waitFor(
+    () => useAppStore.getState().selectedSessionId === 'chat-del-1' && useAppStore.getState().syncSessionId === 'chat-del-1',
+    'chat-del-1 did not become selected live session',
+  )
+
+  // (a) R2-05: Wrong server_identity deletion frame must NOT remove local sessions or snapshots.
+  summaryWs.emitMessage({ type: 'session_deleted', server_identity: 'WRONG-SERVER', session_id: 'chat-del-keep' })
+  await new Promise(resolve => setTimeout(resolve, 25))
+  assert.ok(
+    useAppStore.getState().sessions.some(s => s.id === 'chat-del-keep'),
+    'mismatched server_identity session_deleted must never remove local session (R2-05)',
+  )
+
+  // (b) R2-06: Start a stale /api/sessions GET holding [chat-del-1, ...], delete chat-del-1 via WS,
+  // then release the stale GET -> chat-del-1 must NOT resurrect, AND R2-04: selection must transition
+  // cleanly with live syncSessionId + active WS on the fallback chat.
+  let releaseStaleList!: () => void
+  holdSessionsList = { promise: new Promise<void>(resolve => { releaseStaleList = resolve }), release: () => releaseStaleList() }
+  const staleRefreshPromise = useAppStore.getState().refreshSessions()
+  await waitFor(
+    () => requests.some(r => r.pathname === '/api/sessions'),
+    'stale sessions GET started',
+  )
+  await new Promise(resolve => setTimeout(resolve, 15))
+  sessionsById.delete('chat-del-1')
+  summaryWs.emitMessage({ type: 'session_deleted', server_identity: 'srv-reopen', session_id: 'chat-del-1' })
+  await waitFor(
+    () => !useAppStore.getState().sessions.some(s => s.id === 'chat-del-1')
+      && useAppStore.getState().selectedSessionId !== 'chat-del-1'
+      && useAppStore.getState().syncSessionId === useAppStore.getState().selectedSessionId
+      && timelineSocketsFor(useAppStore.getState().selectedSessionId!).some(ws => !ws.closed),
+    'WS session_deleted must switch selected session and open its live WS (R2-04)',
+  )
+  const fallbackAfterWsDelete = useAppStore.getState().selectedSessionId!
+  holdSessionsList.release()
+  holdSessionsList = null
+  await staleRefreshPromise
+  assert.equal(
+    useAppStore.getState().sessions.some(s => s.id === 'chat-del-1'),
+    false,
+    'stale in-flight GET /api/sessions must never resurrect WS-deleted chat-del-1 (R2-06)',
+  )
+  assert.equal(useAppStore.getState().syncSessionId, fallbackAfterWsDelete)
+
+  // (c) R2-04: Lagged no-ID session_deleted triggers authoritative refresh and cleans up removed selected session.
+  const toDeleteNoId = useAppStore.getState().selectedSessionId!
+  sessionsById.delete(toDeleteNoId)
+  summaryWs.emitMessage({ type: 'session_deleted', server_identity: 'srv-reopen' })
+  await waitFor(
+    () => !useAppStore.getState().sessions.some(s => s.id === toDeleteNoId)
+      && useAppStore.getState().selectedSessionId !== toDeleteNoId
+      && !useAppStore.getState().snapshots[toDeleteNoId]
+      && useAppStore.getState().syncSessionId === useAppStore.getState().selectedSessionId,
+    'lagged no-ID session_deleted must reconcile list, drop old snapshot/WS, and select next chat (R2-04)',
+  )
+
   unsubscribeStatus()
+  // A slow cache deletion must not send the user back to the automatic fallback.
+  const delayed = useAppStore.getState().selectedSessionId!
+  const remove = AsyncStorage.removeItem
+  const removeMany = AsyncStorage.multiRemove
+  let releaseRemoval!: () => void
+  const blockRemoval = new Promise<void>(resolve => { releaseRemoval = resolve })
+  let pendingRemoval = false
+  const beforeRemoval = async (key: string) => {
+    if (key.endsWith('.' + delayed)) { pendingRemoval = true; await blockRemoval }
+  }
+  AsyncStorage.removeItem = async key => { await beforeRemoval(key); await remove(key) }
+  AsyncStorage.multiRemove = async keys => { await Promise.all(keys.map(beforeRemoval)); await removeMany(keys) }
+  try {
+    sessionsById.delete(delayed)
+    summaryWs.emitMessage({ type: 'session_deleted', server_identity: 'srv-reopen', session_id: delayed })
+    await waitFor(() => pendingRemoval, 'deletion must remove the snapshot')
+    const target = useAppStore.getState().sessions.find(s => s.id !== useAppStore.getState().selectedSessionId)!.id
+    await useAppStore.getState().selectSession(target)
+    releaseRemoval()
+    await new Promise(resolve => setTimeout(resolve, 50))
+    assert.equal(useAppStore.getState().selectedSessionId, target)
+  } finally {
+    releaseRemoval()
+    AsyncStorage.removeItem = remove
+    AsyncStorage.multiRemove = removeMany
+  }
+
+  const burst = Array.from({ length: 100 }, (_, i) => 'burst-' + i)
+  for (const id of burst) sessionsById.set(id, sessionOf(id, 2))
+  await useAppStore.getState().refreshSessions()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  const write = AsyncStorage.setItem
+  let listWrites = 0
+  let recentWrites = 0
+  AsyncStorage.setItem = async (key, value) => {
+    if (key === 'agentsdock.react.sessions.srv-reopen') listWrites++
+    if (key === 'agentsdock.react.recent.srv-reopen') recentWrites++
+    await write(key, value)
+  }
+  try {
+    for (const id of burst) {
+      sessionsById.delete(id)
+      summaryWs.emitMessage({ type: 'session_deleted', server_identity: 'srv-reopen', session_id: id })
+    }
+    await waitFor(() => listWrites > 0 && recentWrites > 0, 'deletion burst did not persist')
+    assert.equal(listWrites, 1)
+    assert.equal(recentWrites, 1)
+    assert.equal(useAppStore.getState().sessions.some(s => s.id.startsWith('burst-')), false)
+  } finally { AsyncStorage.setItem = write }
+
   appState.__emitAppState('background')
   console.log('reopen sync, warm stream pool, parallel reconcile, one-shot stale catchup, and non-semantic caching regressions passed')
 } finally {

@@ -13,6 +13,7 @@ const sheet = source('src/components/ComposerRuntimeSheet.tsx')
 test('the toolbar shows one Model · Reasoning chip right of the provider control', () => {
   assert.match(composer, /\{runtimeControl\}\s+\{runtimeChip\}\s+\{!welcome \? quickMessageControl : null\}/)
   assert.match(composer, /testID="chat-runtime-chip"[\s\S]*?accessibilityLabel="Model and reasoning"[\s\S]*?onPress=\{\(\) => openRuntimeSheet\('model'\)\}/)
+  assert.match(composer, /testID="chat-runtime-chip"[\s\S]*?disabled=\{networkDisabled\}/)
   // Same typography as the provider name, plus the desktop chevron.
   assert.match(composer, /<Text style=\{\[styles\.backend, \{ color: colors\.text \}\]\} numberOfLines=\{1\}>\{runtimeChipLabel\(runtime, backend, model, effort\)\}<\/Text>\s+<ChevronDown size=\{13\} color=\{colors\.muted\} \/>/)
   // The provider control keeps backend switching and reload; model/effort left its native menu.
@@ -40,7 +41,7 @@ test('the chip opens a full-screen sheet with Model and Reasoning sections like 
 test('selections persist through updateSession with the desktop effort reconciliation and close the sheet', () => {
   assert.match(composer, /onPickModel=\{value => \{\s+setRuntimeSheetSection\(null\)[\s\S]*?void updateSession\(sessionId, \{ model: value \|\| null, effort: runtimeEffortAfterModelChange\(runtime, backend, value \|\| null, effort\) \}, profileGeneration\)/)
   assert.match(composer, /onPickEffort=\{value => \{\s+setRuntimeSheetSection\(null\)[\s\S]*?void updateSession\(sessionId, \{ effort: value \|\| null \}, profileGeneration\)/)
-  assert.match(composer, /efforts=\{backend === 'cursor' \? \[\] : runtimeEffortOptions\(runtime, backend, model, effort\)\}/)
+  assert.match(composer, /efforts=\{backend === 'cursor' \|\| !runtime\?\.backends\[backend\] \? \[\] : runtimeEffortOptions\(runtime, backend, model, effort\)\}/)
   assert.match(composer, /case 'model': case 'reasoning': openRuntimeSheet\(command\.id\); break/)
   assert.match(composer, /const openRuntimeSheet = \(section: 'model' \| 'reasoning'\) => \{ setRuntimeSheetSection\(section\); requestAnimationFrame\(dismissAppKeyboard\) \}/)
 })

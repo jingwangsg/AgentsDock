@@ -54,6 +54,10 @@ pub fn clamp_limit(limit: usize, max_cap: usize) -> i64 {
 }
 
 #[derive(Debug, Error)]
+#[error("session id already used: {0}")]
+pub struct SessionIdConflict(pub String);
+
+#[derive(Debug, Error)]
 pub enum CacheMergeError {
     #[error("Cannot merge cache namespaces with conflicting sessions: {0:?}")]
     SessionCollision(Vec<String>),
@@ -495,14 +499,31 @@ impl LocalStore {
 
     // ---- Sessions ----
 
+    pub fn check_new_session_id(&self, profile_id: &str, session_id: &str) -> Result<()> {
+        // An old DELETE can be replayed after a disconnect, so a deleted ID stays reserved.
+        let used: bool = self.reader().query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE profile_id=?1 AND id=?2)
+                 OR EXISTS(SELECT 1 FROM deleted_sessions WHERE profile_id=?1 AND session_id=?2)",
+            params![profile_id, session_id],
+            |row| row.get(0),
+        )?;
+        if used {
+            return Err(SessionIdConflict(session_id.to_owned()).into());
+        }
+        Ok(())
+    }
+
     pub fn upsert_session(&self, profile_id: &str, session: &Session) -> Result<()> {
+        Self::upsert_session_row(&self.conn.lock(), profile_id, session)
+    }
+
+    fn upsert_session_row(conn: &Connection, profile_id: &str, session: &Session) -> Result<()> {
         let json = serde_json::to_string(session)?;
         let now = session
             .updated_at
             .clone()
             .unwrap_or_else(|| Utc::now().to_rfc3339());
-        let conn = self.conn.lock();
-        conn.execute(
+        conn.prepare_cached(
             "INSERT INTO sessions (
                 profile_id, id, title, folder, backend, pinned, archived, sort_order,
                 latest_event_seq, latest_agent_event_seq, last_read_agent_event_seq,
@@ -517,6 +538,7 @@ impl LocalStore {
                 manual_unread=excluded.manual_unread,
                 history_revision=excluded.history_revision,
                 json=excluded.json, updated_at=excluded.updated_at",
+        )?.execute(
             params![
                 profile_id,
                 session.id,
@@ -535,6 +557,34 @@ impl LocalStore {
                 now
             ],
         )?;
+        Ok(())
+    }
+
+    pub fn reconcile_sessions(&self, profile_id: &str, upserts: &[Session], deleted: &[String]) -> Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        for session in upserts {
+            Self::upsert_session_row(&tx, profile_id, session)?;
+        }
+        for sid in deleted {
+            Self::delete_session_rows(&tx, profile_id, sid)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn commit_session_order(&self, profile_id: &str, changed: &[Session], lsn: u64, signature: &str) -> Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        for session in changed {
+            Self::upsert_session_row(&tx, profile_id, session)?;
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO preferences (scope, key, value)
+             VALUES (?1,'applied_session_order',?2), (?1,'global_lsn',?3)",
+            params![profile_id, signature, lsn.to_string()],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -574,6 +624,30 @@ impl LocalStore {
     pub fn delete_session_checked(&self, profile_id: &str, session_id: &str) -> Result<bool> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
+        let removed = Self::delete_session_rows(&tx, profile_id, session_id)?;
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    pub fn delete_session_with_tombstone(&self, profile_id: &str, session_id: &str, lsn: u64) -> Result<bool> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        if !Self::delete_session_rows(&tx, profile_id, session_id)? {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO deleted_sessions (profile_id, session_id, lsn, deleted_at) VALUES (?1,?2,?3,?4)",
+            params![profile_id, session_id, lsn as i64, Utc::now().to_rfc3339()],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO preferences (scope, key, value) VALUES (?1,'global_lsn',?2)",
+            params![profile_id, lsn.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    fn delete_session_rows(tx: &Connection, profile_id: &str, session_id: &str) -> Result<bool> {
         let removed = tx.execute(
             "DELETE FROM sessions WHERE profile_id = ?1 AND id = ?2",
             params![profile_id, session_id],
@@ -606,7 +680,6 @@ impl LocalStore {
             "DELETE FROM side_chats WHERE profile_id = ?1 AND parent_session_id = ?2",
             params![profile_id, session_id],
         )?;
-        tx.commit()?;
         Ok(removed > 0)
     }
 
@@ -3237,6 +3310,29 @@ mod tests {
                 .unwrap();
             assert!(LocalStore::open(dangling_link.to_str().unwrap()).is_err());
         }
+    }
+
+    #[test]
+    fn failed_session_reconciliation_and_tombstone_writes_rollback() {
+        let store = LocalStore::open(":memory:").unwrap();
+        let old = Session { id: "old".into(), ..Default::default() };
+        let new = Session { id: "new".into(), ..Default::default() };
+        store.upsert_session("server", &old).unwrap();
+        store.conn.lock().execute_batch(
+            "CREATE TRIGGER fail_delete BEFORE DELETE ON sessions
+             BEGIN SELECT RAISE(ABORT, 'test deletion failure'); END;",
+        ).unwrap();
+        assert!(store.reconcile_sessions("server", &[new], &[old.id.clone()]).is_err());
+        assert!(store.get_session("server", "new").unwrap().is_none());
+        store.conn.lock().execute_batch(
+            "DROP TRIGGER fail_delete;
+             CREATE TRIGGER fail_tombstone BEFORE INSERT ON deleted_sessions
+             BEGIN SELECT RAISE(ABORT, 'test tombstone failure'); END;",
+        ).unwrap();
+        assert!(store.delete_session_with_tombstone("server", "old", 5).is_err());
+        assert!(store.get_session("server", "old").unwrap().is_some());
+        assert!(store.list_deleted_sessions_since("server", 0).unwrap().is_empty());
+        assert_eq!(store.get_pref("server", "global_lsn").unwrap(), None);
     }
 
     #[test]

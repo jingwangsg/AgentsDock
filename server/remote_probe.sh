@@ -97,6 +97,7 @@ install_parent = os.path.realpath(os.path.dirname(install_dir.rstrip("/") or "/"
 print("AGENTSDOCK_TUNNEL_PROBE=" + json.dumps({
     "os": platform.system(), "arch": platform.machine(), "uid": os.getuid(), "home": home,
     "remote_home": remote_home, "install_parent": install_parent,
+    "canonical_install_dir": os.path.realpath(install_dir) if install_dir else "",
     "tmux": shutil.which("tmux") is not None, "uv": shutil.which("uv") is not None,
     "node": shutil.which("node") is not None,
     "free_port": port, "existing_port": int(existing) if existing.isdigit() else None, "install_dir": install_dir,

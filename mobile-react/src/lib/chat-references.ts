@@ -416,13 +416,14 @@ export interface RestoredChatComposer {
 
 export function removeChatReferencesForSession(
   referencesBySession: Readonly<Record<string, readonly ChatReference[]>>,
-  sessionId: string,
+  sessionId: string | ReadonlySet<string>,
 ): Record<string, ChatReference[]> {
+  const removed = typeof sessionId === 'string' ? new Set([sessionId]) : sessionId
   const result: Record<string, ChatReference[]> = {}
   for (const [sourceSessionId, references] of Object.entries(referencesBySession)) {
-    if (sourceSessionId === sessionId) continue
+    if (removed.has(sourceSessionId)) continue
     const retained = references
-      .filter(reference => reference.session_id !== sessionId)
+      .filter(reference => !removed.has(reference.session_id))
       .map(reference => ({ ...reference }))
     if (retained.length) result[sourceSessionId] = retained
   }

@@ -44,6 +44,7 @@ FILES = (
     "workspace_git.py",
     "agentsdock_canvas.py",
     "remote_servers.py",
+    "sky_ws_proxy.py",
     "team_hub_host.py",
     "secure_peer_runtime.py",
     "team_mail_runtime.py",

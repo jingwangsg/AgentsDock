@@ -266,6 +266,43 @@ async fn run(backend: Backend) -> Response {
             "The server has no home directory for CLI updates.",
         );
     };
+    // Cross-process / cross-host lock on shared $HOME covering the entire remote updater
+    // lifetime (survives HTTP client timeouts, disconnects, and cancellations).
+    let lock_dir = home.join(".cache").join("agentsdock-update");
+    if let Err(e) = fs::create_dir_all(&lock_dir) {
+        return error(
+            S::INTERNAL_SERVER_ERROR,
+            format!("Could not create CLI update lock directory: {e}"),
+        );
+    }
+    let lock_path = lock_dir.join("cli-update.lock");
+    let home_lock = match fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+    {
+        Ok(f) => f,
+        Err(e) => {
+            return error(
+                S::INTERNAL_SERVER_ERROR,
+                format!("Could not open CLI update lock file: {e}"),
+            );
+        }
+    };
+    match home_lock.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            return error(S::CONFLICT, CLI_UPDATE_RUNNING_DETAIL);
+        }
+        Err(std::fs::TryLockError::Error(e)) => {
+            return error(
+                S::INTERNAL_SERVER_ERROR,
+                format!("Could not lock CLI update lock file: {e}"),
+            );
+        }
+    }
+    let _home_lock_guard = home_lock;
     let env_map: HashMap<String, String> = std::env::vars()
         .filter(|(k, _)| !should_scrub_update_env_key(k))
         .collect();
@@ -503,6 +540,8 @@ mod tests {
     use super::*;
     use axum::body::to_bytes;
 
+    static TEST_UPDATE_LOCK: Mutex<()> = Mutex::const_new(());
+
     #[test]
     fn runtime_cli_installer_owns_verifies_all_four_backends() {
         let dir = tempfile::tempdir().unwrap();
@@ -583,6 +622,7 @@ mod tests {
 
     #[tokio::test]
     async fn gemini_bin_rejected_and_lock_contention_returns_exact_409_detail() {
+        let _test_guard = TEST_UPDATE_LOCK.lock().await;
         std::env::set_var("GEMINI_BIN", "/usr/local/bin/gemini");
         let resp = run(Backend::Gemini).await;
         std::env::remove_var("GEMINI_BIN");
@@ -595,7 +635,7 @@ mod tests {
         let _hold = UPDATE.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("u.sqlite3");
-        let store = Arc::new(ServerStore::open(db.to_str().unwrap(), "srv".into(), "tok".into()).unwrap());
+        let store = Arc::new(ServerStore::open_isolated(db.to_str().unwrap(), "srv".into(), "tok".into()).unwrap());
         let mut h = HeaderMap::new();
         h.insert("x-agentsdock-token", "tok".parse().unwrap());
         let contended = update(State(store), Path("claude".into()), RawQuery(None), h).await;
@@ -628,5 +668,124 @@ mod tests {
         ));
         assert!(is_transient_cli_update_error("curl: (56) Recv failure: Connection reset by peer"));
         assert!(!is_transient_cli_update_error("Could not detect the Codex installation method"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shared_home_file_lock_blocks_concurrent_host_updates_even_across_processes() {
+        use axum::body::to_bytes;
+        use std::os::unix::fs::PermissionsExt;
+
+        struct EnvRestore {
+            prev_home: Option<std::ffi::OsString>,
+            prev_claude: Option<std::ffi::OsString>,
+        }
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                if let Some(h) = &self.prev_home {
+                    std::env::set_var("HOME", h);
+                } else {
+                    std::env::remove_var("HOME");
+                }
+                if let Some(c) = &self.prev_claude {
+                    std::env::set_var("CLAUDE_BIN", c);
+                } else {
+                    std::env::remove_var("CLAUDE_BIN");
+                }
+            }
+        }
+
+        let _test_guard = TEST_UPDATE_LOCK.lock().await;
+        let guard = UPDATE.lock().await;
+        let fake_home = tempfile::tempdir().unwrap();
+        let _restore = EnvRestore {
+            prev_home: std::env::var_os("HOME"),
+            prev_claude: std::env::var_os("CLAUDE_BIN"),
+        };
+        let lock_dir = fake_home.path().join(".cache").join("agentsdock-update");
+        fs::create_dir_all(&lock_dir).unwrap();
+        let lock_path = lock_dir.join("cli-update.lock");
+        let lock_file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        lock_file.try_lock().unwrap();
+
+        std::env::set_var("HOME", fake_home.path());
+        let resp = run(Backend::Claude).await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 1024 * 64).await.unwrap()).unwrap();
+        assert_eq!(body["detail"], CLI_UPDATE_RUNNING_DETAIL);
+        drop(lock_file);
+
+        // Case 2 (R1-12): Client HTTP timeout/disconnect/cancellation drops the `update()` future,
+        // yet the detached remote updater keeps holding `$HOME/.cache/agentsdock-update/cli-update.lock`
+        // until the CLI subprocess exits so a second host sharing `$HOME` gets 409/WouldBlock.
+        let fake_claude = fake_home.path().join("fake-claude");
+        fs::write(
+            &fake_claude,
+            "#!/bin/sh\nif [ \"$1\" = \"update\" ]; then sleep 0.35; fi\necho '1.0.0'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_claude, fs::Permissions::from_mode(0o755)).unwrap();
+        std::env::set_var("CLAUDE_BIN", &fake_claude);
+
+        let db = fake_home.path().join("u2.sqlite3");
+        let store = Arc::new(
+            ServerStore::open_isolated(db.to_str().unwrap(), "srv".into(), "tok".into()).unwrap(),
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert("x-agentsdock-token", "tok".parse().unwrap());
+
+        drop(guard);
+        let timed_out = tokio::time::timeout(
+            Duration::from_millis(80),
+            update(
+                State(store.clone()),
+                Path("claude".into()),
+                RawQuery(None),
+                headers.clone(),
+            ),
+        )
+        .await;
+        assert!(timed_out.is_err(), "client request must time out and drop its future");
+
+        // Poll briefly until the spawned task holds the OS file lock on shared $HOME.
+        let probe = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        let mut saw_lock = false;
+        for _ in 0..20 {
+            if matches!(probe.try_lock(), Err(std::fs::TryLockError::WouldBlock)) {
+                saw_lock = true;
+                break;
+            }
+            let _ = probe.unlock();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            saw_lock,
+            "detached updater must hold shared-$HOME cli-update.lock after client timeout/disconnect"
+        );
+
+        let second = update(State(store), Path("claude".into()), RawQuery(None), headers).await;
+        assert_eq!(second.status(), StatusCode::CONFLICT);
+        let sbody: serde_json::Value =
+            serde_json::from_slice(&to_bytes(second.into_body(), 1024 * 64).await.unwrap()).unwrap();
+        assert_eq!(sbody["detail"], CLI_UPDATE_RUNNING_DETAIL);
+
+        // Wait for the detached updater to finish and confirm the shared-$HOME file lock releases.
+        let _finished = UPDATE.lock().await;
+        assert!(
+            probe.try_lock().is_ok(),
+            "shared-$HOME cli-update.lock must release once updater finishes"
+        );
+        let _ = probe.unlock();
     }
 }

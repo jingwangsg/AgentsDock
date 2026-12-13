@@ -87,6 +87,10 @@ export function updateQueuedTurns(current: QueuedTurn[], event: Event): QueuedTu
     const positions = new Map(event.positions.map(item => [item.queued_id, item.position]))
     return current.map(turn => ({ ...turn, position: positions.get(turn.queued_id) ?? turn.position })).sort(queueSort)
   }
+  if (event.type === 'turn_queue_reordered' && event.queued_ids?.length) {
+    const positions = new Map(event.queued_ids.map((id, index) => [id, index]))
+    return current.map(turn => ({ ...turn, position: positions.get(turn.queued_id) ?? turn.position })).sort(queueSort)
+  }
   return current
 }
 

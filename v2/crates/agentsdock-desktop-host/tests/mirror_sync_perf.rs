@@ -179,7 +179,7 @@ async fn mirror_mode_aligns_compression_skeleton_cache_reopen_etag_and_summary_c
     // 1. Start real upstream Remote server (`remote-gpu`) with 40 sessions + heavy tool-output chats
     let rem_dir = tempfile::tempdir().unwrap();
     let rem_store = Arc::new(
-        ServerStore::open(
+        ServerStore::open_isolated(
             rem_dir.path().join("rem.sqlite3").to_str().unwrap(),
             "ident-remote-gpu".into(),
             rem_tok.clone(),
@@ -201,7 +201,7 @@ async fn mirror_mode_aligns_compression_skeleton_cache_reopen_etag_and_summary_c
     // 2. Start real Mirrored Mac Hub (`mac-a`) with 80 sessions + heavy chats + registered remote
     let hub_dir = tempfile::tempdir().unwrap();
     let hub_store = Arc::new(
-        ServerStore::open(
+        ServerStore::open_isolated(
             hub_dir.path().join("hub.sqlite3").to_str().unwrap(),
             "ident-mac-a".into(),
             hub_tok.clone(),
@@ -464,6 +464,21 @@ async fn mirror_mode_aligns_compression_skeleton_cache_reopen_etag_and_summary_c
         .expect("live WS event must keep timeline_cache intact");
     assert!(cached_a["latest_seq"].as_u64().unwrap_or(0) >= live_seq);
 
+    // A renderer behind the parked stream must receive only the missing rows.
+    dispatch_ipc(&ws_state, "timeline:unsubscribe", &[json!(hub_heavy_1)]).await.unwrap();
+    dispatch_ipc(&ws_state, "timeline:subscribe", &[json!(hub_heavy_1), json!(after_a)]).await.unwrap();
+    let page = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let env = ev_rx.recv().await.unwrap();
+            if env.name == "server:timeline" && env.payload["sessionId"] == hub_heavy_1 {
+                break env.payload;
+            }
+        }
+    }).await.unwrap();
+    let events = page["snapshot"]["events"].as_array().unwrap();
+    assert_eq!(events.len(), 1, "after={after_a} first={} latest={live_seq}", events[0]["seq"]);
+    assert_eq!(events[0]["seq"], live_seq);
+
     // Assertion F: Burst of 20 real session_summary broadcasts coalesces into <= 4 SSE frames
     tokio::time::sleep(Duration::from_millis(100)).await;
     while ev_rx.try_recv().is_ok() {}
@@ -595,7 +610,7 @@ async fn mirror_sync_parallelizes_remote_switch_ws_open_reconcile_and_compacts_c
     // 1. Real remote server with a 60-turn heavy chat (180 events > TIMELINE_TAIL_LIMIT=120)
     let rem_dir = tempfile::tempdir().unwrap();
     let rem_store = Arc::new(
-        ServerStore::open(
+        ServerStore::open_isolated(
             rem_dir.path().join("rem.sqlite3").to_str().unwrap(),
             "ident-par-remote".into(),
             rem_tok.clone(),
@@ -613,7 +628,7 @@ async fn mirror_sync_parallelizes_remote_switch_ws_open_reconcile_and_compacts_c
     // 2. Real Hub proxying that remote
     let hub_dir = tempfile::tempdir().unwrap();
     let hub_store = Arc::new(
-        ServerStore::open(
+        ServerStore::open_isolated(
             hub_dir.path().join("hub.sqlite3").to_str().unwrap(),
             "ident-par-hub".into(),
             hub_tok.clone(),
@@ -697,8 +712,9 @@ async fn mirror_sync_parallelizes_remote_switch_ws_open_reconcile_and_compacts_c
         sw_elapsed
     );
 
-    // Assertion 2: `timeline:older` sends `compact=true&skeleton=true`, strips historical
-    // tool_finished events, and persists the prepended page into `timeline_cache` (across restart).
+    // Assertion 2: `timeline:older` sends `visible=true&skeleton=true` (never `compact=true`) so
+    // native reasoning, tool traces, and checkpoints are preserved, and persists the prepended
+    // page into `timeline_cache` (across restart).
     http_log.lock().clear();
     let snap = dispatch_ipc(&state, "timeline:open", &[json!(heavy_sid)]).await.unwrap();
     let tail_events = snap["events"].as_array().unwrap();
@@ -717,13 +733,18 @@ async fn mirror_sync_parallelizes_remote_switch_ws_open_reconcile_and_compacts_c
         .find(|r| r.path_and_query.contains(&format!("/api/sessions/{heavy_sid}?")))
         .expect("expected GET /api/sessions/:id for timeline:older");
     assert!(
-        older_req.path_and_query.contains("compact=true"),
-        "timeline:older must request compact=true, got {}",
+        !older_req.path_and_query.contains("compact=true"),
+        "timeline:older must NOT request compact=true (which drops reasoning/tools/checkpoints), got {}",
+        older_req.path_and_query
+    );
+    assert!(
+        older_req.path_and_query.contains("visible=true"),
+        "timeline:older must request visible=true, got {}",
         older_req.path_and_query
     );
     assert!(
         older_req.path_and_query.contains("limit=240"),
-        "timeline:older compact page must clamp limit=480 to 240, got {}",
+        "timeline:older page must clamp limit=480 to 240, got {}",
         older_req.path_and_query
     );
     assert!(
@@ -732,16 +753,16 @@ async fn mirror_sync_parallelizes_remote_switch_ws_open_reconcile_and_compacts_c
         older_req.path_and_query
     );
     let older_events = older["events"].as_array().unwrap();
-    assert_eq!(older_events.len(), 40, "60 older events = 20 turns x (user_message + assistant_text), omitting 20 tool_finished");
+    assert_eq!(older_events.len(), 60, "60 older events = 20 turns x (user_message + tool_finished + assistant_text)");
     assert!(
-        older_events.iter().all(|e| e["type"] != "tool_finished"),
-        "compact=true older page must omit tool_finished events"
+        older_events.iter().any(|e| e["type"] == "tool_finished"),
+        "visible+skeleton older page must retain tool_finished trace entries"
     );
     assert_eq!(older["hasMoreEvents"], false);
 
     // Prepend must be persisted in RAM and SQLite disk cache across restart.
     let cached_now = dispatch_ipc(&state, "timeline:cached", &[json!(heavy_sid)]).await.unwrap();
-    assert_eq!(cached_now["events"].as_array().map(Vec::len), Some(160));
+    assert_eq!(cached_now["events"].as_array().map(Vec::len), Some(180));
     assert_eq!(cached_now["events"][0]["seq"], 1);
     assert_eq!(cached_now["hasMoreEvents"], false);
     assert!(cached_now["nextTimelineBefore"].is_null());
@@ -758,8 +779,8 @@ async fn mirror_sync_parallelizes_remote_switch_ws_open_reconcile_and_compacts_c
     let cached_disk = dispatch_ipc(&restarted, "timeline:cached", &[json!(heavy_sid)]).await.unwrap();
     assert_eq!(
         cached_disk["events"].as_array().map(Vec::len),
-        Some(160),
-        "prepended compact older page must persist across restart"
+        Some(180),
+        "prepended visible+skeleton older page must persist across restart"
     );
     assert_eq!(cached_disk["hasMoreEvents"], false);
     restarted.shutdown();
@@ -941,4 +962,725 @@ async fn mirror_sync_parallelizes_remote_switch_ws_open_reconcile_and_compacts_c
     proxy_srv.abort();
     hub_srv.abort();
     rem_srv.abort();
+}
+
+#[tokio::test]
+async fn adversarial_regressions_older_reasoning_hung_ws_profile_pinning_stale_http_and_queue_reorder() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // 1. R1-02: older paging retains reasoning, tool_finished, code_diff, turn_checkpoint across cold open, older page, and cache reload.
+    let dir = tempfile::tempdir().unwrap();
+    let tok = "tok-r1";
+    let store = Arc::new(
+        ServerStore::open_isolated(dir.path().join("s.sqlite3").to_str().unwrap(), "S".into(), tok.into()).unwrap(),
+    );
+    let sess = store.create_session(None, "Reasoning Chat".into(), Backend::Codex, None, None, None, None).unwrap();
+    let sid = sess.id.clone();
+    // Seed 1 early turn with reasoning + tool + code_diff + turn_checkpoint, then 130 later events so early turn is in older page.
+    let _ = store.append_event(&sid, Event { event_type: "user_message".into(), text: Some("u0".into()), ..Default::default() }, 4096);
+    let _ = store.append_event(&sid, Event { event_type: "turn_checkpoint".into(), text: Some("ckpt-0".into()), ..Default::default() }, 4096);
+    let _ = store.append_event(&sid, Event { event_type: "reasoning".into(), text: Some("native thinking".into()), ..Default::default() }, 4096);
+    let _ = store.append_event(&sid, Event { event_type: "tool_finished".into(), tool_name: Some("bash".into()), output: Some("x".repeat(20_000)), ..Default::default() }, 4096);
+    let _ = store.append_event(&sid, Event { event_type: "code_diff".into(), text: Some("+line".into()), ..Default::default() }, 4096);
+    let _ = store.append_event(&sid, Event { event_type: "assistant_text".into(), text: Some("a0".into()), ..Default::default() }, 4096);
+    for i in 1..=130 {
+        let _ = store.append_event(&sid, Event { event_type: "assistant_text".into(), text: Some(format!("later {i}")), ..Default::default() }, 4096);
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = build_router(store.clone());
+    let srv = tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
+
+    let udir = tempfile::tempdir().unwrap();
+    let rdir = tempfile::tempdir().unwrap();
+    let state = DesktopHostState::new(
+        udir.path().to_path_buf(),
+        rdir.path().to_path_buf(),
+        "bt".into(),
+        Some(format!("http://{addr}")),
+        Some(tok.into()),
+    ).unwrap();
+    let _ = dispatch_ipc(&state, "app:bootstrap", &[]).await.unwrap();
+    let open = dispatch_ipc(&state, "timeline:open", &[json!(sid)]).await.unwrap();
+    let before = open["nextTimelineBefore"].as_u64().unwrap();
+    let older = dispatch_ipc(&state, "timeline:older", &[json!(sid), json!(before), json!(120)]).await.unwrap();
+    let older_types: Vec<&str> = older["events"].as_array().unwrap().iter().filter_map(|e| e["type"].as_str()).collect();
+    assert!(older_types.contains(&"reasoning"), "older page must preserve reasoning: {older_types:?}");
+    assert!(older_types.contains(&"tool_finished"), "older page must preserve tool_finished: {older_types:?}");
+    assert!(older_types.contains(&"code_diff"), "older page must preserve code_diff: {older_types:?}");
+    assert!(older_types.contains(&"turn_checkpoint"), "older page must preserve turn_checkpoint: {older_types:?}");
+
+    // 2. R1-10: late HTTP delta (seq 100, running=true) must NOT overwrite newer WS turn_finished (seq 101, running=false).
+    let pid = state.active_profile_id();
+    state.set_cached_timeline(&pid, "s-stale", json!({
+        "session": { "id": "s-stale", "running": true, "history_revision": 1 },
+        "events": [{ "id": "e100", "seq": 100, "type": "turn_started" }],
+        "latest_seq": 100,
+    }));
+    state.append_cached_timeline_event(
+        &pid,
+        "s-stale",
+        &json!({ "id": "e101", "seq": 101, "type": "turn_finished" }),
+        false,
+    );
+    assert_eq!(state.get_cached_timeline(&pid, "s-stale").unwrap()["session"]["running"], false);
+    state.merge_cached_timeline(
+        &pid,
+        "s-stale",
+        100,
+        &json!({
+            "session": { "id": "s-stale", "running": true, "history_revision": 1 },
+            "events": [],
+            "latest_seq": 100,
+        }),
+    );
+    assert_eq!(
+        state.get_cached_timeline(&pid, "s-stale").unwrap()["session"]["running"],
+        false,
+        "late empty HTTP delta at seq 100 must not revert running=false from WS seq 101"
+    );
+
+    // 3. R1-21: turn_queue_reordered with `queued_ids` (no `positions`) updates cached queuedTurns order.
+    state.set_cached_timeline(&pid, "s-q", json!({
+        "session": { "id": "s-q", "running": true },
+        "events": [],
+        "latest_seq": 10,
+        "queuedAsOfSeq": 10,
+        "queuedTurns": [
+            { "queued_id": "a", "position": 0, "prompt": "first" },
+            { "queued_id": "b", "position": 1, "prompt": "second" }
+        ]
+    }));
+    state.append_cached_timeline_event(
+        &pid,
+        "s-q",
+        &json!({ "id": "e11", "seq": 11, "type": "turn_queue_reordered", "queued_ids": ["b", "a"] }),
+        false,
+    );
+    let cached_q = state.get_cached_timeline(&pid, "s-q").unwrap();
+    let reordered_ids: Vec<&str> = cached_q["queuedTurns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["queued_id"].as_str())
+        .collect();
+    assert_eq!(reordered_ids, vec!["b", "a"], "queued_ids-only reorder event must reorder cached queuedTurns");
+    state.shutdown();
+    srv.abort();
+
+    // 4. R1-04: hung WS upgrade (accepts TCP, never replies) must NOT block `timeline:open`.
+    let hung_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hung_addr = hung_listener.local_addr().unwrap();
+    let hung_srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = hung_listener.accept().await else { break };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = match sock.read(&mut buf).await {
+                    Ok(n) if n > 0 => n,
+                    _ => return,
+                };
+                let head = String::from_utf8_lossy(&buf[..n]);
+                if head.contains("Upgrade: websocket") || head.contains("upgrade: websocket") {
+                    // Accept socket and never respond to WS Upgrade.
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    return;
+                }
+                let body = if head.starts_with("GET /api/health") {
+                    r#"{"ok":true,"server_identity":"srv_hung","capabilities":{"timeline_skeleton_v1":true}}"#.to_string()
+                } else if head.starts_with("GET /api/sessions?") {
+                    r#"{"sessions":[{"id":"s-hung","title":"Hung WS","backend":"codex","latest_event_seq":5,"history_revision":1}]}"#.to_string()
+                } else if head.starts_with("GET /api/sessions/s-hung") {
+                    r#"{"session":{"id":"s-hung","title":"Hung WS","backend":"codex","latest_event_seq":5,"history_revision":1},"events":[{"id":"e5","seq":5,"type":"assistant_text","text":"hello"}],"latest_seq":5,"has_more":false}"#.to_string()
+                } else {
+                    "{}".to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    let udir_h = tempfile::tempdir().unwrap();
+    let rdir_h = tempfile::tempdir().unwrap();
+    let hung_state = DesktopHostState::new(
+        udir_h.path().to_path_buf(),
+        rdir_h.path().to_path_buf(),
+        "bt-h".into(),
+        Some(format!("http://{hung_addr}")),
+        Some("tok".into()),
+    ).unwrap();
+    let _ = dispatch_ipc(&hung_state, "sessions:list", &[]).await.unwrap();
+    let t0 = Instant::now();
+    let opened = tokio::time::timeout(
+        Duration::from_secs(3),
+        dispatch_ipc(&hung_state, "timeline:open", &[json!("s-hung")]),
+    )
+    .await
+    .expect("timeline:open must not hang when WS upgrade never responds")
+    .unwrap();
+    assert_eq!(opened["events"][0]["text"], "hello");
+    assert!(t0.elapsed() < Duration::from_secs(2), "timeline:open took too long: {:?}", t0.elapsed());
+    hung_state.shutdown();
+    hung_srv.abort();
+
+    // 5. R1-05 & R1-08: slow DELETE on profile A while switching to B (same sid) must NOT touch B,
+    // and 404 `remote_not_found` must NOT delete cache or return true (while 404 `Session not found` does).
+    let del_gate = Arc::new(tokio::sync::Notify::new());
+    let del_gate_a = Arc::clone(&del_gate);
+    let srv_a_app = axum::Router::new()
+        .route("/api/health", axum::routing::get(|| async { axum::Json(json!({"ok":true,"server_identity":"srv_A"})) }))
+        .route("/api/sessions", axum::routing::get(|| async {
+            axum::Json(json!({"sessions":[{"id":"shared-sid","title":"A Chat","backend":"codex"}]}))
+        }))
+        .route("/api/sessions/shared-sid", axum::routing::delete(move || {
+            let g = Arc::clone(&del_gate_a);
+            async move {
+                g.notified().await;
+                axum::Json(json!({"deleted": true}))
+            }
+        }))
+        .route("/api/sessions/ghost-sid", axum::routing::delete(|| async {
+            (axum::http::StatusCode::NOT_FOUND, axum::Json(json!({"detail": "Session not found"})))
+        }))
+        .route("/api/sessions/bad-route-sid", axum::routing::delete(|| async {
+            (axum::http::StatusCode::NOT_FOUND, axum::Json(json!({"detail": {"code": "remote_not_found", "remote_id": "gone"}})))
+        }));
+    let srv_b_app = axum::Router::new()
+        .route("/api/health", axum::routing::get(|| async { axum::Json(json!({"ok":true,"server_identity":"srv_B"})) }))
+        .route("/api/sessions", axum::routing::get(|| async {
+            axum::Json(json!({"sessions":[{"id":"shared-sid","title":"B Chat","backend":"codex"}]}))
+        }));
+    let lis_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_a = lis_a.local_addr().unwrap();
+    let task_a = tokio::spawn(async move { let _ = axum::serve(lis_a, srv_a_app).await; });
+    let lis_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_b = lis_b.local_addr().unwrap();
+    let task_b = tokio::spawn(async move { let _ = axum::serve(lis_b, srv_b_app).await; });
+
+    let udir_ab = tempfile::tempdir().unwrap();
+    let rdir_ab = tempfile::tempdir().unwrap();
+    let ab_state = DesktopHostState::new(
+        udir_ab.path().to_path_buf(),
+        rdir_ab.path().to_path_buf(),
+        "bt-ab".into(),
+        Some(format!("http://{addr_a}")),
+        Some("tok-a".into()),
+    ).unwrap();
+    let pid_a = ab_state.active_profile_id();
+    let prof_b = dispatch_ipc(&ab_state, "servers:update", &[Value::Null, json!({
+        "name": "Server B",
+        "serverUrl": format!("http://{addr_b}"),
+        "accessToken": "tok-b"
+    })]).await.unwrap();
+    let pid_b = prof_b["id"].as_str().or_else(|| prof_b["profile"]["id"].as_str()).unwrap().to_string();
+    // Seed sessions on B, then switch back to A and seed A.
+    let _ = dispatch_ipc(&ab_state, "servers:switch", &[json!(pid_b)]).await.unwrap();
+    let _ = dispatch_ipc(&ab_state, "sessions:list", &[]).await.unwrap();
+    let _ = dispatch_ipc(&ab_state, "servers:switch", &[json!(pid_a)]).await.unwrap();
+    let _ = dispatch_ipc(&ab_state, "sessions:list", &[]).await.unwrap();
+
+    // R1-08: `remote_not_found` 404 errors and preserves cache; `Session not found` 404 returns true.
+    ab_state.set_cached_timeline(&pid_a, "bad-route-sid", json!({"session":{"id":"bad-route-sid"},"events":[]}));
+    assert!(dispatch_ipc(&ab_state, "sessions:remove", &[json!("bad-route-sid")]).await.is_err());
+    assert!(ab_state.get_cached_timeline(&pid_a, "bad-route-sid").is_some(), "remote_not_found 404 must keep cache");
+    assert_eq!(dispatch_ipc(&ab_state, "sessions:remove", &[json!("ghost-sid")]).await.unwrap(), json!(true));
+
+    // R1-05: Start slow DELETE on A, switch to B before DELETE resolves -> A cleaned, B untouched!
+    let ab_clone = Arc::clone(&ab_state);
+    let del_fut = tokio::spawn(async move {
+        dispatch_ipc(&ab_clone, "sessions:remove", &[json!("shared-sid")]).await
+    });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let _ = dispatch_ipc(&ab_state, "servers:switch", &[json!(pid_b)]).await.unwrap();
+    let _ = dispatch_ipc(&ab_state, "sessions:list", &[]).await.unwrap();
+    del_gate.notify_one();
+    assert_eq!(del_fut.await.unwrap().unwrap(), json!(true));
+    assert!(
+        ab_state.get_runtime_sessions(&pid_b).iter().any(|s| s["id"] == "shared-sid"),
+        "Profile B's session with same ID must survive slow DELETE on Profile A"
+    );
+    assert!(
+        ab_state.get_runtime_sessions(&pid_a).iter().all(|s| s["id"] != "shared-sid"),
+        "Profile A's deleted session must be removed from Profile A's runtime"
+    );
+
+    // 6. R1-03: preconnected WS for profile A must be dropped if profile switches to B before
+    // `timeline:open` completes (never canceling B's subscription or writing A events under B).
+    let open_gate = Arc::new(tokio::sync::Notify::new());
+    let open_gate_a = Arc::clone(&open_gate);
+    let srv_a_ws = axum::Router::new()
+        .route("/api/health", axum::routing::get(|| async { axum::Json(json!({"ok":true,"server_identity":"srv_WS_A"})) }))
+        .route("/api/sessions", axum::routing::get(|| async {
+            axum::Json(json!({"sessions":[{"id":"same-sid","title":"A WS","backend":"codex","latest_event_seq":5,"history_revision":1}]}))
+        }))
+        .route("/api/sessions/same-sid", axum::routing::get(move || {
+            let g = Arc::clone(&open_gate_a);
+            async move {
+                g.notified().await;
+                axum::Json(json!({
+                    "session": {"id":"same-sid","title":"A WS","backend":"codex","latest_event_seq":5,"history_revision":1},
+                    "events": [{"id":"a5","seq":5,"type":"assistant_text","text":"from A"}],
+                    "latest_seq": 5,
+                    "has_more": false
+                }))
+            }
+        }))
+        .route("/api/sessions/same-sid/events", axum::routing::get(|ws: axum::extract::ws::WebSocketUpgrade| async move {
+            ws.protocols(["agentsdock-events-v1"]).on_upgrade(|mut sock| async move {
+                use axum::extract::ws::Message;
+                let _ = sock.send(Message::Text(json!({
+                    "type": "event",
+                    "event": {"id":"a6","seq":6,"session_id":"same-sid","type":"assistant_text","text":"LEAKED_FROM_A"}
+                }).to_string())).await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            })
+        }));
+    let srv_b_ws = axum::Router::new()
+        .route("/api/health", axum::routing::get(|| async { axum::Json(json!({"ok":true,"server_identity":"srv_WS_B"})) }))
+        .route("/api/sessions", axum::routing::get(|| async {
+            axum::Json(json!({"sessions":[{"id":"same-sid","title":"B WS","backend":"codex","latest_event_seq":1,"history_revision":1}]}))
+        }))
+        .route("/api/sessions/same-sid", axum::routing::get(|| async {
+            axum::Json(json!({
+                "session": {"id":"same-sid","title":"B WS","backend":"codex","latest_event_seq":1,"history_revision":1},
+                "events": [{"id":"b1","seq":1,"type":"assistant_text","text":"from B"}],
+                "latest_seq": 1,
+                "has_more": false
+            }))
+        }))
+        .route("/api/sessions/same-sid/events", axum::routing::get(|ws: axum::extract::ws::WebSocketUpgrade| async move {
+            ws.protocols(["agentsdock-events-v1"]).on_upgrade(|mut sock| async move {
+                use axum::extract::ws::Message;
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                let _ = sock.send(Message::Text(json!({
+                    "type": "event",
+                    "event": {"id":"b2","seq":2,"session_id":"same-sid","type":"assistant_text","text":"from B live"}
+                }).to_string())).await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            })
+        }));
+    let la_ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let aa_ws = la_ws.local_addr().unwrap();
+    let ta_ws = tokio::spawn(async move { let _ = axum::serve(la_ws, srv_a_ws).await; });
+    let lb_ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ab_ws = lb_ws.local_addr().unwrap();
+    let tb_ws = tokio::spawn(async move { let _ = axum::serve(lb_ws, srv_b_ws).await; });
+
+    let udir_ws = tempfile::tempdir().unwrap();
+    let rdir_ws = tempfile::tempdir().unwrap();
+    let ws_state = DesktopHostState::new(
+        udir_ws.path().to_path_buf(),
+        rdir_ws.path().to_path_buf(),
+        "bt-ws".into(),
+        Some(format!("http://{aa_ws}")),
+        Some("tok-a".into()),
+    ).unwrap();
+    let mut ws_ev_rx = ws_state.event_tx.subscribe();
+    let pid_ws_a = ws_state.active_profile_id();
+    let prof_ws_b = dispatch_ipc(&ws_state, "servers:update", &[Value::Null, json!({
+        "name": "WS B",
+        "serverUrl": format!("http://{ab_ws}"),
+        "accessToken": "tok-b"
+    })]).await.unwrap();
+    let pid_ws_b = prof_ws_b["id"].as_str().or_else(|| prof_ws_b["profile"]["id"].as_str()).unwrap().to_string();
+    let _ = dispatch_ipc(&ws_state, "sessions:list", &[]).await.unwrap();
+
+    // Start slow timeline:open on A (preconnected WS to A connects immediately while HTTP waits on open_gate).
+    let ws_state_c = Arc::clone(&ws_state);
+    let open_a_fut = tokio::spawn(async move {
+        dispatch_ipc(&ws_state_c, "timeline:open", &[json!("same-sid")]).await
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    // Switch to B and open B's `same-sid`.
+    let _ = dispatch_ipc(&ws_state, "servers:switch", &[json!(pid_ws_b)]).await.unwrap();
+    let _ = dispatch_ipc(&ws_state, "sessions:list", &[]).await.unwrap();
+    let _ = dispatch_ipc(&ws_state, "timeline:open", &[json!("same-sid")]).await.unwrap();
+    // Release A's slow HTTP open so it finishes AFTER we are on B.
+    open_gate.notify_one();
+    let _ = open_a_fut.await.unwrap().unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // Assert NO event from A was emitted under B's profileId and B's cached timeline has NO A text!
+    let mut leaked_a = false;
+    while let Ok(env) = ws_ev_rx.try_recv() {
+        if env.name == "server:event" && env.payload["profileId"] == pid_ws_b {
+            if env.payload["event"]["text"] == "LEAKED_FROM_A" {
+                leaked_a = true;
+            }
+        }
+    }
+    assert!(!leaked_a, "Preconnected WS from server A must NEVER emit events under server B");
+    let b_cached = ws_state.get_cached_timeline(&pid_ws_b, "same-sid").unwrap();
+    let b_texts: Vec<&str> = b_cached["events"].as_array().unwrap().iter().filter_map(|e| e["text"].as_str()).collect();
+    assert!(!b_texts.contains(&"LEAKED_FROM_A") && !b_texts.contains(&"from A"), "B cache contaminated by A: {b_texts:?}");
+    assert_eq!(pid_ws_a.is_empty(), false);
+
+    ws_state.shutdown();
+    ta_ws.abort();
+    tb_ws.abort();
+
+    ab_state.shutdown();
+    task_a.abort();
+    task_b.abort();
+}
+
+async fn isolated_host(app: Router) -> (tempfile::TempDir, Arc<DesktopHostState>, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    let state = DesktopHostState::new(
+        dir.path().into(), dir.path().into(), "test".into(), Some(url), Some("test-token".into()),
+    ).unwrap();
+    (dir, state, server)
+}
+
+#[tokio::test]
+async fn tombstone_response_removes_local_chat_but_unsuccessful_delete_keeps_it() {
+    let app = Router::new().route("/api/sessions/:sid", axum::routing::delete(
+        |axum::extract::Path(sid): axum::extract::Path<String>| async move {
+            Json(json!({"ok": sid == "gone", "deleted": false}))
+        },
+    ));
+    let (_dir, state, server) = isolated_host(app).await;
+    let pid = state.active_profile_id();
+    state.set_runtime_sessions(&pid, vec![json!({"id":"gone"}), json!({"id":"keep"})]);
+    for sid in ["keep", "gone"] {
+        state.start_port_forward(pid.clone(), state.profile_generation(), sid.into(), 8080, None).await.unwrap();
+        state.set_cached_timeline(&pid, sid, json!({"session":{"id":sid},"events":[]}));
+        let removed = dispatch_ipc(&state, "sessions:remove", &[json!(sid)]).await.unwrap();
+        assert_eq!(removed, sid == "gone");
+        assert_eq!(state.get_cached_timeline(&pid, sid).is_some(), sid == "keep");
+    }
+    assert_eq!(state.get_runtime_sessions(&pid), vec![json!({"id":"keep"})]);
+    let remaining_ports = state.list_ports_for_profile(&pid);
+    assert_eq!(remaining_ports.len(), 1);
+    assert_eq!(remaining_ports[0].session_id, "keep");
+    state.shutdown();
+    server.abort();
+}
+
+#[tokio::test]
+async fn replacing_endpoint_during_stop_and_delete_does_not_touch_new_server() {
+    let ready = Arc::new(tokio::sync::Barrier::new(3));
+    let release = Arc::new(tokio::sync::Barrier::new(3));
+    let request = ready.clone();
+    let response = release.clone();
+    let app = Router::new().fallback(move |method: axum::http::Method| {
+        let (request, response) = (request.clone(), response.clone());
+        async move {
+            request.wait().await;
+            response.wait().await;
+            Json(match method {
+                axum::http::Method::DELETE => json!({"deleted":true}),
+                axum::http::Method::POST => json!({"ok":true,"stopped":false}),
+                _ => panic!("unexpected request on original endpoint"),
+            })
+        }
+    });
+    let (_dir, state, server) = isolated_host(app).await;
+    let pid = state.active_profile_id();
+    let [delete, stop] = ["sessions:remove", "turns:stop"].map(|operation| {
+        let host = Arc::clone(&state);
+        tokio::spawn(async move { dispatch_ipc(&host, operation, &[json!("s")]).await })
+    });
+    tokio::time::timeout(Duration::from_secs(3), ready.wait()).await.unwrap();
+    let replacement = Router::new().route("/api/health", get(|| async {
+        Json(json!({"ok":true, "active":[], "server_identity":"replacement"}))
+    }));
+    let (_new_dir, new_state, new_server) = isolated_host(replacement).await;
+    let url = new_state.active_profile().unwrap().server_url;
+    state.upsert_profile(Some(&pid), &json!({"serverUrl":url}), false).unwrap();
+    let health = json!({"active":["s"], "server_identity":"replacement"});
+    state.set_runtime_health(&pid, health.clone());
+    state.set_cached_timeline(&pid, "s", json!({"session":{"id":"s"},"events":[]}));
+    state.set_runtime_sessions(&pid, vec![json!({"id":"s"})]);
+    release.wait().await;
+    assert!(delete.await.unwrap().is_err());
+    assert!(stop.await.unwrap().is_err());
+    assert_eq!(state.get_runtime_health(&pid), Some(health));
+    assert_eq!(state.get_runtime_sessions(&pid), vec![json!({"id":"s"})]);
+    assert!(state.get_cached_timeline(&pid, "s").is_some());
+    state.shutdown();
+    new_state.shutdown();
+    server.abort();
+    new_server.abort();
+}
+
+#[tokio::test]
+async fn deletion_invalidates_inflight_open_without_affecting_another_chat() {
+    let gate = Arc::new(tokio::sync::Barrier::new(3));
+    let ready = gate.clone();
+    let release = gate.clone();
+    let app = Router::new()
+        .route("/api/sessions/:sid", get(move |axum::extract::Path(sid): axum::extract::Path<String>| {
+            let barrier = gate.clone();
+            async move {
+                barrier.wait().await;
+                barrier.wait().await;
+                Json(json!({"session":{"id":sid},"events":[],"latest_seq":0}))
+            }
+        }))
+        .route("/api/session-summaries/events", get(move |ws: axum::extract::ws::WebSocketUpgrade| {
+            let barrier = ready.clone();
+            async move {
+                ws.protocols(["agentsdock-session-summaries-v4"]).on_upgrade(|mut socket| async move {
+                    barrier.wait().await;
+                    socket.send(axum::extract::ws::Message::Text(json!({
+                        "type":"session_deleted", "session_id":"gone", "server_identity":"test-server"
+                    }).to_string())).await.unwrap();
+                    let _ = socket.recv().await;
+                })
+            }
+        }));
+    let (_dir, state, server) = isolated_host(app).await;
+    let pid = state.active_profile_id();
+    state.set_runtime_health(&pid, json!({"server_identity":"test-server"}));
+    state.set_runtime_sessions(&pid, vec![json!({"id":"gone"}), json!({"id":"live"})]);
+    let mut rx = state.event_tx.subscribe();
+    state.spawn_hub_event_stream();
+    let [gone, live] = ["gone", "live"].map(|sid| {
+        let host = Arc::clone(&state);
+        tokio::spawn(async move { dispatch_ipc(&host, "timeline:open", &[json!(sid)]).await })
+    });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while rx.recv().await.unwrap().name != "server:sessions" {}
+    }).await.unwrap();
+    assert_eq!(state.get_runtime_sessions(&pid), vec![json!({"id":"live"})]);
+    release.wait().await;
+    assert!(gone.await.unwrap().is_err());
+    live.await.unwrap().unwrap();
+    assert!(state.get_cached_timeline(&pid, "gone").is_none());
+    assert!(state.get_cached_timeline(&pid, "live").is_some());
+    state.shutdown();
+    server.abort();
+}
+
+#[tokio::test]
+async fn reconnect_rejects_wrong_server_deletion_and_list() {
+    let probed = Arc::new(tokio::sync::Notify::new());
+    let signal = probed.clone();
+    let lists = Arc::new(AtomicUsize::new(0));
+    let requests = lists.clone();
+    let app = Router::new()
+        .route("/api/health", get(move || {
+            signal.notify_one();
+            async { Json(json!({"server_identity":"other"})) }
+        }))
+        .route("/api/sessions", get(move || {
+            requests.fetch_add(1, Ordering::SeqCst);
+            async { Json(json!({"sessions":[]})) }
+        }))
+        .route("/api/session-summaries/events", get(|ws: axum::extract::ws::WebSocketUpgrade| async move {
+            ws.protocols(["agentsdock-session-summaries-v4"]).on_upgrade(|mut socket| async move {
+                let _ = socket.send(axum::extract::ws::Message::Text(json!({
+                    "type":"session_deleted", "session_id":"s", "server_identity":"other"
+                }).to_string())).await;
+            })
+        }));
+    let (_dir, state, server) = isolated_host(app).await;
+    let pid = state.active_profile_id();
+    state.set_runtime_health(&pid, json!({"server_identity":"original"}));
+    state.set_runtime_sessions(&pid, vec![json!({"id":"s"})]);
+    state.set_cached_timeline(&pid, "s", json!({"session":{"id":"s"},"events":[]}));
+    state.spawn_hub_event_stream();
+    tokio::time::timeout(Duration::from_secs(3), probed.notified()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(lists.load(Ordering::SeqCst), 0);
+    assert_eq!(state.get_runtime_health(&pid).unwrap()["server_identity"], "original");
+    assert_eq!(state.get_runtime_sessions(&pid), vec![json!({"id":"s"})]);
+    assert!(state.get_cached_timeline(&pid, "s").is_some());
+    state.shutdown();
+    server.abort();
+}
+
+#[tokio::test]
+async fn equal_sequence_reconcile_keeps_health_cache_and_renderer_idle() {
+    let terminal = json!({"type":"turn_finished","id":"end","seq":101});
+    let event = terminal.clone();
+    let app = Router::new().route("/api/sessions/s", get(move || {
+        let event = event.clone();
+        async move {
+            Json(json!({"session":{"id":"s","running":true}, "events":[event],"latest_seq":101}))
+        }
+    }));
+    let (_dir, state, server) = isolated_host(app).await;
+    let pid = state.active_profile_id();
+    state.set_runtime_health(&pid, json!({"active":[]}));
+    state.set_cached_timeline(&pid, "s", json!({"session":{"id":"s","running":true},"events":[],"latest_seq":100}));
+    state.append_cached_timeline_event(&pid, "s", &terminal, false);
+    let mut rx = state.event_tx.subscribe();
+    dispatch_ipc(&state, "timeline:subscribe", &[json!("s"), json!(100)]).await.unwrap();
+    let delivered = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let packet = rx.recv().await.unwrap();
+            if packet.name == "server:timeline" { break packet.payload }
+        }
+    }).await.unwrap();
+    assert_eq!(state.get_cached_timeline(&pid, "s").unwrap()["session"]["running"], false);
+    assert_eq!(delivered["snapshot"]["session"]["running"], false);
+    assert_eq!(state.get_runtime_health(&pid).unwrap()["active"], json!([]));
+    state.shutdown();
+    server.abort();
+}
+
+#[tokio::test]
+async fn delayed_bootstrap_cannot_undo_a_delete_or_prune_an_inflight_creation() {
+    let catalog = Arc::new(tokio::sync::Notify::new());
+    let seen = Arc::new(tokio::sync::Notify::new());
+    let signal = seen.clone();
+    let gate = catalog.clone();
+    let app = Router::new()
+        .route("/api/health", get(|| async { Json(json!({"ok":true,"server_identity":"s"})) }))
+        .route("/api/sessions", get(move || {
+            signal.notify_one();
+            async { Json(json!({"sessions":[{"id":"A"}]})) }
+        }).post(|| async { Json(json!({"session":{"id":"B"}})) }))
+        .route("/api/sessions/A", axum::routing::delete(|| async { Json(json!({"deleted":true})) }))
+        .route("/api/runtime/catalog", get(move || {
+            let gate = gate.clone();
+            async move { gate.notified().await; Json(json!({"backends":{}})) }
+        }));
+    let (_dir, state, server) = isolated_host(app).await;
+    let pid = state.active_profile_id();
+    let host = state.clone();
+    let boot = tokio::spawn(async move { dispatch_ipc(&host, "app:bootstrap", &[]).await.unwrap() });
+    tokio::time::timeout(Duration::from_secs(3), seen.notified()).await.unwrap();
+    dispatch_ipc(&state, "sessions:remove", &[json!("A")]).await.unwrap();
+    dispatch_ipc(&state, "sessions:create", &[json!({"title":"B"})]).await.unwrap();
+    state.set_cached_timeline(&pid, "B", json!({"session":{"id":"B"},"events":[]}));
+    catalog.notify_one();
+    let result = boot.await.unwrap();
+    assert_eq!(result["sessions"], json!([{"id":"B"}]));
+    assert_eq!(state.get_runtime_sessions(&pid), vec![json!({"id":"B"})]);
+    assert!(state.get_cached_timeline(&pid, "B").is_some());
+    let persisted = state.local_store.lock().list_sessions(&pid).unwrap();
+    assert_eq!(persisted.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["B"]);
+    state.shutdown();
+    server.abort();
+}
+
+#[tokio::test]
+async fn first_summary_connection_and_reconnect_persist_authoritative_membership_offline() {
+    let connections = Arc::new(AtomicUsize::new(0));
+    let generation = connections.clone();
+    let reconnect = Arc::new(tokio::sync::Notify::new());
+    let gate = reconnect.clone();
+    let app = Router::new()
+        .route("/api/health", get(|| async { Json(json!({"ok":true,"server_identity":"s"})) }))
+        .route("/api/sessions", get(move || {
+            let snapshot = match generation.load(Ordering::SeqCst) {
+                0 => json!([{"id":"A"}]),
+                1 => json!([{"id":"B","title":"first"}]),
+                _ => json!([{"id":"B","title":"changed"},{"id":"C"}]),
+            };
+            async move { Json(json!({"sessions":snapshot})) }
+        }))
+        .route("/api/session-summaries/events", get(move |ws: axum::extract::ws::WebSocketUpgrade| {
+            let first = connections.fetch_add(1, Ordering::SeqCst) == 0;
+            let gate = gate.clone();
+            async move {
+                ws.protocols(["agentsdock-session-summaries-v4"]).on_upgrade(move |mut socket| async move {
+                    if first { gate.notified().await; } else { let _ = socket.recv().await; }
+                })
+            }
+        }));
+    let (dir, state, server) = isolated_host(app).await;
+    let pid = state.active_profile_id();
+    let profile = state.active_profile().unwrap();
+    let mut events = state.event_tx.subscribe();
+    state.bootstrap_active().await.unwrap();
+    for expected in [json!([{"id":"B","title":"first"}]), json!([{"id":"B","title":"changed"},{"id":"C"}])] {
+        let received = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let event = events.recv().await.unwrap();
+                if event.name == "server:sessions" { break event.payload["sessions"].clone(); }
+            }
+        }).await.unwrap();
+        assert_eq!(received, expected);
+        reconnect.notify_one();
+    }
+    state.shutdown();
+    server.abort();
+    let _ = server.await;
+    let offline = DesktopHostState::new(dir.path().into(), dir.path().into(), "test".into(),
+        Some(profile.server_url), Some(profile.access_token)).unwrap();
+    let boot = offline.bootstrap_active().await.unwrap();
+    assert!(boot["health"].is_null());
+    let rows = offline.get_runtime_sessions(&pid);
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().any(|s| s["id"] == "B" && s["title"] == "changed"));
+    assert!(rows.iter().any(|s| s["id"] == "C"));
+    offline.shutdown();
+}
+
+#[tokio::test]
+async fn websocket_delete_burst_coalesces_and_clears_cached_timelines() {
+    let app = Router::new().route("/api/session-summaries/events", get(|ws: axum::extract::ws::WebSocketUpgrade| async move {
+        ws.protocols(["agentsdock-session-summaries-v4"]).on_upgrade(move |mut socket| async move {
+            for id in 0..64 {
+                socket.send(axum::extract::ws::Message::Text(json!({
+                    "type":"session_deleted","server_identity":"s","session_id":id.to_string()
+                }).to_string())).await.unwrap();
+            }
+            let _ = socket.recv().await;
+        })
+    }));
+    let (_dir, state, server) = isolated_host(app).await;
+    let pid = state.active_profile_id();
+    state.set_runtime_health(&pid, json!({"server_identity":"s"}));
+    state.set_runtime_sessions(&pid, (0..65).map(|i| json!({"id":i.to_string()})).collect());
+    for id in ["0","63","64"] {
+        state.set_cached_timeline(&pid, id, json!({"session":{"id":id},"events":[]}));
+    }
+    let mut events = state.event_tx.subscribe();
+    state.spawn_hub_event_stream();
+    let count = tokio::time::timeout(Duration::from_secs(4), async {
+        let mut count = 0;
+        loop {
+            let event = events.recv().await.unwrap();
+            if event.name == "server:sessions" {
+                count += 1;
+                if event.payload["sessions"] == json!([{"id":"64"}]) { break count; }
+            }
+        }
+    }).await.unwrap();
+    assert!(count <= 3, "64 contiguous deletes emitted {count} full lists");
+    for id in ["0","63","64"] {
+        assert_eq!(state.get_cached_timeline(&pid, id).is_some(), id == "64");
+    }
+    state.shutdown();
+    server.abort();
+}
+
+#[tokio::test]
+async fn cold_quic_snapshot_prunes_absent_sqlite_sessions_without_tombstones() {
+    use agentsdock_server_rs::{RunningServer, ServerOptions};
+    let hub_dir = tempfile::tempdir().unwrap();
+    let hub = RunningServer::start(ServerOptions {
+        bind_http: "127.0.0.1:0".parse().unwrap(),
+        bind_quic: "127.0.0.1:0".parse().unwrap(),
+        state_dir: hub_dir.path().into(),
+        server_name: "test".into(),
+        auth_token: "quic-test".into(),
+    }).await.unwrap();
+    let current = hub.store.create_session(None, "current".into(), Backend::Codex, None, None, None, None).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let state = DesktopHostState::new(dir.path().into(), dir.path().into(), "test".into(),
+        Some(format!("http://{}", hub.http_addr)), Some("quic-test".into())).unwrap();
+    let pid = state.active_profile_id();
+    state.local_store.lock().upsert_session(&pid, &agentsdock_proto::Session { id: "removed".into(), ..Default::default() }).unwrap();
+    state.set_cached_timeline(&pid, "removed", json!({"session":{"id":"removed"},"events":[]}));
+    let boot = state.bootstrap_active().await.unwrap();
+    assert!(state.profile_quic_target(&pid).0.is_some());
+    assert_eq!(boot["sessions"][0]["id"], current.id);
+    let rows = state.local_store.lock().list_sessions(&pid).unwrap();
+    assert_eq!(rows.iter().map(|s| &s.id).collect::<Vec<_>>(), [&current.id]);
+    assert!(state.get_cached_timeline(&pid, "removed").is_none());
+    state.shutdown();
+    hub.shutdown();
 }

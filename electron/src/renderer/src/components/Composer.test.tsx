@@ -871,6 +871,7 @@ describe('Composer', () => {
           stageNativeFiles: vi.fn(async (files: File[]) => files.map(() => null)),
           stageNativeFile: vi.fn().mockResolvedValue(null),
           stageClipboardImage,
+          clipboardChangeCount: vi.fn().mockResolvedValue(1),
           stageClipboardFiles,
           upload,
           mediaURL: vi.fn(() => 'agentsdock-media://test')
@@ -904,6 +905,47 @@ describe('Composer', () => {
     })).toBe(false)
     await waitFor(() => expect(stageClipboardFiles).toHaveBeenCalledTimes(1))
     await waitFor(() => expect(upload).toHaveBeenCalledWith('chat-1', ['/tmp/native-rtfd.png']))
+  })
+
+  it('never uploads a later-copied clipboard file B if paste A fails asynchronously (R1-01)', async () => {
+    let changeCount = 5
+    let clipboardFile = [{ path: '/tmp/A.png', name: 'A.png', size: 4, type: 'image/png' }]
+    let rejectRead!: (err: Error) => void
+    const fileA = new File([], 'A.png', { type: 'image/png' })
+    vi.spyOn(fileA, 'arrayBuffer').mockImplementation(() => new Promise((_, reject) => { rejectRead = reject }))
+    const upload = vi.fn()
+    Object.defineProperty(window, 'agentsDock', {
+      configurable: true,
+      value: {
+        preferences: { get: vi.fn().mockResolvedValue(''), set: vi.fn().mockResolvedValue(undefined) },
+        files: {
+          stageNativeFiles: vi.fn(async (files: File[]) => files.map(() => null)),
+          stageNativeFile: vi.fn().mockResolvedValue(null),
+          stageClipboardImage: vi.fn(),
+          clipboardChangeCount: vi.fn(async () => changeCount),
+          stageClipboardFiles: vi.fn(async (expected?: number | null) => {
+            if (expected != null && expected !== changeCount) {
+              throw new Error('Clipboard changed while pasting. Please paste again.')
+            }
+            return clipboardFile
+          }),
+          upload,
+          mediaURL: vi.fn(() => 'agentsdock-media://test')
+        }
+      } as unknown as AgentsDockAPI
+    })
+    render(<Composer />)
+    const editor = screen.getByPlaceholderText('Message')
+    fireEvent.paste(editor, {
+      clipboardData: { files: [fileA], items: [], types: ['Files'], getData: () => '' }
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    clipboardFile = [{ path: '/tmp/secret-B.pdf', name: 'secret-B.pdf', size: 12, type: 'application/pdf' }]
+    changeCount = 6
+    rejectRead(new Error('NotFoundError'))
+    await waitFor(() => expect(useAppStore.getState().error).toMatch(/Clipboard changed while pasting/i))
+    expect(upload).not.toHaveBeenCalled()
   })
 
   it('keeps a structured route hint visible after a long pasted checkpoint path', () => {

@@ -118,34 +118,112 @@ enum PreloadBridgeScript {
             });
           }
 
+          function ipcTimeoutMs(channel) {
+            if (
+              channel === 'timeline:open'
+              || channel === 'timeline:older'
+              || channel === 'timeline:historical-older'
+              || channel === 'timeline:around'
+              || channel === 'sessions:list'
+              || channel === 'sessions:get'
+            ) {
+              return 45000;
+            }
+            if (
+              channel === 'hub:restart-local-server'
+              || channel === 'hub:start-local-server'
+              || channel === 'servers:restart'
+            ) {
+              // Matches desktop-host 45 min cargo rebuild/restart window with headroom.
+              return 3000000;
+            }
+            if (
+              channel === 'remote-servers:deploy'
+              || channel === 'remote-servers:redeploy'
+              || channel === 'remote-servers:move'
+              || channel === 'remote-servers:update-all'
+              || channel === 'remote-servers:follow-running-job'
+              || channel === 'server-setup:run'
+            ) {
+              // Matches desktop-host 30 min deploy/update-all window with headroom.
+              return 2100000;
+            }
+            if (channel === 'servers:update-cli') {
+              // Matches desktop-host 11 min CLI_UPDATE_TIMEOUT with headroom.
+              return 720000;
+            }
+            if (
+              channel.startsWith('files:upload')
+              || channel.startsWith('files:download')
+              || channel.startsWith('remote-servers:')
+              || channel.startsWith('runtime:')
+              || channel.startsWith('turns:')
+              || channel.startsWith('side-questions:')
+              || channel.startsWith('team-hub:')
+            ) {
+              return 900000;
+            }
+            return 120000;
+          }
+
           async function invoke(channel, ...args) {
-            const resp = await fetch(BRIDGE_BASE + '/__bridge/ipc', {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                'X-AgentsDock-Bridge-Token': BRIDGE_TOKEN,
-              },
-              body: JSON.stringify({ channel, args }),
+            const timeoutMs = ipcTimeoutMs(channel);
+            const hasAbort = typeof AbortController === 'function';
+            const controller = hasAbort ? new AbortController() : null;
+            let timer = null;
+            let timedOut = false;
+            const timeoutPromise = new Promise((_, reject) => {
+              timer = setTimeout(() => {
+                timedOut = true;
+                if (controller) {
+                  try { controller.abort(); } catch (_) {}
+                }
+                reject(new Error('IPC timed out (' + timeoutMs + 'ms): ' + channel));
+              }, timeoutMs);
             });
-            if (!resp.ok) {
-              let errText = '';
-              try { errText = typeof resp.text === 'function' ? await resp.text() : ''; } catch (_) {}
-              let parsedErr = null;
-              if (errText) {
-                try {
-                  const parsed = JSON.parse(errText);
-                  if (parsed && typeof parsed.error === 'string' && parsed.error.trim()) {
-                    parsedErr = parsed.error.trim();
-                  }
-                } catch (_) {}
+            try {
+              const fetchOpts = {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  'X-AgentsDock-Bridge-Token': BRIDGE_TOKEN,
+                },
+                body: JSON.stringify({ channel, args }),
+              };
+              if (controller) fetchOpts.signal = controller.signal;
+              const resp = await Promise.race([
+                fetch(BRIDGE_BASE + '/__bridge/ipc', fetchOpts),
+                timeoutPromise,
+              ]);
+              if (!resp.ok) {
+                let errText = '';
+                try { errText = typeof resp.text === 'function' ? await resp.text() : ''; } catch (_) {}
+                let parsedErr = null;
+                if (errText) {
+                  try {
+                    const parsed = JSON.parse(errText);
+                    if (parsed && typeof parsed.error === 'string' && parsed.error.trim()) {
+                      parsedErr = parsed.error.trim();
+                    }
+                  } catch (_) {}
+                }
+                throw new Error(parsedErr || errText.trim() || (`IPC failed (${resp.status}): ` + channel));
               }
-              throw new Error(parsedErr || errText.trim() || (`IPC failed (${resp.status}): ` + channel));
+              const data = await resp.json();
+              if (!data || !data.ok) {
+                throw new Error((data && data.error) || ('IPC failed: ' + channel));
+              }
+              return data.result;
+            } catch (err) {
+              if (timedOut) {
+                throw new Error('IPC timed out (' + timeoutMs + 'ms): ' + channel);
+              }
+              throw err;
+            } finally {
+              if (timer != null && typeof clearTimeout === 'function') {
+                clearTimeout(timer);
+              }
             }
-            const data = await resp.json();
-            if (!data || !data.ok) {
-              throw new Error((data && data.error) || ('IPC failed: ' + channel));
-            }
-            return data.result;
           }
 
           function safeDecodeURIComponent(value) {
@@ -417,6 +495,24 @@ enum PreloadBridgeScript {
             installWebviewObserver();
           } else {
             window.addEventListener('DOMContentLoaded', installWebviewObserver);
+          }
+
+          let activePasteChangeCountPromise = null;
+          if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+            document.addEventListener('paste', () => {
+              const action = window.__agentsDockPasteAction;
+              window.__agentsDockPasteAction = null;
+              const snapshotPromise = action
+                ? invokeNative('files:clipboard-change-count', action).catch(() => null)
+                : Promise.resolve(null);
+              activePasteChangeCountPromise = snapshotPromise;
+              // A microtask can run between native capture and the React paste handler.
+              setTimeout(() => {
+                if (activePasteChangeCountPromise === snapshotPromise) {
+                  activePasteChangeCountPromise = null;
+                }
+              }, 0);
+            }, true);
           }
 
           window.agentsDock = {
@@ -885,8 +981,16 @@ enum PreloadBridgeScript {
                 name,
                 type
               ),
-              stageClipboardFiles: async () => {
-                const items = await invokeNative('files:read-clipboard');
+              clipboardChangeCount: () => {
+                const captured = activePasteChangeCountPromise;
+                activePasteChangeCountPromise = null;
+                return captured ?? Promise.resolve(null);
+              },
+              stageClipboardFiles: async (expectedChangeCount) => {
+                if (typeof expectedChangeCount !== 'number' || !Number.isFinite(expectedChangeCount)) {
+                  throw new Error('Clipboard changed while pasting. Please paste again.');
+                }
+                const items = await invokeNative('files:read-clipboard', expectedChangeCount);
                 if (!Array.isArray(items) || !items.length) return [];
                 const paths = [];
                 const types = [];

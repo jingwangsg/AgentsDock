@@ -711,8 +711,15 @@ with socket.socket() as listener:
         assert all(record["ca"] == str(self.tmp_path / "sky-ca.pem")
                    and record["requests_ca"] == record["ca"] for record in records)
         assert all("ConnectTimeout=30" in record["args"] for record in records)
-        assert all(any(arg.startswith("ProxyCommand=ssh -S none -o ControlMaster=no -o ControlPath=none")
-                       for arg in record["args"]) for record in records)
+        assert all(
+            any(
+                arg.startswith(
+                    f"ProxyCommand=ssh -S none -o ControlMaster=no -o ControlPath=none -o ConnectTimeout={rs.SLOW_PROXY_CONNECT_TIMEOUT} "
+                )
+                for arg in record["args"]
+            )
+            for record in records
+        )
 
     def test_a_tunnel_restarts_when_its_ssh_exits_while_a_proxycommand_child_holds_stderr(self) -> None:
         # Seen live 2026-10-13 after a Sky proxy blip: ssh exited, the websocket proxy its ProxyCommand had
@@ -1316,6 +1323,18 @@ time.sleep(30)
         _, job = self.run_job(rs.RemoteDeployRequest(ssh_host="dev@build-host"))
         assert job.error == "setup failed" and self.update_cli.await_count == 0, job.log
 
+    def test_cli_retry_uses_the_final_curl_error_when_download_hosts_disagree(self) -> None:
+        self.fake_host(existing_port=None)
+        denied = "curl: (22) The requested URL returned error: 401"
+        transient = "curl: (22) The requested URL returned error: 503"
+        self.update_cli.side_effect = [
+            RuntimeError(denied), RuntimeError(f"{denied}\n{transient}"), ("2.0", False), ("2.0", False),
+        ]
+        _, job = self.run_job(rs.RemoteDeployRequest(ssh_host="dev@build-host"))
+        self.assertIsNone(job.error, job.log)
+        self.assertEqual([call.args[1] for call in self.update_cli.await_args_list], ["claude", "codex", "codex", "cursor"])
+        self.assertEqual(job.cli_failures, [f"Claude Code: {denied}"])
+
     def test_a_cancel_during_the_cli_step_leaves_the_deploy_deployed(self) -> None:
         self.fake_host(existing_port=None)
         manager = rs.RemoteServerManager(self.tmp_path / "state", source_dir=self.tmp_path, manage_tunnels=False)
@@ -1672,7 +1691,7 @@ print(json.dumps(answers[workflow]))
         osmo = shlex.quote(str(self.tmp_path / "bin" / "osmo"))
         assert route.destination == "root@wf-running"
         assert route.options == [
-            "-o", "ConnectTimeout=30",
+            "-o", f"ConnectTimeout={rs.SLOW_PROXY_CONNECT_TIMEOUT}",
             "-o", f"ProxyCommand={osmo} workflow exec wf-running master --raw --raw-port 22",
             "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
         ]
@@ -1691,7 +1710,7 @@ print(json.dumps(answers[workflow]))
               mock.patch.object(rs, "isolated_proxy_args", mock.AsyncMock(return_value=["-o", "ProxyCommand=x"])) as isolated):
             route = asyncio.run(rs.ssh_route("oci@sky-cluster"))
             isolated.assert_awaited_once_with("sky-cluster")
-            assert (route.options, route.destination) == (["-o", "ConnectTimeout=30", "-o", "ProxyCommand=x"], "sky-cluster")
+            assert (route.options, route.destination) == (["-o", f"ConnectTimeout={rs.SLOW_PROXY_CONNECT_TIMEOUT}", "-o", "ProxyCommand=x"], "sky-cluster")
             assert route.env["SSL_CERT_FILE"] == route.env["REQUESTS_CA_BUNDLE"] == str(ca)
             isolated.return_value = []
             with self.assertRaisesRegex(OSError, "no ssh entry"):
@@ -1734,7 +1753,7 @@ with open({str(calls)!r}, "a") as out:
         isolated = self.enterContext(mock.patch.object(rs, "isolated_proxy_args", mock.AsyncMock(side_effect=[[], ["-o", "ProxyCommand=x"]])))
 
         route = asyncio.run(rs.ssh_route("oci@new-cluster"))
-        assert (route.options, route.destination) == (["-o", "ConnectTimeout=30", "-o", "ProxyCommand=x"], "new-cluster")
+        assert (route.options, route.destination) == (["-o", f"ConnectTimeout={rs.SLOW_PROXY_CONNECT_TIMEOUT}", "-o", "ProxyCommand=x"], "new-cluster")
         assert [json.loads(line) for line in calls.read_text().splitlines()] == [[["status", "-u", "--", "new-cluster"], str(ca)]]
         assert isolated.await_count == 2
 
@@ -1787,7 +1806,7 @@ print("hostname 10.0.0.1\\nproxycommand aws ssm start-session --target i-1 --doc
 
         route = asyncio.run(rs.ssh_route("aws@aws-cluster"))
         credentials = self.tmp_path / "aws" / "agentsdock-aws-cluster.credentials"
-        assert (route.options, route.destination) == (["-o", "ConnectTimeout=30"], "aws-cluster")
+        assert (route.options, route.destination) == (["-o", f"ConnectTimeout={rs.SLOW_PROXY_CONNECT_TIMEOUT}"], "aws-cluster")
         assert (route.env["AWS_SHARED_CREDENTIALS_FILE"], route.env["AWS_PROFILE"], route.env["SSL_CERT_FILE"]) == (str(credentials), "agentsdock", str(ca))
         assert route.env["PATH"] == rs.cli_search_path() and "AWS_ACCESS_KEY_ID" not in route.env
         assert credentials.read_text() == "[agentsdock]\naws_access_key_id=ASIAFAKE\naws_secret_access_key=secret/fake+key\naws_session_token=token=fake\n"
@@ -2569,10 +2588,10 @@ if "-N" in sys.argv:
         tunnels = [argv for argv in records if "-N" in argv]
         [oci] = [argv for argv in tunnels if argv[-2] == f"127.0.0.1:{oci_port}:127.0.0.1:7850"]
         # Before the tunnel's own options, so ExitOnForwardFailure=no wins over its =yes.
-        assert oci[:9] == ["-o", "ConnectTimeout=30", "-o", "ProxyCommand=x", "-R", "12052:git.example:12051", "-o", "ExitOnForwardFailure=no", "-N"]
+        assert oci[:9] == ["-o", f"ConnectTimeout={rs.SLOW_PROXY_CONNECT_TIMEOUT}", "-o", "ProxyCommand=x", "-R", "12052:git.example:12051", "-o", "ExitOnForwardFailure=no", "-N"]
         # The bulk, stream and surface tunnels must not claim the site forward's remote port a second time.
         oci_others = [argv for argv in tunnels if argv[-1] == "sky-cluster" and argv is not oci]
-        assert len(oci_others) == 3 and all(argv[:5] == ["-o", "ConnectTimeout=30", "-o", "ProxyCommand=x", "-N"] for argv in oci_others)
+        assert len(oci_others) == 3 and all(argv[:5] == ["-o", f"ConnectTimeout={rs.SLOW_PROXY_CONNECT_TIMEOUT}", "-o", "ProxyCommand=x", "-N"] for argv in oci_others)
         assert all("-R" not in argv for argv in tunnels if argv[-1] == "plain-host")
         # Once connected, git on the host is pointed at the forward, in the server's HOME.
         [rewrite] = [argv for argv in records if "-N" not in argv]
@@ -3607,7 +3626,10 @@ time.sleep(30)
 
         async def main() -> None:
             manager, remote, dead, _hub_port, close = await hub_with_fake(self.tmp_path, hooks=hooks)
-            manager.servers[dead.id] = dead = dead.model_copy(update={"ssh_host": "osmo_9001"})
+            # The fake probe reports the same home on both hosts. Independent installs need distinct paths.
+            manager.servers[dead.id] = dead = dead.model_copy(update={
+                "ssh_host": "osmo_9001", "install_dir": "/mnt/lustre/second/.agentsdock-server",
+            })
             calls = self.fake_host(existing_port=7850)
             both = asyncio.Barrier(2)
             marked: list[list[str]] = []
@@ -3934,6 +3956,97 @@ time.sleep(30)
                 await hub.stop()
 
         asyncio.run(main())
+
+    def test_real_probe_locks_a_symlinked_install_across_ssh_aliases(self) -> None:
+        install = self.tmp_path / "real" / "agentsdock"
+        install.mkdir(parents=True)
+        (self.tmp_path / "alias").symlink_to(install.parent)
+        (install.parent / "linked-install").symlink_to(install)
+        self.fake_host(existing_port=None)
+        run_ssh = rs.RemoteServerManager._run_ssh
+
+        async def local_probe(manager, job, route, args, *, stdin, **kwargs):
+            if stdin == rs.PROBE_SCRIPT.read_bytes():
+                probe = subprocess.run(args[args.index("bash"):], input=stdin, capture_output=True, check=True, timeout=30)
+                return probe.stdout.decode().splitlines()
+            return await run_ssh(manager, job, route, args, stdin=stdin, **kwargs)
+
+        with mock.patch.object(rs.RemoteServerManager, "_run_ssh", local_probe):
+            locks = []
+            for i, directory in enumerate([install, self.tmp_path / "alias" / "linked-install", install.parent / "other"]):
+                manager, job = self.run_job(rs.RemoteDeployRequest(ssh_host=f"alias-{i}", install_dir=str(directory)))
+                self.assertIsNone(job.error, job.log)
+                self.assertEqual(job.server.install_dir, str(directory))
+                locks.append(set(manager._install_dir_locks))
+            self.assertTrue(locks[0] & locks[1], locks)
+            self.assertFalse(locks[0] & locks[2], locks)
+
+    def test_rust_parallel_deploys_serialize_same_shared_install_dir_across_distinct_ssh_aliases(self) -> None:
+        self.enterContext(mock.patch.dict(os.environ, {"AGENTSDOCK_REMOTE_RUST_RELEASE_DIR": str(self.tmp_path / "rust-releases")}))
+        # Two distinct SSH aliases pointing at the SAME shared home and SAME explicit install_dir.
+        alias_a = make_server(id="aaaaaaaaaaaa", name="alias-a", ssh_host="host-alias-a", install_dir="/lustre/me/.agentsdock-shared", remote_home="/lustre/me")
+        alias_b = make_server(id="bbbbbbbbbbbb", name="alias-b", ssh_host="host-alias-b", install_dir="/lustre/me/.agentsdock-shared", remote_home="/lustre/me")
+        independent = make_server(id="cccccccccccc", name="indep", ssh_host="host-alias-c", install_dir="/lustre/me/.agentsdock-indep", remote_home="/lustre/me")
+
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        indep_barrier = asyncio.Barrier(2)
+
+        async def deploy(job: rs.DeployJob, server_id: str) -> None:
+            entered.set()
+            if server_id in (alias_a.id, independent.id):
+                await asyncio.wait_for(indep_barrier.wait(), 10)
+            await asyncio.wait_for(release.wait(), 10)
+
+        self.stub_deploys(deploy)
+
+        async def main() -> None:
+            hub = self.hub_process(hub_hooks(), [alias_a, alias_b, independent])
+            await hub.start()
+            try:
+                job_a = hub.start_deploy(None, redeploy_id=alias_a.id, force=True)
+                await asyncio.wait_for(entered.wait(), 10)
+                # Different SSH alias targeting the SAME shared (home, install_dir) must conflict with 409.
+                with self.assertRaises(rs.HTTPException) as exc_same_dir:
+                    hub.start_deploy(None, redeploy_id=alias_b.id, force=True)
+                assert exc_same_dir.exception.status_code == 409
+                # Different install_dir on the same shared home still runs in parallel!
+                job_indep = hub.start_deploy(None, redeploy_id=independent.id, force=True)
+                release.set()
+                await asyncio.wait_for(asyncio.gather(job_a.task, job_indep.task), 10)
+                assert job_a.error is None and job_indep.error is None
+            finally:
+                await hub.stop()
+
+        asyncio.run(main())
+
+        # Also verify update-all serializes alias_a and alias_b while running independent in parallel.
+        order_events: list[tuple[str, str]] = []
+        par_barrier = asyncio.Barrier(2)
+
+        async def deploy_all(job: rs.DeployJob, server_id: str) -> None:
+            order_events.append(("start", server_id))
+            if server_id in (alias_a.id, independent.id):
+                await asyncio.wait_for(par_barrier.wait(), 10)
+            await asyncio.sleep(0.02)
+            order_events.append(("end", server_id))
+
+        self.stub_deploys(deploy_all)
+        self.enterContext(mock.patch.object(rs.RemoteServerManager, "update_cli", mock.AsyncMock(return_value=("1.0", False))))
+
+        async def run_all() -> None:
+            hub = await self.restarted_hub(hub_hooks(), [alias_a, alias_b, independent])
+            job = hub.jobs["job1"]
+            await asyncio.wait_for(job.task, 30)
+            await hub.stop()
+            assert job.error is None, job.log
+            shared_pair = [e for e in order_events if e[1] in (alias_a.id, alias_b.id)]
+            assert shared_pair == [
+                ("start", alias_a.id), ("end", alias_a.id),
+                ("start", alias_b.id), ("end", alias_b.id),
+            ], order_events
+
+        asyncio.run(run_all())
 
     def test_concurrent_hub_restart_and_update_all_requests_trigger_only_one_kickstart(self) -> None:
         async def main() -> None:
@@ -5185,23 +5298,66 @@ sys.stdout.buffer.flush()
             sky_ws_proxy.main(["sky_ws_proxy.py", "jump_box", "/opt/sky/ws-proxy", "https://sky.example", "c1", "kubernetes-pod-ssh-proxy"])
         self.assertEqual(exec_calls, [("/opt/sky/ws-proxy", ["/opt/sky/ws-proxy", "https://sky.example", "c1", "kubernetes-pod-ssh-proxy"])])
 
-        # 2. Direct TCP unreachable -> tunnels matching wss endpoint over ssh -W and rejects mismatched URIs.
+        # 2. Direct TCP unreachable -> tunnels matching wss endpoint over ssh -W, hedges silent
+        # first-frame stalls without discarding slow-but-progressing attempts, preserves the
+        # buffered first frame, and rejects mismatched URIs.
         fake_ssh = self.tmp_path / "fake-ssh"
-        fake_ssh.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(5)\n", encoding="utf-8")
+        fake_ssh.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(30)\n", encoding="utf-8")
         fake_ssh.chmod(0o700)
         captured: dict[str, object] = {}
+        attempt_calls: list[dict[str, object]] = []
+        closed_attempts: list[int] = []
+
+        class _FakeInvalidStatus(Exception):
+            pass
+
+        class _FakeConnClosed(Exception):
+            pass
+
+        class _FakeWS:
+            def __init__(self, idx: int, frames: list[object]) -> None:
+                self.idx = idx
+                self._frames = list(frames)
+
+            async def recv(self):
+                nxt = self._frames.pop(0)
+                if isinstance(nxt, tuple) and nxt[0] == "DELAY":
+                    await asyncio.sleep(nxt[1])
+                    nxt = nxt[2]
+                if isinstance(nxt, BaseException):
+                    raise nxt
+                return nxt
+
+        class _FakeCM:
+            def __init__(self, idx: int, frames: list[object], enter_exc: BaseException | None = None) -> None:
+                self.idx = idx
+                self.frames = frames
+                self.enter_exc = enter_exc
+
+            async def __aenter__(self):
+                if self.enter_exc is not None:
+                    raise self.enter_exc
+                return _FakeWS(self.idx, self.frames)
+
+            async def __aexit__(self, exc_type, exc, tb):
+                closed_attempts.append(self.idx)
+                return False
+
+        scripted_cms: list[_FakeCM] = []
 
         class FakeWsClient:
             @staticmethod
             def connect(uri: str, *args, **kwargs):
-                captured["uri"] = uri
-                captured["kwargs"] = kwargs
-                return "connected"
+                attempt_calls.append({"uri": uri, "kwargs": dict(kwargs)})
+                return scripted_cms.pop(0)
 
         fake_pkg = types.ModuleType("websockets")
         fake_asyncio = types.ModuleType("websockets.asyncio")
+        fake_exceptions = types.ModuleType("websockets.exceptions")
+        fake_exceptions.ConnectionClosed = _FakeConnClosed  # type: ignore[attr-defined]
         fake_asyncio.client = FakeWsClient  # type: ignore[attr-defined]
         fake_pkg.asyncio = fake_asyncio  # type: ignore[attr-defined]
+        fake_pkg.exceptions = fake_exceptions  # type: ignore[attr-defined]
 
         def fake_run_module(name: str, run_name: str):
             captured["module"] = name
@@ -5209,7 +5365,73 @@ sys.stdout.buffer.flush()
             captured["ssl_cert_file"] = os.environ.get("SSL_CERT_FILE")
             with self.assertRaises(OSError):
                 FakeWsClient.connect("wss://other.example/ws")
-            captured["result"] = FakeWsClient.connect("wss://sky.example/kubernetes-pod-ssh-proxy")
+
+            async def exercise() -> None:
+                # Case A (bimodal): attempt 1 stalls, hedge attempt 2 drops with ConnectionClosed,
+                # replacement attempt 3 delivers banner + payload, and attempt 1 is cancelled/closed.
+                scripted_cms[:] = [
+                    _FakeCM(1, [("DELAY", 5.0, b"too-late")]),
+                    _FakeCM(2, [_FakeConnClosed("dropped")]),
+                    _FakeCM(3, [b"\x00SSH-2.0-test\r\n", b"\x00payload"]),
+                ]
+                async with FakeWsClient.connect("wss://sky.example/kubernetes-pod-ssh-proxy", open_timeout=60) as ws:
+                    captured["first"] = await ws.recv()
+                    captured["second"] = await ws.recv()
+
+                # Case B (congested): attempt 1 takes longer than hedge delay so attempt 2 launches,
+                # but attempt 1 still finishes first and wins while attempt 2 is cancelled/closed.
+                scripted_cms[:] = [
+                    _FakeCM(4, [("DELAY", 0.12, b"\x00SSH-2.0-slow-win\r\n")]),
+                    _FakeCM(5, [("DELAY", 5.0, b"too-late")]),
+                ]
+                async with FakeWsClient.connect("wss://sky.example/kubernetes-pod-ssh-proxy", open_timeout=60) as ws:
+                    captured["slow_win"] = await ws.recv()
+
+                # Both slots stay silent. The hedge rotates, leaving the first attempt alive.
+                before_silent = len(attempt_calls)
+                scripted_cms[:] = [
+                    _FakeCM(8, [("DELAY", 5.0, b"silent-1")]),
+                    _FakeCM(9, [("DELAY", 5.0, b"silent-2")]),
+                    _FakeCM(10, [b"\x00SSH-2.0-attempt-3-win\r\n"]),
+                ]
+                async with asyncio.timeout(1.0):
+                    async with FakeWsClient.connect("wss://sky.example/kubernetes-pod-ssh-proxy", open_timeout=60) as ws:
+                        captured["silent_recovery"] = await ws.recv()
+                captured["silent_attempts"] = len(attempt_calls) - before_silent
+
+                # Every backend is slower than the hedge's rotation interval.
+                scripted_cms[:] = [
+                    _FakeCM(i, [("DELAY", 0.28, f"slow-{i}")]) for i in (11, 12, 13)
+                ]
+                async with asyncio.timeout(1.0):
+                    async with FakeWsClient.connect("wss://sky.example/kubernetes-pod-ssh-proxy", open_timeout=60) as ws:
+                        captured["slow_cluster"] = await ws.recv()
+
+                # Even a last attempt starting after a stall shares the original deadline.
+                scripted_cms[:] = [_FakeCM(i, [("DELAY", 0.36, b"too-late")]) for i in (14, 15, 16)]
+                with mock.patch.object(sky_ws_proxy, "FIRST_FRAME_TIMEOUT_SECONDS", 0.32):
+                    with self.assertRaises(TimeoutError):
+                        async with FakeWsClient.connect("wss://sky.example/kubernetes-pod-ssh-proxy", open_timeout=60):
+                            self.fail("a silent cluster exceeded the shared deadline")
+
+                # Non-retryable auth/handshake errors fail immediately on attempt 1.
+                before = len(attempt_calls)
+                scripted_cms[:] = [_FakeCM(6, [], enter_exc=_FakeInvalidStatus("HTTP 403"))]
+                with self.assertRaises(_FakeInvalidStatus):
+                    async with FakeWsClient.connect("wss://sky.example/kubernetes-pod-ssh-proxy", open_timeout=60):
+                        pass
+                captured["invalid_status_attempts"] = len(attempt_calls) - before
+
+                # SSL verification errors also fail immediately without retrying.
+                import ssl
+                before = len(attempt_calls)
+                scripted_cms[:] = [_FakeCM(7, [], enter_exc=ssl.SSLCertVerificationError("bad cert"))]
+                with self.assertRaises(ssl.SSLError):
+                    async with FakeWsClient.connect("wss://sky.example/kubernetes-pod-ssh-proxy", open_timeout=60):
+                        pass
+                captured["ssl_error_attempts"] = len(attempt_calls) - before
+
+            asyncio.run(exercise())
 
         ca_bundle = self.tmp_path / "requests-ca-bundle.pem"
         ca_bundle.write_text("ca", encoding="utf-8")
@@ -5218,8 +5440,15 @@ sys.stdout.buffer.flush()
             mock.patch.dict(os.environ, clean_env, clear=True),
             mock.patch.object(sky_ws_proxy, "SKY_CA_BUNDLE", ca_bundle),
             mock.patch.object(sky_ws_proxy, "direct_tcp_reachable", return_value=False),
+            mock.patch.object(sky_ws_proxy, "FIRST_FRAME_HEDGE_DELAY_SECONDS", 0.05),
+            mock.patch.object(sky_ws_proxy, "FIRST_FRAME_ATTEMPT_TIMEOUT_SECONDS", 0.16),
+            mock.patch.object(sky_ws_proxy, "MAX_HEDGE_CONCURRENCY", 2),
+            mock.patch.object(sky_ws_proxy, "MAX_FIRST_FRAME_ATTEMPTS", 3),
             mock.patch.object(shutil, "which", return_value=str(fake_ssh)),
-            mock.patch.dict(sys.modules, {"websockets": fake_pkg, "websockets.asyncio": fake_asyncio}),
+            mock.patch.dict(
+                sys.modules,
+                {"websockets": fake_pkg, "websockets.asyncio": fake_asyncio, "websockets.exceptions": fake_exceptions},
+            ),
             mock.patch.object(sky_ws_proxy.runpy, "run_module", side_effect=fake_run_module),
         ):
             sky_ws_proxy.main(["sky_ws_proxy.py", "jump_box", "/opt/sky/ws-proxy", "https://sky.example", "c1", "kubernetes-pod-ssh-proxy"])
@@ -5227,10 +5456,56 @@ sys.stdout.buffer.flush()
         self.assertEqual(captured["module"], "sky.templates.websocket_proxy")
         self.assertEqual(captured["argv"], ["/opt/sky/ws-proxy", "https://sky.example", "c1", "kubernetes-pod-ssh-proxy"])
         self.assertEqual(captured["ssl_cert_file"], str(ca_bundle))
-        self.assertEqual(captured["result"], "connected")
-        self.assertIsNone(captured["kwargs"]["proxy"])
-        self.assertIsInstance(captured["kwargs"]["sock"], socket.socket)
-        captured["kwargs"]["sock"].close()
+        self.assertEqual(captured["first"], b"\x00SSH-2.0-test\r\n")
+        self.assertEqual(captured["second"], b"\x00payload")
+        self.assertEqual(captured["slow_win"], b"\x00SSH-2.0-slow-win\r\n")
+        self.assertEqual(captured["silent_recovery"], b"\x00SSH-2.0-attempt-3-win\r\n")
+        self.assertEqual(captured["silent_attempts"], 3)
+        self.assertEqual(captured["slow_cluster"], "slow-11")
+        self.assertEqual(set(closed_attempts), {1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13, 14, 15, 16})
+        self.assertEqual(captured["invalid_status_attempts"], 1)
+        self.assertEqual(captured["ssl_error_attempts"], 1)
+        self.assertEqual(len(attempt_calls), 16)
+        for call in attempt_calls:
+            kwargs = call["kwargs"]
+            assert isinstance(kwargs, dict)
+            self.assertIsNone(kwargs["proxy"])
+            self.assertIsInstance(kwargs["sock"], socket.socket)
+            kwargs["sock"].close()
+
+    def test_release_manifests_include_sky_ws_proxy_and_unpacked_dir_rewrites_command(self) -> None:
+        import importlib.util
+
+        server_dir = Path(__file__).resolve().parents[1]
+        pkg_spec = importlib.util.spec_from_file_location("package_release", server_dir / "scripts" / "package_release.py")
+        assert pkg_spec and pkg_spec.loader
+        pkg_mod = importlib.util.module_from_spec(pkg_spec)
+        pkg_spec.loader.exec_module(pkg_mod)
+        self.assertIn("sky_ws_proxy.py", pkg_mod.FILES)
+        self.assertIn("sky_ws_proxy.py", (server_dir / "install.sh").read_text(encoding="utf-8"))
+        self.assertIn("sky_ws_proxy.py", (server_dir / "deploy.sh").read_text(encoding="utf-8"))
+
+        # Simulate an unpacked standard release directory containing remote_servers.py + sky_ws_proxy.py.
+        unpacked = self.tmp_path / "unpacked-server"
+        unpacked.mkdir()
+        shutil.copy2(server_dir / "sky_ws_proxy.py", unpacked / "sky_ws_proxy.py")
+        cli_dir = self.tmp_path / "sky-cli"
+        ws_proxy = cli_dir / "ws-proxy"
+        sky_python = cli_dir / "sky-python" / "bin" / "python3"
+        sky_python.parent.mkdir(parents=True)
+        ws_proxy.write_text("#!/bin/sh\n", encoding="utf-8")
+        sky_python.write_text("#!/bin/sh\n", encoding="utf-8")
+        native_cmd = (
+            "ssh -tt -W '[%h]:%p' sky@127.0.0.1 "
+            f"-o ProxyCommand=\"{shlex.quote(str(ws_proxy))} https://sky.example c1 kubernetes-pod-ssh-proxy\""
+        )
+        with (
+            mock.patch.object(rs, "SKY_WS_PROXY_SCRIPT", unpacked / "sky_ws_proxy.py"),
+            mock.patch.dict(os.environ, {rs.SKY_PROXY_JUMP_ENV: "jump_box"}),
+        ):
+            rewritten = rs.rewrite_sky_ws_proxy_command(native_cmd)
+        self.assertIn(str(unpacked / "sky_ws_proxy.py"), rewritten)
+        self.assertIn("jump_box", rewritten)
 
 
 if __name__ == "__main__":

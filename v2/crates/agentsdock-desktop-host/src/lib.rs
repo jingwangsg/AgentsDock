@@ -2448,7 +2448,7 @@ mod tests {
         let _ = ipc::dispatch_ipc(&state, "terminal:resize", &[json!(""), json!(1), json!("term_abc"), json!(132), json!(40)]).await.unwrap();
         tokio::time::sleep(Duration::from_millis(120)).await;
         let seen = term_seen.lock().clone();
-        assert!(seen.iter().any(|s| s.starts_with("proto=agentsdock-terminal-v1, agentsdock-token.")), "missing terminal subprotocol: {seen:?}");
+        assert!(seen.iter().any(|s| s.starts_with("proto=agentsdock-terminal-v1,agentsdock-token.")), "missing terminal subprotocol: {seen:?}");
         assert!(seen.iter().any(|s| s.contains("columns=100") && s.contains("rows=30") && s.contains("flow_control=true") && s.contains("passive=true")), "bad terminal query: {seen:?}");
         assert!(seen.iter().any(|s| s.contains("\"type\":\"ack\"") && s.contains("\"bytes\":5")), "missing ack frame: {seen:?}");
         assert!(seen.iter().any(|s| s.contains("\"type\":\"resize\"") && s.contains("\"columns\":132") && s.contains("\"rows\":40")), "bad resize frame: {seen:?}");

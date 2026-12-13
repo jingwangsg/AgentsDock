@@ -3571,6 +3571,7 @@ pub async fn run_gemini_acp_turn(
 
     let mut attempt_prompt = initial_prompt;
     let mut consecutive_retries = 0usize;
+    let mut relay_retries = 0usize;
     let mut block_offset = 0usize;
     let mut all_clean_parts: Vec<String> = Vec::new();
     let mut last_usage: Option<serde_json::Value> = None;
@@ -3610,7 +3611,32 @@ pub async fn run_gemini_acp_turn(
                     break;
                 }
                 res = &mut route_task => match res {
-                    Ok(Ok(r)) => r,
+                    Ok(Ok(r)) => {
+                        relay_retries = 0;
+                        r
+                    }
+                    Ok(Err(crate::hub_provider_auth::HubAuthError::Transport(_))) if relay_retries < retry_waits.len() => {
+                        // No CLI started here. Retain the prompt and native session chosen by
+                        // the previous pass, including after a mid-turn gateway failure.
+                        let wait = retry_waits[relay_retries];
+                        relay_retries += 1;
+                        let _ = store.append_event(&session_id, Event {
+                            event_type: "reasoning_summary".into(),
+                            run_id: Some(run_id.clone()),
+                            backend: Some(Backend::Gemini),
+                            phase: Some("commentary".into()),
+                            text: Some(format!(
+                                "Hub connection unavailable. Retrying in {:.1}s (attempt {relay_retries}/{}).",
+                                wait.as_secs_f64(), retry_waits.len()
+                            )),
+                            ..Default::default()
+                        }, 4096);
+                        tokio::select! {
+                            biased;
+                            _ = wait_cancelled(&mut cancel_watch_rx) => { stopped = true; break; }
+                            _ = tokio::time::sleep(wait) => continue,
+                        }
+                    }
                     Ok(Err(e)) => {
                         emit_terminal_error(&store, &session_id, &run_id, &e.to_string());
                         store.finish_active_run(&session_id, &run_id);

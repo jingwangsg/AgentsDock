@@ -181,6 +181,7 @@ import {
 } from './persistence'
 import {
   AgentServerClient,
+  isSessionNotFoundServerError,
   normalizePinnedItemForSync,
   ServerError,
   TeamHubBootstrapTransportError,
@@ -513,6 +514,8 @@ export class AppService {
   private sessionSummaryStreamStop: (() => void) | null = null
   private sessionSummaryStreamGeneration: number | null = null
   private sessionSummaryStreamServerIdentity: string | null = null
+  // A list fetched before a live add/delete may evict a new chat's entire cached history.
+  private sessionMembershipRevision = 0
   private pendingSummaryDeltas = new Map<string, Session>()
   private pendingSummaryFlushTimer: ReturnType<typeof setTimeout> | null = null
   private groupChatStreamStop: (() => void) | null = null
@@ -3348,10 +3351,12 @@ export class AppService {
   async listSessions(): Promise<Session[]> {
     const scope = this.captureScope()
     await this.ensureValidatedScope(scope)
-    const sessions = mergePolledSessionSummaries(this.sessions, await scope.client.sessions())
+    const revision = this.sessionMembershipRevision
+    const rows = await scope.client.sessions()
     this.assertCurrentScope(scope)
-    this.disposeUnavailablePortTunnels(this.sessions, sessions)
-    this.sessions = sessions
+    if (revision !== this.sessionMembershipRevision) return this.sessions
+    const sessions = mergePolledSessionSummaries(this.sessions, rows)
+    this.replaceSessionList(scope, sessions)
     this.cache.putSessions(scope.namespace, sessions)
     this.scheduleSearchBackfill()
     this.emitSessions(scope, sessions)
@@ -3813,9 +3818,19 @@ export class AppService {
   async removeSession(sessionId: string): Promise<boolean> {
     const scope = this.captureScope()
     await this.ensureValidatedScope(scope)
-    const removed = await scope.client.deleteSession(sessionId)
+    let removed: boolean
+    try {
+      removed = await scope.client.deleteSession(sessionId)
+    } catch (error) {
+      // Only treat explicit session-missing 404s as idempotent ghost deletions; proxy/route
+      // 404s (such as `remote_not_found`) must surface as errors and preserve cached state.
+      if (!isSessionNotFoundServerError(error)) throw error
+      scope.client.clearDeletedSessionCache?.(sessionId)
+      removed = true
+    }
     this.assertCurrentScope(scope)
     if (removed) {
+      this.sessionMembershipRevision++
       this.pendingSummaryDeltas?.delete(sessionId)
       this.portTunnels.disposeSession(sessionId)
       this.sessions = this.sessions.filter(session => session.id !== sessionId)
@@ -3829,10 +3844,12 @@ export class AppService {
   async forkSession(sessionId: string): Promise<Session> {
     const scope = this.captureScope()
     await this.ensureValidatedScope(scope)
+    const revision = this.sessionMembershipRevision
     const response = await scope.client.forkSession(sessionId)
     this.assertCurrentScope(scope)
-    if (response.sessions) this.sessions = response.sessions
-    else this.sessions = insertAfter(this.sessions, response.session, sessionId)
+    // The renderer refreshes the list after a fork before selecting the new chat.
+    if (revision !== this.sessionMembershipRevision) return response.session
+    this.replaceSessionList(scope, response.sessions ?? insertAfter(this.sessions, response.session, sessionId))
     this.cache.putSessions(scope.namespace, this.sessions)
     this.emitSessions(scope, this.sessions)
     return response.session
@@ -3857,9 +3874,11 @@ export class AppService {
   async reorderSession(sessionId: string, relativeTo: string, placement: 'before' | 'after', targetFolder?: string): Promise<Session[]> {
     const scope = this.captureScope()
     await this.ensureValidatedScope(scope)
+    const revision = this.sessionMembershipRevision
     const sessions = await scope.client.reorderSession(sessionId, relativeTo, placement, targetFolder)
     this.assertCurrentScope(scope)
-    this.sessions = sessions
+    if (revision !== this.sessionMembershipRevision) return this.sessions
+    this.replaceSessionList(scope, sessions)
     this.cache.putSessions(scope.namespace, sessions)
     this.emitSessions(scope, this.sessions)
     return this.sessions
@@ -4435,9 +4454,8 @@ export class AppService {
           ? this.sessions.map(session => session.id === merged.id ? merged : session)
           : [...this.sessions, merged]
       }
-      this.disposeUnavailablePortTunnels(this.sessions, sessions)
       if (jsonEqual(this.sessions, sessions)) return
-      this.sessions = sessions
+      this.replaceSessionList(scope, sessions)
       this.cache.putSessions(scope.namespace, sessions)
       this.emitSessions(scope, sessions)
       this.refreshProfileUnread(scope)
@@ -4502,19 +4520,20 @@ export class AppService {
       const batch = Array.from(pending.values())
       pending.clear()
       const byId = new Map(this.sessions.map(session => [session.id, session]))
-      let changed = false
+      const changed: Session[] = []
       for (const incoming of batch) {
         const existing = byId.get(incoming.id)
         const merged = mergeSessionSummaries(existing ? [existing] : [], [incoming])[0]
-        if (!existing || !jsonEqual(existing, merged)) {
+        if (merged !== existing) {
           byId.set(merged.id, merged)
-          changed = true
+          changed.push(merged)
         }
       }
-      if (!changed) return
+      if (!changed.length) return
+      this.cache.putSessionDeltas(scope.namespace, changed)
       const sessions = Array.from(byId.values())
+      if (sessions.length !== this.sessions.length) this.sessionMembershipRevision++
       this.sessions = sessions
-      this.cache.putSessions(scope.namespace, sessions)
       this.noticePolledTurnEnds(scope, sessions)
       this.emitSessions(scope, sessions)
       this.refreshProfileUnread(scope)
@@ -4556,6 +4575,33 @@ export class AppService {
         profileGeneration: scope.generation,
         groupId
       })
+    }, deletedSessionId => {
+      if (!this.isCurrentScope(scope) || !this.isValidatedScope(scope)) return
+      if (deletedSessionId) {
+        this.sessionMembershipRevision++
+        this.pendingSummaryDeltas?.delete(deletedSessionId)
+        this.portTunnels.disposeSession(deletedSessionId)
+        scope.client.clearDeletedSessionCache?.(deletedSessionId)
+        const next = this.sessions.filter(session => session.id !== deletedSessionId)
+        this.cache.removeSession(scope.namespace, deletedSessionId)
+        if (next.length !== this.sessions.length) {
+          this.sessions = next
+          this.emitSessions(scope, this.sessions)
+          this.refreshProfileUnread(scope)
+        }
+        return
+      }
+      // Lagged deletion notice without a specific session ID: reconcile full authoritative list.
+      flushSummaryDeltas()
+      const revision = ++this.sessionMembershipRevision
+      void scope.client.sessions().then(authoritative => {
+        if (revision !== this.sessionMembershipRevision || !this.isCurrentScope(scope) || !this.isValidatedScope(scope)) return
+        const sessions = mergePolledSessionSummaries(this.sessions, authoritative)
+        this.replaceSessionList(scope, sessions)
+        this.cache.putSessions(scope.namespace, sessions)
+        this.emitSessions(scope, sessions)
+        this.refreshProfileUnread(scope)
+      }).catch(() => undefined)
     })
     if (!this.isCurrentScope(scope)) {
       stop()
@@ -7471,6 +7517,7 @@ export class AppService {
     const healthResult = Promise.allSettled([
       this.readActivityHealth(scope, () => scope.client.health())
     ])
+    const membershipRevision = this.sessionMembershipRevision
     const metadataResults = Promise.allSettled([
       scope.client.sessions(),
       includeJobs ? scope.client.jobs() : Promise.resolve(this.jobs)
@@ -7582,11 +7629,10 @@ export class AppService {
     ) return
     if (!this.isCurrentScope(activeScope)) return
 
-    if (sessions.status === 'fulfilled') {
+    if (sessions.status === 'fulfilled' && membershipRevision === this.sessionMembershipRevision) {
       const mergedSessions = mergePolledSessionSummaries(this.sessions, sessions.value)
       const changed = !jsonEqual(this.sessions, mergedSessions)
-      this.disposeUnavailablePortTunnels(this.sessions, mergedSessions)
-      this.sessions = mergedSessions
+      this.replaceSessionList(activeScope, mergedSessions)
       this.noticePolledTurnEnds(activeScope, mergedSessions)
       if (changed) {
         this.cache.putSessions(activeScope.namespace, mergedSessions)
@@ -9548,7 +9594,10 @@ export class AppService {
     const index = this.sessions.findIndex(candidate => candidate.id === session.id)
     if (index >= 0) session = preserveCustomProviderModels(this.sessions[index], session)
     if (index >= 0) this.sessions = this.sessions.map(candidate => candidate.id === session.id ? session : candidate)
-    else this.sessions = [...this.sessions, session]
+    else {
+      this.sessionMembershipRevision++
+      this.sessions = [...this.sessions, session]
+    }
     this.cache.putSession(scope.namespace, session)
     this.scheduleSearchBackfill()
     this.emitSessions(scope, this.sessions)
@@ -9561,13 +9610,20 @@ export class AppService {
     this.upsertSession(scope, session)
   }
 
-  private disposeUnavailablePortTunnels(previous: Session[], next: Session[]): void {
+  private replaceSessionList(scope: ConnectionScope, next: Session[]): void {
     const nextById = new Map(next.map(session => [session.id, session]))
-    for (const session of previous) {
-      if (session.archived) continue
+    let changed = this.sessions.length !== next.length
+    for (const session of this.sessions) {
       const current = nextById.get(session.id)
-      if (!current || current.archived) this.portTunnels.disposeSession(session.id)
+      if (!current) {
+        changed = true
+        this.pendingSummaryDeltas?.delete(session.id)
+        scope.client.clearDeletedSessionCache?.(session.id)
+      }
+      if (!session.archived && (!current || current.archived)) this.portTunnels.disposeSession(session.id)
     }
+    if (changed) this.sessionMembershipRevision++
+    this.sessions = next
   }
 
   private requirePortForwardingCapability(): void {

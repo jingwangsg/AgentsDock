@@ -20,6 +20,10 @@ export interface MobileFileViewerPaneVisibility {
 
 export const PHONE_TEXT_PREVIEW_BYTES = 2 * 1024 * 1024
 export const PAD_TEXT_PREVIEW_BYTES = 8 * 1024 * 1024
+/** Rendered HTML opens inside a native WebView rather than React Native Text/CodeMirror, so phones share the 8 MiB budget. */
+export const HTML_PREVIEW_BYTES = 8 * 1024 * 1024
+/** pdf.js holds the whole PDF in the WebView and parses it on the page's only thread. */
+export const PDF_PREVIEW_MAX_BYTES = 64 * 1024 * 1024
 
 export interface FileViewerEntryLike {
   name: string
@@ -37,6 +41,10 @@ export function mobileTextPreviewLimit(layout: MobileFileViewerLayout): number {
   return layout === 'pad' ? PAD_TEXT_PREVIEW_BYTES : PHONE_TEXT_PREVIEW_BYTES
 }
 
+export function mobilePreviewByteLimit(layout: MobileFileViewerLayout, kind: MobileFileViewerKind): number {
+  return kind === 'html' ? HTML_PREVIEW_BYTES : mobileTextPreviewLimit(layout)
+}
+
 export function mobileFileViewerPaneVisibility(layout: MobileFileViewerLayout, hasSelection: boolean): MobileFileViewerPaneVisibility {
   if (layout === 'pad') return { browser: true, preview: true }
   return hasSelection
@@ -45,13 +53,14 @@ export function mobileFileViewerPaneVisibility(layout: MobileFileViewerLayout, h
 }
 
 export function mobileFileViewerKind(filename: string, recordedContentType?: string | null): MobileFileViewerKind {
+  const cleanName = filename.split(/[?#]/, 1)[0]
   const contentType = effectiveContentType(filename, recordedContentType)
   const baseType = contentType.split(';', 1)[0].trim()
   if (baseType.startsWith('image/') && baseType !== 'image/svg+xml') return 'image'
   if (baseType.startsWith('video/')) return 'video'
-  if (baseType === 'application/pdf') return 'pdf'
-  if (baseType === 'text/markdown' || /\.(?:md|markdown)$/i.test(filename)) return 'markdown'
-  if (baseType === 'text/html' || /\.html?$/i.test(filename)) return 'html'
+  if (baseType === 'application/pdf' || baseType === 'application/x-pdf' || /\.pdf$/i.test(cleanName)) return 'pdf'
+  if (baseType === 'text/markdown' || /\.(?:md|markdown)$/i.test(cleanName)) return 'markdown'
+  if (baseType === 'text/html' || /\.html?$/i.test(cleanName)) return 'html'
   if (isTextFile(filename, baseType)) return 'text'
   return 'unsupported'
 }
@@ -104,7 +113,7 @@ export type WorkspacePathLinkTarget =
  * the server account's home. `outside` is left for links that name no file:
  * a climb above the root, or a climb out of a chat without a working directory.
  */
-/** Strip a file:// scheme, percent-encoding, and trailing `#L10(-L20)` / `:10(:5)` location suffix. */
+/** Strip a file:// scheme, percent-encoding, and trailing `#L10(-L20)` / `#page=2` / `:10(:5)` location suffix. */
 export function normalizeChatPathLink(href: string): string {
   let path = href.trim()
   if (/^file:\/\//i.test(path)) {
@@ -113,6 +122,7 @@ export function normalizeChatPathLink(href: string): string {
   }
   try { path = decodeURIComponent(path) } catch { /* markdown-it encodes hrefs; keep text it could not decode */ }
   path = path.replace(/#L\d+(?:C\d+)?(?:-L?\d+(?:C\d+)?)?$/i, '')
+  path = path.replace(/#page=\d+(?:&[^\s#]*)?$/i, '')
   path = path.replace(/:\d+(?::\d+)?$/, '')
   return path.trim()
 }

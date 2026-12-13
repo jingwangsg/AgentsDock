@@ -846,7 +846,7 @@ async fn stop_timeout_keeps_active_run_fenced_and_hub_proxied_delete_gemini_goal
     let hub_dir = tempfile::tempdir().unwrap();
     let hub_tok = "hub-goal-secret-0123456789abcdef0123";
     let hub_store = Arc::new(
-        ServerStore::open(
+        ServerStore::open_isolated(
             hub_dir.path().join("hub.sqlite3").to_str().unwrap(),
             "hub".into(),
             hub_tok.into(),

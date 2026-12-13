@@ -6,7 +6,8 @@ import { DeferredLoadBoundary } from '../src/components/DeferredLoadBoundary'
 import { AbsoluteFileViewerModal } from '../src/components/file-viewer/AbsoluteFileViewerModal'
 import { ArtifactFileViewerModal } from '../src/components/file-viewer/ArtifactFileViewerModal'
 import { WorkspaceFileViewerModal } from '../src/components/file-viewer/WorkspaceFileViewerModal'
-import { FileViewerContext } from '../src/components/file-viewer/FileViewerContext'
+import { FileViewerContext, useFileViewer } from '../src/components/file-viewer/FileViewerContext'
+import { FileViewerProvider } from '../src/components/file-viewer/FileViewerHost'
 import { useFileTransfer } from '../src/components/file-viewer/useFileTransfer'
 import { FileTransferNotice } from '../src/components/file-viewer/FileTransferNotice'
 import { Alert, DeviceEventEmitter, Directory, File, Platform, clipboardWrites, nativeTransfer, previewProps, setTestWidth } from './file-transfer-mocks'
@@ -562,6 +563,7 @@ Platform.OS = 'ios'
   await click(label('Open file report.txt'))
   await flush()
   const initialLoadText = previewProps.loadText
+  const initialSaveText = previewProps.saveText
   assert.equal(previewProps.headers?.Authorization, 'Bearer synthetic-test-token')
 
   // Revoke validation (401 / offline / backgrounding a second address): must NOT crash into boundary.
@@ -575,16 +577,75 @@ Platform.OS = 'ios'
   assert.equal(previewProps.headers, undefined)
   await assert.rejects(() => previewProps.loadText!(1000), /Reconnect this server/)
 
-  // Swap client (moveActiveConnection) without changing profileGeneration: old client disposed, new client active.
+  // Real moveActiveConnection address move: increments profileGeneration AND sets addressMoveGeneration
+  // to the new generation, disposes the old client, and activates the new address client.
   wsPrimary.state.disposed = true
   makeGuardedClient('https://secondary.invalid')
   await act(async () => {
-    useAppStore.setState(state => ({ connected: true, validationRevision: state.validationRevision + 1 }))
+    useAppStore.setState(state => {
+      const nextGen = state.profileGeneration + 1
+      return {
+        connected: true,
+        profileGeneration: nextGen,
+        addressMoveGeneration: nextGen,
+        validationRevision: state.validationRevision + 1,
+      }
+    })
   })
   await flush()
-  assert.doesNotMatch(rendered(), /File viewer unavailable/, 'WorkspaceFileViewerModal must survive client swap without crashing')
-  assert.equal(previewProps.loadText, initialLoadText, 'loadText stays referentially stable so FilePreview does not wipe unsaved edits')
+  assert.doesNotMatch(rendered(), /File viewer unavailable/, 'WorkspaceFileViewerModal must survive real address move without crashing')
+  assert.equal(previewProps.loadText, initialLoadText, 'loadText stays referentially stable across address move so FilePreview does not wipe unsaved edits')
+  assert.equal(previewProps.saveText, initialSaveText, 'saveText stays referentially stable across address move so FilePreview does not reload or wipe drafts')
   assert.equal(previewProps.headers?.Authorization, 'Bearer synthetic-test-token')
+  await close()
+
+  // 1b (R2-02): Real FileViewerProvider keeps workspace modal open on same-server address move
+  // (profileGeneration === addressMoveGeneration) and closes it on an actual profile switch.
+  reset()
+  makeGuardedClient('https://primary.invalid')
+  let hostApi: ReturnType<typeof useFileViewer> | null = null
+  function HostProbe() {
+    hostApi = useFileViewer()
+    return null
+  }
+  await act(async () => {
+    renderer = create(
+      <FileViewerProvider>
+        <HostProbe />
+      </FileViewerProvider>,
+    )
+  })
+  await flush()
+  await act(async () => { hostApi!.openWorkspace('session-a') })
+  await flush()
+  assert.equal(hostApi!.viewerActive, true, 'FileViewerProvider should open workspace modal')
+  assert.equal(renderer.root.findAll(node => node.type === 'Modal').length, 1)
+
+  makeGuardedClient('https://secondary.invalid')
+  await act(async () => {
+    useAppStore.setState(state => {
+      const nextGen = state.profileGeneration + 1
+      return {
+        connected: true,
+        profileGeneration: nextGen,
+        addressMoveGeneration: nextGen,
+        validationRevision: state.validationRevision + 1,
+      }
+    })
+  })
+  await flush()
+  assert.equal(hostApi!.viewerActive, true, 'same-server address move must keep FileViewerProvider open')
+  assert.equal(renderer.root.findAll(node => node.type === 'Modal').length, 1, 'same-server address move must keep Modal mounted')
+
+  await act(async () => {
+    useAppStore.setState(state => ({
+      activeProfileId: 'other-profile',
+      profileGeneration: state.profileGeneration + 1,
+    }))
+  })
+  await flush()
+  assert.equal(hostApi!.viewerActive, false, 'switching server profile must close FileViewerProvider')
+  assert.equal(renderer.root.findAll(node => node.type === 'Modal').length, 0)
   await close()
 
   // 2. WorkspaceFileViewerModal: open image degrades cleanly instead of crashing when unvalidated.

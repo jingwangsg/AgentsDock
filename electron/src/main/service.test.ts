@@ -3667,6 +3667,7 @@ describe('emergency contact service fencing', () => {
       return stop
     })
     const scope = { profileId: 'profile-a', generation: 7, namespace: 'server-a', client: { sessionSummaryStream } }
+    const putSessionDeltas = vi.fn()
     const putSessions = vi.fn()
     const emitSessions = vi.fn()
     const refreshProfileUnread = vi.fn()
@@ -3677,7 +3678,7 @@ describe('emergency contact service fencing', () => {
       scope, activeProfileId: scope.profileId, profileGeneration: scope.generation, validatedGeneration: scope.generation,
       sessions: [background],
       sessionSummaryStreamStop: null, sessionSummaryStreamGeneration: null, sessionSummaryStreamServerIdentity: null,
-      cache: { putSessions }, emitSessions, refreshProfileUnread, noticePolledTurnEnds
+      cache: { putSessionDeltas, putSessions }, emitSessions, refreshProfileUnread, noticePolledTurnEnds
     })
     const internals = service as unknown as {
       ensureSessionSummaryStream(capturedScope: unknown, health: Health): void
@@ -3693,10 +3694,12 @@ describe('emergency contact service fencing', () => {
     expect(internals.sessions).toEqual([expect.objectContaining({ id: 'bg', system_prompt: 'Preserve me', latest_agent_event_seq: 9, latest_agent_event_type: 'turn_finished' })])
     expect(noticePolledTurnEnds).toHaveBeenCalledWith(scope, internals.sessions)
     expect(emitSessions).toHaveBeenCalledWith(scope, internals.sessions)
-    expect(putSessions).toHaveBeenCalledWith('server-a', internals.sessions)
+    expect(putSessionDeltas).toHaveBeenCalledExactlyOnceWith('server-a', [internals.sessions[0]])
     // A chat this list has not seen yet is added rather than dropped.
     onSession({ id: 'new', title: 'New chat', backend: 'codex', codex_needs_user_action: true })
     expect(internals.sessions.map(session => session.id)).toEqual(['bg', 'new'])
+    expect(putSessionDeltas).toHaveBeenLastCalledWith('server-a', [internals.sessions[1]])
+    expect(putSessions).not.toHaveBeenCalled()
     // Without the capability the stream is stopped.
     internals.ensureSessionSummaryStream(scope, { ok: true, server_identity: 'server-a', capabilities: {} })
     expect(stop).toHaveBeenCalledTimes(1)
@@ -3712,6 +3715,7 @@ describe('emergency contact service fencing', () => {
       })
       const deleteSession = vi.fn(async () => true)
       const scope = { profileId: 'profile-a', generation: 7, namespace: 'server-a', client: { sessionSummaryStream, deleteSession } }
+      const putSessionDeltas = vi.fn()
       const putSessions = vi.fn()
       const removeSessionCache = vi.fn()
       const emitSessions = vi.fn()
@@ -3731,7 +3735,7 @@ describe('emergency contact service fencing', () => {
         sessions: initialSessions,
         sessionSummaryStreamStop: null, sessionSummaryStreamGeneration: null, sessionSummaryStreamServerIdentity: null,
         portTunnels: { disposeSession },
-        cache: { putSessions, removeSession: removeSessionCache },
+        cache: { putSessionDeltas, putSessions, removeSession: removeSessionCache },
         emitSessions, refreshProfileUnread, noticePolledTurnEnds,
         ensureValidatedScope: vi.fn(async () => {})
       })
@@ -3756,9 +3760,172 @@ describe('emergency contact service fencing', () => {
       vi.advanceTimersByTime(50)
       expect(internals.sessions.some(s => s.id === 'chat-0')).toBe(false)
       expect(internals.sessions.find(s => s.id === 'chat-1')?.title).toBe('Sibling update')
+      expect(putSessionDeltas).toHaveBeenCalledExactlyOnceWith('server-a', [expect.objectContaining({ id: 'chat-1', title: 'Sibling update' })])
+      expect(putSessions).not.toHaveBeenCalled()
+      onSession({ ...initialSessions[2], title: 'Second change' })
+      onSession({ ...initialSessions[3], title: 'Third change' })
+      vi.advanceTimersByTime(50)
+      expect(putSessionDeltas).toHaveBeenLastCalledWith('server-a', internals.sessions.slice(1, 3))
+      expect(putSessions).not.toHaveBeenCalled()
+      expect(internals.sessions.slice(1, 3).map(s => s.title)).toEqual(['Second change', 'Third change'])
+      putSessionDeltas.mockImplementationOnce(() => { throw new Error('cache write failed') })
+      onSession({ ...initialSessions[2], title: 'Not committed' })
+      onSession({ ...initialSessions[3], title: 'Also not committed' })
+      expect(() => vi.advanceTimersByTime(50)).toThrow('cache write failed')
+      expect(internals.sessions.slice(1, 3).map(s => s.title)).toEqual(['Second change', 'Third change'])
+      expect(emitSessions).toHaveBeenLastCalledWith(scope, internals.sessions)
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it('cleans up ghost 404 session-not-found deletes in main process while rejecting remote_not_found 404s and handles v4 session_deleted (R1-06, R1-09)', async () => {
+    let onSessionDeleted!: (sessionId?: string) => void
+    const sessions = vi.fn(async (): Promise<Session[]> => [
+      { id: 'chat-keep', title: 'Keep', backend: 'codex' }
+    ])
+    const sessionSummaryStream = vi.fn((
+      _expectedServerIdentity: string,
+      _onSession: (session: Session) => void,
+      _onState: (connected: boolean, error?: string) => void,
+      _onFolderOrder: (order: string[], revision: number) => void,
+      _onGroupSummary?: unknown,
+      _onGroupDeleted?: unknown,
+      deletedListener?: (sessionId?: string) => void
+    ) => {
+      onSessionDeleted = deletedListener!
+      return vi.fn()
+    })
+    const clearDeletedSessionCache = vi.fn()
+    const deleteSession = vi.fn(async (sid: string) => {
+      if (sid === 'chat-ghost') throw new ServerError(404, 'Session not found', 'Session not found')
+      if (sid === 'chat-bad-route') throw new ServerError(404, 'Remote not found', { code: 'remote_not_found', remote_id: 'rem-1' })
+      return true
+    })
+    const scope = {
+      profileId: 'profile-a',
+      generation: 7,
+      namespace: 'server-a',
+      client: { sessionSummaryStream, deleteSession, clearDeletedSessionCache, sessions }
+    }
+    const putSessions = vi.fn()
+    const removeSessionCache = vi.fn()
+    const emitSessions = vi.fn()
+    const refreshProfileUnread = vi.fn()
+    const noticePolledTurnEnds = vi.fn()
+    const disposeSession = vi.fn()
+    const service = Object.create(AppService.prototype) as AppService
+    Object.assign(service, {
+      scope, activeProfileId: scope.profileId, profileGeneration: scope.generation, validatedGeneration: scope.generation,
+      sessions: [
+        { id: 'chat-ghost', title: 'Ghost', backend: 'codex' },
+        { id: 'chat-bad-route', title: 'Bad Route', backend: 'codex' },
+        { id: 'chat-remote-del', title: 'Remote Deleted', backend: 'codex' },
+        { id: 'chat-keep', title: 'Keep', backend: 'codex' }
+      ],
+      sessionMembershipRevision: 0,
+      sessionSummaryStreamStop: null, sessionSummaryStreamGeneration: null, sessionSummaryStreamServerIdentity: null,
+      portTunnels: { disposeSession },
+      cache: { putSessions, removeSession: removeSessionCache },
+      emitSessions, refreshProfileUnread, noticePolledTurnEnds,
+      ensureValidatedScope: vi.fn(async () => {})
+    })
+    const internals = service as unknown as {
+      ensureSessionSummaryStream(capturedScope: unknown, health: Health): void
+      sessions: Session[]
+      pendingSummaryDeltas: Map<string, Session>
+    }
+    internals.ensureSessionSummaryStream(scope, {
+      ok: true,
+      server_identity: 'server-a',
+      capabilities: { session_summary_events_v1: { available: true, required: false, message: 'Live chat rows.', action: null } }
+    })
+    internals.pendingSummaryDeltas.set('chat-ghost', { id: 'chat-ghost', title: 'Stale', backend: 'codex' })
+
+    // 1. Session-missing 404 returns true and runs full cleanup.
+    expect(await service.removeSession('chat-ghost')).toBe(true)
+    expect(internals.pendingSummaryDeltas.has('chat-ghost')).toBe(false)
+    expect(disposeSession).toHaveBeenCalledWith('chat-ghost')
+    expect(removeSessionCache).toHaveBeenCalledWith('server-a', 'chat-ghost')
+    expect(clearDeletedSessionCache).toHaveBeenCalledWith('chat-ghost')
+    expect(internals.sessions.some(s => s.id === 'chat-ghost')).toBe(false)
+
+    // 2. Route-missing `remote_not_found` 404 must throw and preserve cache & session list.
+    await expect(service.removeSession('chat-bad-route')).rejects.toThrow('Remote not found')
+    expect(internals.sessions.some(s => s.id === 'chat-bad-route')).toBe(true)
+    expect(removeSessionCache).not.toHaveBeenCalledWith('server-a', 'chat-bad-route')
+
+    // 3. v4 `session_deleted` with ID clears session, cache, tunnels, and pending deltas.
+    internals.pendingSummaryDeltas.set('chat-remote-del', { id: 'chat-remote-del', title: 'Stale', backend: 'codex' })
+    onSessionDeleted('chat-remote-del')
+    expect(internals.pendingSummaryDeltas.has('chat-remote-del')).toBe(false)
+    expect(removeSessionCache).toHaveBeenCalledWith('server-a', 'chat-remote-del')
+    expect(internals.sessions.some(s => s.id === 'chat-remote-del')).toBe(false)
+
+    // 4. v4 `session_deleted` without ID (lagged) triggers full authoritative reconcile.
+    onSessionDeleted(undefined)
+    await vi.waitFor(() => expect(sessions).toHaveBeenCalledTimes(1))
+    await vi.waitFor(() => expect(internals.sessions.map(s => s.id)).toEqual(['chat-keep']))
+  })
+
+  it.each(['lagged delete', 'list', 'refresh', 'fork', 'reorder'] as const)('protects live adds and deletes from a late %s response', async origin => {
+    const original: Session = { id: 'old', title: 'Old', backend: 'codex' }
+    const created: Session = { id: 'new', title: 'New', backend: 'codex' }
+    const stream = vi.fn<AgentServerClient['sessionSummaryStream']>(() => vi.fn())
+    const client = Object.assign(fakeClient({
+      health: async () => ({ ok: true, server_identity: 'server-a', capabilities: {
+        session_summary_events_v1: { available: true, required: false, message: '', action: null }
+      } }),
+      sessions: async () => [original]
+    }), { sessionSummaryStream: stream, clearDeletedSessionCache: vi.fn() })
+    const tunnels = new PortTunnelManager()
+    const dispose = vi.spyOn(tunnels, 'disposeSession')
+    const { service, cache } = createProfileService({ 'http://a.test:7850': [client] }, undefined, tunnels)
+    await service.refreshServer('a', 1)
+    const [, push, , , , , remove] = stream.mock.calls[0]
+    const delayed = deferred<Session[]>()
+    const readList = vi.fn(() => delayed.promise)
+    client.sessions.mockImplementationOnce(readList)
+    Object.assign(client, { forkSession: async () => ({ session: created, sessions: await readList() }), reorderSession: readList })
+    const read = {
+      'lagged delete': () => remove!(),
+      list: () => service.listSessions(),
+      refresh: () => service.refreshServer('a', 1),
+      fork: () => service.forkSession(original.id),
+      reorder: () => service.reorderSession(original.id, 'other', 'after')
+    }[origin]()
+    await vi.waitFor(() => expect(readList).toHaveBeenCalledOnce())
+    remove!(original.id)
+    push(created)
+    delayed.resolve(origin === 'fork' ? [original, created] : [original])
+    await read
+    await settleBackgroundWork()
+
+    expect((await service.bootstrap()).sessions.map(row => row.id)).toEqual([created.id])
+    expect(cache.sessions('server-a').map(row => row.id)).toEqual([created.id])
+    expect(client.clearDeletedSessionCache.mock.calls).toEqual([[original.id]])
+    expect(dispose.mock.calls).toEqual([[original.id]])
+  })
+
+  it('evicts a session and its tunnel when a replayed DELETE returns a successful tombstone', async () => {
+    const url = 'http://a.test:7850'
+    const real = new AgentServerClient(url, 'test')
+    const deleted = vi.spyOn(real, 'clearDeletedSessionCache')
+    const client = Object.assign(fakeClient({
+      health: async () => ({ ok: true, server_identity: 'server-a' }),
+      sessions: async () => [{ id: 'gone', title: 'Gone', backend: 'codex' }]
+    }), { deleteSession: real.deleteSession.bind(real), dispose: () => real.dispose() })
+    const tunnels = new PortTunnelManager()
+    const dispose = vi.spyOn(tunnels, 'disposeSession')
+    const { service, cache } = createProfileService({ [url]: [client] }, undefined, tunnels)
+    await service.refreshServer('a', 1)
+    const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(Response.json({ ok: true, deleted: false }))
+    cleanup.push(() => fetch.mockRestore())
+    expect(await service.removeSession('gone')).toBe(true)
+    expect(deleted).toHaveBeenCalledExactlyOnceWith('gone')
+    expect(dispose).toHaveBeenCalledExactlyOnceWith('gone')
+    expect(cache.sessions('server-a')).toEqual([])
+    expect((await service.bootstrap()).sessions).toEqual([])
   })
 
   it('merges snapshot and change packets only while their authenticated profile generation remains current', () => {

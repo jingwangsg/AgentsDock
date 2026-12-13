@@ -1710,11 +1710,13 @@ try {
   const summaries = new AgentServerClient('https://summary.example', 'summary-token')
   await summaries.health()
   const pushedRows: string[] = []
+  const deletedSessions: Array<string | undefined> = []
   const pushedOrders: unknown[] = []
   const pushedGroups: string[] = []
   const deletedGroups: string[] = []
   summaries.sessionSummaryStream({
     onSession: row => { pushedRows.push(row.id) },
+    onSessionDeleted: sessionId => { deletedSessions.push(sessionId) },
     onFolderOrder: packet => { pushedOrders.push(packet) },
     onGroupChatSummary: group => { pushedGroups.push(group.id) },
     onGroupChatDeleted: groupId => { deletedGroups.push(groupId) },
@@ -1722,8 +1724,8 @@ try {
   })
   const summarySocket = FakeWebSocket.instances[0]
   assert(
-    JSON.stringify(summarySocket?.protocols) === JSON.stringify(['agentsdock-session-summaries-v3', 'agentsdock-session-summaries-v2', 'agentsdock-session-summaries-v1', `agentsdock-token.${Buffer.from('summary-token').toString('base64url')}`]),
-    `The summary stream offers v3, v2, then v1, then the token, got ${JSON.stringify(summarySocket?.protocols)}`,
+    JSON.stringify(summarySocket?.protocols) === JSON.stringify(['agentsdock-session-summaries-v4', 'agentsdock-session-summaries-v3', 'agentsdock-session-summaries-v2', 'agentsdock-session-summaries-v1', `agentsdock-token.${Buffer.from('summary-token').toString('base64url')}`]),
+    `The summary stream offers v4, v3, v2, then v1, then the token, got ${JSON.stringify(summarySocket?.protocols)}`,
   )
   summarySocket.emitOpen()
   const folderOrder = { type: 'folder_order', server_identity: 'srv-summary', order: ['Lab', 'General'], revision: 101 }
@@ -1732,12 +1734,15 @@ try {
     { ...folderOrder, order: ['Lab', 7], revision: 102 },
     { ...folderOrder, revision: '103' },
     { type: 'session_summary', server_identity: 'srv-summary', session: { id: 'chat-1' } },
+    { type: 'session_deleted', server_identity: 'srv-summary', session_id: 'chat-gone' },
+    { type: 'session_deleted', server_identity: 'srv-summary' },
     { type: 'group_chat_summary', server_identity: 'srv-summary', group: { id: 'grp-1', title: 'Team' } },
     { type: 'group_chat_deleted', server_identity: 'srv-summary', group_id: 'grp-1' },
   ]) summarySocket.onmessage?.({ data: JSON.stringify(packet) })
   assert(JSON.stringify(pushedOrders) === JSON.stringify([folderOrder]), `Only a well-formed folder_order packet reaches onFolderOrder, got ${JSON.stringify(pushedOrders)}`)
-  assert(pushedRows.join() === 'chat-1', 'Chat rows still reach onSession on v3')
-  assert(pushedGroups.join() === 'grp-1' && deletedGroups.join() === 'grp-1', 'Group chat updates reach handlers on v3')
+  assert(pushedRows.join() === 'chat-1', 'Chat rows still reach onSession on v4')
+  assert(JSON.stringify(deletedSessions) === JSON.stringify(['chat-gone', undefined]), `session_deleted reaches onSessionDeleted with id or undefined on lag, got ${JSON.stringify(deletedSessions)}`)
+  assert(pushedGroups.join() === 'grp-1' && deletedGroups.join() === 'grp-1', 'Group chat updates reach handlers on v4')
   summaries.dispose()
   globalThis.fetch = fetchBeforeNegotiation
 
@@ -2127,6 +2132,44 @@ try {
   } finally {
     globalThis.fetch = fetchBefore
     globalThis.WebSocket = wsBefore
+  }
+}
+
+// Regression: timeline page requests use the 30s multi-hop timeout and `fetchWithTimeout`
+// rejects with a structured `TimeoutError` (matching XHR) instead of a bare `AbortError`.
+{
+  const fetchBefore = globalThis.fetch
+  const setTimeoutBefore = globalThis.setTimeout
+  const seenDelays: number[] = []
+  globalThis.fetch = ((_input: RequestInfo | URL, init?: RequestInit) => new Promise((_resolve, reject) => {
+    init?.signal?.addEventListener('abort', () => {
+      const abortErr = new Error('Aborted')
+      abortErr.name = 'AbortError'
+      reject(abortErr)
+    }, { once: true })
+  })) as typeof fetch
+  globalThis.setTimeout = ((fn: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => {
+    if (typeof delay === 'number' && delay >= 10_000) {
+      seenDelays.push(delay)
+      return setTimeoutBefore(fn, 15, ...args)
+    }
+    return setTimeoutBefore(fn, delay, ...args)
+  }) as typeof setTimeout
+  try {
+    const slow = new AgentServerClient('http://slow.example:7850', 'tok-slow', { requireValidation: false })
+    let caught: unknown = null
+    try {
+      await slow.sessionPage('s-slow', { limit: 60, tail: true, visible: true })
+    } catch (error) {
+      caught = error
+    }
+    assert(seenDelays.includes(30_000), `timeline sessionPage must use 30_000ms timeout, saw ${JSON.stringify(seenDelays)}`)
+    assert(caught instanceof Error && caught.name === 'AbortError' && /timed out/i.test(caught.message),
+      `fetchWithTimeout must throw AbortError with timed-out message on expiry, got ${caught instanceof Error ? `${caught.name}: ${caught.message}` : String(caught)}`)
+    slow.dispose()
+  } finally {
+    globalThis.setTimeout = setTimeoutBefore
+    globalThis.fetch = fetchBefore
   }
 }
 

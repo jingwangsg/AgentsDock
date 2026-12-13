@@ -38,8 +38,11 @@ export function FileViewerProvider({ children }: { children: ReactNode }) {
   // Modal roots can report a zero top inset on iPhone, which places their
   // controls underneath the status bar / Dynamic Island.
   const modalInsets = useSafeAreaInsets()
+  const activeProfileId = useAppStore(state => state.activeProfileId)
   const profileGeneration = useAppStore(state => state.profileGeneration)
+  const addressMoveGeneration = useAppStore(state => state.addressMoveGeneration)
   const selectedSessionId = useAppStore(state => state.selectedSessionId)
+  const prevViewerScopeRef = useRef({ profileId: activeProfileId, generation: profileGeneration })
   const [activeRequest, setActiveRequest] = useState<FileViewerRequest | null>(null)
   const [pendingRequest, setPendingRequest] = useState<FileViewerRequest | null>(null)
   const [presentationBlocked, setPresentationBlockedState] = useState(false)
@@ -71,10 +74,15 @@ export function FileViewerProvider({ children }: { children: ReactNode }) {
   }), [activeRequest, closeViewer, pendingRequest, present, setPresentationBlocked])
 
   useEffect(() => {
+    const prev = prevViewerScopeRef.current
+    prevViewerScopeRef.current = { profileId: activeProfileId, generation: profileGeneration }
+    if (prev.profileId === activeProfileId && prev.generation === profileGeneration) return
+    // Same-server address move (primary <-> secondary): preserve open viewer & unsaved editor draft.
+    if (prev.profileId === activeProfileId && profileGeneration === addressMoveGeneration) return
     blocked.current = false
     setPresentationBlockedState(false)
     closeViewer()
-  }, [closeViewer, profileGeneration])
+  }, [activeProfileId, addressMoveGeneration, closeViewer, profileGeneration])
   useEffect(() => {
     if (presentationBlocked || !pendingRequest) return
     setPendingRequest(null)

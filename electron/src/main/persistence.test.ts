@@ -174,6 +174,30 @@ describe('source-proven import repair persistence', () => {
 })
 
 describe('transaction error preservation', () => {
+  it('writes only pushed sessions and rolls back all changed rows and search entries on failure', () => {
+    const store = cache()
+    const db = cacheDatabase(store)
+    store.putSessions('server', [session('a'), session('b'), session('unrelated')])
+    store.putEvents('server', 'a', [event('a', 0, 'haystack')])
+    const changes = [session('a', true), { ...session('b'), title: 'updated' }]
+    db.exec(`CREATE TRIGGER reject_unrelated BEFORE UPDATE ON sessions WHEN new.session_id = 'unrelated'
+      BEGIN SELECT RAISE(ABORT, 'rewrote unrelated chat'); END;
+      CREATE TRIGGER reject_b BEFORE UPDATE ON sessions WHEN new.session_id = 'b'
+      BEGIN SELECT RAISE(ABORT, 'failed second row'); END;`)
+    expect(() => store.putSessionDeltas('server', changes)).toThrow('failed second row')
+    expect(store.session('server', 'a')).toEqual(session('a'))
+    expect(store.searchEvents('server', 'a', 'haystack')).toHaveLength(1)
+    db.exec('DROP TRIGGER reject_b')
+    store.putSessionDeltas('server', changes)
+    expect(store.session('server', 'unrelated')).toEqual(session('unrelated'))
+    expect(store.session('server', 'b')).toEqual(changes[1])
+    expect(store.searchEvents('server', 'a', 'haystack')).toHaveLength(0)
+    store.putSessionDeltas('server', [session('a'), session('new')])
+    store.backfillSearchIndexBatch()
+    expect(store.searchEvents('server', 'a', 'haystack')).toHaveLength(1)
+    expect(store.session('server', 'new')).toEqual(session('new'))
+  })
+
   it('atomically invalidates only upgraded-server verification while preserving data and rollback', () => {
     const value = cache()
     const database = cacheDatabase(value)

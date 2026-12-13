@@ -737,6 +737,9 @@ async fn create_session(
                 .remember_folder(s.folder.as_deref());
                 Ok(s)
             }
+            Err(e) if e.is::<agentsdock_core::storage::SessionIdConflict>() => {
+                Err(ApiError::detail(StatusCode::CONFLICT, e.to_string()).into_response())
+            }
             Err(e) => Err(ApiError::detail(StatusCode::BAD_REQUEST, e.to_string()).into_response()),
         }
     })
@@ -1007,13 +1010,13 @@ async fn get_session(
         }
     }
     match tokio::task::spawn_blocking(move || -> Response {
-        let Ok(Some(mut session)) = store.get_session(&session_id) else {
+        let Ok(Some(session)) = store.timeline_session(&session_id) else {
             return ApiError::not_found().into_response();
         };
-        let latest_seq = session
-            .latest_event_seq
-            .max(store.max_event_seq(&session_id).unwrap_or(0));
-        session.latest_event_seq = latest_seq;
+        // Bound both reads to the committed session cursor. A later append must be delivered
+        // by the next delta or live stream, never paired with this snapshot's activity.
+        let latest_seq = session.latest_event_seq;
+        let before = Some(q.before.unwrap_or(i64::MAX).min(latest_seq.saturating_add(1)));
         let limit = q.limit.clamp(1, 1000);
         let filter = if q.compact {
             EventPageFilter::Compact
@@ -1029,11 +1032,11 @@ async fn get_session(
         // extra DB queries and payload bytes for them (pins has no consumer on this route at all).
         let include_files = q.after == 0 && !q.prefetch && !q.skeleton && !q.compact;
         if page_tail {
-            match store.load_events_page_raw_json_filtered(&session_id, q.before, limit, q.skeleton, filter) {
+            match store.load_events_page_raw_json_filtered(&session_id, before, limit, q.skeleton, filter) {
                 Ok(raw_events) => {
                     let raw_count = raw_events.len();
                     let window_count = store
-                        .count_events_window_filtered(&session_id, 0, q.before, filter)
+                        .count_events_window_filtered(&session_id, 0, before, filter)
                         .unwrap_or(raw_count);
                     let events_omitted_before = window_count.saturating_sub(raw_count);
                     let has_more = events_omitted_before > 0;
@@ -1118,11 +1121,11 @@ async fn get_session(
                 Err(e) => return ApiError::detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
             }
         }
-        match store.load_events_page_filtered(&session_id, q.after, q.before, limit, false, q.skeleton, filter) {
+        match store.load_events_page_filtered(&session_id, q.after, before, limit, false, q.skeleton, filter) {
             Ok(raw_events) => {
                 let raw_count = raw_events.len();
                 let window_count = store
-                    .count_events_window_filtered(&session_id, q.after, q.before, filter)
+                    .count_events_window_filtered(&session_id, q.after, before, filter)
                     .unwrap_or(raw_count);
                 let events_omitted_after = window_count.saturating_sub(raw_count);
                 let has_more = events_omitted_after > 0;
@@ -3079,6 +3082,7 @@ async fn session_summaries_ws(
         .collect();
     let expected_tok = store.has_auth_token().then(|| store.auth_token());
     let supported = [
+        "agentsdock-session-summaries-v4",
         "agentsdock-session-summaries-v3",
         "agentsdock-session-summaries-v2",
         "agentsdock-session-summaries-v1",
@@ -3102,7 +3106,17 @@ async fn session_summaries_ws(
         .or_else(|| select_ws_subprotocol(&headers, None, expected_tok));
     let send_folder_order = matches!(
         matched_version,
-        Some("agentsdock-session-summaries-v2" | "agentsdock-session-summaries-v3")
+        Some(
+            "agentsdock-session-summaries-v2"
+                | "agentsdock-session-summaries-v3"
+                | "agentsdock-session-summaries-v4"
+        )
+    );
+    // load-bearing: v1/v2/v3 clients close(1008) on unknown frame types; only v4+ clients
+    // explicitly negotiate `session_deleted` frames.
+    let send_session_deleted = matches!(
+        matched_version,
+        Some("agentsdock-session-summaries-v4")
     );
     let upgrade = match selected {
         Some(proto) => ws.protocols([proto]),
@@ -3110,8 +3124,7 @@ async fn session_summaries_ws(
     };
     upgrade.on_upgrade(move |mut socket| async move {
         let server_identity = store.server_identity().to_string();
-        let mut rx = store.subscribe_summaries();
-        let mut del_rx = store.subscribe_deletions();
+        let mut changes_rx = store.subscribe_session_changes();
         let mut folder_watch = store.event_bus().state().subscribe_folder_order();
         if send_folder_order {
             let sf = crate::surfaces_folders::SurfacesFoldersStore::new(
@@ -3161,34 +3174,10 @@ async fn session_summaries_ws(
                         break;
                     }
                 }
-                del = del_rx.recv() => {
-                    match del {
-                        Ok(session_id) => {
-                            let pkt = serde_json::json!({
-                                "type": "session_deleted",
-                                "server_identity": server_identity,
-                                "session_id": session_id,
-                            });
-                            if socket.send(Message::Text(pkt.to_string())).await.is_err() {
-                                break;
-                            }
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                            let pkt = serde_json::json!({
-                                "type": "session_deleted",
-                                "server_identity": server_identity,
-                            });
-                            if socket.send(Message::Text(pkt.to_string())).await.is_err() {
-                                break;
-                            }
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                    }
-                }
-                res = rx.recv() => {
+                res = changes_rx.recv() => {
                     match res {
-                        Ok(sess) => {
-                            if is_hidden_from_session_list(&sess) {
+                        Ok(crate::store::SessionChangeEvent::Summary(sess)) => {
+                            if is_hidden_from_session_list(&sess) || store.is_session_deleted_tombstone(&sess.id) {
                                 continue;
                             }
                             let summary = public_session_summary(&sess);
@@ -3201,17 +3190,50 @@ async fn session_summaries_ws(
                                 break;
                             }
                         }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                            if let Ok(all) = store.list_sessions_summary() {
-                                for summary in all {
-                                    let pkt = serde_json::json!({
-                                        "type": "session_summary",
-                                        "server_identity": server_identity,
-                                        "session": summary
-                                    });
-                                    if socket.send(Message::Text(pkt.to_string())).await.is_err() {
-                                        return;
-                                    }
+                        Ok(crate::store::SessionChangeEvent::Deleted(session_id)) => {
+                            if !send_session_deleted {
+                                continue;
+                            }
+                            let pkt = serde_json::json!({
+                                "type": "session_deleted",
+                                "server_identity": server_identity,
+                                "session_id": session_id,
+                            });
+                            if socket.send(Message::Text(pkt.to_string())).await.is_err() {
+                                break;
+                            }
+                        }
+                        Ok(crate::store::SessionChangeEvent::Reordered(_))
+                        | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            // The id-less v4 packet requests a full reconcile. Older clients
+                            // only understand individual summaries.
+                            if send_session_deleted {
+                                let pkt = serde_json::json!({
+                                    "type": "session_deleted",
+                                    "server_identity": server_identity,
+                                });
+                                if socket.send(Message::Text(pkt.to_string())).await.is_err() {
+                                    return;
+                                }
+                                continue;
+                            }
+                            let since = match res {
+                                Ok(crate::store::SessionChangeEvent::Reordered(lsn)) => lsn,
+                                _ => 0,
+                            };
+                            let source = store.clone();
+                            let Ok(Ok(all)) = tokio::task::spawn_blocking(move || source.list_sessions_summary()).await else { break };
+                            for summary in all {
+                                if summary.global_lsn < since || store.is_session_deleted_tombstone(&summary.id) {
+                                    continue;
+                                }
+                                let pkt = serde_json::json!({
+                                    "type": "session_summary",
+                                    "server_identity": server_identity,
+                                    "session": summary
+                                });
+                                if socket.send(Message::Text(pkt.to_string())).await.is_err() {
+                                    return;
                                 }
                             }
                         }
@@ -3228,6 +3250,66 @@ async fn session_summaries_ws(
 mod tests {
     use super::*;
     use axum::body::to_bytes;
+
+    #[tokio::test]
+    async fn get_session_reflects_terminal_event_before_provider_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ServerStore::open_isolated(
+            dir.path().join("s.db").to_str().unwrap(), "test".into(), "tok".into(),
+        ).unwrap());
+        let sess = store.create_session(None, "activity".into(), Backend::Codex, None, None, None, None).unwrap();
+        let (cancel, _rx) = tokio::sync::oneshot::channel();
+        store.register_active_run(&sess.id, "run", cancel);
+        for kind in ["turn_started", "turn_finished"] {
+            store.append_event(&sess.id, Event {
+                event_type: kind.into(), run_id: Some("run".into()), ..Default::default()
+            }, 4096).unwrap();
+        }
+        for after in [0, 1] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer tok"));
+            let response = get_session(
+                State(store.clone()), headers, Path(sess.id.clone()),
+                Query(SessionPageQuery { after, limit: 10, ..Default::default() }),
+            ).await;
+            let body: serde_json::Value = serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
+            assert_eq!(body["events"].as_array().unwrap().last().unwrap()["type"], "turn_finished");
+            assert_eq!(body["session"]["running"], false);
+            assert_eq!(body["latest_seq"], 2);
+        }
+        assert!(store.is_session_running(&sess.id));
+        assert!(!store.list_sessions_summary().unwrap()[0].running);
+        let delta = store.list_sessions_summary_json_since_lsn(1).unwrap();
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&delta[0]).unwrap()["running"], false);
+        store.finish_active_run(&sess.id, "run");
+        assert!(!store.list_sessions().unwrap()[0].running);
+    }
+
+    #[tokio::test]
+    async fn session_id_cannot_overwrite_a_chat_or_reuse_a_persisted_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("s.db");
+        let open = || Arc::new(ServerStore::open_isolated(db.to_str().unwrap(), "test".into(), "tok".into()).unwrap());
+        let store = open();
+        let create = |store| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer tok"));
+            create_session(State(store), headers, Json(serde_json::from_value(serde_json::json!({
+                "id":"sess_reserved","title":"existing","backend":"codex","cwd":dir.path()
+            })).unwrap()))
+        };
+        assert!(create(store.clone()).await.status().is_success());
+        let before = store.global_lsn();
+        assert_eq!(create(store.clone()).await.status(), StatusCode::CONFLICT);
+        assert_eq!(store.global_lsn(), before);
+        store.delete_session("sess_reserved").unwrap();
+        assert_eq!(create(store.clone()).await.status(), StatusCode::CONFLICT);
+        drop(store);
+        let reopened = open();
+        assert_eq!(create(reopened.clone()).await.status(), StatusCode::CONFLICT);
+        assert!(reopened.list_sessions_since_lsn(before).unwrap().is_empty());
+        assert_eq!(reopened.deleted_sessions_since_lsn(before), ["sess_reserved"]);
+    }
 
     #[tokio::test]
     async fn get_session_reports_exact_omitted_counts_for_tail_and_delta_overflow() {
@@ -3518,18 +3600,32 @@ mod tests {
             );
         }
 
-        // 7. DELETE /api/sessions/:id broadcasts `session_deleted` over /api/session-summaries/events and returns 200 then 404 JSON
+        // 7. DELETE /api/sessions/:id broadcasts `session_deleted` ONLY to v4 clients (preserving v2/v3 compat),
+        // never emits a stale pre-delete summary after deletion, and returns 200 then 404 JSON.
         let mut del_rx = store.subscribe_deletions();
-        let ws_url = format!("ws://{addr}/api/session-summaries/events?token={tok}");
-        let mut ws_req = tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(ws_url).unwrap();
-        ws_req.headers_mut().insert(
+        let ws_url_v4 = format!("ws://{addr}/api/session-summaries/events?token={tok}");
+        let mut ws_req_v4 = tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(ws_url_v4).unwrap();
+        ws_req_v4.headers_mut().insert(
             "Sec-WebSocket-Protocol",
-            axum::http::HeaderValue::from_static("agentsdock-session-summaries-v2"),
+            axum::http::HeaderValue::from_static("agentsdock-session-summaries-v4"),
         );
-        let (mut sum_ws, _) = tokio_tungstenite::connect_async(ws_req).await.unwrap();
-        // Consume initial folder_order frame.
+        let (mut sum_ws, _) = tokio_tungstenite::connect_async(ws_req_v4).await.unwrap();
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), futures_util::StreamExt::next(&mut sum_ws)).await;
 
+        let ws_url_v3 = format!("ws://{addr}/api/session-summaries/events?token={tok}");
+        let mut ws_req_v3 = tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(ws_url_v3).unwrap();
+        ws_req_v3.headers_mut().insert(
+            "Sec-WebSocket-Protocol",
+            axum::http::HeaderValue::from_static("agentsdock-session-summaries-v3"),
+        );
+        let (mut sum_ws_v3, _) = tokio_tungstenite::connect_async(ws_req_v3).await.unwrap();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), futures_util::StreamExt::next(&mut sum_ws_v3)).await;
+
+        // Enqueue a title update immediately followed by DELETE so both enter the stream before reading.
+        let renamed = client.patch(format!("{base}/api/sessions/{sid}")).header("Authorization", &auth_hdr)
+            .json(&serde_json::json!({"title": "About To Delete"})).send().await.unwrap();
+        assert_eq!(renamed.status(), StatusCode::OK);
+        assert_eq!(renamed.json::<serde_json::Value>().await.unwrap()["session"]["title"], "About To Delete");
         let del1 = client.delete(format!("{base}/api/sessions/{sid}")).header("Authorization", &auth_hdr).send().await.unwrap();
         assert_eq!(del1.status(), StatusCode::OK);
         assert_eq!(del_rx.try_recv().unwrap(), sid.as_str());
@@ -3546,6 +3642,21 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(ws_pkt["session_id"], sid.as_str());
+        // No stale summary for the deleted session may follow `session_deleted`.
+        let post_del_v4 = tokio::time::timeout(
+            std::time::Duration::from_millis(120),
+            futures_util::StreamExt::next(&mut sum_ws),
+        )
+        .await;
+        assert!(post_del_v4.is_err(), "stale summary must never follow session_deleted");
+        // v3 client must NOT receive `session_deleted`.
+        let post_del_v3 = tokio::time::timeout(std::time::Duration::from_millis(120), async {
+            while let Some(Ok(tokio_tungstenite::tungstenite::Message::Text(txt))) = futures_util::StreamExt::next(&mut sum_ws_v3).await {
+                let packet: serde_json::Value = serde_json::from_str(&txt).unwrap();
+                assert_ne!(packet["type"], "session_deleted");
+            }
+        }).await;
+        assert!(post_del_v3.is_err(), "v3 stream must remain open");
 
         let del2 = client.delete(format!("{base}/api/sessions/{sid}")).header("Authorization", &auth_hdr).send().await.unwrap();
         assert_eq!(del2.status(), StatusCode::NOT_FOUND);

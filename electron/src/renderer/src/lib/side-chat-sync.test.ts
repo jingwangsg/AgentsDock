@@ -458,4 +458,25 @@ describe('server-owned side chat', () => {
     await vi.waitFor(() => expect(controller.snapshot(scope, session.id).clearing).toBe(false))
     expect(controller.snapshot(scope, session.id)).toMatchObject({ sideChatId: 'side-b', revision: 5, exchanges: [] })
   })
+
+  it('releases clearing lock even when a newer GET rev3 arrives before clear rev2 resolves (R1-11)', async () => {
+    const { api, controller } = fixture()
+    api.read.mockResolvedValueOnce(chat(1, {}))
+    await controller.refresh(scope, session.id)
+
+    const cleared = deferred<SyncedSideChat>()
+    api.clear.mockReturnValueOnce(cleared.promise)
+    controller.clear(scope, session.id)
+    expect(controller.snapshot(scope, session.id).clearing).toBe(true)
+
+    // Concurrent GET rev3 lands while clear is in flight.
+    api.read.mockResolvedValueOnce(chat(3, { question: 'Newer from another tab' }, 'side-c'))
+    await controller.refresh(scope, session.id)
+    expect(controller.snapshot(scope, session.id)).toMatchObject({ revision: 3, sideChatId: 'side-c', clearing: true })
+
+    // Clear returns older rev2 -> applySynced preserves rev3 AND clearing must still flip back to false.
+    cleared.resolve(chat(2, undefined, 'side-b'))
+    await vi.waitFor(() => expect(controller.snapshot(scope, session.id).clearing).toBe(false))
+    expect(controller.snapshot(scope, session.id)).toMatchObject({ revision: 3, sideChatId: 'side-c', clearing: false })
+  })
 })

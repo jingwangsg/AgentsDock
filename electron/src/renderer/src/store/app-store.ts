@@ -2877,8 +2877,9 @@ export const useAppStore = create<AppState>((set, get) => ({
         await window.agentsDock.sessions.remove(sessionId)
       } catch (error) {
         // Reconcile locally when the server reports the chat is already gone (404 Not Found),
-        // rather than stranding a deleted ghost row in the sidebar behind a repeating error toast.
-        if (!/^(?:not found|session not found)$/i.test(errorMessage(error).trim())) throw error
+        // stripping Electron's IPC wrapper prefix without ever matching route/proxy 404 errors.
+        const cleaned = errorMessage(error).replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/i, '').trim()
+        if (!/^(?:not found|session not found)$/i.test(cleaned)) throw error
       }
       if (!profileScopeMatches(scope, get())) return false
       const sessions = get().sessions.filter(session => session.id !== sessionId)

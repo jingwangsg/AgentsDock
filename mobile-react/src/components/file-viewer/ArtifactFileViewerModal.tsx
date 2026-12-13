@@ -31,7 +31,8 @@ import {
 import { dismissAppKeyboard } from '../../lib/app-keyboard'
 import { createDownloadSpeedTracker, type DownloadProgress } from '../../lib/download-progress'
 import { readFileWithRetry } from '../../lib/file-read-retry'
-import { inferredMobileFileContentType, mobileFileViewerKind, mobileFileViewerLayout, workspaceRelativeSourcePath, type MobileFileViewerKind, type MobileFileViewerLayout } from '../../lib/file-viewer'
+import { decodeUtf8, sliceUtf8Prefix } from '../../lib/utf8'
+import { inferredMobileFileContentType, mobileFileViewerKind, mobileFileViewerLayout, PDF_PREVIEW_MAX_BYTES, workspaceRelativeSourcePath, type MobileFileViewerKind, type MobileFileViewerLayout } from '../../lib/file-viewer'
 import { fullscreenModalPadding, type FullscreenSafeAreaInsets } from '../../lib/fullscreen-modal-layout'
 import { filesNewestFirst, formatBytes } from '../../lib/format'
 import { attachmentCacheKey, capturedConnectionIsCurrent, client, useAppStore } from '../../store/useAppStore'
@@ -610,12 +611,14 @@ async function readBoundedCachedText(file: File, limit: number, totalSize: numbe
   if (!truncated) {
     return { content: (await file.text()).replace(/^\uFEFF/, ''), truncated: false }
   }
+  // Yield a turn before synchronous FileHandle.readBytes so the loading view paints first on cache hits.
+  await new Promise<void>(resolve => setTimeout(resolve, 0))
   const openable = file as unknown as { open?: () => { readBytes: (length: number) => Uint8Array; close: () => void } }
   if (typeof openable.open === 'function') {
     const handle = openable.open()
     try {
       const bytes = handle.readBytes(limit)
-      return { content: new TextDecoder('utf-8').decode(bytes).replace(/^\uFEFF/, ''), truncated: true }
+      return { content: decodeUtf8(bytes).replace(/^\uFEFF/, ''), truncated: true }
     } finally {
       try { handle.close() } catch { /* ignore */ }
     }
@@ -624,19 +627,15 @@ async function readBoundedCachedText(file: File, limit: number, totalSize: numbe
   return { content: sliceUtf8Prefix(full, limit), truncated: true }
 }
 
-function sliceUtf8Prefix(value: string, maxBytes: number): string {
-  const encoded = new TextEncoder().encode(value)
-  if (encoded.byteLength <= maxBytes) return value
-  return new TextDecoder('utf-8').decode(encoded.subarray(0, maxBytes))
-}
-
 function workspaceMediaPreviewAllowed(info: WorkspaceInfo | null, file: AgentFile, kind: MobileFileViewerKind): boolean {
   if (!info || (kind !== 'image' && kind !== 'pdf')) return false
   if (typeof file.size === 'number' && typeof info.max_preview_file_bytes === 'number' && file.size > info.max_preview_file_bytes) return false
   const recordedType = file.content_type?.split(';', 1)[0].trim().toLocaleLowerCase()
-  const contentType = recordedType && recordedType !== 'application/octet-stream' && recordedType !== 'binary/octet-stream'
-    ? recordedType
-    : inferredMobileFileContentType(file.filename).toLocaleLowerCase()
+  const contentType = kind === 'pdf'
+    ? 'application/pdf'
+    : recordedType && recordedType !== 'application/octet-stream' && recordedType !== 'binary/octet-stream'
+      ? recordedType
+      : inferredMobileFileContentType(file.filename).toLocaleLowerCase()
   const advertised = info.preview_media_types
   if (!advertised?.length) return contentType.startsWith('image/') || contentType === 'application/pdf'
   return advertised.some(value => {
@@ -645,10 +644,17 @@ function workspaceMediaPreviewAllowed(info: WorkspaceInfo | null, file: AgentFil
   })
 }
 
+const PDF_PREVIEW_LIMIT_ERROR = `This PDF is larger than the ${PDF_PREVIEW_MAX_BYTES / (1024 * 1024)} MiB in-app preview limit.`
+
 function artifactAutomaticPreviewAllowed(file: AgentFile, kind: MobileFileViewerKind, layout: MobileFileViewerLayout): boolean {
   if (kind !== 'image' && kind !== 'pdf') return true
+  if (kind === 'pdf') {
+    // Unknown-size PDFs are still safe to preview because downloadWithNativeProgress bounds them at PDF_PREVIEW_MAX_BYTES.
+    if (typeof file.size !== 'number' || !Number.isFinite(file.size) || file.size < 0) return true
+    return file.size <= PDF_PREVIEW_MAX_BYTES
+  }
   if (typeof file.size !== 'number' || !Number.isFinite(file.size) || file.size < 0) return false
-  const limit = kind === 'image' && layout === 'phone' ? 40 * 1024 * 1024 : 100 * 1024 * 1024
+  const limit = layout === 'phone' ? 40 * 1024 * 1024 : 100 * 1024 * 1024
   return file.size <= limit
 }
 
@@ -667,12 +673,18 @@ async function downloadWorkspaceArtifactPreview(
     headers: () => connection.client.authHeaders(),
     destination,
     expectedBytes: typeof file.size === 'number' && file.size > 0 ? file.size : null,
+    maxBytes: PDF_PREVIEW_MAX_BYTES,
+    limitError: PDF_PREVIEW_LIMIT_ERROR,
     signal: options?.signal,
     onProgress: options?.onProgress,
     isCurrent: () => artifactConnectionIsCurrent(connection),
     assertScope: () => assertArtifactFileScope(file, connection),
     label: `Opening ${file.filename}…`,
   })
+  if (downloaded.size != null && downloaded.size > PDF_PREVIEW_MAX_BYTES) {
+    safeDeleteFile(downloaded)
+    throw new Error(PDF_PREVIEW_LIMIT_ERROR)
+  }
   return downloaded.uri
 }
 
@@ -683,9 +695,14 @@ async function downloadArtifactToCache(
   options?: FilePreviewLoadOptions,
 ): Promise<string> {
   assertArtifactFileScope(file, connection)
+  const isPdf = forcedExtension.replace(/^\.+/, '').toLocaleLowerCase() === 'pdf'
   const destination = artifactCacheFile(file, connection, forcedExtension)
   const expected = typeof file.size === 'number' && Number.isSafeInteger(file.size) && file.size >= 0 ? file.size : null
   if (destination.exists && (expected == null || destination.size === expected)) {
+    if (isPdf && destination.size != null && destination.size > PDF_PREVIEW_MAX_BYTES) {
+      safeDeleteFile(destination)
+      throw new Error(PDF_PREVIEW_LIMIT_ERROR)
+    }
     if (!artifactConnectionIsCurrent(connection)) throw new Error('The active server or chat changed while opening this file.')
     return destination.uri
   }
@@ -695,6 +712,8 @@ async function downloadArtifactToCache(
     headers: () => connection.client.authHeaders(),
     destination,
     expectedBytes: expected,
+    maxBytes: isPdf ? PDF_PREVIEW_MAX_BYTES : undefined,
+    limitError: isPdf ? PDF_PREVIEW_LIMIT_ERROR : undefined,
     signal: options?.signal,
     onProgress: options?.onProgress,
     isCurrent: () => artifactConnectionIsCurrent(connection),
@@ -706,6 +725,10 @@ async function downloadArtifactToCache(
     safeDeleteFile(downloaded)
     throw new Error('The downloaded file did not match the server metadata.')
   }
+  if (isPdf && downloaded.size > PDF_PREVIEW_MAX_BYTES) {
+    safeDeleteFile(downloaded)
+    throw new Error(PDF_PREVIEW_LIMIT_ERROR)
+  }
   return downloaded.uri
 }
 
@@ -715,6 +738,7 @@ async function downloadWithNativeProgress(config: {
   destination: File
   expectedBytes: number | null
   maxBytes?: number
+  limitError?: string
   signal?: AbortSignal
   onProgress?: (progress: DownloadProgress) => void
   isCurrent: () => boolean
@@ -758,7 +782,7 @@ async function downloadWithNativeProgress(config: {
       })
     } catch (cause) {
       safeDeleteFile(config.destination)
-      if (exceededLimit) throw new Error('The text preview response exceeded its memory limit.')
+      if (exceededLimit) throw new Error(config.limitError ?? 'The text preview response exceeded its memory limit.')
       throw cause
     } finally {
       config.signal?.removeEventListener('abort', abortAttempt)

@@ -4499,17 +4499,22 @@ describe('AgentServerClient emergency contact bridge', () => {
     vi.stubGlobal('WebSocket', FakeWebSocket)
     const received: Session[] = []
     const states: Array<{ connected: boolean; error?: string }> = []
+    const deletedIds: Array<string | undefined> = []
     const client = new AgentServerClient('https://example.test:7850', 'stream-secret')
     const stop = client.sessionSummaryStream(
       'server-expected',
       session => received.push(session),
       (connected, error) => states.push({ connected, error }),
-      vi.fn()
+      vi.fn(),
+      vi.fn(),
+      vi.fn(),
+      sessionId => deletedIds.push(sessionId)
     )
     const socket = FakeWebSocket.instances[0]
     expect(socket.url.pathname).toBe('/api/session-summaries/events')
     expect(socket.url.searchParams.get('token')).toBeNull()
     expect(socket.protocols).toEqual([
+      'agentsdock-session-summaries-v4',
       'agentsdock-session-summaries-v3',
       'agentsdock-session-summaries-v2',
       'agentsdock-session-summaries-v1',
@@ -4517,11 +4522,17 @@ describe('AgentServerClient emergency contact bridge', () => {
     ])
     const row: Session = { id: 'bg', title: 'Background', backend: 'claude', latest_agent_event_type: 'turn_finished', latest_agent_event_seq: 9 }
     socket.emit('open')
+    // A new Rust server hasn't persisted a shared folder order yet.
+    socket.emit('message', JSON.stringify({ type: 'folder_order', server_identity: 'server-expected', order: null, revision: 0 }))
+    expect(socket.closed).toBe(false)
     socket.emit('message', JSON.stringify({ type: 'session_summary', server_identity: 'server-expected', session: row }))
+    socket.emit('message', JSON.stringify({ type: 'session_deleted', server_identity: 'server-expected', session_id: 'gone-1' }))
+    socket.emit('message', JSON.stringify({ type: 'session_deleted', server_identity: 'server-expected' }))
     socket.emit('message', JSON.stringify({ type: 'group_chat_summary', server_identity: 'server-expected', group: { id: 'grp-1', title: 'Team' } }))
     socket.emit('message', JSON.stringify({ type: 'group_chat_deleted', server_identity: 'server-expected', group_id: 'grp-1' }))
     socket.emit('message', JSON.stringify({ type: 'session_summary', server_identity: 'server-expected', session: { id: 'x' } }))
     expect(received).toEqual([row])
+    expect(deletedIds).toEqual(['gone-1', undefined])
     expect(states).toEqual([
       { connected: true, error: undefined },
       { connected: false, error: 'Session summary stream sent an invalid update' }

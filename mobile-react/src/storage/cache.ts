@@ -4,6 +4,7 @@ import { rustCoreAvailable, rustEngineDispatchAsync } from 'agentsdock-rust-core
 import type {
   PinnedItem,
   QueuedTurn,
+  RuntimeCatalog,
   Session,
   Snapshot,
   StoredProfileSettings,
@@ -431,6 +432,28 @@ async function drainWorkspaceWrites(key: string, state: WorkspaceWriteState): Pr
   if (workspaceWrites.get(key) === state) workspaceWrites.delete(key)
 }
 
+export async function loadCachedModelChoices(namespace: string): Promise<RuntimeCatalog | null> {
+  try {
+    const raw = await AsyncStorage.getItem(`agentsdock.react.models.${namespaceSegment(namespace)}`)
+    if (!raw) return null
+    const catalog = JSON.parse(raw) as RuntimeCatalog
+    for (const entry of Object.values(catalog.backends)) {
+      if (!Array.isArray(entry.models) || !Array.isArray(entry.efforts)) return null
+      if (![...entry.models, ...entry.efforts].every(row => typeof row.value === 'string' && typeof row.label === 'string')) return null
+    }
+    return catalog
+  } catch { return null }
+}
+
+export async function saveCachedModelChoices(namespace: string, runtime: RuntimeCatalog): Promise<void> {
+  // Saved options are for the picker only. Never restore provider readiness or authentication.
+  const backends: RuntimeCatalog['backends'] = {}
+  for (const [key, { models, efforts, model_efforts, default_model, default_effort }] of Object.entries(runtime.backends)) {
+    if (models?.some(row => row.value)) backends[key] = { models, efforts: efforts ?? [], model_efforts, default_model, default_effort }
+  }
+  await setItem(`agentsdock.react.models.${namespaceSegment(namespace)}`, JSON.stringify({ backends }))
+}
+
 export async function loadCachedSessions(cacheNamespace: string): Promise<Session[]> {
   try {
     const rustRaw = await rustGetPref(rustSessionsPrefKey(cacheNamespace))
@@ -551,12 +574,24 @@ async function drainSnapshotWrites(cacheNamespace: string, state: SnapshotWriteS
     if (!first) break
     const [sessionId, entry] = first
     state.pending.delete(sessionId)
+    if (entry.snapshot) {
+      try {
+        await writeSnapshot(cacheNamespace, entry.snapshot)
+        entry.completion.resolve()
+      } catch (error) { entry.completion.reject(error) }
+      continue
+    }
+    const deletions = [entry]
+    for (const [id, next] of state.pending) {
+      if (next.snapshot) break
+      deletions.push(next)
+      state.pending.delete(id)
+    }
     try {
-      if (entry.snapshot) await writeSnapshot(cacheNamespace, entry.snapshot)
-      else await deleteSnapshot(cacheNamespace, entry.sessionId)
-      entry.completion.resolve()
+      await deleteSnapshots(cacheNamespace, new Set(deletions.map(item => item.sessionId)))
+      for (const item of deletions) item.completion.resolve()
     } catch (error) {
-      entry.completion.reject(error)
+      for (const item of deletions) item.completion.reject(error)
     }
   }
   state.running = false
@@ -633,20 +668,20 @@ export function removeSnapshot(cacheNamespace: string, sessionId: string): Promi
   state.pending.set(sessionId, { sessionId, snapshot: null, completion })
   if (!state.running) {
     state.running = true
-    void drainSnapshotWrites(namespace, state)
+    queueMicrotask(() => void drainSnapshotWrites(namespace, state))
   }
   return completion.promise
 }
 
-async function deleteSnapshot(cacheNamespace: string, sessionId: string): Promise<void> {
-  await rustDeletePref(rustSnapshotPrefKey(cacheNamespace, sessionId))
-  await AsyncStorage.removeItem(snapshotKey(cacheNamespace, sessionId))
+async function deleteSnapshots(cacheNamespace: string, removed: Set<string>): Promise<void> {
+  await Promise.all(Array.from(removed, id => rustDeletePref(rustSnapshotPrefKey(cacheNamespace, id))))
+  await AsyncStorage.multiRemove(Array.from(removed, id => snapshotKey(cacheNamespace, id)))
   let recent: string[] = []
   try {
     const parsed = JSON.parse(await AsyncStorage.getItem(recentKey(cacheNamespace)) ?? '[]') as unknown
     if (Array.isArray(parsed)) recent = parsed.filter((value): value is string => typeof value === 'string')
   } catch { /* reset */ }
-  await setItem(recentKey(cacheNamespace), JSON.stringify(recent.filter(id => id !== sessionId)))
+  await setItem(recentKey(cacheNamespace), JSON.stringify(recent.filter(id => !removed.has(id))))
 }
 
 export async function loadPins(cacheNamespace: string): Promise<PinnedItem[]> {

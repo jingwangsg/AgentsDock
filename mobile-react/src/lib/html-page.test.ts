@@ -8,8 +8,10 @@ const shellPolicy = policyOf(readFileSync('../server/canvas_runtime/shell.html',
 assert.ok(shellPolicy.includes('script-src data:'), 'the Canvas shell states its policy')
 assert.equal(
   policyOf(buildHtmlPage('')),
-  shellPolicy.replace('script-src data:', "script-src 'unsafe-inline'"),
-  'an HTML file gets the Canvas policy, with its own inline script in place of data: script',
+  shellPolicy
+    .replace('script-src data:', "script-src 'unsafe-inline'")
+    .replace('img-src data: blob:;', 'img-src data: blob:; media-src data: blob:;'),
+  'an HTML file gets the Canvas policy, with inline script and embedded data:/blob: media allowed',
 )
 
 const meta = buildHtmlPage('')

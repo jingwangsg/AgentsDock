@@ -934,6 +934,7 @@ sys.exit(7)
             {
                 "type": sensitive_unknown_payload,
                 "subtype": sensitive_unknown_payload,
+                "text": "approval required",
                 "session_id": "cursor-sess-test",
                 sensitive_unknown_payload: sensitive_unknown_payload,
             },
@@ -951,6 +952,34 @@ sys.exit(7)
         error = next(event for event in events if event["type"] == "error")
         self.assertIn("unsupported stream-json", error["message"])
         self.assertNotIn(sensitive_unknown_payload, json.dumps(error))
+
+    async def test_astra_compound_call_id_pairs_a_read_without_interpreting_its_contents(self) -> None:
+        native_id = "call_" + "429a" * 8 + "\nfc_" + "b" * 54
+        read = {"args": {"path": "a.txt"}}
+        events = await self._run_script(_event_script([
+            _init_event(),
+            {"type": "tool_call", "subtype": "started", "call_id": native_id, "session_id": "cursor-sess-test",
+             "tool_call": {"toolCallId": native_id, "readToolCall": read}},
+            {"type": "tool_call", "subtype": "completed", "call_id": native_id, "session_id": "cursor-sess-test",
+             "tool_call": {"toolCallId": native_id,
+                           "readToolCall": {**read, "result": {"success": {"content": "approval required"}}}}},
+            _result_event("read complete"),
+        ]))
+        self.assertFalse(events[-1]["is_error"])
+        self.assertEqual([e["type"] for e in events if e["type"].startswith("tool_")], ["tool_started", "tool_finished"])
+        expected_id = native_id.replace("\n", ":")
+        self.assertEqual(next(e["tool"]["id"] for e in events if e["type"] == "tool_started"), expected_id)
+        self.assertEqual(next(e["tool_id"] for e in events if e["type"] == "tool_finished"), expected_id)
+
+    async def test_explicit_approval_request_does_not_continue_headless(self) -> None:
+        events = await self._run_script(_event_script([
+            _init_event(),
+            {"type": "permission_request", "session_id": "cursor-sess-test", "message": "private command"},
+            _result_event("ignored"),
+        ]))
+        self.assertTrue(events[-1]["is_error"])
+        self.assertIn("interactive approval", next(e["message"] for e in events if e["type"] == "error"))
+        self.assertNotIn("private command", json.dumps(events))
 
     async def test_invalid_outer_tool_id_uses_valid_nested_id(self) -> None:
         nested_call_id = "Shell_0_mailbox-wake"
@@ -3890,9 +3919,14 @@ print({last!r}, flush=True)
             ))
             run_id = admitted["run_id"]
             after = set(agent_server.SESSION_TURN_TASKS.get(self.session_id) or ())
-            created = list(after - before) or [t for t in after if not t.done()]
-            self.assertTrue(created)
-            return run_id, created[-1]
+            # The previous run's queue promotion can register at the same time.
+            # Cancelling that task leaves the provider alive during the next send.
+            owners = [
+                task for task in after - before
+                if task.get_coro().cr_code is agent_server.supervise_provider_turn_task.__code__
+            ]
+            self.assertEqual(len(owners), 1)
+            return run_id, owners[0]
 
         # Ending 1 (S1): Forced Stop cancelling the REAL supervise_provider_turn_task (where reconcile_provider_task_exit
         # clears ACTIVE first so hard_terminalize_active_stop returns at `if not still_owned`).

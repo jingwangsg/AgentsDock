@@ -259,6 +259,24 @@ pub struct StopActiveRunOutcome {
     pub interrupted_run_id: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub enum SessionChangeEvent {
+    Summary(Session),
+    Reordered(u64),
+    Deleted(String),
+}
+
+pub(crate) enum SessionOrder<'a> {
+    Legacy(&'a BTreeMap<String, i64>),
+    Move {
+        id: &'a str,
+        target_id: Option<&'a str>,
+        after: bool,
+        direction: Option<&'a str>,
+        folder: Option<&'a str>,
+    },
+}
+
 pub struct ServerStore {
     #[cfg(unix)]
     pub(crate) ssh_worker: Option<crate::remote_servers_api::SshWorker>,
@@ -330,6 +348,7 @@ pub struct ServerStore {
     reasoning_stream_revision: AtomicU64,
     summary_tx: broadcast::Sender<Session>,
     deleted_tx: broadcast::Sender<String>,
+    session_change_tx: broadcast::Sender<SessionChangeEvent>,
 }
 
 #[derive(Debug, Clone)]
@@ -355,11 +374,24 @@ pub struct RewindOutcome {
 
 impl ServerStore {
     pub fn open(db_path: &str, server_name: String, auth_token: String) -> Result<Self> {
-        Self::open_with_resume_interrupted(
+        Self::open_with_options(
             db_path,
             server_name,
             auth_token,
             resume_interrupted_turns_from_env(),
+            true,
+        )
+    }
+
+    /// Opens an isolated store without attaching an external `AGENTSDOCK_SSH_WORKER_DIR`
+    /// manager socket from the ambient host environment (for deterministic in-process tests).
+    pub fn open_isolated(db_path: &str, server_name: String, auth_token: String) -> Result<Self> {
+        Self::open_with_options(
+            db_path,
+            server_name,
+            auth_token,
+            false,
+            false,
         )
     }
 
@@ -368,6 +400,22 @@ impl ServerStore {
         server_name: String,
         auth_token: String,
         resume_interrupted_turns: bool,
+    ) -> Result<Self> {
+        Self::open_with_options(
+            db_path,
+            server_name,
+            auth_token,
+            resume_interrupted_turns,
+            true,
+        )
+    }
+
+    fn open_with_options(
+        db_path: &str,
+        server_name: String,
+        auth_token: String,
+        resume_interrupted_turns: bool,
+        load_ssh_worker_from_env: bool,
     ) -> Result<Self> {
         let local = LocalStore::open(db_path)?;
         let (db_path_opt, state_dir) = if db_path == ":memory:" {
@@ -406,6 +454,7 @@ impl ServerStore {
             .unwrap_or(1);
         let (summary_tx, _) = broadcast::channel(256);
         let (deleted_tx, _) = broadcast::channel(256);
+        let (session_change_tx, _) = broadcast::channel(512);
 
         // Recover any stale `running: true` left behind by a previous process crash/restart,
         // emitting a durable `turn_stopped` marker (`recovered_after_restart: true`) atomically via
@@ -549,7 +598,11 @@ impl ServerStore {
 
         Ok(Self {
             #[cfg(unix)]
-            ssh_worker: crate::remote_servers_api::SshWorker::from_env(),
+            ssh_worker: if load_ssh_worker_from_env {
+                crate::remote_servers_api::SshWorker::from_env()
+            } else {
+                None
+            },
             local,
             db_path: db_path_opt,
             state_dir,
@@ -593,6 +646,7 @@ impl ServerStore {
             reasoning_stream_revision: AtomicU64::new(0),
             summary_tx,
             deleted_tx,
+            session_change_tx,
         })
     }
 
@@ -816,6 +870,8 @@ impl ServerStore {
     }
 
     fn bump_lsn(&self) -> u64 {
+        // Order and delete transactions reserve their next LSN until SQLite commits.
+        let _guard = self.append_lock.lock();
         let next = self.allocate_lsn();
         self.invalidate_cache_and_persist_lsn(next);
         next
@@ -830,7 +886,7 @@ impl ServerStore {
         let res = self.local.import_legacy_state_dir(PROFILE_LOCAL, state_dir)?;
         *self.queued_counts.write() = load_queued_counts_from_disk(&self.state_dir);
         self.refresh_jobs_count();
-        self.bump_lsn();
+        self.invalidate_cache_and_persist_lsn(self.allocate_lsn());
         Ok(res)
     }
 
@@ -1620,12 +1676,13 @@ impl ServerStore {
         effort: Option<String>,
     ) -> Result<Session> {
         let _guard = self.append_lock.lock();
-        let lsn = self.allocate_lsn();
-        let now = Utc::now().to_rfc3339();
         let sid = id.unwrap_or_else(|| format!("sess_{}", &Uuid::new_v4().simple().to_string()[..16]));
         if self.deleting_sessions.lock().contains(&sid) {
             return Err(anyhow!("session is being deleted: {}", sid));
         }
+        self.local.check_new_session_id(PROFILE_LOCAL, &sid)?;
+        let lsn = self.allocate_lsn();
+        let now = Utc::now().to_rfc3339();
         let is_placeholder = crate::session_titles::is_placeholder_creation_title(&title);
         let resolved_title = if title.trim().is_empty() {
             "New chat".to_string()
@@ -1682,31 +1739,29 @@ impl ServerStore {
         };
         self.local.upsert_session(PROFILE_LOCAL, &sess)?;
         self.invalidate_cache_and_persist_lsn(lsn);
-        let _ = self.summary_tx.send(sess.clone());
+        self.broadcast_summary(sess.clone());
         drop(_guard);
         let _ = crate::canvas_api::provision_session_canvas_dir(&self.state_dir, &sess.id);
         Ok(sess)
     }
 
     fn ensure_sessions_cache(&self) -> Result<Arc<SessionsCacheEntry>> {
+        let cache = self.sessions_cache.read();
         let cur_lsn = self.global_lsn();
-        if let Some(ref entry) = *self.sessions_cache.read() {
+        if let Some(entry) = cache.as_ref() {
             if entry.lsn == cur_lsn {
                 return Ok(Arc::clone(entry));
             }
         }
-        let active_live: HashSet<String> = self.active_runs.lock().keys().cloned().collect();
+        // The runner can still own its admission slot after the terminal event committed.
+        // HTTP and QUIC must both cache the persisted flag paired with that event.
         let mut full: Vec<Session> = self
             .local
             .list_sessions(PROFILE_LOCAL)?
             .into_iter()
             .filter(|s| !is_hidden_from_session_list(s))
             .collect();
-        for s in &mut full {
-            if active_live.contains(&s.id) {
-                s.running = true;
-            }
-        }
+        drop(cache);
         full.sort_by(|a, b| {
             a.archived
                 .cmp(&b.archived)
@@ -1751,6 +1806,76 @@ impl ServerStore {
         Ok(entry)
     }
 
+    pub(crate) fn apply_session_order(&self, change: SessionOrder<'_>) -> Result<Option<Vec<Session>>> {
+        let _guard = self.append_lock.lock();
+        // session_orders.json is a one-time migration source. After a successful import or
+        // drag the DB owns the ranks, including later explicit sort_order patches.
+        if matches!(change, SessionOrder::Legacy(_))
+            && self.local.get_pref(PROFILE_LOCAL, "applied_session_order")?.is_some()
+        {
+            return Ok(None);
+        }
+        let mut sessions = self.local.list_sessions(PROFILE_LOCAL)?;
+        let mut moved = None;
+        if let SessionOrder::Move { id, target_id, after, direction, folder } = change {
+            sessions.retain(|s| !is_hidden_from_session_list(s));
+            sessions.sort_by(|a, b| a.sort_order.cmp(&b.sort_order)
+                .then_with(|| a.created_at.cmp(&b.created_at)).then_with(|| a.id.cmp(&b.id)));
+            let Some(idx) = sessions.iter().position(|s| s.id == id) else { return Ok(None) };
+            let mut item = sessions.remove(idx);
+            let dest = if let Some(target) = target_id {
+                let pos = sessions.iter().position(|s| s.id == target).unwrap_or(sessions.len());
+                (pos + usize::from(after)).min(sessions.len())
+            } else {
+                match direction {
+                    Some("up") => idx.saturating_sub(1),
+                    Some("down") => (idx + 1).min(sessions.len()),
+                    _ => idx,
+                }
+            };
+            if let Some(folder) = folder.map(str::trim).filter(|f| !f.is_empty() && Some(*f) != item.folder.as_deref()) {
+                item.folder = Some(folder.to_owned());
+                item.updated_at = Some(Utc::now().to_rfc3339());
+                moved = Some(dest);
+            }
+            sessions.insert(dest, item);
+        }
+        let next = self.global_lsn() + 1;
+        let mut changed = Vec::new();
+        for (i, session) in sessions.iter_mut().enumerate() {
+            let order = match change {
+                SessionOrder::Legacy(orders) => *orders.get(&session.id).unwrap_or(&session.sort_order),
+                SessionOrder::Move { .. } => (i as i64 + 1) * 10,
+            };
+            if session.sort_order != order || moved == Some(i) {
+                session.sort_order = order;
+                session.global_lsn = next;
+                changed.push(session.clone());
+            }
+        }
+        let orders: BTreeMap<_, _> = sessions.iter().map(|s| (&s.id, s.sort_order)).collect();
+        let signature = hex::encode(Sha256::digest(serde_json::to_vec(&orders)?));
+        if changed.is_empty() {
+            self.local.set_pref(PROFILE_LOCAL, "applied_session_order", &signature)?;
+        } else {
+            let mut cache = self.sessions_cache.write();
+            self.local.commit_session_order(PROFILE_LOCAL, &changed, next, &signature)?;
+            self.global_lsn.store(next, Ordering::Release);
+            *cache = None;
+            drop(cache);
+            self.invalidate_health_cache();
+            // Batch list subscribers once per drag, retaining individual rows for legacy listeners.
+            if self.summary_tx.receiver_count() != 0 {
+                for session in &changed {
+                    let _ = self.summary_tx.send(session.clone());
+                }
+            }
+            let _ = self.session_change_tx.send(SessionChangeEvent::Reordered(next));
+            self.event_bus.state().bump_summary();
+        }
+        Ok(Some(sessions))
+    }
+
     pub fn list_sessions(&self) -> Result<Vec<Session>> {
         Ok(self.ensure_sessions_cache()?.full.clone())
     }
@@ -1768,7 +1893,8 @@ impl ServerStore {
         &self,
     ) -> Option<(axum::body::Bytes, axum::body::Bytes, String)> {
         let cur_lsn = self.global_lsn();
-        let guard = self.sessions_cache.read();
+        // A busy cache must fall through to the blocking worker, not stall the HTTP runtime.
+        let guard = self.sessions_cache.try_read()?;
         let entry = guard.as_ref()?;
         (entry.lsn == cur_lsn).then(|| {
             (
@@ -1869,6 +1995,18 @@ impl ServerStore {
             out.push(safe);
         }
         Ok(out)
+    }
+
+    pub(crate) fn timeline_session(&self, session_id: &str) -> Result<Option<Session>> {
+        // A terminal event and its session row commit together. The provider can still be
+        // cleaning up, so the active-run overlay used for admission would report a stale busy flag.
+        let legacy_max = self.max_event_seq(session_id)?;
+        let mut session = self.local.get_session(PROFILE_LOCAL, session_id)?;
+        if let Some(s) = &mut session {
+            // Imported histories can have rows beyond the legacy metadata cursor.
+            s.latest_event_seq = s.latest_event_seq.max(legacy_max);
+        }
+        Ok(session)
     }
 
     pub fn get_session(&self, session_id: &str) -> Result<Option<Session>> {
@@ -2079,7 +2217,7 @@ impl ServerStore {
         }
         self.local.upsert_session(PROFILE_LOCAL, &sess)?;
         self.invalidate_cache_and_persist_lsn(lsn);
-        let _ = self.summary_tx.send(sess.clone());
+        self.broadcast_summary(sess.clone());
         if cancel_auto_title {
             crate::session_titles::cancel_generated_title(session_id);
         }
@@ -2146,7 +2284,7 @@ impl ServerStore {
         sess.global_lsn = lsn;
         self.local.upsert_session(PROFILE_LOCAL, &sess)?;
         self.invalidate_cache_and_persist_lsn(lsn);
-        let _ = self.summary_tx.send(sess);
+        self.broadcast_summary(sess);
         Ok(())
     }
 
@@ -2284,7 +2422,7 @@ impl ServerStore {
         sess.updated_at = Some(Utc::now().to_rfc3339());
         self.local.upsert_session(PROFILE_LOCAL, &sess)?;
         self.invalidate_cache_and_persist_lsn(lsn);
-        let _ = self.summary_tx.send(sess);
+        self.broadcast_summary(sess);
         Ok(true)
     }
 
@@ -2386,7 +2524,7 @@ impl ServerStore {
             )
         })?;
         self.invalidate_cache_and_persist_lsn(lsn);
-        let _ = self.summary_tx.send(sess);
+        self.broadcast_summary(sess);
         crate::session_titles::cancel_generated_title(session_id);
         Ok((clean, true))
     }
@@ -2418,7 +2556,7 @@ impl ServerStore {
         sess.global_lsn = lsn;
         self.local.upsert_session(PROFILE_LOCAL, &sess)?;
         self.invalidate_cache_and_persist_lsn(lsn);
-        let _ = self.summary_tx.send(sess.clone());
+        self.broadcast_summary(sess.clone());
         Ok(sess)
     }
 
@@ -2441,7 +2579,7 @@ impl ServerStore {
         sess.global_lsn = lsn;
         self.local.upsert_session(PROFILE_LOCAL, &sess)?;
         self.invalidate_cache_and_persist_lsn(lsn);
-        let _ = self.summary_tx.send(sess.clone());
+        self.broadcast_summary(sess.clone());
         Ok(sess)
     }
 
@@ -2461,16 +2599,17 @@ impl ServerStore {
             }
             crate::session_titles::cancel_generated_title(session_id);
             self.close_pty(session_id);
-            let removed = self.local.delete_session_checked(PROFILE_LOCAL, session_id)?;
+            let lsn = self.global_lsn() + 1;
+            let removed = self.local.delete_session_with_tombstone(PROFILE_LOCAL, session_id, lsn)?;
             self.event_hub.lock().remove(session_id);
             self.reasoning_streams.lock().remove(session_id);
             self.emergency_alert_counts.lock().remove(session_id);
             if !removed {
                 return Ok(false);
             }
-            let lsn = self.allocate_lsn();
-            let _ = self.local.record_deleted_session(PROFILE_LOCAL, session_id, lsn);
-            self.invalidate_cache_and_persist_lsn(lsn);
+            self.global_lsn.store(lsn, Ordering::Release);
+            *self.sessions_cache.write() = None;
+            self.invalidate_health_cache();
             let mut tombstones = self.deleted_sessions.lock();
             tombstones.push((lsn, session_id.to_string()));
             if tombstones.len() > 2048 {
@@ -2481,7 +2620,7 @@ impl ServerStore {
         })();
         self.deleting_sessions.lock().remove(session_id);
         if matches!(res, Ok(true)) {
-            let _ = self.deleted_tx.send(session_id.to_string());
+            self.broadcast_deletion(session_id.to_string());
             if let Some(queue) = self.queue_owner.read().upgrade() {
                 if let Some(mb) = queue.mailbox() {
                     mb.on_session_deleted(session_id);
@@ -3003,7 +3142,7 @@ impl ServerStore {
             self.event_bus.publish_event(session_id, &written_ev);
         }
         if push_summary {
-            let _ = self.summary_tx.send(sess);
+            self.broadcast_summary(sess);
             self.event_bus.state().bump_summary();
             self.event_bus.state().bump_health();
         }
@@ -3377,7 +3516,7 @@ impl ServerStore {
                 sess.updated_at = Some(Utc::now().to_rfc3339());
                 self.local.upsert_session(PROFILE_LOCAL, &sess)?;
                 self.invalidate_cache_and_persist_lsn(lsn);
-                let _ = self.summary_tx.send(sess);
+                self.broadcast_summary(sess);
             }
         }
         Ok(())
@@ -3419,7 +3558,7 @@ impl ServerStore {
             sess.global_lsn = lsn;
             self.local.upsert_session(PROFILE_LOCAL, &sess)?;
             self.invalidate_cache_and_persist_lsn(lsn);
-            let _ = self.summary_tx.send(sess);
+            self.broadcast_summary(sess);
         }
         Ok(())
     }
@@ -3791,7 +3930,7 @@ impl ServerStore {
             if self.event_bus.receiver_count() > 0 {
                 self.event_bus.publish_event(session_id, &written_ev);
             }
-            let _ = self.summary_tx.send(sess.clone());
+            self.broadcast_summary(sess.clone());
             self.event_bus.state().bump_summary();
             self.event_bus.state().bump_health();
             sess
@@ -3806,7 +3945,7 @@ impl ServerStore {
             sess.updated_at = Some(Utc::now().to_rfc3339());
             self.local.upsert_session(PROFILE_LOCAL, &sess)?;
             self.invalidate_cache_and_persist_lsn(lsn);
-            let _ = self.summary_tx.send(sess.clone());
+            self.broadcast_summary(sess.clone());
             sess
         };
 
@@ -3958,7 +4097,7 @@ impl ServerStore {
             self.local.upsert_events(PROFILE_LOCAL, &events)?;
         }
         self.invalidate_cache_and_persist_lsn(lsn);
-        let _ = self.summary_tx.send(forked.clone());
+        self.broadcast_summary(forked.clone());
         Ok(forked)
     }
 
@@ -4211,12 +4350,30 @@ impl ServerStore {
         self.event_bus.subscribe()
     }
 
+    fn broadcast_summary(&self, sess: Session) {
+        let _ = self.session_change_tx.send(SessionChangeEvent::Summary(sess.clone()));
+        let _ = self.summary_tx.send(sess);
+    }
+
+    fn broadcast_deletion(&self, session_id: String) {
+        let _ = self.session_change_tx.send(SessionChangeEvent::Deleted(session_id.clone()));
+        let _ = self.deleted_tx.send(session_id);
+    }
+
     pub fn subscribe_summaries(&self) -> broadcast::Receiver<Session> {
         self.summary_tx.subscribe()
     }
 
     pub fn subscribe_deletions(&self) -> broadcast::Receiver<String> {
         self.deleted_tx.subscribe()
+    }
+
+    pub fn subscribe_session_changes(&self) -> broadcast::Receiver<SessionChangeEvent> {
+        self.session_change_tx.subscribe()
+    }
+
+    pub fn is_session_deleted_tombstone(&self, session_id: &str) -> bool {
+        self.deleted_sessions.lock().iter().any(|(_, id)| id == session_id)
     }
 
     fn session_channel(&self, session_id: &str) -> broadcast::Sender<Event> {

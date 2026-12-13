@@ -99,6 +99,13 @@ def canonical_cursor_call_id(value: Any) -> str:
 
     if not isinstance(value, str):
         raise CursorEventParseError("tool_call call_id must be a string")
+    # Cursor joins Astra's call and function-call IDs with one literal LF.
+    if (
+        len(value) <= CURSOR_CALL_ID_MAX_CHARS
+        and "\n" in value
+        and re.fullmatch(r"call_[A-Za-z0-9_-]+\nfc_[A-Za-z0-9_-]+", value)
+    ):
+        return value.replace("\n", ":")
     if (
         not value
         or value != value.strip()
@@ -108,6 +115,10 @@ def canonical_cursor_call_id(value: Any) -> str:
         raise CursorEventParseError(
             "tool_call call_id must be a bounded nonempty identifier"
         )
+    # Reserve the single colon for native LF pairs, including when an ID
+    # already contains a doubled colon.
+    if value.startswith("call_") and ":fc_" in value:
+        return value.replace(":fc_", "::fc_", 1)
     return value
 
 
@@ -241,9 +252,19 @@ def _normalize_cursor_usage(value: Any) -> dict[str, int]:
 def cursor_approval_request_text(value: str) -> bool:
     """Recognize approval prompts that a headless runner cannot answer."""
 
+    if value.lstrip().startswith(("{", "[")):
+        # Unknown events can quote arbitrary file contents, commands and user text.
+        try:
+            event = json.loads(value)
+        except ValueError:
+            return False
+        if not isinstance(event, dict):
+            return False
+        value = " ".join(field for field in (event.get("type"), event.get("subtype")) if isinstance(field, str))
     compact = re.sub(r"[^a-z]+", " ", str(value or "").lower()).strip()
     return any(marker in compact for marker in (
         "request approval",
+        "approval request",
         "approval required",
         "waiting for approval",
         "permission request",

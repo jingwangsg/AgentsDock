@@ -9,6 +9,10 @@ import type { Session, StoredProfileSettings } from '../types'
 // server stands for a directly addressed profile.
 const identities: Record<string, string> = { hub: 'server-hub', r1: 'remote-old', direct: 'direct-new' }
 let catalogAvailable = true
+let holdCatalog: Promise<void> | null = null
+const catalogReads: string[] = []
+let catalogModel = ''
+let holdJobs: Promise<void> | null = null
 const running: Record<string, string[]> = {}
 const redeployRequests: string[] = []
 // The `force` each redeploy request carried: the user's confirmation that the remote's running chats stop.
@@ -320,7 +324,13 @@ function mockServer(route: (path: string) => { key: string; path: string } | nul
       return reply(200, { output: 'Cursor updated on r1', diagnostic: { backend: 'cursor', version: '9.9.9' } })
     }
     if (target.path === '/api/sessions') return reply(200, { sessions: [session(target.key)] })
-    if (target.path === '/api/runtime/catalog') return catalogAvailable ? reply(200, { backends: {} }) : reply(503, { detail: 'catalog unavailable' })
+    if (target.path === '/api/runtime/catalog') {
+      catalogReads.push(request.url!)
+      const model = { value: catalogModel || identities[target.key], label: 'Local model' }
+      const catalog = { backends: { codex: { models: [model], efforts: [], diagnostic: { message: 'live only' } } } }
+      return void (holdCatalog ?? Promise.resolve()).then(() => catalogAvailable ? reply(200, catalog) : reply(503, { detail: 'catalog unavailable' }))
+    }
+    if (target.path === '/api/jobs' && holdJobs) return void holdJobs.then(() => reply(200, { jobs: [] }))
     if (target.path === '/api/jobs') return reply(200, { jobs: [] })
     reply(404, { detail: `Unhandled test endpoint: ${target.path}` })
   })
@@ -396,8 +406,13 @@ try {
 
   // The active remote was moved: the hub now routes r1 to a fresh install.
   identities.r1 = 'remote-new'
+  let releaseJobs!: () => void
+  holdJobs = new Promise(resolve => { releaseJobs = resolve })
   await useAppStore.getState().initialize()
   await waitFor(() => useAppStore.getState().sessions[0]?.title === 'Chat on remote-new', 'the active hub remote did not reconnect under its new identity')
+  try {
+    await waitFor(() => useAppStore.getState().runtime !== null, 'the model catalog waited for the unrelated jobs request')
+  } finally { releaseJobs(); holdJobs = null }
   let state = useAppStore.getState()
   assert.equal(state.activeProfileId, 'remote')
   assert.equal(state.connected, true)
@@ -406,6 +421,46 @@ try {
   assert.equal(remoteProfile()?.lastConnectionError, null)
   assert.deepEqual(state.sessions.map(value => value.title), ['Chat on remote-new'])
   assert.equal(await savedIdentity('remote'), 'remote-new')
+
+  // The saved list is picker-only. Reopening before the live reply must share the
+  // initial request and a replacement machine must never see these options.
+  await useAppStore.getState().switchServerProfile('hub')
+  await waitFor(() => useAppStore.getState().runtime?.backends.codex.models[0].value === 'server-hub', 'hub catalog missing')
+  const before = catalogReads.length
+  let releaseCatalog!: () => void
+  holdCatalog = new Promise(resolve => { releaseCatalog = resolve })
+  try {
+    await useAppStore.getState().switchServerProfile('remote')
+    await waitFor(() => catalogReads.length > before, 'no remote catalog request')
+    const pending = useAppStore.getState()
+    assert.equal(pending.runtime, null)
+    assert.equal(pending.cachedModelChoices?.backends.codex.models[0].value, 'remote-new')
+    assert.equal(pending.cachedModelChoices?.backends.codex.diagnostic, undefined)
+    const reads = [pending.loadModelChoices(false), pending.loadModelChoices(false)]
+    releaseCatalog()
+    await Promise.all(reads)
+    assert.equal(catalogReads.length, before + 1)
+    assert.doesNotMatch(catalogReads[before], /refresh=true/)
+    assert.equal(useAppStore.getState().runtime?.backends.codex.models[0].value, 'remote-new')
+  } finally { releaseCatalog(); holdCatalog = null }
+
+  const priorReads = catalogReads.length
+  catalogModel = 'old'
+  holdCatalog = new Promise(resolve => { releaseCatalog = resolve })
+  try {
+    const reads = Array.from({ length: 5 }, () => useAppStore.getState().loadModelChoices(false))
+    await waitFor(() => catalogReads.length > priorReads, 'picker did not read the partial catalog')
+    holdCatalog = null
+    catalogModel = 'new'
+    await useAppStore.getState().loadModelChoices(true)
+    releaseCatalog()
+    await Promise.all(reads)
+    assert.equal(useAppStore.getState().runtime?.backends.codex.models[0].value, 'new')
+    assert.equal((await cache.loadCachedModelChoices('remote-new'))?.backends.codex.models[0].value, 'new')
+    assert.equal(catalogReads.length, priorReads + 2)
+    assert.doesNotMatch(catalogReads[priorReads], /refresh=true/)
+    assert.match(catalogReads[priorReads + 1], /refresh=true/)
+  } finally { releaseCatalog(); holdCatalog = null; catalogModel = '' }
 
   // Moved again while another profile is active: selecting it accepts the new identity too.
   assert.equal(await useAppStore.getState().switchServerProfile('hub'), true)
@@ -416,6 +471,7 @@ try {
   state = useAppStore.getState()
   assert.equal(state.connected, true)
   assert.equal(remoteProfile()?.serverIdentity, 'remote-newer')
+  assert.equal(state.cachedModelChoices, null)
   assert.equal(state.error, null)
   assert.deepEqual(state.sessions.map(value => value.title), ['Chat on remote-newer'])
   assert.equal(await savedIdentity('remote'), 'remote-newer')

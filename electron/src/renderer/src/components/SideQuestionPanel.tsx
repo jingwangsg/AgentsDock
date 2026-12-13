@@ -135,7 +135,7 @@ export function SideQuestionPanel({ session, scope, controller, active = true, f
   const limit = sideQuestionLimit(health)
   const length = Array.from(snapshot.draft.trim()).length
   const hasContent = length > 0 || (attachmentsSupported && snapshot.uploads.length > 0)
-  const canSend = ready && hasContent && length <= limit && !snapshot.pending && !snapshot.rewinding && snapshot.uploading.length === 0
+  const canSend = ready && hasContent && length <= limit && !snapshot.pending && !snapshot.rewinding && !snapshot.clearing && snapshot.uploading.length === 0
   useEffect(() => {
     if (!active || !ready || (!autoFocus && !focusVersion)) return
     textarea.current?.focus({ preventScroll: true })

@@ -578,7 +578,7 @@ async fn handle_subscribe_events_stream(
     reader.set_max_frame_bytes(DEFAULT_MAX_DECOMPRESSED_FRAME_BYTES);
 
     // Subscribe BEFORE snapshotting global_lsn so no concurrent publish is missed.
-    let mut sum_rx = store.subscribe_summaries();
+    let mut sum_rx = store.subscribe_session_changes();
     let mut wire_rx = store.subscribe_wire_events();
     let mut session_filter: BTreeSet<String> = first
         .session_ids
@@ -668,7 +668,7 @@ async fn handle_subscribe_events_stream(
             }
             sum = sum_rx.recv() => {
                 match sum {
-                    Ok(sess) => {
+                    Ok(crate::store::SessionChangeEvent::Summary(sess)) => {
                         if include_summaries {
                             if let Ok(payload_json) = serde_json::to_vec(&sess) {
                                 if write_push_event(writer, PushEvent {
@@ -682,7 +682,8 @@ async fn handle_subscribe_events_stream(
                             }
                         }
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    Ok(crate::store::SessionChangeEvent::Reordered(_) | crate::store::SessionChangeEvent::Deleted(_))
+                    | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         if write_push_event(writer, PushEvent {
                             kind: "global_lsn".into(),
                             server_global_lsn: store.global_lsn(),
@@ -824,13 +825,6 @@ async fn execute_control_cmd(
                 if !is_valid_session_id(req_id) {
                     return Err((400, "invalid session id".into()));
                 }
-                if store
-                    .get_session(req_id)
-                    .map_err(|e| (500, e.to_string()))?
-                    .is_some()
-                {
-                    return Err((409, format!("session already exists: {req_id}")));
-                }
             }
             let title = parsed
                 .get("title")
@@ -847,7 +841,10 @@ async fn execute_control_cmd(
             let effort = parsed.get("effort").and_then(|v| v.as_str()).map(ToString::to_string);
             let mut sess = store
                 .create_session(requested_id, title, backend, folder, cwd, model, effort)
-                .map_err(|e| (400, e.to_string()))?;
+                .map_err(|e| {
+                    let status = if e.is::<agentsdock_core::storage::SessionIdConflict>() { 409 } else { 400 };
+                    (status, e.to_string())
+                })?;
             if let Some(enabled) = parsed.get("auto_title_enabled").and_then(|v| v.as_bool()) {
                 if !enabled {
                     if let Ok(updated) = store.patch_session(
@@ -910,7 +907,9 @@ async fn execute_control_cmd(
             store
                 .delete_session(&cmd.session_id)
                 .map_err(|e| (400, e.to_string()))?;
-            persist_deleted_session_tombstone(db_path, &cmd.session_id, store.global_lsn());
+            if db_path != store.db_path() {
+                persist_deleted_session_tombstone(db_path, &cmd.session_id, store.global_lsn());
+            }
             serde_json::to_vec(&serde_json::json!({ "deleted": cmd.session_id }))
                 .map_err(|e| (500, e.to_string()))
         }
@@ -1392,6 +1391,19 @@ mod tests {
         let first_ev: serde_json::Value = serde_json::from_slice(&delta.events_json[0]).unwrap();
         assert!(first_ev.get("provider_cross_chat_route_snapshot").is_none());
         assert!(delta.session_deletes.contains(&"sess_deleted_prev".to_string()));
+        let reuse = WireEnvelope {
+            body: Some(wire_envelope::Body::ControlCmd(ControlCommand {
+                client_request_id: "reuse".into(),
+                action: "create_session".into(),
+                session_id: "sess_deleted_prev".into(),
+                body_json: b"{}".to_vec(),
+                auth_token: "tok1".into(),
+            })),
+        };
+        let WireEnvelope { body: Some(wire_envelope::Body::ControlReply(conflict)) } =
+            send_envelope(&conn, &reuse).await.unwrap() else { panic!("expected control reply") };
+        assert_eq!(conflict.status_code, 409);
+        assert!(store.get_session("sess_deleted_prev").unwrap().is_none());
         srv.abort();
     }
 

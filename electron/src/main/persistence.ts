@@ -663,15 +663,21 @@ export class LocalCache {
   }
 
   putSession(serverId: string, session: Session): void {
-    const previous = this.session(serverId, session.id)
-    const reactivated = Boolean(previous?.archived && !session.archived)
+    this.putSessionDeltas(serverId, [session])
+  }
+
+  putSessionDeltas(serverId: string, changes: readonly Session[]): void {
+    const put = this.statement(`
+      INSERT INTO sessions(server_id, session_id, json, updated_at) VALUES (?, ?, ?, ?)
+      ON CONFLICT(server_id, session_id) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at
+    `)
     this.db.exec('BEGIN')
     try {
-      this.statement(`
-        INSERT INTO sessions(server_id, session_id, json, updated_at) VALUES (?, ?, ?, ?)
-        ON CONFLICT(server_id, session_id) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at
-      `).run(serverId, session.id, JSON.stringify(session), Date.now())
-      if (session.archived) this.removeSearchEntries(serverId, session.id)
+      const reactivated = changes.some(session => !session.archived && this.session(serverId, session.id)?.archived)
+      for (const session of changes) {
+        put.run(serverId, session.id, JSON.stringify(session), Date.now())
+        if (session.archived) this.removeSearchEntries(serverId, session.id)
+      }
       if (reactivated) this.resetSearchBackfill()
       this.db.exec('COMMIT')
     } catch (error) {

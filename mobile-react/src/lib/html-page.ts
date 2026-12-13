@@ -8,7 +8,7 @@
 
 export const HTML_PAGE_BASE_URL = 'about:blank'
 
-const HTML_PAGE_POLICY = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
+const HTML_PAGE_POLICY = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
 
 export function buildHtmlPage(html: string): string {
   // load-bearing: only what the HTML parser skips before a doctype may stay in front of the policy, which is one

@@ -5,6 +5,7 @@ import { StyleSheet, View } from 'react-native'
 import * as FileSystem from 'expo-file-system/legacy'
 import WebView, { type WebViewMessageEvent } from 'react-native-webview'
 import { PDF_VIEWER_HTML } from '../../editor/pdfViewerAssets'
+import { PDF_PREVIEW_MAX_BYTES } from '../../lib/file-viewer'
 import { usePalette } from '../../theme'
 import { Text } from '../AppText'
 import { Loading } from '../ui'
@@ -14,8 +15,6 @@ const PDF_VIEWER_BASE_URL = 'https://agentsdock.local/pdf-viewer/'
 const PDF_VIEWER_SOURCE = { html: PDF_VIEWER_HTML, baseUrl: PDF_VIEWER_BASE_URL }
 // A multiple of 3, so every chunk's base64 decodes on its own in the page.
 const CHUNK_BYTES = 3 * 1024 * 1024
-// pdf.js holds the whole file in the WebView and parses it on the page's only thread.
-const PDF_PREVIEW_MAX_BYTES = 64 * 1024 * 1024
 
 /** Renders a PDF already downloaded to `uri`; keyed by the caller per file. */
 export function PdfDocumentView({ uri, onError }: { uri: string; onError: (message: string) => void }) {

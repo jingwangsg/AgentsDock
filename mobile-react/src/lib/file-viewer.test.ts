@@ -1,11 +1,14 @@
 import {
+  HTML_PREVIEW_BYTES,
   PAD_TEXT_PREVIEW_BYTES,
+  PDF_PREVIEW_MAX_BYTES,
   PHONE_TEXT_PREVIEW_BYTES,
   inferredMobileFileContentType,
   joinWorkspacePath,
   mobileFileViewerKind,
   mobileFileViewerLayout,
   mobileFileViewerPaneVisibility,
+  mobilePreviewByteLimit,
   mobileTextPreviewLimit,
   normalizeChatPathLink,
   parentWorkspacePath,
@@ -29,6 +32,9 @@ assertEqual(JSON.stringify(mobileFileViewerPaneVisibility('pad', false)), JSON.s
 assertEqual(JSON.stringify(mobileFileViewerPaneVisibility('pad', true)), JSON.stringify({ browser: true, preview: true }), 'iPad keeps both stable panes mounted with a selection')
 assertEqual(mobileTextPreviewLimit('phone'), PHONE_TEXT_PREVIEW_BYTES, 'phone text previews stay memory bounded')
 assertEqual(mobileTextPreviewLimit('pad'), PAD_TEXT_PREVIEW_BYTES, 'iPad receives the larger text preview budget')
+assertEqual(mobilePreviewByteLimit('phone', 'html'), HTML_PREVIEW_BYTES, 'phone HTML WebView previews share the 8 MiB budget')
+assertEqual(mobilePreviewByteLimit('phone', 'text'), PHONE_TEXT_PREVIEW_BYTES, 'phone plain text previews stay at 2 MiB')
+assertEqual(mobilePreviewByteLimit('pad', 'html'), HTML_PREVIEW_BYTES, 'pad HTML previews use the 8 MiB budget')
 assertEqual(inferredMobileFileContentType('favicon.ico'), 'image/x-icon', 'ICO inference matches the server preview capability')
 assertEqual(inferredMobileFileContentType('scan.tif'), 'image/tiff', 'TIF inference matches the server preview capability')
 assertEqual(inferredMobileFileContentType('scan.tiff'), 'image/tiff', 'TIFF inference matches the server preview capability')
@@ -37,6 +43,10 @@ for (const [name, contentType, expected] of [
   ['photo.PNG', null, 'image'],
   ['clip.mov', 'application/octet-stream', 'video'],
   ['report.pdf', null, 'pdf'],
+  ['REPORT.PDF', 'application/octet-stream', 'pdf'],
+  ['scan.pdf', 'application/x-pdf', 'pdf'],
+  ['paper.pdf', 'application/force-download', 'pdf'],
+  ['download', 'application/x-pdf', 'pdf'],
   ['README.md', null, 'markdown'],
   ['tutorial.html', 'text/html', 'html'],
   ['index.HTM', 'text/plain', 'html'],
@@ -73,9 +83,13 @@ for (const [href, cwd, expected, message] of [
   ['file:///Users/dev/project/src/lib/timeline-memory.ts#L6-L8', '/Users/dev/project', { kind: 'workspace', path: 'src/lib/timeline-memory.ts' }, 'file:// links with #L ranges inside cwd resolve to workspace paths'],
   ['file://localhost/Users/dev/other/notes.md#L10C2-L20C5', '/Users/dev/project', { kind: 'absolute', path: '/Users/dev/other/notes.md' }, 'file://localhost links with line/column ranges resolve to clean absolute paths'],
   ['src/app.ts#L42', '/Users/dev/project', { kind: 'workspace', path: 'src/app.ts' }, 'relative links with #L line numbers resolve cleanly'],
+  ['out/slides.pdf#page=3', '/Users/dev/project', { kind: 'workspace', path: 'out/slides.pdf' }, 'relative PDF links with #page fragments resolve cleanly'],
+  ['file:///Users/dev/other/deck.pdf#page=2&zoom=100', '/Users/dev/project', { kind: 'absolute', path: '/Users/dev/other/deck.pdf' }, 'absolute PDF links with #page fragments resolve cleanly'],
 ] as const) assertEqual(JSON.stringify(workspacePathLinkTarget(href, cwd)), JSON.stringify(expected), message)
 
+assertEqual(PDF_PREVIEW_MAX_BYTES, 64 * 1024 * 1024, 'PDF preview budget stays at 64 MiB')
 assertEqual(normalizeChatPathLink('file:///Users/dev/a%20b.ts#L10-L20'), '/Users/dev/a b.ts', 'normalizeChatPathLink strips file://, decodes, and removes line ranges')
+assertEqual(normalizeChatPathLink('file:///Users/dev/talk%20v5.pdf#page=12'), '/Users/dev/talk v5.pdf', 'normalizeChatPathLink strips PDF page fragments')
 
 const sorted = sortFileViewerEntries([
   { name: 'z.txt', path: 'z.txt', kind: 'file' },

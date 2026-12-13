@@ -15,6 +15,7 @@ import {
   mobileFileViewerLayout,
   mobileFileViewerPaneVisibility,
   parentWorkspacePath,
+  PDF_PREVIEW_MAX_BYTES,
   sortFileViewerEntries,
   workspacePathSegments,
   workspacePreviewAllowed,
@@ -69,6 +70,17 @@ export function WorkspaceFileViewerModal({ request, modalInsets, onClose }: { re
     editController.current = controller
   }, [])
   const connectionKey = `${activeProfileId ?? 'none'}:${profileGeneration}`
+  const addressMoveGeneration = useAppStore(state => state.addressMoveGeneration)
+  const viewerEpochRef = useRef(0)
+  const prevViewerScopeRef = useRef({ profileId: activeProfileId, generation: profileGeneration })
+  if (
+    prevViewerScopeRef.current.profileId !== activeProfileId
+    || (prevViewerScopeRef.current.generation !== profileGeneration && profileGeneration !== addressMoveGeneration)
+  ) {
+    viewerEpochRef.current += 1
+  }
+  prevViewerScopeRef.current = { profileId: activeProfileId, generation: profileGeneration }
+  const viewerMountKey = `${activeProfileId ?? 'none'}:${viewerEpochRef.current}:${request.sessionId}`
   const serverIdentity = useAppStore(state => state.profiles.find(value => value.id === activeProfileId)?.serverIdentity ?? null)
   const serverURL = useAppStore(state => state.serverURL)
   const scope = useMemo<WorkspaceConnectionScope>(() => ({
@@ -126,7 +138,7 @@ export function WorkspaceFileViewerModal({ request, modalInsets, onClose }: { re
   const connectionAvailable = connected && !connecting && !switchingProfileId && connection.isValidated
   return <Modal visible animationType="slide" presentationStyle="fullScreen" statusBarTranslucent={Platform.OS === 'android'} onRequestClose={close}>
     {sessionCurrent
-      ? <ScopedWorkspaceFileViewer key={`${connectionKey}:${request.sessionId}`} request={request} connection={scope} modalPadding={modalPadding} connectionAvailable={connectionAvailable} reconnecting={connecting || Boolean(switchingProfileId)} onDirtyChange={setDirty} onEditControllerChange={handleEditControllerChange} onClose={close} />
+      ? <ScopedWorkspaceFileViewer key={viewerMountKey} request={request} connection={scope} modalPadding={modalPadding} connectionAvailable={connectionAvailable} reconnecting={connecting || Boolean(switchingProfileId)} onDirtyChange={setDirty} onEditControllerChange={handleEditControllerChange} onClose={close} />
       : <UnavailableWorkspaceViewer reconnecting={connecting || Boolean(switchingProfileId)} sessionChanged modalPadding={modalPadding} onClose={close} />}
   </Modal>
 }
@@ -628,20 +640,21 @@ function ScopedWorkspaceFileViewer({ request, connection, modalPadding, connecti
     return validatedWorkspaceText(file, path, limit)
   }, [request.sessionId])
   const saveSelectedText = useCallback(async (content: string, expectedRevision: string): Promise<LoadedFileText> => {
+    const currentConnection = connectionRef.current
     const currentSelected = selectedRef.current
     if (!currentSelected) throw new Error('No file is selected.')
     const currentInfo = infoRef.current
     if (!currentInfo || currentInfo.read_only || currentInfo.capability_version < 2) throw new Error('This workspace is read-only on the connected server.')
     const path = currentSelected.path
-    if (!workspaceConnectionIsCurrent(connection)) throw new Error('Reconnect this server before saving the file.')
+    if (!workspaceConnectionIsCurrent(currentConnection)) throw new Error('Reconnect this server before saving the file.')
     if (selectedRef.current?.path !== path) throw new Error('Another file was selected before this file could be saved.')
-    const file = await connection.client.workspaceWriteFile(request.sessionId, path, content, expectedRevision)
-    if (!workspaceConnectionIdentityIsCurrent(connection)) throw new Error('The active server changed while saving this file.')
+    const file = await currentConnection.client.workspaceWriteFile(request.sessionId, path, content, expectedRevision)
+    if (!workspaceConnectionIdentityIsCurrent(currentConnection)) throw new Error('The active server changed while saving this file.')
     if (selectedRef.current?.path !== path) throw new Error('Another file was selected while this file was saving.')
     const saved = validatedWorkspaceText(file, path, currentInfo.max_text_file_bytes)
     if (saved.content !== content) throw new Error('The server returned different content after saving this file.')
     return saved
-  }, [connection, request.sessionId])
+  }, [request.sessionId])
   const handleTextSaved = useCallback((saved: LoadedFileText, hasNewerDraft: boolean) => {
     setViewerDirty(hasNewerDraft)
     const path = selectedRef.current?.path
@@ -666,28 +679,53 @@ function ScopedWorkspaceFileViewer({ request, connection, modalPadding, connecti
     const speed = createDownloadSpeedTracker()
     speed.reset(0)
     const label = `Opening ${selected.name}…`
+    const limitError = `This PDF is larger than the ${PDF_PREVIEW_MAX_BYTES / (1024 * 1024)} MiB in-app preview limit.`
+    let exceededLimit = false
     options?.onProgress?.({ loadedBytes: 0, totalBytes: expected, bytesPerSecond: null, label })
-    const downloaded = await readFileWithRetry(() => ExpoFile.downloadFileAsync(
-      revisionedWorkspaceURL(currentConnection.client.workspacePreviewURL(request.sessionId, selected.path), selected.revision),
-      destination,
-      {
-        headers: currentConnection.client.authHeaders(),
-        signal: options?.signal,
-        idempotent: true,
-        onProgress: progress => {
-          if (options?.signal?.aborted || !workspaceConnectionIsCurrent(currentConnection)) return
-          const loadedBytes = Math.max(0, Number.isFinite(progress.bytesWritten) ? progress.bytesWritten : 0)
-          const totalBytes = progress.totalBytes > 0 ? progress.totalBytes : expected
-          options?.onProgress?.({ loadedBytes, totalBytes, bytesPerSecond: speed.sample(loadedBytes), label })
-        },
-      },
-    ), {
+    const downloaded = await readFileWithRetry(async () => {
+      const attemptController = new AbortController()
+      const abortAttempt = () => attemptController.abort()
+      if (options?.signal?.aborted) abortAttempt()
+      else options?.signal?.addEventListener('abort', abortAttempt, { once: true })
+      try {
+        return await ExpoFile.downloadFileAsync(
+          revisionedWorkspaceURL(currentConnection.client.workspacePreviewURL(request.sessionId, selected.path), selected.revision),
+          destination,
+          {
+            headers: currentConnection.client.authHeaders(),
+            signal: attemptController.signal,
+            idempotent: true,
+            onProgress: progress => {
+              if (attemptController.signal.aborted || !workspaceConnectionIsCurrent(currentConnection)) return
+              const loadedBytes = Math.max(0, Number.isFinite(progress.bytesWritten) ? progress.bytesWritten : 0)
+              if (loadedBytes > PDF_PREVIEW_MAX_BYTES + 64 * 1024) {
+                exceededLimit = true
+                attemptController.abort()
+                return
+              }
+              const totalBytes = progress.totalBytes > 0 ? progress.totalBytes : expected
+              options?.onProgress?.({ loadedBytes, totalBytes, bytesPerSecond: speed.sample(loadedBytes), label })
+            },
+          },
+        )
+      } catch (cause) {
+        try { if (destination.exists) destination.delete() } catch { /* ignore */ }
+        if (exceededLimit) throw new Error(limitError)
+        throw cause
+      } finally {
+        options?.signal?.removeEventListener('abort', abortAttempt)
+      }
+    }, {
       signal: options?.signal,
       onRetry: () => {
         speed.reset(0)
         options?.onProgress?.({ loadedBytes: 0, totalBytes: expected, bytesPerSecond: null, label: 'The connection dropped. Retrying…' })
       },
     })
+    if (downloaded.size != null && downloaded.size > PDF_PREVIEW_MAX_BYTES) {
+      try { if (downloaded.exists) downloaded.delete() } catch { /* ignore */ }
+      throw new Error(limitError)
+    }
     if (!workspaceConnectionIsCurrent(currentConnection)) {
       try { if (downloaded.exists) downloaded.delete() } catch { /* ignore */ }
       throw new Error('The active server changed while opening this PDF.')
@@ -740,10 +778,11 @@ function ScopedWorkspaceFileViewer({ request, connection, modalPadding, connecti
             loadText={loadSelectedText}
             saveText={info && !info.read_only && info.capability_version >= 2 ? saveSelectedText : undefined}
             maxEditableBytes={Math.min(info?.max_text_file_bytes ?? Number.MAX_SAFE_INTEGER, layout === 'pad' ? 8 * 1024 * 1024 : 2 * 1024 * 1024)}
+            maxPreviewBytes={info?.max_text_file_bytes}
             onDirtyChange={setViewerDirty}
             onEditControllerChange={setEditController}
             onTextSaved={handleTextSaved}
-            loadLocalPreview={workspacePreviewAllowed(info, selected) ? loadSelectedPDF : undefined}
+            loadLocalPreview={selectedKind === 'pdf' && workspacePreviewAllowed(info, selected) ? loadSelectedPDF : undefined}
             onDownload={downloadSelected}
           />
     : <EmptyState title="Select a file" body="Choose a workspace file to preview it without leaving the chat." />
@@ -865,7 +904,7 @@ function WorkspaceEntryRow({ layout, entry, selected, mutationsAvailable, mutati
   </View>
 }
 
-function WorkspacePreview({ entry, layout, previewRevision, previewURL, headers, loadText, saveText, maxEditableBytes, loadLocalPreview, onDirtyChange, onEditControllerChange, onTextSaved, onDownload }: {
+function WorkspacePreview({ entry, layout, previewRevision, previewURL, headers, loadText, saveText, maxEditableBytes, maxPreviewBytes, loadLocalPreview, onDirtyChange, onEditControllerChange, onTextSaved, onDownload }: {
   entry: WorkspaceEntry
   layout: 'phone' | 'pad'
   previewRevision: number
@@ -874,13 +913,14 @@ function WorkspacePreview({ entry, layout, previewRevision, previewURL, headers,
   loadText: (limit: number, options?: FilePreviewLoadOptions) => Promise<LoadedFileText>
   saveText?: (content: string, expectedRevision: string) => Promise<LoadedFileText>
   maxEditableBytes: number
+  maxPreviewBytes?: number
   loadLocalPreview?: (options?: FilePreviewLoadOptions) => Promise<string>
   onDirtyChange: (dirty: boolean) => void
   onEditControllerChange: (controller: FilePreviewEditController | null) => void
   onTextSaved: (saved: LoadedFileText, hasNewerDraft: boolean) => void
   onDownload: () => void
 }) {
-  return <FilePreview key={`${entry.path}:${previewRevision}`} name={entry.name} path={entry.path} contentType={inferredMobileFileContentType(entry.name)} size={entry.size} layout={layout} previewURL={previewURL} headers={headers} loadText={loadText} saveText={saveText} maxEditableBytes={maxEditableBytes} loadLocalPreview={loadLocalPreview} onDirtyChange={onDirtyChange} onEditControllerChange={onEditControllerChange} onTextSaved={onTextSaved} onDownload={onDownload} />
+  return <FilePreview key={`${entry.path}:${previewRevision}`} name={entry.name} path={entry.path} contentType={inferredMobileFileContentType(entry.name)} size={entry.size} layout={layout} previewURL={previewURL} headers={headers} loadText={loadText} saveText={saveText} maxEditableBytes={maxEditableBytes} maxPreviewBytes={maxPreviewBytes} loadLocalPreview={loadLocalPreview} onDirtyChange={onDirtyChange} onEditControllerChange={onEditControllerChange} onTextSaved={onTextSaved} onDownload={onDownload} />
 }
 
 function UnavailableWorkspaceViewer({ reconnecting, sessionChanged, modalPadding, onClose }: { reconnecting: boolean; sessionChanged: boolean; modalPadding: ReturnType<typeof fullscreenModalPadding>; onClose: () => void }) {

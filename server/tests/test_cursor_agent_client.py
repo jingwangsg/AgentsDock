@@ -67,6 +67,20 @@ Tip: use --model <id> (or /model <id> in interactive mode) to switch. Parameteri
 
 
 class NormalizeCursorStreamEventTests(unittest.TestCase):
+    def test_astra_composite_and_literal_ids_do_not_collide(self) -> None:
+        pairs = {}
+        for phase in ("started", "completed"):
+            for call_id in ("call_A\nfc_B", "call_A:fc_B", "call_A::fc_B"):
+                event = normalize_cursor_stream_event(json.dumps({
+                    "type": "tool_call", "subtype": phase, "call_id": call_id, "session_id": SESSION_ID,
+                    "tool_call": {"readToolCall": {"args": {"path": "file"}, "result": {"success": {}}}},
+                }))
+                if phase == "started":
+                    pairs[call_id] = event["call_id"]
+                else:
+                    self.assertEqual(event["call_id"], pairs[call_id])
+        self.assertEqual(len(set(pairs.values())), 3)
+
     def test_blank_line_is_ignored(self) -> None:
         self.assertIsNone(normalize_cursor_stream_event("   "))
 
@@ -542,7 +556,8 @@ class NormalizeCursorStreamEventTests(unittest.TestCase):
                 }))
 
     def test_tool_events_require_bounded_nonempty_string_call_id(self) -> None:
-        for call_id in (None, "", " leading", "x" * 241, 123):
+        for call_id in (None, "", " leading", "x" * 241, 123, "call_abc\nother", "call_a\r\nfc_b",
+                        "call_abc\nfc_", "call_a\nfc_b\nfc_c", "call_\nfc_b", "call_" + "a" * 232 + "\nfc_b"):
             payload = {
                 "type": "tool_call",
                 "subtype": "started",

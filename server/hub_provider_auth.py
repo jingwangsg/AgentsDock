@@ -16,7 +16,7 @@ import sys
 
 LIMIT = 65536
 FAILURE = "Hub provider login is unavailable. Check the hub login and its SSH connection."
-# How long the relay waits for the hub's answer to one line. The hub takes at most 15 s (forward_requests), but
+# How long the relay waits for the hub's answer to one line. The hub takes at most 25 s (forward_requests), but
 # the line can wait behind a Gemini request body on the same ssh connection: up to about 2 MiB was queued ahead
 # of it in a throttled loopback test, which is 70 s at 30 KiB/s.
 ANSWER_SECONDS = 120
@@ -100,6 +100,8 @@ def request(install, backend, previous="", refresh=False, *, timeout=30):
         result = json.loads(raw)
     except (OSError, ValueError) as exc:
         raise HubTransportError(FAILURE) from exc
+    if isinstance(result, dict) and len(result) == 1 and result.get("transient") is True:
+        raise HubTransportError(FAILURE)
     if not isinstance(result, dict) or not isinstance(result.get("accessToken"), str) or not result["accessToken"]:
         raise HubLoginError(FAILURE)
     if backend == "gemini":
@@ -218,7 +220,12 @@ async def forward_requests(proc, key, issue):
             backend, previous, refresh = json.loads(line)
             if backend not in ("codex", "cursor", "gemini") or not isinstance(previous, str) or type(refresh) is not bool:
                 raise ValueError()
-            grant = await asyncio.wait_for(issue(backend, previous, refresh), 15)
+            grant = await asyncio.wait_for(issue(backend, previous, refresh), 25 if backend == "gemini" else 15)
+        except (asyncio.TimeoutError, HubTransportError):
+            grant = {"transient": True}
+        except OSError:
+            # Gemini opens a fresh SSH forward. For Cursor, a missing login file is a denial.
+            grant = {"transient": True} if backend == "gemini" else {}
         except Exception:
             # Provider exceptions can carry headers or raw auth responses.
             # load-bearing: every line gets an answer, also PROBE, which is no request. A relay ends without one.

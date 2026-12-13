@@ -2569,6 +2569,7 @@ fn spawn_provider_turn_inner(
             let mut attempt_had_error = false;
             let mut timed_out = false;
             let mut cursor_startup_timed_out = false;
+            let mut abort_cursor_stream = false;
             let mut cursor_retriable_err: Option<&'static str> = None;
             let mut cursor_raw_diag_emitted = false;
             let mut idle_killed = false;
@@ -2576,6 +2577,16 @@ fn spawn_provider_turn_inner(
             let mut claude_norm = ClaudeStreamNormalizer::default();
             let mut claude_interruption = ClaudeInterruptionTracker::default();
             let mut cursor_norm = CursorStreamNormalizer::default();
+            // The normalizers retain this ID across every delta. A repeat write also
+            // invalidates the full session list and broadcasts an unchanged summary.
+            let mut persisted_id: Option<String> = None;
+            let mut record_session_id = |id: &str| {
+                if persisted_id.as_deref() != Some(id)
+                    && store.record_provider_session_id(&session_id, backend, id).is_ok()
+                {
+                    persisted_id = Some(id.to_owned());
+                }
+            };
             let mut opencode_usage = OpenCodeUsage::default();
             let cursor_startup_secs = std::env::var("CURSOR_STARTUP_TIMEOUT_SECONDS")
                 .ok()
@@ -2706,7 +2717,6 @@ fn spawn_provider_turn_inner(
                                     }
                                     let mut saw_terminal_result = false;
                                     let mut record_watchdog = true;
-                                    let mut abort_cursor_stream = false;
                                     let mut batch_events: Vec<Event> = Vec::new();
                                     match backend {
                                         Backend::Claude => {
@@ -2786,7 +2796,7 @@ fn spawn_provider_turn_inner(
                                             }
                                             let evs = claude_norm.normalize_line(&session_id, &run_id, &line);
                                             if let Some(ref pid) = claude_norm.provider_session_id {
-                                                let _ = store.record_provider_session_id(&session_id, Backend::Claude, pid);
+                                                record_session_id(pid);
                                             }
                                             if claude_norm.terminal_result_received {
                                                 saw_terminal_result = true;
@@ -2805,7 +2815,7 @@ fn spawn_provider_turn_inner(
                                             match cursor_norm.normalize_line(&session_id, &run_id, &line) {
                                                 Ok(evs) => {
                                                     if let Some(ref pid) = cursor_norm.provider_session_id {
-                                                        let _ = store.record_provider_session_id(&session_id, Backend::Cursor, pid);
+                                                        record_session_id(pid);
                                                     }
                                                     if !cursor_norm.final_text.is_empty() {
                                                         last_result_text = Some(cursor_norm.final_text.clone());
@@ -2868,7 +2878,7 @@ fn spawn_provider_turn_inner(
                                         Backend::OpenCode => {
                                             if let Ok(Some(parsed)) = normalize_opencode_stream_event(&session_id, &run_id, &line) {
                                                 if let Some(pid) = parsed.provider_session_id {
-                                                    let _ = store.record_provider_session_id(&session_id, Backend::OpenCode, &pid);
+                                                    record_session_id(&pid);
                                                 }
                                                 if let Some(u) = parsed.step_usage {
                                                     opencode_usage = merge_opencode_usage(&opencode_usage, &u);
@@ -2890,7 +2900,7 @@ fn spawn_provider_turn_inner(
                                         _ => {
                                             if let Some(parsed) = parse_provider_ndjson_line(backend, &run_id, &line) {
                                                 if let Some(pid) = parsed.provider_session_id {
-                                                    let _ = store.record_provider_session_id(&session_id, backend, &pid);
+                                                    record_session_id(&pid);
                                                 }
                                                 if parsed.is_error {
                                                     attempt_had_error = true;
@@ -3130,6 +3140,9 @@ fn spawn_provider_turn_inner(
 
             // Cursor multi-pass recovery on startup stall, idle stall, retriable HTTP/2 error, or stream ceiling.
             if backend == Backend::Cursor {
+                if abort_cursor_stream {
+                    break;
+                }
                 if cursor_startup_timed_out {
                     if cursor_startup_retries < 2 {
                         cursor_startup_retries += 1;
@@ -3861,6 +3874,9 @@ mod tests {
         let script = r#"#!/bin/sh
 cat >/dev/null
 printf '%s\n' '{"type":"system","subtype":"init","session_id":"cur-live-1","model":"gemini-4-neon-xhigh"}'
+for i in $(seq 1 100); do
+    printf '%s\n' '{"type":"user","session_id":"cur-live-1"}'
+done
 printf '%s\n' '{"type":"thinking","subtype":"delta","session_id":"cur-live-1","text":"Analyzing problem... "}'
 printf '%s\n' '{"type":"tool_call","subtype":"started","call_id":"call_1","session_id":"cur-live-1","tool_call":{"shellToolCall":{"args":{"command":"echo ok"}}}}'
 printf '%s\n' '{"type":"tool_call","subtype":"completed","call_id":"call_1","session_id":"cur-live-1","tool_call":{"shellToolCall":{"args":{"command":"echo ok"},"result":{"success":{"exitCode":0,"stdout":"ok\n"}}}}}'
@@ -3873,6 +3889,7 @@ sleep 30
 
         let mut rx = store.subscribe_session(&sess.id);
         let run_id = "run_cur_1".to_string();
+        let start_lsn = store.global_lsn();
         let t0 = tokio::time::Instant::now();
         spawn_provider_turn_inner(
             store.clone(),
@@ -3904,6 +3921,8 @@ sleep 30
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         assert!(t0.elapsed() < std::time::Duration::from_secs(8), "must break on result without waiting for 30s sleep");
         assert!(saw_live_reasoning_snapshot, "Cursor thinking/delta must stream live reasoning snapshots");
+        assert!(store.global_lsn() - start_lsn < 100, "ignored frames must not rewrite the session");
+        assert_eq!(store.get_session(&sess.id).unwrap().unwrap().provider_session_id.as_deref(), Some("cur-live-1"));
         let events = store.load_all_events_asc(&sess.id).unwrap();
         let finished_count = events.iter().filter(|e| e.event_type == "turn_finished").count();
         assert_eq!(finished_count, 1, "must emit exactly one turn_finished, got: {events:?}");

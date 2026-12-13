@@ -267,7 +267,10 @@ try {
 
   // A Cursor sub-agent: its `task` tool starts the poll, each step the server read from the CLI's transcript arrives
   // at the seq of the last chat event, and the sub-agent ends with its call.
-  useAppStore.setState(state => ({ snapshots: { ...state.snapshots, [sessionB.id]: { ...state.snapshots[sessionB.id]!, session: { ...sessionB, backend: 'cursor' } } } }))
+  useAppStore.setState(state => ({
+    sessions: state.sessions.map(item => item.id === sessionB.id ? { ...item, backend: 'cursor' } : item),
+    snapshots: { ...state.snapshots, [sessionB.id]: { ...state.snapshots[sessionB.id]!, session: { ...sessionB, backend: 'cursor' } } },
+  }))
   const cursorEvent = (seq: number, type: string, extra: Partial<Event> = {}): Event => ({ ...event(seq, type, { run_id: 'run-c', ...extra }), session_id: sessionB.id })
   const cursorState = (seq: number, status: string, activity: string, extra: Partial<Event> = {}): Event => cursorEvent(seq, 'subagent_state', {
     backend: 'cursor', subagent_id: 'call-a', subagent_tool_id: 'call-a', subagent_status: status, subagent_activity: activity, ...extra,
@@ -371,6 +374,185 @@ try {
   assert.equal(subagentCalls.length, callsBeforeCold + 1, 'cold open does not trigger a duplicate follow-up /subagents fetch')
   assert.equal(useAppStore.getState().subagentsBySession[sessionC.id]?.['cold-1']?.subagent_status, 'completed')
   assert.deepEqual(useAppStore.getState().subagentSnapshotMetaBySession[sessionC.id], { complete: true, truncatedFloorSeq: null })
+
+  // Slow /subagents (> 150ms grace) must NOT hold up cold timeline paint (`Loading latest messages`),
+  // and must hydrate asynchronously when it finishes without issuing a duplicate /subagents request.
+  const sessionD = session('chat-d')
+  const slowSubagent = { ...event(11, 'subagent_state', { run_id: 'run-slow', subagent_id: 'slow-1', subagent_status: 'running' }), session_id: sessionD.id }
+  useAppStore.setState(state => ({ sessions: [...state.sessions, sessionD] }))
+  const prevSubagents = client.subagents
+  const prevSessionPageSlow = client.sessionPage
+  let releaseSlowSubagents!: () => void
+  const slowSubagentsGate = new Promise<void>(resolve => { releaseSlowSubagents = resolve })
+  let slowSubagentCalls = 0
+  client.sessionPage = async id => id === sessionD.id ? page(sessionD) : prevSessionPageSlow(id)
+  client.subagents = async id => {
+    if (id === sessionD.id) {
+      slowSubagentCalls += 1
+      await slowSubagentsGate
+      return { session_id: sessionD.id, subagents: [slowSubagent], count: 1, active_count: 1, latest_seq: 11 }
+    }
+    return prevSubagents(id)
+  }
+  try {
+    await useAppStore.getState().selectSession(sessionD.id)
+    assert.ok(useAppStore.getState().snapshots[sessionD.id], 'cold open must paint timeline before slow /subagents finishes')
+    assert.equal(useAppStore.getState().loadingSessionId, null, 'Loading latest messages must clear before slow /subagents finishes')
+    assert.equal(useAppStore.getState().subagentsBySession[sessionD.id], undefined)
+    assert.equal(slowSubagentCalls, 1, 'slow /subagents must not trigger a duplicate follow-up request')
+    releaseSlowSubagents()
+    await flush()
+    assert.equal(useAppStore.getState().subagentsBySession[sessionD.id]?.['slow-1']?.subagent_status, 'running')
+    assert.deepEqual(useAppStore.getState().subagentSnapshotMetaBySession[sessionD.id], { complete: true, truncatedFloorSeq: null })
+    assert.equal(slowSubagentCalls, 1)
+  } finally {
+    client.subagents = prevSubagents
+    client.sessionPage = prevSessionPageSlow
+  }
+
+  // R1-16: Deleting a session while slow /subagents is in flight must NEVER re-populate
+  // subagentsBySession after deleteSession finishes; and an older slow Cursor /subagents read
+  // resolving AFTER a newer refreshSubagents() at the same seq must NOT overwrite newer state.
+  {
+    const sessionDel = session('chat-del-sub')
+    const sessionOrder = session('chat-order-cursor')
+    useAppStore.setState(state => ({ sessions: [...state.sessions, sessionDel, sessionOrder] }))
+    const prevSub = client.subagents
+    const prevPage = client.sessionPage
+    const prevDelete = client.deleteSession
+    let releaseDelSub!: () => void
+    let releaseOlderCursor!: () => void
+    let cursorCalls = 0
+    try {
+      client.deleteSession = async () => true
+      client.sessionPage = async id => ({
+        session: id === sessionDel.id
+          ? sessionDel
+          : id === sessionOrder.id
+            ? { ...sessionOrder, backend: 'cursor' }
+            : session(id),
+        events: [{ ...event(10, 'user_message', { text: 'hi' }), session_id: id }],
+        files: [],
+        pins: [],
+        has_more: false,
+        latest_seq: 10,
+      })
+      client.subagents = async id => {
+        if (id === sessionDel.id) {
+          await new Promise<void>(resolve => { releaseDelSub = resolve })
+          return {
+            session_id: id,
+            subagents: [{ ...event(10, 'subagent_state', { subagent_id: 'zombie-1', subagent_status: 'running', backend: 'claude' }), session_id: id }],
+            complete: true,
+            total_count: 1,
+          }
+        }
+        if (id === sessionOrder.id) {
+          cursorCalls += 1
+          if (cursorCalls === 1) {
+            await new Promise<void>(resolve => { releaseOlderCursor = resolve })
+            return {
+              session_id: id,
+              subagents: [{ ...event(10, 'subagent_state', { backend: 'cursor', subagent_id: 'cur-1', subagent_status: 'running', subagent_activity: 'Old step' }), session_id: id }],
+              complete: true,
+              total_count: 1,
+            }
+          }
+          return {
+            session_id: id,
+            subagents: [{ ...event(10, 'subagent_state', { backend: 'cursor', subagent_id: 'cur-1', subagent_status: 'completed', subagent_activity: 'Done step' }), session_id: id }],
+            complete: true,
+            total_count: 1,
+          }
+        }
+        return { session_id: id, subagents: [], complete: true, total_count: 0 }
+      }
+
+      // (a) Delete session before slow /subagents resolves -> must stay absent.
+      await useAppStore.getState().selectSession(sessionDel.id)
+      await useAppStore.getState().deleteSession(sessionDel.id)
+      assert.equal(useAppStore.getState().snapshots[sessionDel.id], undefined)
+      assert.equal(useAppStore.getState().subagentsBySession[sessionDel.id], undefined)
+      releaseDelSub()
+      await flush()
+      assert.equal(useAppStore.getState().subagentsBySession[sessionDel.id], undefined, 'deleted session must not regain subagentsBySession')
+
+      // (b) Reverse-order same-seq Cursor /subagents -> newer refresh wins over delayed prefetch.
+      await useAppStore.getState().selectSession(sessionOrder.id)
+      await useAppStore.getState().refreshSubagents(sessionOrder.id)
+      assert.equal(useAppStore.getState().subagentsBySession[sessionOrder.id]?.['cur-1']?.subagent_status, 'completed')
+      releaseOlderCursor()
+      await flush()
+      assert.equal(
+        useAppStore.getState().subagentsBySession[sessionOrder.id]?.['cur-1']?.subagent_status,
+        'completed',
+        'older slow Cursor /subagents response at equal seq must not overwrite newer refreshSubagents result',
+      )
+
+      // (c) R2-16: history_rewound while a pre-rewind refreshSubagents is in flight must invalidate
+      // both the old token and in-flight promise (even when initial historyRevision was undefined -> 1)
+      // and issue a fresh independent post-rewind request.
+      const sessionRew = session('chat-rew-r2-16')
+      let rewCalls = 0
+      let releasePreRewind!: () => void
+      const preRewindGate = new Promise<void>(resolve => { releasePreRewind = resolve })
+      let rewEmit: ((e: Event) => void) | null = null
+      const prevStream = client.stream
+      client.stream = (_sid, _after, handlers) => {
+        rewEmit = handlers.onEvent
+        handlers.onState(true)
+        return () => { rewEmit = null }
+      }
+      client.sessionPage = async sid => page(sid === sessionRew.id ? sessionRew : sessionA)
+      client.subagents = async sid => {
+        if (sid === sessionRew.id) {
+          rewCalls += 1
+          const callNum = rewCalls
+          if (callNum === 1) {
+            await preRewindGate
+            return {
+              session_id: sid,
+              subagents: [event(6, 'subagent_state', { session_id: sid, run_id: 'r1', subagent_id: 'deleted-child', subagent_status: 'running' })],
+              count: 1,
+              active_count: 1,
+              latest_seq: 6,
+            }
+          }
+          return { session_id: sid, subagents: [], count: 0, active_count: 0, latest_seq: null }
+        }
+        return { session_id: sid, subagents: [], count: 0, active_count: 0, latest_seq: null }
+      }
+      try {
+        useAppStore.setState(state => ({
+          sessions: [...state.sessions, sessionRew],
+          snapshots: { ...state.snapshots, [sessionRew.id]: snapshot(sessionRew) },
+        }))
+        await useAppStore.getState().selectSession(sessionRew.id)
+        // Call 1 (from selectSession/refresh) is now held on preRewindGate while historyRevision is undefined!
+        const firstRefresh = useAppStore.getState().refreshSubagents(sessionRew.id)
+        await flush()
+        assert.equal(rewCalls, 1, 'pre-rewind refreshSubagents in flight')
+        // Rewind event bumps history_revision (undefined -> 1) while call 1 is still pending.
+        rewEmit!(event(7, 'history_rewound', { session_id: sessionRew.id, history_revision: 1 }))
+        await flush()
+        assert.equal(rewCalls, 2, 'history_rewound must bypass pre-rewind in-flight promise and issue a fresh request')
+        releasePreRewind()
+        await firstRefresh
+        await flush()
+        assert.deepEqual(
+          useAppStore.getState().subagentsBySession[sessionRew.id] ?? {},
+          {},
+          'pre-rewind subagent response must not resurrect deleted children after history_rewound',
+        )
+      } finally {
+        client.stream = prevStream
+      }
+    } finally {
+      client.subagents = prevSub
+      client.sessionPage = prevPage
+      client.deleteSession = prevDelete
+    }
+  }
 
   // Adopting a workspace on identity confirmation clears stale subagent state.
   const prevHealth = client.health

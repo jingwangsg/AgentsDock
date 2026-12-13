@@ -1,4 +1,4 @@
-import { useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Modal, Pressable, ScrollView, StyleSheet, View } from 'react-native'
 import { Check } from 'lucide-react-native'
 import { usePalette } from '../theme'
@@ -12,20 +12,31 @@ import { SheetCloseButton } from './ui'
  * list whose rows show the catalog description under the label. Opened from the
  * toolbar chip and from the `/model` and `/reasoning` commands.
  */
-export function ComposerRuntimeSheet({ section, models, efforts, model, effort, onPickModel, onPickEffort, onClose }: {
-  /** The list the opener wants in view; null keeps the sheet closed. */
-  section: 'model' | 'reasoning' | null
+export function ComposerRuntimeSheet({ section, models, efforts, model, effort, cached, onReload, onPickModel, onPickEffort, onClose }: {
+  section: 'model' | 'reasoning'
   models: readonly RuntimeOption[]
   efforts: readonly RuntimeOption[]
   model: string | null | undefined
   effort: string | null | undefined
+  cached?: boolean
+  onReload: (force: boolean) => Promise<void>
   onPickModel: (value: string) => void
   onPickEffort: (value: string) => void
   onClose: () => void
 }) {
   const colors = usePalette()
   const scroll = useRef<ScrollView>(null)
-  if (!section) return null
+  const needsModels = cached || models.length === 0
+  const [attempt, setAttempt] = useState(0)
+  const [loading, setLoading] = useState(true)
+  useEffect(() => {
+    if (!needsModels) return
+    let current = true
+    setLoading(true)
+    const finished = () => { if (current) setLoading(false) }
+    void onReload(attempt > 0).then(finished, finished)
+    return () => { current = false }
+  }, [needsModels, attempt, onReload])
   const hasEfforts = efforts.some(option => option.value !== (effort ?? ''))
   return <Modal visible animationType="slide" presentationStyle="fullScreen" onRequestClose={onClose}>
     <ModalSafeArea testID="composer-runtime-sheet" style={[styles.sheet, { backgroundColor: colors.background }]} edges={['top', 'bottom']}>
@@ -35,6 +46,16 @@ export function ComposerRuntimeSheet({ section, models, efforts, model, effort, 
       </View>
       <ScrollView ref={scroll} contentContainerStyle={styles.content}>
         <Text style={[styles.section, { color: colors.muted }]}>Model</Text>
+        {needsModels ? <View style={styles.copy}>
+          <Text accessibilityLiveRegion="polite" style={{ color: colors.muted }}>
+            {cached
+              ? loading ? 'Showing saved models while refreshing…' : 'Could not refresh. Showing saved models.'
+              : loading ? 'Loading model choices…' : 'No model choices were returned for this agent.'}
+          </Text>
+          {!loading ? <Pressable testID="composer-runtime-retry" accessibilityRole="button" onPress={() => setAttempt(value => value + 1)} style={styles.row}>
+            <Text style={{ color: colors.blue }}>Retry</Text>
+          </Pressable> : null}
+        </View> : null}
         {models.map(option => <OptionRow key={option.value || 'default'} testID={`composer-runtime-model-${option.value || 'default'}`} option={option} selected={option.value === (model ?? '')} onPress={() => onPickModel(option.value)} />)}
         {hasEfforts ? <View
           // The model list can run past one screen; `/reasoning` lands on its own section.

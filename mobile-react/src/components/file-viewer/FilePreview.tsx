@@ -15,7 +15,7 @@ import {
   type WorkspaceMarkdownMode,
 } from '../../editor/workspaceEditorLayout'
 import { createDownloadSpeedTracker, type DownloadProgress } from '../../lib/download-progress'
-import { mobileFileViewerKind, mobileTextPreviewLimit, type MobileFileViewerLayout } from '../../lib/file-viewer'
+import { mobileFileViewerKind, mobilePreviewByteLimit, mobileTextPreviewLimit, PDF_PREVIEW_MAX_BYTES, type MobileFileViewerLayout } from '../../lib/file-viewer'
 import { HTML_PAGE_BASE_URL, buildHtmlPage, htmlPageNamesExternalResources } from '../../lib/html-page'
 import { dismissAppKeyboard } from '../../lib/app-keyboard'
 import { utf8ByteLength, workspaceTextIsDirectlyEditable } from '../../lib/workspace-file-editing'
@@ -67,6 +67,7 @@ export interface FilePreviewProps {
   loadText?: (limit: number, options?: FilePreviewLoadOptions) => Promise<LoadedFileText>
   saveText?: (content: string, expectedRevision: string) => Promise<LoadedFileText>
   maxEditableBytes?: number
+  maxPreviewBytes?: number
   loadLocalPreview?: (options?: FilePreviewLoadOptions) => Promise<string>
   onDirtyChange?: (dirty: boolean) => void
   onEditControllerChange?: (controller: FilePreviewEditController | null) => void
@@ -79,7 +80,7 @@ export interface FilePreviewProps {
   onDownload: () => void
 }
 
-export function FilePreview({ name, path, contentType, size, layout, previewURL, fallbackPreviewURL, imageCacheKeys, headers, loadText, saveText, maxEditableBytes, loadLocalPreview, onDirtyChange, onEditControllerChange, onTextSaved, imageViewer, onDownload }: FilePreviewProps) {
+export function FilePreview({ name, path, contentType, size, layout, previewURL, fallbackPreviewURL, imageCacheKeys, headers, loadText, saveText, maxEditableBytes, maxPreviewBytes, loadLocalPreview, onDirtyChange, onEditControllerChange, onTextSaved, imageViewer, onDownload }: FilePreviewProps) {
   const colors = usePalette()
   const kind = mobileFileViewerKind(name, contentType)
   // An HTML file is loaded, bounded and edited as text; only the view it opens in differs.
@@ -89,12 +90,19 @@ export function FilePreview({ name, path, contentType, size, layout, previewURL,
   // A mounted file keeps one limit. Responsive layout or late capability
   // updates must never reload and replace a draft that the user is editing.
   const effectiveTextLimit = useRef(Math.min(textLimit, serverTextLimit)).current
-  const tooLargeForText = textual && typeof size === 'number' && size > effectiveTextLimit
-  const [revision, setRevision] = useState(0)
+  const previewLimit = mobilePreviewByteLimit(layout, kind)
+  const serverPreviewLimit = typeof maxPreviewBytes === 'number' && Number.isFinite(maxPreviewBytes) && maxPreviewBytes > 0 ? maxPreviewBytes : previewLimit
+  const effectivePreviewLimit = useRef(Math.min(previewLimit, serverPreviewLimit)).current
   const [text, setText] = useState<LoadedFileText | null>(null)
+  // The size limit gates new reads. A directory refresh cannot discard a loaded
+  // document or replace its base revision while the editor holds unsaved input.
+  const exceedsTextLimit = textual && typeof size === 'number' && size > effectivePreviewLimit
+  const tooLargeForText = exceedsTextLimit && !text
+  const tooLargeForPdf = kind === 'pdf' && typeof size === 'number' && size > PDF_PREVIEW_MAX_BYTES
+  const [revision, setRevision] = useState(0)
   const [localPreview, setLocalPreview] = useState<string | null>(null)
   const [activePreviewURL, setActivePreviewURL] = useState(previewURL)
-  const [loading, setLoading] = useState(false)
+  const [loading, setLoading] = useState(() => Boolean((textual && !tooLargeForText && loadText) || (kind === 'pdf' && !tooLargeForPdf && loadLocalPreview)))
   const [downloadProgress, setDownloadProgress] = useState<DownloadProgress | null>(null)
   const [imageLoading, setImageLoading] = useState(kind === 'image' && Boolean(previewURL))
   const [imageProgress, setImageProgress] = useState<DownloadProgress | null>(null)
@@ -127,10 +135,18 @@ export function FilePreview({ name, path, contentType, size, layout, previewURL,
   const layoutRef = useRef(layout)
   markdownModeRef.current = markdownMode
   layoutRef.current = layout
+  const sizeRef = useRef(size)
+  sizeRef.current = size
+  const saveTextRef = useRef(saveText)
+  saveTextRef.current = saveText
+  const onDirtyChangeRef = useRef(onDirtyChange)
+  onDirtyChangeRef.current = onDirtyChange
   const updateSaveRequiresReload = useCallback((value: boolean) => {
     saveRequiresReloadRef.current = value
     setSaveRequiresReload(value)
   }, [])
+  const updateSaveRequiresReloadRef = useRef(updateSaveRequiresReload)
+  updateSaveRequiresReloadRef.current = updateSaveRequiresReload
   const dirty = draftState.dirty
   const draftValidationError = dirty && draftState.hasNull
     ? 'Remove the null character before saving.'
@@ -141,22 +157,25 @@ export function FilePreview({ name, path, contentType, size, layout, previewURL,
     draftRef.current = value
     const authoritative = textRef.current
     const nextDirty = Boolean(authoritative && value !== authoritative.content)
+    const canSave = Boolean(saveTextRef.current)
     const next = {
       dirty: nextDirty,
-      utf8Bytes: metadata?.utf8Bytes ?? utf8ByteLength(value),
-      lines: metadata?.lines ?? countLines(value),
-      hasNull: value.includes('\0'),
+      utf8Bytes: metadata?.utf8Bytes ?? (nextDirty || canSave ? utf8ByteLength(value) : 0),
+      lines: metadata?.lines ?? (nextDirty || canSave ? countLines(value) : 1),
+      hasNull: nextDirty ? value.includes('\0') : false,
     }
     setDraftState(current => current.dirty === next.dirty
       && current.utf8Bytes === next.utf8Bytes
       && current.lines === next.lines
       && current.hasNull === next.hasNull ? current : next)
-    onDirtyChange?.(nextDirty)
+    onDirtyChangeRef.current?.(nextDirty)
     if (kind === 'markdown' && markdownModeRef.current === 'split' && next.utf8Bytes <= MARKDOWN_LIVE_PREVIEW_MAX_BYTES) {
       if (markdownPreviewTimer.current) clearTimeout(markdownPreviewTimer.current)
       markdownPreviewTimer.current = setTimeout(() => setMarkdownPreview(value), 220)
     }
-  }, [kind, onDirtyChange])
+  }, [kind])
+  const updateDraftRef = useRef(updateDraft)
+  updateDraftRef.current = updateDraft
   const hasUnsavedChanges = useCallback(() => Boolean(
     textRef.current && draftRef.current !== textRef.current.content,
   ), [])
@@ -183,8 +202,9 @@ export function FilePreview({ name, path, contentType, size, layout, previewURL,
     setLocalPreview(null)
     setActivePreviewURL(previewURL)
     setDownloadProgress(null)
+    const currentSize = sizeRef.current
     setImageLoading(kind === 'image' && Boolean(previewURL))
-    setImageProgress(kind === 'image' && previewURL ? { loadedBytes: 0, totalBytes: typeof size === 'number' && size > 0 ? size : null, bytesPerSecond: null } : null)
+    setImageProgress(kind === 'image' && previewURL ? { loadedBytes: 0, totalBytes: typeof currentSize === 'number' && currentSize > 0 ? currentSize : null, bytesPerSecond: null } : null)
     imageSpeedRef.current.reset(0)
     setError('')
     setEditing(false)
@@ -194,24 +214,24 @@ export function FilePreview({ name, path, contentType, size, layout, previewURL,
     setSaveError('')
     setEditorFallback(false)
     editorReadyRef.current = false
-    updateSaveRequiresReload(false)
-    const initialTotal = typeof size === 'number' && Number.isFinite(size) && size > 0 ? size : null
+    updateSaveRequiresReloadRef.current(false)
+    const initialTotal = typeof currentSize === 'number' && Number.isFinite(currentSize) && currentSize > 0 ? currentSize : null
     const reportProgress = (next: DownloadProgress) => {
       if (current) setDownloadProgress(next)
     }
     if (textual && !tooLargeForText && loadText) {
       setLoading(true)
       setDownloadProgress({ loadedBytes: 0, totalBytes: initialTotal, bytesPerSecond: null })
-      void loadText(effectiveTextLimit, { signal: controller.signal, onProgress: reportProgress }).then(value => {
+      void loadText(effectivePreviewLimit, { signal: controller.signal, onProgress: reportProgress }).then(value => {
         if (current) {
           textRef.current = value
           editorDocumentValueRef.current = value.content
           setText(value)
-          updateDraft(value.content)
+          updateDraftRef.current(value.content)
           // Enter edit mode in the same render that installs workspace text.
           // Rendering a large Markdown preview for one frame can block the JS
           // thread before the user can reach the editor or dismiss the modal.
-          setEditing(workspaceTextIsDirectlyEditable(value, Boolean(saveText), effectiveTextLimit))
+          setEditing(workspaceTextIsDirectlyEditable(value, Boolean(saveTextRef.current), effectiveTextLimit))
           if (kind === 'markdown') {
             const bytes = utf8ByteLength(value.content)
             setMarkdownPreview(value.content)
@@ -232,7 +252,7 @@ export function FilePreview({ name, path, contentType, size, layout, previewURL,
           setDownloadProgress(null)
         }
       })
-    } else if (kind === 'pdf' && loadLocalPreview) {
+    } else if (kind === 'pdf' && !tooLargeForPdf && loadLocalPreview) {
       setLoading(true)
       setDownloadProgress({ loadedBytes: 0, totalBytes: initialTotal, bytesPerSecond: null })
       void loadLocalPreview({ signal: controller.signal, onProgress: reportProgress }).then(value => {
@@ -252,7 +272,7 @@ export function FilePreview({ name, path, contentType, size, layout, previewURL,
       current = false
       controller.abort()
     }
-  }, [effectiveTextLimit, kind, loadLocalPreview, loadText, previewURL, revision, size, tooLargeForText, updateDraft, updateSaveRequiresReload])
+  }, [effectivePreviewLimit, effectiveTextLimit, kind, loadLocalPreview, loadText, previewURL, revision, tooLargeForPdf, tooLargeForText])
 
   useEffect(() => {
     setMarkdownMode(current => workspaceMarkdownModeForLayout(current, layout))
@@ -463,7 +483,8 @@ export function FilePreview({ name, path, contentType, size, layout, previewURL,
 
   if (loading) return <DownloadProgressView label={`Opening ${name}…`} progress={downloadProgress} />
   if (error) return <PreviewProblem title="Could not open file" message={error} onRetry={() => setRevision(value => value + 1)} onDownload={onDownload} />
-  if (tooLargeForText) return <PreviewProblem title="Preview is memory bounded" message={`${name} is larger than the ${formatLimit(effectiveTextLimit)} ${layout === 'pad' ? 'iPad' : 'iPhone'} text preview limit.`} onDownload={onDownload} />
+  if (tooLargeForText) return <PreviewProblem title="Preview is memory bounded" message={`${name} is larger than the ${formatLimit(effectivePreviewLimit)} ${layout === 'pad' ? 'iPad' : 'iPhone'} ${kind === 'html' ? 'HTML' : 'text'} preview limit.`} onDownload={onDownload} />
+  if (tooLargeForPdf) return <PreviewProblem title="Preview is memory bounded" message={`${name} is larger than the ${formatLimit(PDF_PREVIEW_MAX_BYTES)} PDF preview limit.`} onDownload={onDownload} />
 
   if (kind === 'image' && activePreviewURL) {
     return <View style={styles.imageCanvas}>
@@ -542,6 +563,8 @@ export function FilePreview({ name, path, contentType, size, layout, previewURL,
         allowFileAccess={false}
         allowUniversalAccessFromFileURLs={false}
         setSupportMultipleWindows={false}
+        allowsInlineMediaPlayback
+        mediaPlaybackRequiresUserAction={false}
         style={styles.scroll}
         onShouldStartLoadWithRequest={navigation => {
           // iOS asks about the page's own load and its #fragment links. Any other target leaves the viewer
@@ -571,7 +594,7 @@ export function FilePreview({ name, path, contentType, size, layout, previewURL,
       {workspaceDocument || htmlToggle ? <View collapsable={false} pointerEvents="auto" style={[styles.editorToolbar, { borderColor: colors.border, backgroundColor: colors.surface }]}>
         <View style={styles.editorStatus}>
           {workspaceDocument ? <Text style={[styles.editorStatusText, { color: saveError || draftValidationError ? colors.red : dirty ? colors.orange : colors.muted }]} numberOfLines={1}>
-            {saving ? 'Saving…' : saveError || draftValidationError || (dirty ? 'Unsaved changes' : editing ? 'Editing' : 'Read only')}
+            {saving ? 'Saving…' : saveError || draftValidationError || (exceedsTextLimit ? 'File on disk exceeds the preview limit. Local edits kept.' : dirty ? 'Unsaved changes' : editing ? 'Editing' : 'Read only')}
           </Text> : null}
         </View>
         {saveError ? <EditorAction icon={RefreshCw} label="Reload" accessibilityLabel="Reload file from disk" testID="workspace-file-edit-reload" onPress={reloadText} /> : null}

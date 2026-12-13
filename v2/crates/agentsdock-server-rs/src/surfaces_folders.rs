@@ -128,6 +128,16 @@ impl SurfacesFoldersStore {
         (st.surfaces.clone(), st.revision)
     }
 
+    fn save_surfaces(&self, state: &mut SurfacesState, surfaces: Vec<Surface>) -> Result<(), (StatusCode, String)> {
+        let revision = state.revision.saturating_add(1);
+        persist_surfaces(&self.state_dir, &surfaces, revision)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("failed to persist surfaces: {}", e)))?;
+        *state = SurfacesState { surfaces, revision };
+        // Other clients skip fetching tabs until health advertises this revision.
+        self.store.set_surfaces_revision(revision);
+        Ok(())
+    }
+
     pub fn create_surface(&self, body: Value) -> Result<Surface, (StatusCode, String)> {
         let obj = body.as_object().ok_or((StatusCode::UNPROCESSABLE_ENTITY, "request body must be a JSON object".into()))?;
         let kind = obj.get("kind").and_then(|v| v.as_str()).ok_or((StatusCode::UNPROCESSABLE_ENTITY, "kind must be 'terminal' or 'browser'".into()))?;
@@ -165,14 +175,10 @@ impl SurfacesFoldersStore {
         if st.surfaces.len() >= SURFACE_LIMIT {
             return Err((StatusCode::BAD_REQUEST, format!("At most {} tabs can be open at once.", SURFACE_LIMIT)));
         }
-        let next_rev = st.revision.saturating_add(1);
         let mut next_list = st.surfaces.clone();
         next_list.push(surface.clone());
-        persist_surfaces(&self.state_dir, &next_list, next_rev)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("failed to persist surfaces: {}", e)))?;
+        self.save_surfaces(&mut st, next_list)?;
         let _ = self.store.upsert_surface(&surface);
-        st.surfaces = next_list;
-        st.revision = next_rev;
         Ok(surface)
     }
 
@@ -205,14 +211,10 @@ impl SurfacesFoldersStore {
         }
         updated.updated_at = Utc::now().to_rfc3339();
 
-        let next_rev = st.revision.saturating_add(1);
         let mut next_list = st.surfaces.clone();
         next_list[idx] = updated.clone();
-        persist_surfaces(&self.state_dir, &next_list, next_rev)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("failed to persist surfaces: {}", e)))?;
+        self.save_surfaces(&mut st, next_list)?;
         let _ = self.store.upsert_surface(&updated);
-        st.surfaces = next_list;
-        st.revision = next_rev;
         Ok(updated)
     }
 
@@ -221,11 +223,7 @@ impl SurfacesFoldersStore {
         let idx = st.surfaces.iter().position(|s| s.id == surface_id).ok_or((StatusCode::NOT_FOUND, "surface not found".into()))?;
         let mut next_list = st.surfaces.clone();
         next_list.remove(idx);
-        let next_rev = st.revision.saturating_add(1);
-        persist_surfaces(&self.state_dir, &next_list, next_rev)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("failed to persist surfaces: {}", e)))?;
-        st.surfaces = next_list;
-        st.revision = next_rev;
+        self.save_surfaces(&mut st, next_list)?;
         drop(st);
         self.store.close_pty(surface_id);
         let _ = self.store.delete_surface(surface_id);
@@ -264,11 +262,7 @@ impl SurfacesFoldersStore {
             }
         }
         if changed {
-            let next_rev = st.revision.saturating_add(1);
-            persist_surfaces(&self.state_dir, &reordered, next_rev)
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("failed to persist surfaces: {}", e)))?;
-            st.surfaces = reordered;
-            st.revision = next_rev;
+            self.save_surfaces(&mut st, reordered)?;
         }
         Ok((st.surfaces.clone(), st.revision))
     }
@@ -618,7 +612,7 @@ mod tests {
     #[tokio::test]
     async fn surfaces_validation_patch_delete_and_slot_preserving_partial_reorder() {
         let (store, dir) = test_store();
-        let base = spawn_app(router_with_state_dir(store, dir.path().to_path_buf())).await;
+        let base = spawn_app(router_with_state_dir(store.clone(), dir.path().to_path_buf())).await;
         let client = reqwest::Client::new();
 
         for bad in [
@@ -642,16 +636,20 @@ mod tests {
         }
         assert!(ids[0].starts_with("term_") && ids[0].len() == 21);
         assert!(ids[1].starts_with("browser_") && ids[1].len() == 24);
+        assert_eq!(store.surfaces_revision(), 4);
 
         assert_eq!(client.patch(format!("{}/api/surfaces/{}", base, ids[0])).json(&serde_json::json!({"url": "https://nope.example"})).send().await.unwrap().status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(client.patch(format!("{}/api/surfaces/{}", base, ids[0])).json(&serde_json::json!({"cwd": "/var"})).send().await.unwrap().status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
         let body: Value = client.patch(format!("{}/api/surfaces/{}", base, ids[0])).json(&serde_json::json!({"folder": "   ", "name": "Shell 1"})).send().await.unwrap().json().await.unwrap();
         assert_eq!(body["surface"]["folder"], "General");
         assert_eq!(body["surface"]["name"], "Shell 1");
+        assert_eq!(store.surfaces_revision(), 5);
 
         let body: Value = client.put(format!("{}/api/surfaces/order", base)).json(&serde_json::json!({"ids": [&ids[3], &ids[1]]})).send().await.unwrap().json().await.unwrap();
         let got: Vec<String> = body["surfaces"].as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap().to_string()).collect();
         assert_eq!(got, vec![ids[0].clone(), ids[3].clone(), ids[2].clone(), ids[1].clone()]);
+        assert_eq!(store.surfaces_revision(), 6);
+        assert_eq!(body["revision"], store.surfaces_revision());
 
         assert_eq!(client.put(format!("{}/api/surfaces/order", base)).json(&serde_json::json!({"ids": [&ids[0], &ids[0]]})).send().await.unwrap().status(), reqwest::StatusCode::BAD_REQUEST);
         assert_eq!(client.put(format!("{}/api/surfaces/order", base)).json(&serde_json::json!({"ids": ["term_0000000000000000"]})).send().await.unwrap().status(), reqwest::StatusCode::NOT_FOUND);
@@ -659,5 +657,6 @@ mod tests {
         let body: Value = client.delete(format!("{}/api/surfaces/{}", base, ids[0])).send().await.unwrap().json().await.unwrap();
         assert_eq!(body["deleted"], true);
         assert_eq!(client.delete(format!("{}/api/surfaces/{}", base, ids[0])).send().await.unwrap().status(), reqwest::StatusCode::NOT_FOUND);
+        assert_eq!(store.surfaces_revision(), 7);
     }
 }

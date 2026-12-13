@@ -14,6 +14,7 @@ const terminalModule = JSON.parse(read('modules/agentsdock-native-terminal/expo-
 const sidebar = read('src/components/Sidebar.tsx')
 const workspace = read('src/components/file-viewer/WorkspaceFileViewerModal.tsx')
 const preview = read('src/components/file-viewer/FilePreview.tsx')
+const appShell = read('src/components/AppShell.tsx')
 const dialogs = read('src/components/Dialogs.tsx')
 const cleartextPlugin = read('plugins/withAndroidCleartextTraffic.cjs')
 const releaseSigningPlugin = read('plugins/withAndroidReleaseSigning.cjs')
@@ -27,7 +28,7 @@ const keyboardControllerPatch = read('patches/react-native-keyboard-controller@1
 
 test('Android release identity, LAN access, keyboard resize, icon, and notification metadata are explicit', () => {
   assert.equal(config.android.package, 'com.zhengyiluo.agentsdock')
-  assert.equal(config.android.versionCode, 203)
+  assert.equal(config.android.versionCode, 208)
   assert.equal(config.android.usesCleartextTraffic, true)
   assert.equal(config.android.allowBackup, false)
   assert.equal(config.android.softwareKeyboardLayoutMode, 'resize')
@@ -114,4 +115,9 @@ test('PDFs render in the bundled pdf.js page on both platforms and build metadat
   assert.match(preview, /if \(kind === 'pdf' && localPreview\) return <PdfDocumentView key=\{localPreview\} uri=\{localPreview\} onError=\{setError\} \/>/)
   assert.doesNotMatch(preview, /testID="file-viewer-pdf"/)
   assert.match(dialogs, /Platform\.OS === 'android' \? appConfig\.expo\.android\.versionCode : appConfig\.expo\.ios\.buildNumber/)
+})
+
+test('closing Chat details unblocks file previews on Android without waiting for iOS-only Modal onDismiss', () => {
+  assert.match(appShell, /const closeOptions = useCallback\(\(\) => \{[\s\S]*?scheduleOptionsDismissal\(\)/)
+  assert.match(appShell, /if \(Platform\.OS !== 'ios'\) \{[\s\S]*?requestAnimationFrame\(\(\) => \{[\s\S]*?finishOptionsDismissalRef\.current\(\)/)
 })

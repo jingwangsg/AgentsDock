@@ -229,6 +229,8 @@ const SESSION_SUMMARY_STREAM_PROTOCOL = 'agentsdock-session-summaries-v1'
 const SESSION_SUMMARY_STREAM_PROTOCOL_V2 = 'agentsdock-session-summaries-v2'
 // v2 plus group_chat_summary and group_chat_deleted packets (group_chats_v1).
 const SESSION_SUMMARY_STREAM_PROTOCOL_V3 = 'agentsdock-session-summaries-v3'
+// v3 plus session_deleted packets (with optional session_id; omitted ID requests full reconcile).
+const SESSION_SUMMARY_STREAM_PROTOCOL_V4 = 'agentsdock-session-summaries-v4'
 const SESSION_SUMMARY_STREAM_MAX_PACKET_CHARS = 256 * 1024
 const EVENTS_STREAM_PROTOCOL = 'agentsdock-events-v1'
 const TERMINAL_STREAM_PROTOCOL = 'agentsdock-terminal-v1'
@@ -1379,14 +1381,18 @@ export class AgentServerClient {
     }
   }
 
+  clearDeletedSessionCache(sessionId: string): void {
+    const config = this.configuration
+    config.adk2SessionCache.delete(sessionId)
+    RustCoreBridge.fleetRemove(config.baseURL, sessionId)
+  }
+
   async deleteSession(sessionId: string): Promise<boolean> {
     const config = this.configuration
-    const response = await this.delete<{ deleted?: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}`)
-    const deleted = response.deleted !== false
-    if (deleted && this.configuration === config) {
-      config.adk2SessionCache.delete(sessionId)
-      RustCoreBridge.fleetRemove(config.baseURL, sessionId)
-    }
+    const response = await this.delete<{ ok?: boolean; deleted?: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}`)
+    // Python returns ok:true, deleted:false when replaying a committed deletion.
+    const deleted = response.ok === true || response.deleted !== false
+    if (deleted && this.configuration === config) this.clearDeletedSessionCache(sessionId)
     return deleted
   }
 
@@ -3069,7 +3075,8 @@ export class AgentServerClient {
     onState: (connected: boolean, error?: string) => void,
     onFolderOrder: (order: string[], revision: number) => void,
     onGroupChatSummary: (group: GroupChat) => void = () => undefined,
-    onGroupChatDeleted: (groupId: string) => void = () => undefined
+    onGroupChatDeleted: (groupId: string) => void = () => undefined,
+    onSessionDeleted: (sessionId?: string) => void = () => undefined
   ): () => void {
     const expectedIdentity = expectedServerIdentity.trim()
     if (!expectedIdentity || expectedIdentity.length > 240) {
@@ -3083,6 +3090,7 @@ export class AgentServerClient {
       timedOutError: 'Session summary stream timed out',
       interruptedError: 'Session summary stream disconnected',
       open: () => new WebSocket(endpoint, [
+        SESSION_SUMMARY_STREAM_PROTOCOL_V4,
         SESSION_SUMMARY_STREAM_PROTOCOL_V3,
         SESSION_SUMMARY_STREAM_PROTOCOL_V2,
         SESSION_SUMMARY_STREAM_PROTOCOL,
@@ -3095,7 +3103,7 @@ export class AgentServerClient {
       },
       onMessage: (message, socket, link) => {
         const rejectPacket = (reason: string): void => {
-          socket.close(1008, 'Invalid session summary packet')
+          socket.close()
           link.disconnect(reason)
         }
         try {
@@ -3110,8 +3118,13 @@ export class AgentServerClient {
             return
           }
           if (packet.type === 'session_summary' && isSessionSummaryPacket(packet.session)) onSession(packet.session)
-          else if (packet.type === 'folder_order' && isFolderOrder(packet) && packet.order) onFolderOrder(packet.order, packet.revision)
-          else if (packet.type === 'group_chat_summary' && packet.group && typeof (packet.group as { id?: unknown }).id === 'string') {
+          else if (packet.type === 'session_deleted' && (packet.session_id === undefined || packet.session_id === null || typeof packet.session_id === 'string')) {
+            const sid = typeof packet.session_id === 'string' && packet.session_id.trim() ? packet.session_id : undefined
+            onSessionDeleted(sid)
+          }
+          else if (packet.type === 'folder_order' && isFolderOrder(packet)) {
+            if (packet.order) onFolderOrder(packet.order, packet.revision)
+          } else if (packet.type === 'group_chat_summary' && packet.group && typeof (packet.group as { id?: unknown }).id === 'string') {
             onGroupChatSummary(packet.group as GroupChat)
           } else if (packet.type === 'group_chat_deleted' && typeof packet.group_id === 'string') {
             onGroupChatDeleted(packet.group_id)
@@ -4493,6 +4506,26 @@ async function throwServerError(
     detail = formatServerDetail(rawDetail, detail)
   } catch { /* keep HTTP status */ }
   throw new ServerError(response.status, detail, rawDetail)
+}
+
+export function isSessionNotFoundServerError(error: unknown): boolean {
+  if (!(error instanceof ServerError) || error.status !== 404) return false
+  const raw = error.detail
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const record = raw as { code?: unknown; message?: unknown }
+    if (typeof record.code === 'string') {
+      const code = record.code.trim().toLowerCase()
+      return code === 'session_not_found' || code === 'not_found'
+    }
+    if (typeof record.message === 'string') {
+      return /^(?:not found|session not found)$/i.test(record.message.trim())
+    }
+    return false
+  }
+  if (typeof raw === 'string') {
+    return /^(?:not found|session not found)$/i.test(raw.trim())
+  }
+  return /^(?:not found|session not found)$/i.test(error.message.trim())
 }
 
 function formatServerDetail(detail: unknown, fallback: string): string {

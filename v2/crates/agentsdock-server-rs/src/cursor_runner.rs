@@ -28,6 +28,15 @@ pub const CURSOR_DEFAULT_IDLE_WARN_SECONDS: u64 = 300;
 pub const CURSOR_DEFAULT_IDLE_TIMEOUT_SECONDS: u64 = 900;
 
 pub fn cursor_approval_request_text(value: &str) -> bool {
+    // Unknown stream events may contain arbitrary file contents or command output.
+    let kind;
+    let value = if value.trim_start().starts_with(['{', '[']) {
+        let Ok(event) = serde_json::from_str::<Value>(value) else { return false };
+        kind = format!("{} {}", event["type"].as_str().unwrap_or_default(), event["subtype"].as_str().unwrap_or_default());
+        &kind
+    } else {
+        value
+    };
     let mut compact = String::with_capacity(value.len());
     let mut prev_space = true;
     for ch in value.chars() {
@@ -41,6 +50,7 @@ pub fn cursor_approval_request_text(value: &str) -> bool {
     }
     [
         "request approval",
+        "approval request",
         "approval required",
         "waiting for approval",
         "permission request",
@@ -52,11 +62,14 @@ pub fn cursor_approval_request_text(value: &str) -> bool {
 }
 
 pub fn cursor_retriable_stream_error(value: &str) -> Option<&'static str> {
+    // Structured errors are handled by the normalizer. Opaque IDs often contain "429".
+    if value.trim_start().starts_with(['{', '[']) { return None; }
     let lower = value.to_ascii_lowercase();
     if lower.contains("http/2 stream closed") || lower.contains("error code cancel") || lower.contains("retriableerror") {
         return Some("HTTP/2 stream cancellation");
     }
-    if lower.contains("resource_exhausted") || lower.contains("rate limit") || lower.contains("429") {
+    if lower.contains("resource_exhausted") || lower.contains("rate limit")
+        || lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word == "429") {
         return Some("provider capacity limit");
     }
     if lower.contains("econnreset") || lower.contains("etimedout") || lower.contains("goaway") {
@@ -223,8 +236,22 @@ fn canonical_session_id(v: Option<&Value>) -> Result<Option<String>, CursorParse
 
 fn canonical_call_id(v: Option<&Value>) -> Result<String, CursorParseError> {
     let Some(Value::String(s)) = v else { return Err(CursorParseError("tool_call call_id must be a string".into())); };
-    if s.is_empty() || s != s.trim() || s.len() > 240 || s.bytes().any(|b| b < 32 || b == 127) {
+    if s.is_empty() || s != s.trim() || s.len() > 240 {
         return Err(CursorParseError("invalid Cursor tool call_id".into()));
+    }
+    // Astra joins the call ID and function item ID with LF. Keep both for correlation.
+    if let Some((call, item)) = s.strip_prefix("call_").and_then(|id| id.split_once("\nfc_")) {
+        if [call, item].iter().all(|part| !part.is_empty() &&
+            part.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))) {
+            return Ok(format!("call_{call}:fc_{item}"));
+        }
+    }
+    if s.bytes().any(|b| b.is_ascii_control()) {
+        return Err(CursorParseError("invalid Cursor tool call_id".into()));
+    }
+    // Escape a literal separator too, including an already escaped one.
+    if s.starts_with("call_") && s.contains(":fc_") {
+        return Ok(s.replacen(":fc_", "::fc_", 1));
     }
     Ok(s.clone())
 }
@@ -1144,6 +1171,47 @@ async fn delete_cursor_goal(State(st): State<CursorRouterState>, headers: Header
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn astra_tool_events_keep_one_id_and_do_not_request_approval() {
+        let mut stream = CursorStreamNormalizer::default();
+        let mut line = json!({
+            "type":"tool_call", "subtype":"started", "call_id":"call_A1\nfc_B2",
+            "session_id":"abc-4293-def", "tool_call":{"readToolCall":{"args":{"path":"note.txt"}}}
+        });
+        let start = stream.normalize_line("s", "r", &line.to_string()).unwrap();
+        let mut other = line.clone();
+        other["call_id"] = json!("call_A1:fc_B2");
+        other["tool_call"]["readToolCall"]["args"]["path"] = json!("second.txt");
+        let literal = stream.normalize_line("s", "r", &other.to_string()).unwrap();
+        assert_ne!(start[0].tool_id, literal[0].tool_id);
+        line["subtype"] = json!("completed");
+        line["tool_call"]["readToolCall"]["result"] = json!({"success":{"content":"approval required"}});
+        let end = stream.normalize_line("s", "r", &line.to_string()).unwrap();
+        assert_eq!(start[0].tool_id.as_deref(), Some("call_A1:fc_B2"));
+        assert_eq!(end[0].tool_id, start[0].tool_id);
+        assert_eq!(end[0].is_error, Some(false));
+        assert_eq!(end[0].tool.as_ref().unwrap()["input"]["path"], "note.txt");
+        assert!(stream.has_open_work());
+        line["call_id"] = other["call_id"].clone();
+        let end = stream.normalize_line("s", "r", &line.to_string()).unwrap();
+        assert_eq!(end[0].tool.as_ref().unwrap()["input"]["path"], "second.txt");
+        assert!(!stream.has_open_work());
+        for invalid in ["call_\nfc_a", "call_a\nfc_", "call_a\nfc_x\ny", "id\nother", "a\tb"] {
+            assert!(canonical_call_id(Some(&json!(invalid))).is_err());
+        }
+    }
+
+    #[test]
+    fn cursor_parse_failures_do_not_turn_tool_payloads_into_control_messages() {
+        let unknown = r#"{"type":"future","session_id":"abc-4293-def","payload":"approval required, rate limit"}"#;
+        assert!(!cursor_approval_request_text(unknown));
+        assert_eq!(cursor_retriable_stream_error(unknown), None);
+        assert_eq!(cursor_retriable_stream_error("session abc-4293-def"), None);
+        assert!(cursor_approval_request_text(r#"{"type":"permission_request"}"#));
+        assert!(cursor_approval_request_text("Approve this command?"));
+        assert!(cursor_retriable_stream_error("HTTP 429 Too Many Requests").is_some());
+    }
 
     #[test]
     fn command_env_ndjson_parser_and_recovery_work() {

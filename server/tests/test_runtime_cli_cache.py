@@ -148,3 +148,42 @@ class RuntimeCliCacheTests(unittest.TestCase):
             self.assertEqual(verified.call_count, 4)
         (source / "bin/codex").unlink()
         self.assertEqual((dest / "bin/codex").read_bytes(), b"test-package")
+
+    def test_vendor_curl_serializes_concurrent_writers_sharing_part_file(self):
+        import concurrent.futures
+        import time
+
+        download_cache = self.root / "download-cache"
+        url = "https://releases.openai.com/codex/releases/2.0.0/codex-package-aarch64-apple-darwin.tar.gz"
+        fake_curl = self.root / "slow-curl"
+        payload = b"COMPLETE-ARCHIVE-BYTES"
+        # Fake curl writes its payload gradually and verifies no concurrent writer truncates/removes the .part file.
+        fake_curl.write_text(
+            "#!/bin/sh\n"
+            "out=''\n"
+            "while [ $# -gt 0 ]; do\n"
+            "  if [ \"$1\" = '-o' ]; then out=\"$2\"; shift 2; continue; fi\n"
+            "  shift\n"
+            "done\n"
+            "printf 'COMPLETE-' > \"$out\"\n"
+            "sleep 0.15\n"
+            "printf 'ARCHIVE-BYTES' >> \"$out\"\n"
+            "exit 0\n"
+        )
+        fake_curl.chmod(0o755)
+        dest_a = self.root / "out-a.tar.gz"
+        dest_b = self.root / "out-b.tar.gz"
+
+        def run_one(dest: Path) -> int:
+            return cache.vendor_curl(str(fake_curl), download_cache, ["-fsSL", "-o", str(dest), url])
+
+        t0 = time.monotonic()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(run_one, dest_a)
+            f2 = pool.submit(run_one, dest_b)
+            self.assertEqual(f1.result(), 0)
+            self.assertEqual(f2.result(), 0)
+        elapsed = time.monotonic() - t0
+        self.assertGreaterEqual(elapsed, 0.25, "flock must serialize concurrent vendor_curl writers on shared .part")
+        self.assertEqual(dest_a.read_bytes(), payload)
+        self.assertEqual(dest_b.read_bytes(), payload)

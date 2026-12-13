@@ -2,6 +2,7 @@ import { File } from 'expo-file-system'
 import { rustCoreAvailable, rustFleetRemoveSession, rustQuicSyncDeltaAsync } from 'agentsdock-rust-core'
 import { isReasoningSummaryStream } from '../lib/reasoning-stream'
 import { eventEndSeq, eventsEndSeq } from '../lib/history'
+import { decodeUtf8 } from '../lib/utf8'
 
 import type {
   AgentFile,
@@ -144,7 +145,10 @@ interface SessionResponse {
   event_count?: number
 }
 
-const TIMELINE_REQUEST_TIMEOUT_MS = 12_000
+// Multi-hop remote tunnels (e.g. cellular/VPN -> Mac Hub -> SkyPilot SSH proxy -> GPU pod)
+// routinely spike past 12s; align with the 30s default request timeout so healthy reads finish
+// in one attempt instead of aborting mid-transfer and looping retries.
+const TIMELINE_REQUEST_TIMEOUT_MS = 30_000
 // A rewind forks the provider thread; over a remote hub tunnel that outlasts an
 // ordinary request, and the server finishes it even after the client gives up.
 const REWIND_REQUEST_TIMEOUT_MS = 120_000
@@ -175,6 +179,8 @@ const SESSION_SUMMARY_STREAM_PROTOCOL = 'agentsdock-session-summaries-v1'
 const SESSION_SUMMARY_STREAM_PROTOCOL_V2 = 'agentsdock-session-summaries-v2'
 // v2 plus group_chat_summary and group_chat_deleted packets (group_chats_v1).
 const SESSION_SUMMARY_STREAM_PROTOCOL_V3 = 'agentsdock-session-summaries-v3'
+// v3 plus session_deleted packets (with optional session_id; omitted ID requests full reconcile).
+const SESSION_SUMMARY_STREAM_PROTOCOL_V4 = 'agentsdock-session-summaries-v4'
 
 /** A summary stream v2 packet: the shared folder order after a change. */
 export interface PushedFolderOrder extends FolderOrder {
@@ -347,6 +353,7 @@ export class AgentServerClient {
 
   get isDisposed(): boolean { return this.disposed }
   get isValidated(): boolean { return !this.disposed && this.validated && this.isAddressOpen }
+  get serverIdentity(): string | null { return this.configuration.serverIdentity }
   get isAddressOpen(): boolean { return this.addressOpen?.() ?? true }
   /** Learned from semantic sessionPage responses for this connection; null until probed. */
   get semanticPagingSupported(): boolean | null { return this.configuration.semanticPagingSupported }
@@ -1814,6 +1821,7 @@ export class AgentServerClient {
    */
   sessionSummaryStream(handlers: {
     onSession: (session: Session) => void
+    onSessionDeleted?: (sessionId?: string, serverIdentity?: string) => void
     onFolderOrder: (packet: PushedFolderOrder) => void
     onGroupChatSummary?: (group: GroupChat) => void
     onGroupChatDeleted?: (groupId: string) => void
@@ -1864,7 +1872,7 @@ export class AgentServerClient {
       clearConnectTimeout()
       clearStableConnectionTimer()
       const url = new URL(endpoint)
-      const protocols = [SESSION_SUMMARY_STREAM_PROTOCOL_V3, SESSION_SUMMARY_STREAM_PROTOCOL_V2, SESSION_SUMMARY_STREAM_PROTOCOL]
+      const protocols = [SESSION_SUMMARY_STREAM_PROTOCOL_V4, SESSION_SUMMARY_STREAM_PROTOCOL_V3, SESSION_SUMMARY_STREAM_PROTOCOL_V2, SESSION_SUMMARY_STREAM_PROTOCOL]
       if (handlers.canConnect && !handlers.canConnect()) return
       if (scope.configuration.websocketSubprotocolAuth && token) {
         protocols.push(`agentsdock-token.${base64(token).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')}`)
@@ -1893,8 +1901,15 @@ export class AgentServerClient {
       connectingSocket.onmessage = message => {
         if (stopped || socket !== connectingSocket) return
         try {
-          const packet = JSON.parse(String(message.data)) as { type?: unknown; session?: Session; server_identity?: unknown; order?: unknown; revision?: unknown; group?: GroupChat; group_id?: unknown }
+          const packet = JSON.parse(String(message.data)) as { type?: unknown; session?: Session; session_id?: unknown; server_identity?: unknown; order?: unknown; revision?: unknown; group?: GroupChat; group_id?: unknown }
           if (packet.type === 'session_summary' && packet.session && typeof packet.session.id === 'string') handlers.onSession(packet.session)
+          else if (packet.type === 'session_deleted' && (packet.session_id === undefined || packet.session_id === null || typeof packet.session_id === 'string')) {
+            const deletedId = typeof packet.session_id === 'string' && packet.session_id.trim() ? packet.session_id : undefined
+            const packetIdentity = typeof packet.server_identity === 'string' && packet.server_identity.trim()
+              ? packet.server_identity.trim()
+              : undefined
+            handlers.onSessionDeleted?.(deletedId, packetIdentity)
+          }
           else if (
             packet.type === 'folder_order' && typeof packet.server_identity === 'string' && Number.isInteger(packet.revision)
             && Array.isArray(packet.order) && packet.order.every(name => typeof name === 'string')
@@ -2209,7 +2224,7 @@ export class AgentServerClient {
         let offset = 0
         for (const chunk of chunks) { merged.set(chunk, offset); offset += chunk.byteLength }
         this.assertScopeActive(scope)
-        return new TextDecoder('utf-8').decode(merged)
+        return decodeUtf8(merged)
       }
       const text = await response.text()
       const total = utf8ByteLength(text)
@@ -2349,7 +2364,11 @@ export class AgentServerClient {
         abortListeners.push({ signal, listener })
       }
     }
-    const timer = setTimeout(() => controller.abort(), timeoutMs)
+    let timedOut = false
+    const timer = setTimeout(() => {
+      timedOut = true
+      controller.abort()
+    }, timeoutMs)
     try {
       const response = await fetch(url, { ...init, signal: controller.signal })
       if (scopeSignal.aborted) this.throwScopeAbort(scopeSignal)
@@ -2357,6 +2376,9 @@ export class AgentServerClient {
     } catch (error) {
       if (scopeSignal.aborted) this.throwScopeAbort(scopeSignal)
       this.reportConnectionLost()
+      if (timedOut && !init.signal?.aborted) {
+        throw Object.assign(new Error('Request timed out.'), { name: 'AbortError' })
+      }
       throw error
     } finally {
       clearTimeout(timer)

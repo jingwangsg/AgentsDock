@@ -26,7 +26,7 @@ test('folder headers show their chats\' status dots between the title and the co
   // and the rows' identity holds a dropped order).
   assert.match(source, /<FolderHeader\s*item=\{item\}\s*status=\{query\.trim\(\) \? \[\] : folderStatusKinds\(item\.sessions, active\)\}/)
   assert.match(source, /\{item\.title\}<\/Text>\s*\{status\.map\(kind => <View key=\{kind\} style=\{\[styles\.headerStatusDot, \{ backgroundColor: kind === 'waiting' \? colors\.orange : kind === 'running' \? colors\.green : colors\.blue \}\]\} \/>\)\}\s*<Text style=\{\[styles\.count/)
-  assert.match(source, /\}, \[collapsed, folderOrder, query, searchResults, sessions, surfaces, selected\]\)/)
+  assert.match(source, /\}, \[collapsed, folderOrder, groupChats, health\?\.server_identity, query, searchResults, sessions, surfaces, selected\]\)/)
 })
 
 test('chat and folder actions open from a long press on a collapsed sibling anchor, on both platforms', () => {
@@ -78,7 +78,7 @@ test('Rename Folder and Move Folder To rename the chats and tabs of the folder a
   assert.match(source, /const destinations = folders\.filter\(folder => folder !== parent && !folderIsWithin\(folder, item\.folder\)\)/)
   // Both refuse an unchanged path, a path inside the folder and case-insensitive duplicates of another folder (Rename also a name without text); chats are matched by effective folder so General's empty-field chats move too.
   // The order of the steps is exercised in tests/sidebar-folder-order.test.tsx.
-  assert.match(source, /const renameFolderTo = async \(scope: ProfileScope, from: string, to: string\) => \{[\s\S]*?const shown = sidebarFolderOrder\(state\.sessions, state\.folderOrder\)[\s\S]*?if \(folderIsWithin\(to, from\) \|\| shown\.some\(entry => !folderIsWithin\(entry, from\) && entry\.toLowerCase\(\) === to\.toLowerCase\(\)\)\) return[\s\S]*?const renamed = folderOrderAfterRename\(shown, from, to\)[\s\S]*?if \(shared && !await setFolderOrder\(renamed, scope\.profileGeneration\)\) return[\s\S]*?const chats = state\.sessions[\s\S]*?folderIsWithin\(session\.folder\?\.trim\(\) \|\| 'General', from\)\)[\s\S]*?updateSession\(session\.id, \{ folder: renamedFolder\(session\.folder\?\.trim\(\) \|\| 'General', from, to\) \}, scope\.profileGeneration\)[\s\S]*?updateSurface\(surface\.id, \{ folder: renamedFolder\(surface\.folder, from, to\) \}, scope\.profileGeneration\)[\s\S]*?const \[moved\] = await Promise\.all\(\[Promise\.all\(chats\), Promise\.all\(tabs\)\]\)[\s\S]*?if \(!profileScopeIsCurrent\(scope\) \|\| !moved\.every\(Boolean\)\) return[\s\S]*?\/\/ load-bearing: renamed first, the folder subscriber re-adds the old name from a chat not yet moved\.\n\s*if \(!shared\) void setFolderOrder\(renamed, scope\.profileGeneration\)[\s\S]*?const collapsedNow = useAppStore\.getState\(\)\.collapsedFolders[\s\S]*?\.map\(entry => folderIsWithin\(entry, from\) \? renamedFolder\(entry, from, to\) : entry\)[\s\S]*?setCollapsedFolders\(collapsedAfter, scope\.profileGeneration\)/)
+  assert.match(source, /const renameFolderTo = async \(scope: ProfileScope, from: string, to: string\) => \{[\s\S]*?const shown = sidebarFolderOrder\(state\.sessions, state\.folderOrder\)[\s\S]*?if \(folderIsWithin\(to, from\) \|\| shown\.some\(entry => !folderIsWithin\(entry, from\) && entry\.toLowerCase\(\) === to\.toLowerCase\(\)\)\) return[\s\S]*?const renamed = folderOrderAfterRename\(shown, from, to\)[\s\S]*?if \(shared && !await setFolderOrder\(renamed, scope\.profileGeneration\)\) return[\s\S]*?const chats = state\.sessions[\s\S]*?folderIsWithin\(session\.folder\?\.trim\(\) \|\| 'General', from\)\)[\s\S]*?updateSession\(session\.id, \{ folder: renamedFolder\(session\.folder\?\.trim\(\) \|\| 'General', from, to\) \}, scope\.profileGeneration\)[\s\S]*?updateSurface\(surface\.id, \{ folder: renamedFolder\(surface\.folder, from, to\) \}, scope\.profileGeneration\)[\s\S]*?const \[movedChats, movedTabs\] = await Promise\.all\(\[Promise\.all\(chats\), Promise\.all\(tabs\)\]\)[\s\S]*?if \(!profileScopeIsCurrent\(scope\) \|\| !movedChats\.every\(Boolean\) \|\| !movedTabs\.every\(Boolean\)\) return[\s\S]*?\/\/ load-bearing: renamed first, the folder subscriber re-adds the old name from a chat not yet moved\.\n\s*if \(!shared\) void setFolderOrder\(renamed, scope\.profileGeneration\)[\s\S]*?const collapsedNow = useAppStore\.getState\(\)\.collapsedFolders[\s\S]*?\.map\(entry => folderIsWithin\(entry, from\) \? renamedFolder\(entry, from, to\) : entry\)[\s\S]*?setCollapsedFolders\(collapsedAfter, scope\.profileGeneration\)/)
 })
 
 test('deleting a folder removes its subfolders too and sends their chats to its parent, or from a top-level folder to General, else the first other folder, without a confirmation prompt', () => {
@@ -88,8 +88,10 @@ test('deleting a folder removes its subfolders too and sends their chats to its 
   assert.match(deleteFolder, /const others = folders\.filter\(entry => !folderIsWithin\(entry, folder\)\)/)
   assert.match(deleteFolder, /const destination = parent === null\s*\? others\.includes\('General'\) \? 'General' : others\.length \? others\[0\] : folder === 'General' \? null : 'General'\s*: others\.find\(entry => folderPath\(entry\) === parent\) \?\? parent/)
   assert.match(deleteFolder, /const moving = sessions\.filter\(session => !isWelcomeSession\(session\.id\) && folderIsWithin\(session\.folder\?\.trim\(\) \|\| 'General', folder\)\)/)
-  assert.match(deleteFolder, /if \(!destination && moving\.length\) \{\s*Alert\.alert\('Create another folder first', `The chats in “\$\{folder\}” need somewhere to go\.`\)\s*return\s*\}/)
+  assert.match(deleteFolder, /if \(!destination && \(moving\.length \|\| movingTabs\.length\)\) \{\s*Alert\.alert\('Create another folder first', `The chats and tabs in “\$\{folder\}” need somewhere to go\.`\)\s*return\s*\}/)
   assert.match(deleteFolder, /updateSession\(session\.id, \{ folder: destination \}, scope\.profileGeneration\)/)
+  assert.match(deleteFolder, /updateSurface\(surface\.id, \{ folder: destination \}, scope\.profileGeneration\)/)
+  assert.match(deleteFolder, /!movedChats\.every\(Boolean\) \|\| !movedTabs\.every\(Boolean\)/)
   assert.match(deleteFolder, /setFolderOrder\(others, scope\.profileGeneration\)[\s\S]*?setCollapsedFolders\(collapsedNow\.filter\(entry => !folderIsWithin\(entry, folder\)\), scope\.profileGeneration\)/)
   assert.doesNotMatch(deleteFolder, /promptText|Alert\.alert\('Delete/)
 })
@@ -137,7 +139,7 @@ test('Archived starts collapsed on every launch and its expansion is not persist
 })
 
 test('a long press lifts a chat or folder for dragging and still opens its menu when let go in place', () => {
-  assert.equal(source.match(/onLift=\{openMenu => lift\(openMenu, drag\)\}/g)?.length, 3)
+  assert.equal(source.match(/onLift=\{openMenu => lift\(openMenu, drag\)\}/g)?.length, 4)
   // Tab rows lift like chats, and every row offers a grip that lifts it at once.
   assert.match(source, /onLongPress=\{\(\) => onLift\(\(\) => menu\.current\?\.show\(\)\)\}/)
   assert.equal(source.match(/<DragHandle onDragStart=\{onDragStart\} \/>/g)?.length, 2)
@@ -184,6 +186,5 @@ test('a refused drop is drawn once, then undone, and a held order lasts only for
 test('a dropped tab reorders among tabs and moves to the folder above it', () => {
   assert.match(source, /if \(moved\.kind === 'surface'\) \{/)
   assert.match(source, /const ids = data\.flatMap\(row => row\.kind === 'surface' \? \[row\.surface\.id\] : \[\]\)/)
-  assert.match(source, /orderChanged \? reorderSurfaces\(ids, profileScope\.profileGeneration\)/)
-  assert.match(source, /folderChanged \? updateSurface\(moved\.surface\.id, \{ folder \}, profileScope\.profileGeneration\)/)
+  assert.match(source, /if \(folderChanged\) \{\s*const movedOk = await updateSurface\(moved\.surface\.id, \{ folder \}, profileScope\.profileGeneration\)\s*if \(!movedOk\) return\s*\}\s*if \(orderChanged\) await reorderSurfaces\(ids, profileScope\.profileGeneration\)/)
 })

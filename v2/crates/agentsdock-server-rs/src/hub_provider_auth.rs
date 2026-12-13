@@ -291,15 +291,26 @@ fn request_raw_grant(
     let parent = path
         .parent()
         .ok_or_else(|| HubAuthError::Login(FAILURE.into()))?;
-    let meta = std::fs::symlink_metadata(parent)
-        .map_err(|_| HubAuthError::Transport(FAILURE.into()))?;
     let uid = unsafe { nix::libc::getuid() };
-    if !meta.file_type().is_dir() || meta.uid() != uid || (meta.mode() & 0o077) != 0 {
-        return Err(HubAuthError::Login(FAILURE.into()));
-    }
-
-    let mut stream =
-        UnixStream::connect(&path).map_err(|_| HubAuthError::Transport(FAILURE.into()))?;
+    // SSH replaces the socket during reconnect. Recheck its private directory on each
+    // attempt and never replay a request once it has been written.
+    let mut waits = [50, 150, 300].into_iter();
+    let mut stream = loop {
+        let result = match std::fs::symlink_metadata(parent) {
+            Ok(meta) if meta.file_type().is_dir() && meta.uid() == uid && meta.mode() & 0o077 == 0 =>
+                UnixStream::connect(&path),
+            Ok(_) => return Err(HubAuthError::Login(FAILURE.into())),
+            Err(err) => Err(err),
+        };
+        match result {
+            Ok(stream) => break stream,
+            Err(err) if matches!(err.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused) => {
+                let delay = waits.next().ok_or_else(|| HubAuthError::Transport(FAILURE.into()))?;
+                std::thread::sleep(Duration::from_millis(delay));
+            }
+            Err(_) => return Err(HubAuthError::Transport(FAILURE.into())),
+        }
+    };
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
     let mut payload = serde_json::to_vec(&json!([backend, previous, refresh]))
@@ -320,6 +331,9 @@ fn request_raw_grant(
     }
     let val: Value =
         serde_json::from_slice(&line).map_err(|_| HubAuthError::Transport(FAILURE.into()))?;
+    if val == json!({"transient": true}) {
+        return Err(HubAuthError::Transport(FAILURE.into()));
+    }
     if !val.is_object()
         || val
             .get("accessToken")
@@ -749,6 +763,27 @@ mod tests {
         }));
         let expected = hex::encode(Sha256::digest(b"[\"acct-abc\", \"user-123\"]"));
         assert_eq!(codex_identity(&tok).unwrap(), expected);
+    }
+
+    #[test]
+    fn transient_hub_reply_preserves_route_until_explicit_denial() {
+        let _guard = crate::gemini_acp::DIRECT_STATE_TEST_LOCK.lock();
+        let install = tempfile::tempdir().unwrap();
+        let replies = Mutex::new(vec![
+            json!({"transient":true}), json!({}), json!({"transient":true}),
+            json!({"accessToken":"token", "port":43210}), json!({"transient":true}),
+        ]);
+        let (dir, worker) = spawn_mock_relay(install.path(), move |_| replies.lock().pop().unwrap());
+        let route = || resolve_hub_gemini_route(install.path(), false);
+        assert!(matches!(route(), Err(HubAuthError::Transport(_))));
+        let expected = route().unwrap().relay;
+        assert!(expected.is_some());
+        assert_eq!(route().unwrap().relay, expected);
+        assert!(matches!(route(), Err(HubAuthError::Login(_))));
+        assert!(matches!(route(), Err(HubAuthError::Transport(_))));
+        std::os::unix::net::UnixStream::connect(dir.join("socket")).unwrap().write_all(b"\"__stop__\"\n").unwrap();
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

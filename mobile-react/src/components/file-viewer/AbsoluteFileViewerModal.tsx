@@ -6,7 +6,7 @@ import { ActivityIndicator } from '../material/ActivityIndicator'
 import { Download, Link, RefreshCw, Share2 } from 'lucide-react-native'
 import { createDownloadSpeedTracker } from '../../lib/download-progress'
 import { readFileWithRetry } from '../../lib/file-read-retry'
-import { fileViewerCacheKey, inferredMobileFileContentType, mobileFileViewerKind, mobileFileViewerLayout, workspacePreviewAllowed } from '../../lib/file-viewer'
+import { fileViewerCacheKey, inferredMobileFileContentType, mobileFileViewerKind, mobileFileViewerLayout, PDF_PREVIEW_MAX_BYTES, workspacePreviewAllowed } from '../../lib/file-viewer'
 import { absoluteFileTransferRequest, type FileTransferAction } from '../../lib/file-transfer'
 import { dismissAppKeyboard } from '../../lib/app-keyboard'
 import { formatBytes } from '../../lib/format'
@@ -98,28 +98,53 @@ export function AbsoluteFileViewerModal({ request, modalInsets, onClose }: { req
     const speed = createDownloadSpeedTracker()
     speed.reset(0)
     const label = `Opening ${name}…`
+    const limitError = `This PDF is larger than the ${PDF_PREVIEW_MAX_BYTES / (1024 * 1024)} MiB in-app preview limit.`
+    let exceededLimit = false
     options?.onProgress?.({ loadedBytes: 0, totalBytes: null, bytesPerSecond: null, label })
-    const downloaded = await readFileWithRetry(() => File.downloadFileAsync(
-      activeClient.workspaceAbsolutePreviewURL(request.sessionId, request.path),
-      destination,
-      {
-        headers: activeClient.authHeaders(),
-        signal: options?.signal,
-        idempotent: true,
-        onProgress: progress => {
-          if (options?.signal?.aborted || !connectionIsCurrent(activeClient)) return
-          const loadedBytes = Math.max(0, Number.isFinite(progress.bytesWritten) ? progress.bytesWritten : 0)
-          const totalBytes = progress.totalBytes > 0 ? progress.totalBytes : null
-          options?.onProgress?.({ loadedBytes, totalBytes, bytesPerSecond: speed.sample(loadedBytes), label })
-        },
-      },
-    ), {
+    const downloaded = await readFileWithRetry(async () => {
+      const attemptController = new AbortController()
+      const abortAttempt = () => attemptController.abort()
+      if (options?.signal?.aborted) abortAttempt()
+      else options?.signal?.addEventListener('abort', abortAttempt, { once: true })
+      try {
+        return await File.downloadFileAsync(
+          activeClient.workspaceAbsolutePreviewURL(request.sessionId, request.path),
+          destination,
+          {
+            headers: activeClient.authHeaders(),
+            signal: attemptController.signal,
+            idempotent: true,
+            onProgress: progress => {
+              if (attemptController.signal.aborted || !connectionIsCurrent(activeClient)) return
+              const loadedBytes = Math.max(0, Number.isFinite(progress.bytesWritten) ? progress.bytesWritten : 0)
+              if (loadedBytes > PDF_PREVIEW_MAX_BYTES + 64 * 1024) {
+                exceededLimit = true
+                attemptController.abort()
+                return
+              }
+              const totalBytes = progress.totalBytes > 0 ? progress.totalBytes : null
+              options?.onProgress?.({ loadedBytes, totalBytes, bytesPerSecond: speed.sample(loadedBytes), label })
+            },
+          },
+        )
+      } catch (cause) {
+        try { if (destination.exists) destination.delete() } catch { /* ignore */ }
+        if (exceededLimit) throw new Error(limitError)
+        throw cause
+      } finally {
+        options?.signal?.removeEventListener('abort', abortAttempt)
+      }
+    }, {
       signal: options?.signal,
       onRetry: () => {
         speed.reset(0)
         options?.onProgress?.({ loadedBytes: 0, totalBytes: null, bytesPerSecond: null, label: 'The connection dropped. Retrying…' })
       },
     })
+    if (downloaded.size != null && downloaded.size > PDF_PREVIEW_MAX_BYTES) {
+      try { if (downloaded.exists) downloaded.delete() } catch { /* ignore */ }
+      throw new Error(limitError)
+    }
     if (!connectionIsCurrent(activeClient)) {
       try { if (downloaded.exists) downloaded.delete() } catch { /* ignore */ }
       throw new Error('The active server or chat changed while opening this PDF.')

@@ -2625,7 +2625,7 @@ impl CrossChatMailbox {
         mut shutdown_rx: broadcast::Receiver<()>,
     ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
-            let mut summaries_rx = self.store.subscribe_summaries();
+            let mut summaries_rx = self.store.subscribe_session_changes();
             let mut sweep = tokio::time::interval(Duration::from_secs(5));
             loop {
                 let _ = self.process_pending_wakes_once_async().await;
@@ -2634,7 +2634,7 @@ impl CrossChatMailbox {
                     _ = self.wake_notify.notified() => {}
                     res = summaries_rx.recv() => {
                         match res {
-                            Ok(sess) if !sess.running => {}
+                            Ok(crate::store::SessionChangeEvent::Summary(sess)) if !sess.running => {}
                             Ok(_) => continue,
                             Err(broadcast::error::RecvError::Lagged(_)) => {}
                             Err(broadcast::error::RecvError::Closed) => break,

@@ -137,6 +137,9 @@ function AppShellContent() {
   const [changes, setChanges] = useState(false)
   const pendingInspectorAction = useRef<InspectorAction | null>(null)
   const pendingInspectorFallback = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const pendingInspectorFrame = useRef<number | null>(null)
+  const optionsDismissPending = useRef(false)
+  const finishOptionsDismissalRef = useRef<() => void>(() => undefined)
   const [modalGeneration, setModalGeneration] = useState(profileGeneration)
   const modalScopeCurrent = modalGeneration === profileGeneration
   const connectionKey = `${activeProfileId ?? 'none'}:${profileGeneration}`
@@ -261,15 +264,47 @@ function AppShellContent() {
       quickChatInFlight.current = false
     }
   }, [compact, profileGeneration])
+  const clearInspectorFallback = useCallback(() => {
+    if (pendingInspectorFallback.current != null) {
+      clearTimeout(pendingInspectorFallback.current)
+      pendingInspectorFallback.current = null
+    }
+    if (pendingInspectorFrame.current != null) {
+      cancelAnimationFrame(pendingInspectorFrame.current)
+      pendingInspectorFrame.current = null
+    }
+  }, [])
+  const scheduleOptionsDismissal = useCallback(() => {
+    clearInspectorFallback()
+    if (Platform.OS !== 'ios') {
+      // Android Modal never fires onDismiss; unblock the file viewer and run
+      // any queued inspector action on the frame after the modal closes.
+      pendingInspectorFrame.current = requestAnimationFrame(() => {
+        pendingInspectorFrame.current = null
+        finishOptionsDismissalRef.current()
+      })
+      return
+    }
+    // UIKit normally acknowledges the modal's dismissal through onDismiss.
+    // Keep an exactly-once fallback for interrupted native transitions so a
+    // queued inspector action or file viewer handoff cannot remain inert forever.
+    pendingInspectorFallback.current = setTimeout(() => {
+      pendingInspectorFallback.current = null
+      finishOptionsDismissalRef.current()
+    }, IOS_INSPECTOR_HANDOFF_FALLBACK_MS)
+  }, [clearInspectorFallback])
   const openOptions = useCallback(() => {
+    clearInspectorFallback()
+    optionsDismissPending.current = true
     setPresentationBlocked(true)
     setOptions(true)
     requestAnimationFrame(dismissAppKeyboard)
-  }, [setPresentationBlocked])
+  }, [clearInspectorFallback, setPresentationBlocked])
   const closeOptions = useCallback(() => {
     setOptions(false)
+    if (optionsDismissPending.current) scheduleOptionsDismissal()
     requestAnimationFrame(dismissAppKeyboard)
-  }, [])
+  }, [scheduleOptionsDismissal])
   const openSearch = useCallback(() => {
     // Keep the existing keyboard up while the search dialog's Modal is presented:
     // its onShow handler moves focus straight to the search field, so the keyboard
@@ -301,34 +336,19 @@ function AppShellContent() {
     } else setTmux(true)
     requestAnimationFrame(dismissAppKeyboard)
   }, [])
-  const clearInspectorFallback = useCallback(() => {
-    if (pendingInspectorFallback.current == null) return
-    clearTimeout(pendingInspectorFallback.current)
-    pendingInspectorFallback.current = null
-  }, [])
   const finishOptionsDismissal = useCallback(() => {
     clearInspectorFallback()
+    optionsDismissPending.current = false
     setPresentationBlocked(false)
     const action = pendingInspectorAction.current
     pendingInspectorAction.current = null
     if (action) openInspectorAction(action)
   }, [clearInspectorFallback, openInspectorAction, setPresentationBlocked])
+  finishOptionsDismissalRef.current = finishOptionsDismissal
   const queueInspectorAction = useCallback((action: InspectorAction) => {
-    clearInspectorFallback()
     pendingInspectorAction.current = action
     closeOptions()
-    if (Platform.OS !== 'ios') {
-      requestAnimationFrame(finishOptionsDismissal)
-      return
-    }
-    // UIKit normally acknowledges the modal's dismissal through onDismiss.
-    // Keep an exactly-once fallback for interrupted native transitions so a
-    // queued inspector action cannot remain inert forever.
-    pendingInspectorFallback.current = setTimeout(() => {
-      pendingInspectorFallback.current = null
-      finishOptionsDismissal()
-    }, IOS_INSPECTOR_HANDOFF_FALLBACK_MS)
-  }, [clearInspectorFallback, closeOptions, finishOptionsDismissal])
+  }, [closeOptions])
   const closeTerminal = useCallback(() => {
     setTerminal(false)
     requestAnimationFrame(dismissAppKeyboard)
@@ -403,10 +423,15 @@ function AppShellContent() {
     setTerminal(false)
     setReviewRun(null)
     pendingInspectorAction.current = null
+    optionsDismissPending.current = false
     closeViewer()
     setPresentationBlocked(false)
     setModalGeneration(profileGeneration)
   }, [clearInspectorFallback, closeViewer, profileGeneration, setPresentationBlocked])
+  const optionsModalVisible = modalScopeCurrent && options && Boolean(selected) && !isWelcomeSession(selected?.id)
+  useEffect(() => {
+    if (!optionsModalVisible && optionsDismissPending.current) scheduleOptionsDismissal()
+  }, [optionsModalVisible, scheduleOptionsDismissal])
   useEffect(() => clearInspectorFallback, [clearInspectorFallback])
   useEffect(() => {
     setMcpSessionId(current => current === selectedId ? current : null)
@@ -569,7 +594,7 @@ function AppShellContent() {
     <TmuxDialog visible={modalScopeCurrent && tmux} sessionId={selected?.id ?? null} onClose={() => setTmux(false)} />
     <CodeReview sessionId={selected?.id ?? ''} runId={modalScopeCurrent ? reviewRun : null} onClose={closeReview} />
     <WorkspaceChanges sessionId={selected?.id ?? ''} visible={modalScopeCurrent && changes && Boolean(selected) && !isWelcomeSession(selected?.id)} onClose={closeChanges} />
-    <Modal visible={modalScopeCurrent && options && Boolean(selected) && !isWelcomeSession(selected?.id)} animationType="slide" presentationStyle="fullScreen" onRequestClose={closeOptions} onDismiss={finishOptionsDismissal}>{selected && !isWelcomeSession(selected.id) ? <ModalSafeArea style={[styles.fill, { backgroundColor: colors.background }]} edges={['bottom']}><View style={[styles.modalGrabber, { backgroundColor: colors.selected }]} /><View style={styles.modalTop}><Text style={[styles.modalTitle, { color: colors.text }]}>Chat details</Text><SheetCloseButton onPress={closeOptions} label="Close chat details" testID="chat-details-close" /></View><Inspector key={`options-inspector:${connectionKey}:${selected.id}`} sessionId={selected.id} onDigest={() => queueInspectorAction({ kind: 'digest' })} onJob={jobId => queueInspectorAction({ kind: 'job', jobId })} onTerminal={() => queueInspectorAction({ kind: 'terminal' })} onProcesses={() => queueInspectorAction({ kind: 'processes' })} onTmux={() => queueInspectorAction({ kind: 'tmux' })} onChanges={() => queueInspectorAction({ kind: 'changes' })} onFileViewerRequested={closeOptions} onOpenCanvas={name => queueInspectorAction({ kind: 'canvas', name, sessionId: selected.id })} /></ModalSafeArea> : null}</Modal>
+    <Modal visible={optionsModalVisible} animationType="slide" presentationStyle="fullScreen" onRequestClose={closeOptions} onDismiss={finishOptionsDismissal}>{selected && !isWelcomeSession(selected.id) ? <ModalSafeArea style={[styles.fill, { backgroundColor: colors.background }]} edges={['bottom']}><View style={[styles.modalGrabber, { backgroundColor: colors.selected }]} /><View style={styles.modalTop}><Text style={[styles.modalTitle, { color: colors.text }]}>Chat details</Text><SheetCloseButton onPress={closeOptions} label="Close chat details" testID="chat-details-close" /></View><Inspector key={`options-inspector:${connectionKey}:${selected.id}`} sessionId={selected.id} onDigest={() => queueInspectorAction({ kind: 'digest' })} onJob={jobId => queueInspectorAction({ kind: 'job', jobId })} onTerminal={() => queueInspectorAction({ kind: 'terminal' })} onProcesses={() => queueInspectorAction({ kind: 'processes' })} onTmux={() => queueInspectorAction({ kind: 'tmux' })} onChanges={() => queueInspectorAction({ kind: 'changes' })} onFileViewerRequested={closeOptions} onOpenCanvas={name => queueInspectorAction({ kind: 'canvas', name, sessionId: selected.id })} /></ModalSafeArea> : null}</Modal>
     {modalScopeCurrent && terminal && selected && !isWelcomeSession(selected.id) ? <Modal visible animationType="slide" presentationStyle="fullScreen" onRequestClose={closeTerminal}><SafeAreaView
       testID="terminal-modal"
       style={[styles.fill, {

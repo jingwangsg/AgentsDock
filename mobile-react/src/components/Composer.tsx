@@ -99,7 +99,7 @@ import {
   isCompactComposerToolbar,
   isDenseComposerToolbar,
 } from '../lib/composer-toolbar-layout'
-import { cursorBackendUnavailableReason, isBackendLocked, runtimeCatalogHasSelectableModels, runtimeCatalogOptions, runtimeEffortAfterModelChange, runtimeEffortOptions, runtimeSelectionError, selectableChatBackends } from '../lib/runtime-catalog'
+import { cursorBackendUnavailableReason, isBackendLocked, runtimeCatalogOptions, runtimeEffortAfterModelChange, runtimeEffortOptions, runtimeSelectionError, selectableChatBackends } from '../lib/runtime-catalog'
 import { runtimeChipLabel } from '../lib/runtime-chip'
 import { usePalette } from '../theme'
 import type { AgentCrossChatRoute, AgentFile, Backend, ChatReference, ChatReferenceAction, ChatSearchTarget, CrossServerChats, FailedUpload, ProviderCommandSelection, ProviderCommandsSnapshot, QueuedTurn, Session, TeamReference, UploadRef } from '../types'
@@ -216,7 +216,10 @@ export function Composer({ sessionId, keyboardVisible, onSent, onOpenMcp, onShel
   const stopTurn = useAppStore(state => state.stopTurn)
   const reloadProvider = useAppStore(state => state.reloadProvider)
   const updateSession = useAppStore(state => state.updateSession)
-  const runtime = useAppStore(state => state.runtime)
+  const liveRuntime = useAppStore(state => state.runtime)
+  const cachedModelChoices = useAppStore(state => state.cachedModelChoices)
+  const runtime = liveRuntime ?? cachedModelChoices
+  const loadModelChoices = useAppStore(state => state.loadModelChoices)
   const codexRuntime = useCodexRuntime()
   const claudeRuntime = useClaudeRuntime()
   const cursorRuntime = useCursorRuntime()
@@ -355,7 +358,7 @@ export function Composer({ sessionId, keyboardVisible, onSent, onOpenMcp, onShel
       : backend === 'gemini'
         ? 'Antigravity goal'
         : 'Codex goal'
-  const hasModelChoices = backend === 'gemini' ? Boolean(runtime?.backends.gemini?.models.some(option => option.value)) : runtimeCatalogHasSelectableModels(runtime)
+  const hasModelChoices = backend && runtime?.backends[backend]?.models.some(option => option.value.trim())
   const commandAvailable = (command: ComposerCommand): boolean => {
     if (!backend) return false
     if (command.provider) return command.provider.command.kind.length > 0
@@ -364,7 +367,7 @@ export function Composer({ sessionId, keyboardVisible, onSent, onOpenMcp, onShel
       case 'mail': return TEAM_NETWORK_UI_ENABLED && !teamMentionsSupported
       case 'goal': return goalsAvailable
       case 'compact': return backend === 'codex' ? codexRuntime.supported : backend === 'claude' && claudeRuntime.supported
-      case 'model': return hasModelChoices
+      case 'model': return !networkDisabled
       case 'reasoning': return backend !== 'cursor' && runtimeEffortOptions(runtime, backend, model, effort).some(option => option.value !== (effort ?? ''))
       case 'mcp': return backend === 'claude'
       case 'schedule': return health?.capabilities?.scheduled_jobs?.available === true
@@ -1350,15 +1353,14 @@ export function Composer({ sessionId, keyboardVisible, onSent, onOpenMcp, onShel
       Alert.alert('Could not change chat agent', useAppStore.getState().error || 'The server did not change this chat agent.')
     }
   }
-  const cursorUnavailableReason = cursorBackendUnavailableReason(health, runtime)
+  const cursorUnavailableReason = cursorBackendUnavailableReason(health, liveRuntime)
   const backendActions: MenuAction[] = backendSwitchable ? selectableChatBackends(health).map(value => ({
     id: `switch-backend:${value}`,
     title: backendLabel(value),
     state: value === backend ? 'on' : 'off',
-    attributes: (value === 'gemini' && Boolean(runtimeSelectionError(health, runtime, value)) || value === 'cursor' && Boolean(cursorUnavailableReason)) ? { disabled: true } : undefined,
+    attributes: (value === 'gemini' && Boolean(runtimeSelectionError(health, liveRuntime, value)) || value === 'cursor' && Boolean(cursorUnavailableReason)) ? { disabled: true } : undefined,
   })) : []
-  const runtimeSelectable = !networkDisabled && hasModelChoices
-  const selectionError = backend ? runtimeSelectionError(health, runtime, backend, model) : null
+  const selectionError = backend ? runtimeSelectionError(health, liveRuntime, backend, model) : null
   const runtimeActions: MenuAction[] = []
   if (backendActions.length) runtimeActions.push({ id: 'switch-backend', title: 'Backend', subactions: backendActions })
   if (selectionError) runtimeActions.push({ id: 'runtime-selection-error', title: selectionError, attributes: { disabled: true } })
@@ -1401,10 +1403,10 @@ export function Composer({ sessionId, keyboardVisible, onSent, onOpenMcp, onShel
     testID="chat-runtime-chip"
     accessibilityRole="button"
     accessibilityLabel="Model and reasoning"
-    accessibilityState={{ disabled: !runtimeSelectable }}
-    disabled={!runtimeSelectable}
+    accessibilityState={{ disabled: networkDisabled }}
+    disabled={networkDisabled}
     onPress={() => openRuntimeSheet('model')}
-    style={({ pressed }) => [styles.runtimeChip, { opacity: !runtimeSelectable ? 0.45 : pressed ? 0.6 : 1 }]}
+    style={({ pressed }) => [styles.runtimeChip, { opacity: networkDisabled ? 0.45 : pressed ? 0.6 : 1 }]}
   >
     <View style={[styles.runtimeChipFace, { backgroundColor: colors.raised }]}>
       <Text style={[styles.backend, { color: colors.text }]} numberOfLines={1}>{runtimeChipLabel(runtime, backend, model, effort)}</Text>
@@ -1592,10 +1594,12 @@ export function Composer({ sessionId, keyboardVisible, onSent, onOpenMcp, onShel
         onClose={closeTargetPicker}
         onDidDismiss={finishTargetPickerDismissal}
       />
-      {!welcome && backend ? <ComposerRuntimeSheet
+      {!welcome && backend && runtimeSheetSection && !networkDisabled ? <ComposerRuntimeSheet
         section={runtimeSheetSection}
-        models={runtimeCatalogOptions(runtime, backend, 'models', model)}
-        efforts={backend === 'cursor' ? [] : runtimeEffortOptions(runtime, backend, model, effort)}
+        models={hasModelChoices ? runtimeCatalogOptions(runtime, backend, 'models', model) : []}
+        cached={!liveRuntime && Boolean(hasModelChoices)}
+        onReload={loadModelChoices}
+        efforts={backend === 'cursor' || !runtime?.backends[backend] ? [] : runtimeEffortOptions(runtime, backend, model, effort)}
         model={model}
         effort={effort}
         onPickModel={value => {
@@ -1619,7 +1623,7 @@ export function Composer({ sessionId, keyboardVisible, onSent, onOpenMcp, onShel
         folder={sourceSession.folder?.trim() || 'General'}
         currentCwd={sourceSession.cwd}
         defaultCwd={health?.default_cwd?.trim() || ''}
-        runtime={runtime}
+        runtime={liveRuntime}
         handoverArchiveSupported={health?.capabilities?.cross_chat_handoffs_v1?.features?.handover_archive_routes === true}
         onCancel={() => {
           // Like a cancelled picker: focus and caret return to the composer once the sheet is gone.

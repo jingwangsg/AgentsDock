@@ -242,4 +242,53 @@ describe('post-sync timeline landing', () => {
 
     expect(harness.scrollToIndex).not.toHaveBeenCalledWith({ index: 'LAST', align: 'end', behavior: 'auto' })
   })
+
+  it('does not yank back to latest when user drags the native scrollbar away from bottom during sync (R1-22)', () => {
+    const preSyncEvents = [
+      ev(1, 'turn_started', { run_id: 'r1', prompt: 'First' }),
+      ev(2, 'turn_finished', { run_id: 'r1', result_text: 'Reply 1' })
+    ]
+    useAppStore.setState({
+      activeProfileId: 'remote-1',
+      profileGeneration: 1,
+      profiles: [{ id: 'remote-1', name: 'Remote', serverUrl: 'http://remote', serverIdentity: 'srv-1', hasAccessToken: true, connectionState: 'online', serverSetupComplete: true, cachedUnreadCount: 0 }],
+      selectedSessionId: SESSION_ID,
+      sessions: [session],
+      snapshots: { [SESSION_ID]: makeSnapshot(preSyncEvents) },
+      syncSessionId: SESSION_ID,
+      syncStatus: 'syncing',
+      syncBySession: { [SESSION_ID]: { status: 'syncing', error: null } },
+      health: { ok: true, active: [], active_runs: [] },
+      activeSessionIds: new Set(),
+      loadingSessionId: null,
+      loadingSessionIds: new Set(),
+      error: null
+    })
+
+    const { container } = render(<Timeline />)
+    act(() => { flushRafs() })
+    harness.scrollToIndex.mockClear()
+
+    // User grabs native scrollbar (pointerdown, no wheel event) and drags up from bottom.
+    fireEvent.pointerDown(container.querySelector('.timeline')!)
+    act(() => { harness.atBottomStateChange?.(false) })
+    fireEvent.pointerUp(window)
+
+    act(() => {
+      useAppStore.setState({
+        snapshots: {
+          [SESSION_ID]: makeSnapshot([
+            ...preSyncEvents,
+            ev(3, 'turn_started', { run_id: 'r2', prompt: 'Second' }),
+            ev(4, 'turn_finished', { run_id: 'r2', result_text: 'Reply 2' })
+          ])
+        },
+        syncStatus: 'live',
+        syncBySession: { [SESSION_ID]: { status: 'live', error: null } }
+      })
+    })
+    act(() => { flushRafs() })
+
+    expect(harness.scrollToIndex).not.toHaveBeenCalledWith({ index: 'LAST', align: 'end', behavior: 'auto' })
+  })
 })

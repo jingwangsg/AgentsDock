@@ -1,18 +1,17 @@
-use crate::store::ServerStore;
+use crate::store::{ServerStore, SessionOrder};
 use crate::surfaces_folders::{
-    atomic_write_json, check_auth, default_state_dir, json_error, load_all_events_asc,
+    check_auth, default_state_dir, json_error, load_all_events_asc,
 };
-use agentsdock_proto::{Backend, Event, Session};
+use agentsdock_proto::{Backend, Event};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
-use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path as FsPath, PathBuf};
@@ -132,16 +131,19 @@ fn parse_semver_triple(raw: &str) -> Option<(u32, u32, u32)> {
 
 pub struct LocalSessionsState {
     store: Arc<ServerStore>,
-    state_dir: PathBuf,
     roots: LocalSessionRoots,
-    sort_orders: Mutex<HashMap<String, i64>>,
 }
 
 impl LocalSessionsState {
     pub fn new(store: Arc<ServerStore>, state_dir: PathBuf, roots: LocalSessionRoots) -> Self {
-        let orders = std::fs::read_to_string(state_dir.join("session_orders.json"))
+        let orders: BTreeMap<String, i64> = std::fs::read_to_string(state_dir.join("session_orders.json"))
             .ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-        Self { store, state_dir, roots, sort_orders: Mutex::new(orders) }
+        if !orders.is_empty() {
+            if let Err(err) = store.apply_session_order(SessionOrder::Legacy(&orders)) {
+                tracing::warn!(%err, "Could not restore session order");
+            }
+        }
+        Self { store, roots }
     }
 
     pub fn from_store(store: Arc<ServerStore>) -> Self {
@@ -406,45 +408,22 @@ async fn reorder_session_route(
 ) -> Response {
     if let Err(r) = check_auth(&st.store, &headers) { return r; }
     let Json(body) = match payload { Ok(p) => p, Err(e) => return json_error(StatusCode::UNPROCESSABLE_ENTITY, e.body_text()) };
-    if st.store.get_session(&session_id).ok().flatten().is_none() { return json_error(StatusCode::NOT_FOUND, "session not found"); }
-    if let Some(ref folder) = body.target_folder {
-        let clean = folder.trim();
-        if !clean.is_empty() {
-            let _ = st.store.patch_session(&session_id, &serde_json::json!({ "folder": clean }));
+    match tokio::task::spawn_blocking(move || {
+        match st.store.apply_session_order(SessionOrder::Move {
+            id: &session_id,
+            target_id: body.target_id.as_deref(),
+            after: body.placement.as_deref() == Some("after"),
+            direction: body.direction.as_deref(),
+            folder: body.target_folder.as_deref(),
+        }) {
+            Ok(Some(sessions)) => Json(serde_json::json!({ "sessions": sessions })).into_response(),
+            Ok(None) => json_error(StatusCode::NOT_FOUND, "session not found"),
+            Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         }
+    }).await {
+        Ok(response) => response,
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
-    let mut sessions = st.store.list_sessions().unwrap_or_default();
-    {
-        let orders = st.sort_orders.lock();
-        for s in &mut sessions {
-            if let Some(&ord) = orders.get(&s.id) { s.sort_order = ord; }
-        }
-    }
-    sessions.sort_by(|a, b| a.sort_order.cmp(&b.sort_order).then_with(|| a.created_at.cmp(&b.created_at)).then_with(|| a.id.cmp(&b.id)));
-    if let Some(cur_idx) = sessions.iter().position(|s| s.id == session_id) {
-        let item = sessions.remove(cur_idx);
-        let new_idx = if let Some(ref tid) = body.target_id {
-            let pos = sessions.iter().position(|s| &s.id == tid).unwrap_or(sessions.len());
-            if body.placement.as_deref() == Some("after") { (pos + 1).min(sessions.len()) } else { pos }
-        } else if body.direction.as_deref() == Some("up") {
-            cur_idx.saturating_sub(1)
-        } else if body.direction.as_deref() == Some("down") {
-            (cur_idx + 1).min(sessions.len())
-        } else {
-            cur_idx.min(sessions.len())
-        };
-        sessions.insert(new_idx, item);
-        let mut orders = st.sort_orders.lock();
-        for (i, s) in sessions.iter_mut().enumerate() {
-            s.sort_order = (i as i64 + 1) * 10;
-            orders.insert(s.id.clone(), s.sort_order);
-        }
-        let _ = atomic_write_json(&st.state_dir.join("session_orders.json"), &*orders);
-    }
-    let public: Vec<Session> = sessions.into_iter()
-        .filter(|s| !s.extra.get("_fork_initializing").and_then(|v| v.as_bool()).unwrap_or(false))
-        .collect();
-    Json(serde_json::json!({ "sessions": public })).into_response()
 }
 
 fn parse_backend(s: &str) -> Option<Backend> {
@@ -634,6 +613,147 @@ fn extract_text_field(val: Option<&Value>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_order_file_restores_once_without_replacing_newer_patches() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("existing.db");
+        let open = || Arc::new(ServerStore::open_isolated(db.to_str().unwrap(), "test".into(), String::new()).unwrap());
+        let store = open();
+        let chat = store.create_session(None, "existing".into(), Backend::Codex, None, None, None, None).unwrap();
+        let path = dir.path().join("session_orders.json");
+        crate::surfaces_folders::atomic_write_json(&path, &BTreeMap::from([(chat.id.clone(), 42)])).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let _ = LocalSessionsState::from_store(store.clone());
+        assert_eq!(store.get_session(&chat.id).unwrap().unwrap().sort_order, 42);
+        store.patch_session(&chat.id, &serde_json::json!({"sort_order": 5})).unwrap();
+        drop(store);
+        let reopened = open();
+        let _ = LocalSessionsState::from_store(reopened.clone());
+        assert_eq!(reopened.get_session(&chat.id).unwrap().unwrap().sort_order, 5);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+
+    #[tokio::test]
+    async fn failed_order_rolls_back_folder_ranks_and_revision_even_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("order.db");
+        let open = || Arc::new(ServerStore::open_isolated(db.to_str().unwrap(), "test".into(), String::new()).unwrap());
+        let store = open();
+        let chats = ["A", "B", "C"].map(|name| {
+            store.create_session(None, name.into(), Backend::Codex, None, None, None, None).unwrap()
+        });
+        let state = Arc::new(LocalSessionsState::from_store(store.clone()));
+        let before = store.list_sessions_summary_http_cached().unwrap();
+        let lsn = store.global_lsn();
+        let mut changes = store.subscribe_session_changes();
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("CREATE TRIGGER fail_sort BEFORE UPDATE ON sessions WHEN NEW.sort_order = 20
+            BEGIN SELECT RAISE(ABORT, 'test sort failure'); END;").unwrap();
+        let result = reorder_session_route(State(state), Path(chats[2].id.clone()), HeaderMap::new(), Ok(Json(ReorderSessionBody {
+            target_folder: Some("moved".into()), target_id: Some(chats[0].id.clone()), ..Default::default()
+        }))).await;
+        assert_eq!(result.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        conn.execute_batch("DROP TRIGGER fail_sort").unwrap();
+        assert_eq!(store.global_lsn(), lsn);
+        assert_eq!(store.list_sessions_summary_http_cached().unwrap(), before);
+        assert!(changes.try_recv().is_err());
+        drop(store);
+        let reopened = open();
+        let _ = LocalSessionsState::from_store(reopened.clone());
+        assert_eq!(reopened.list_sessions_summary_http_cached().unwrap(), before);
+        assert_eq!(reopened.global_lsn(), lsn);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn concurrent_summary_reads_never_cache_a_partially_reordered_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ServerStore::open_isolated(
+            dir.path().join("order.db").to_str().unwrap(), "test".into(), "token".into(),
+        ).unwrap());
+        let chats: Vec<_> = (0..96).map(|n| {
+            store.create_session(None, format!("Chat {n}"), Backend::Codex, None, None, None, None).unwrap()
+        }).collect();
+        let mut changes = store.subscribe_summaries();
+        let batch = store.subscribe_session_changes();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/api/sessions", listener.local_addr().unwrap());
+        let app = crate::http_compat::build_router(store.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let list = || async {
+            let result: Value = client.get(format!("{url}?summary=true")).bearer_auth("token")
+                .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+            result["sessions"].as_array().unwrap().iter()
+                .map(|s| s["sort_order"].as_i64().unwrap()).collect::<Vec<_>>()
+        };
+        let initial = list().await;
+        let ordered: Vec<_> = (1..=chats.len() as i64).map(|n| n * 10).collect();
+        let reader = || async {
+            for _ in 0..6 {
+                let ranks = list().await;
+                assert!(ranks == initial || ranks == ordered, "partial reorder: {ranks:?}");
+            }
+        };
+        let drag = client.post(format!("{url}/{}/order", chats.last().unwrap().id)).bearer_auth("token")
+            .json(&serde_json::json!({"target_id": chats[0].id, "placement": "before"})).send();
+        let (result, _, _) = tokio::join!(drag, reader(), reader());
+        result.unwrap().error_for_status().unwrap();
+        assert_eq!(list().await, ordered);
+        assert_eq!(batch.len(), 1);
+        for _ in &chats {
+            let session = changes.try_recv().unwrap();
+            assert_eq!(session.sort_order, store.get_session(&session.id).unwrap().unwrap().sort_order);
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn reordered_chats_survive_refresh_summary_cache_and_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("order.db");
+        let open = || Arc::new(ServerStore::open_isolated(db.to_str().unwrap(), "test".into(), "token".into()).unwrap());
+        let seed = open();
+        let [a, b, c] = ["A", "B", "C"].map(|name| {
+            seed.create_session(None, name.into(), Backend::Codex, None, None, None, None).unwrap()
+        });
+        drop(seed);
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for restart in [false, true] {
+            let store = open();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/api/sessions", listener.local_addr().unwrap());
+            let app = crate::http_compat::build_router(store.clone());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let expected = [(&c.id, 10), (&a.id, 20), (&b.id, 30)];
+            if !restart {
+                let warm = client.get(format!("{url}?summary=true")).bearer_auth("token").send().await.unwrap();
+                let etag = warm.headers()["etag"].clone();
+                let order: Value = client.post(format!("{url}/{}/order", c.id)).bearer_auth("token")
+                    .json(&serde_json::json!({"target_id": a.id, "placement": "before"}))
+                    .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+                assert_eq!(order["sessions"][0]["id"], c.id);
+                let refresh = client.get(format!("{url}?summary=true")).bearer_auth("token")
+                    .header("If-None-Match", etag).send().await.unwrap();
+                assert_eq!(refresh.status(), StatusCode::OK);
+            }
+            for query in ["?summary=true", ""] {
+                let result: Value = client.get(format!("{url}{query}")).bearer_auth("token")
+                    .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+                for (row, (id, rank)) in expected.iter().enumerate() {
+                    assert_eq!(result["sessions"][row]["id"], **id);
+                    assert_eq!(result["sessions"][row]["sort_order"], *rank);
+                }
+            }
+            let detail: Value = client.get(format!("{url}/{}", c.id)).bearer_auth("token")
+                .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+            assert_eq!(detail["session"]["sort_order"], 10);
+            assert_eq!(detail["session"]["updated_at"], c.updated_at.as_deref().unwrap());
+            server.abort();
+            let _ = server.await;
+        }
+    }
 
     #[tokio::test]
     async fn local_sessions_scan_bulk_import_order_and_subagent_limit() {

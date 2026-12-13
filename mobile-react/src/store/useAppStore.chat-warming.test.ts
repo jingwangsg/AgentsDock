@@ -165,7 +165,7 @@ try {
     ['busy', '10', '40', 'false'],
     ['busy', '50', '40', 'false'],
     ['long', '5', '40', 'false'],
-    ['long', null, '240', 'true'],
+    ['long', null, '60', 'true'],
   ])
   assert.equal(maxInFlightPrefetch, 1, 'one background request at a time')
   for (let index = 1; index < warmed.length; index += 1) {
@@ -183,7 +183,7 @@ try {
   assert.deepEqual(busy?.events.map(event => event.seq), Array.from({ length: 70 }, (_, index) => index + 1))
   const long = await cache.loadSnapshot('server-a', 'long')
   assert.equal(long?.latestSeq, 400)
-  assert.equal(long?.events[0]?.seq, 161)
+  assert.equal(long?.events[0]?.seq, 341)
   assert.equal(long?.hasMore, true)
   let mark = log.length
   await useAppStore.getState().selectSession('busy')

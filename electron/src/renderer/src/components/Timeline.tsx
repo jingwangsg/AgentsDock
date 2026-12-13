@@ -279,16 +279,65 @@ function TimelineSession({ profileId, profileGeneration, serverIdentity, session
       captureVisiblePositionRef.current()
     }, VIRTUAL_LIST_GAP_RECHECK_MS)
   }, [])
+  const userPointerOnScrollerRef = useRef(false)
+  const lastScrollTopRef = useRef(0)
+  const programmaticScrollUntilRef = useRef(0)
+  const cancelSavedViewRestoreRef = useRef<() => void>(() => {})
+  const cancelAutoLanding = useCallback(() => {
+    userScrolledAwayRef.current = true
+    syncLandingActiveRef.current = false
+    if (openSettlingRef.current) {
+      openSettlingRef.current = false
+      if (openSettleTimer.current != null) window.clearTimeout(openSettleTimer.current)
+      openSettleTimer.current = null
+    }
+  }, [])
+  const handleNativeScrollerScroll = useCallback(() => {
+    const node = scroller.current
+    if (node) {
+      const nextTop = node.scrollTop
+      const prevTop = lastScrollTopRef.current
+      lastScrollTopRef.current = nextTop
+      const scrolledUp = nextTop < prevTop - 2
+      const inProgrammaticScroll = Date.now() <= programmaticScrollUntilRef.current
+      if (scrolledUp && (userPointerOnScrollerRef.current || !inProgrammaticScroll)) {
+        cancelSavedViewRestoreRef.current()
+        cancelAutoLanding()
+      }
+    }
+    scheduleGapCheckAfterScroll()
+  }, [cancelAutoLanding, scheduleGapCheckAfterScroll])
+  const handleScrollerPointerDown = useCallback(() => {
+    userPointerOnScrollerRef.current = true
+  }, [])
+  useEffect(() => {
+    const release = () => { userPointerOnScrollerRef.current = false }
+    window.addEventListener('pointerup', release, { passive: true })
+    window.addEventListener('pointercancel', release, { passive: true })
+    window.addEventListener('mouseup', release, { passive: true })
+    window.addEventListener('blur', release)
+    return () => {
+      window.removeEventListener('pointerup', release)
+      window.removeEventListener('pointercancel', release)
+      window.removeEventListener('mouseup', release)
+      window.removeEventListener('blur', release)
+    }
+  }, [])
   const setScroller = useCallback((node: HTMLElement | Window | null) => {
     const next = node instanceof HTMLElement ? node : null
     if (scroller.current === next) return
     workspaceResizeObserver.current?.disconnect()
     workspaceResizeObserver.current = null
     if (workspaceResizeObserverFrame.current != null) window.cancelAnimationFrame(workspaceResizeObserverFrame.current)
-    scroller.current?.removeEventListener('scroll', scheduleGapCheckAfterScroll)
+    scroller.current?.removeEventListener('scroll', handleNativeScrollerScroll)
+    scroller.current?.removeEventListener('pointerdown', handleScrollerPointerDown)
+    scroller.current?.removeEventListener('mousedown', handleScrollerPointerDown)
     scroller.current = next
     if (next) {
-      next.addEventListener('scroll', scheduleGapCheckAfterScroll, { passive: true })
+      lastScrollTopRef.current = next.scrollTop
+      next.addEventListener('scroll', handleNativeScrollerScroll, { passive: true })
+      next.addEventListener('pointerdown', handleScrollerPointerDown, { passive: true })
+      next.addEventListener('mousedown', handleScrollerPointerDown, { passive: true })
       syncMinimapToVisibleRange()
       const observer = new ResizeObserver(() => {
         if (!workspaceLayoutAnchor.current) return
@@ -513,6 +562,7 @@ function TimelineSession({ profileId, profileGeneration, serverIdentity, session
     historySeekLease.current += 1
     setRestoringSavedView(false)
   }, [])
+  cancelSavedViewRestoreRef.current = cancelSavedViewRestore
 
   useEffect(() => {
     if (!restoringSavedViewRef.current || !initialViewState?.topItemSeq) return
@@ -542,6 +592,7 @@ function TimelineSession({ profileId, profileGeneration, serverIdentity, session
   }, [])
 
   const scrollToLatest = useCallback(() => {
+    programmaticScrollUntilRef.current = Date.now() + 120
     ref.current?.scrollToIndex({ index: 'LAST', align: 'end', behavior: 'auto' })
   }, [])
   const startLatestNavigation = useCallback((deferFrames = 0) => {
@@ -1152,13 +1203,7 @@ function TimelineSession({ profileId, profileGeneration, serverIdentity, session
     cancelSavedViewRestore()
     if (event.deltaY >= 0) return
     // The user is scrolling up on purpose: stop holding the bottom.
-    userScrolledAwayRef.current = true
-    syncLandingActiveRef.current = false
-    if (openSettlingRef.current) {
-      openSettlingRef.current = false
-      if (openSettleTimer.current != null) window.clearTimeout(openSettleTimer.current)
-      openSettleTimer.current = null
-    }
+    cancelAutoLanding()
     if (historicalWindow || !hasOlderMessages) return
     olderPagingArmedRef.current = true
     const node = scroller.current
@@ -1166,7 +1211,7 @@ function TimelineSession({ profileId, profileGeneration, serverIdentity, session
       olderPagingArmedRef.current = false
       void loadOlder()
     }
-  }, [cancelSavedViewRestore, hasOlderMessages, historicalWindow, loadOlder])
+  }, [cancelAutoLanding, cancelSavedViewRestore, hasOlderMessages, historicalWindow, loadOlder])
 
   const findFile = useCallback(async (fileId: string) => {
     const event = await window.agentsDock.files.findEvent(sessionId, fileId)
@@ -1299,7 +1344,18 @@ function TimelineSession({ profileId, profileGeneration, serverIdentity, session
   ), [getLocale(), checkpointRestoreSupported, findFile, historicalSubagentEvents, historicalWindow, liveTurnState, pinProfileScope, pinnedItemIds, presentedActiveRunId, rewindIdle, sessionId, steerRewindSupported, unreadItemKey])
 
   return (
-    <div className="timeline" onWheelCapture={requestOlderFromUserScroll}>
+    <div
+      className="timeline"
+      onWheelCapture={requestOlderFromUserScroll}
+      onPointerDownCapture={handleScrollerPointerDown}
+      onMouseDownCapture={handleScrollerPointerDown}
+      onKeyDownCapture={event => {
+        if (event.key === 'PageUp' || event.key === 'Home' || event.key === 'ArrowUp') {
+          cancelSavedViewRestore()
+          cancelAutoLanding()
+        }
+      }}
+    >
       {restoringSavedView ? <div className="timeline-pending" /> : <Virtuoso
         key={listSourceKey}
         ref={ref}
@@ -1318,6 +1374,9 @@ function TimelineSession({ profileId, profileGeneration, serverIdentity, session
           if (value) {
             distanceFromBottomRef.current = 0
             if (!openSettlingRef.current) userScrolledAwayRef.current = false
+          } else if (userPointerOnScrollerRef.current) {
+            cancelSavedViewRestore()
+            cancelAutoLanding()
           }
           setAtBottom(value)
           syncMinimapToVisibleRange()

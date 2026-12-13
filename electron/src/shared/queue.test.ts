@@ -123,4 +123,21 @@ describe('streamed async queued message bodies', () => {
     }
     expect(updateQueuedTurns(queue, steered).map(item => item.queued_id)).toEqual(['queued-2'])
   })
+
+  it('reorders queued turns from turn_queue_reordered queued_ids when positions is absent (R1-21)', () => {
+    const two: QueuedTurn[] = [
+      { queued_id: 'a', session_id: 'chat-1', prompt: 'First', display_prompt: 'First', file_ids: [], position: 0 },
+      { queued_id: 'b', session_id: 'chat-1', prompt: 'Second', display_prompt: 'Second', file_ids: [], position: 1 }
+    ]
+    const reordered = updateQueuedTurns(two, {
+      id: 'reord-1',
+      session_id: 'chat-1',
+      seq: 10,
+      type: 'turn_queue_reordered',
+      ts: '2026-12-10T14:20:00Z',
+      queued_ids: ['b', 'a']
+    })
+    expect(reordered.map(t => t.queued_id)).toEqual(['b', 'a'])
+    expect(reordered.map(t => t.position)).toEqual([0, 1])
+  })
 })

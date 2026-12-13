@@ -866,6 +866,13 @@ impl QueueCoordinator {
         };
         let mut extra = BTreeMap::new();
         extra.insert("queued_ids".into(), serde_json::json!(snapshot.iter().map(|t| t.id.as_str()).collect::<Vec<_>>()));
+        extra.insert(
+            "positions".into(),
+            serde_json::json!(snapshot.iter().map(|t| serde_json::json!({
+                "queued_id": t.id,
+                "position": t.position,
+            })).collect::<Vec<_>>()),
+        );
         let _ = self.store.append_event(
             session_id,
             Event {

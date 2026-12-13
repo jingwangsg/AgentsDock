@@ -362,6 +362,18 @@ async fn proxy_dispatch(State(state): State<Arc<RemoteProxyState>>, Path((remote
     handle_http_proxy(state, remote_id, path, parts, body).await
 }
 
+/// Only retry bodyless DELETEs whose target is a fixed, immutable resource ID (never
+/// singleton/current-pointer endpoints such as `side-chat` clear or `codex/goal` clear,
+/// where replaying after an executed-but-unacknowledged first DELETE could wipe a newly
+/// created object).
+fn is_idempotent_resource_delete(clean_path: &str) -> bool {
+    let segs: Vec<&str> = clean_path.split('/').filter(|s| !s.is_empty()).collect();
+    matches!(
+        segs.as_slice(),
+        ["api", "sessions", sid] if !sid.is_empty()
+    )
+}
+
 async fn handle_http_proxy(state: Arc<RemoteProxyState>, remote_id: String, path: String, parts: Parts, body: Body) -> Response {
     let raw_query = parts.uri.query().unwrap_or("");
     if let Err(err) = check_hub_http_auth(&state.manager.store, &parts.headers, (!raw_query.is_empty()).then_some(raw_query)) {
@@ -536,10 +548,10 @@ async fn handle_http_proxy(state: Arc<RemoteProxyState>, remote_id: String, path
             {
                 send_once(TunnelLane::Main).await
             }
-            // Idempotent read or bodyless DELETE hit a pooled keepalive socket that the upstream
-            // closed mid-flight (e.g. an older 5s-keepalive server or slow tunnel drain); retry
-            // once on a fresh socket.
-            Err(e) if (is_read || (parts.method == Method::DELETE && body_bytes.is_empty())) && !e.is_timeout() && !e.is_connect() => {
+            // Idempotent read or fixed-ID session DELETE hit a pooled keepalive socket that the
+            // upstream closed mid-flight; retry once on a fresh socket. Non-pinned DELETEs
+            // (e.g. side-chat clear, current goal clear) are never replayed.
+            Err(e) if (is_read || (parts.method == Method::DELETE && body_bytes.is_empty() && is_idempotent_resource_delete(clean_path))) && !e.is_timeout() && !e.is_connect() => {
                 tracing::debug!(
                     remote_id = %remote_id,
                     method = %parts.method,
@@ -720,7 +732,8 @@ fn build_ws_client_request(
         .into_client_request()
         .map_err(|e| format!("invalid upstream websocket URL: {e}"))?;
     if !protos.is_empty() {
-        let joined = protos.join(", ");
+        // tungstenite 0.24 compares the selected protocol with untrimmed comma-separated offers.
+        let joined = protos.join(",");
         if let Ok(hv) = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(&joined) {
             req.headers_mut().insert("Sec-WebSocket-Protocol", hv);
         }
@@ -1741,6 +1754,11 @@ mod tests {
                     }
                 }),
             )
+            .route("/api/session-summaries/events", get(|ws: WebSocketUpgrade| async move {
+                ws.protocols(["agentsdock-session-summaries-v3"]).on_upgrade(|mut socket| async move {
+                    socket.send(AxumWsMsg::Text("v3 summary".into())).await.unwrap();
+                })
+            }))
             .route(
                 "/api/ws/subproto",
                 get(move |ws: WebSocketUpgrade, h: HeaderMap| async move {
@@ -1873,6 +1891,14 @@ mod tests {
         let (_, tok_resp) = tokio_tungstenite::connect_async(tok_req).await.unwrap();
         assert_eq!(tok_resp.headers().get("sec-websocket-protocol").and_then(|v| v.to_str().ok()), Some(hub_tok_proto.as_str()));
 
+        // A Python upstream supports v3 while current clients offer v4 first.
+        let mut summary = format!("ws://{hub_addr}{PROXY_PREFIX}/{mock_id}/api/session-summaries/events").into_client_request().unwrap();
+        summary.headers_mut().insert("Sec-WebSocket-Protocol",
+            format!("agentsdock-session-summaries-v4,agentsdock-session-summaries-v3,{hub_tok_proto}").parse().unwrap());
+        let (mut socket, upgraded) = tokio_tungstenite::connect_async(summary).await.unwrap();
+        assert_eq!(upgraded.headers()["sec-websocket-protocol"], "agentsdock-session-summaries-v3");
+        assert_eq!(socket.next().await.unwrap().unwrap(), TungWsMsg::Text("v3 summary".into()));
+
         // (e) Secondary `Surface` lane marked down falls back cleanly to `Main`.
         tunnels.mark_down(real_id, TunnelLane::Surface, "surface tunnel dropped");
         let mut fb_req = format!("ws://{hub_addr}{PROXY_PREFIX}/{real_id}/api/sessions/{browser_id}/ports/{echo_port}/tunnel/ws")
@@ -1891,5 +1917,131 @@ mod tests {
         mock_srv.abort();
         rem_srv.abort();
         echo_task.abort();
+    }
+
+    #[tokio::test]
+    async fn delete_retry_skips_non_pinned_endpoints_but_retries_fixed_session_delete() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let side_chat_hits = Arc::new(AtomicUsize::new(0));
+        let session_del_hits = Arc::new(AtomicUsize::new(0));
+        let sc_hits = Arc::clone(&side_chat_hits);
+        let sd_hits = Arc::clone(&session_del_hits);
+
+        // Raw TCP upstream: accepts a request, parses method+path, drops the socket after
+        // executing the 1st request (simulating response loss after server-side execution),
+        // and answers 200 OK on any 2nd attempt.
+        let up_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_port = up_listener.local_addr().unwrap().port();
+        let up_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = up_listener.accept().await else { break };
+                let sc_hits = Arc::clone(&sc_hits);
+                let sd_hits = Arc::clone(&sd_hits);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = match sock.read(&mut buf).await {
+                        Ok(n) if n > 0 => n,
+                        _ => return,
+                    };
+                    let head = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = head.lines().next().unwrap_or("");
+                    if first_line.starts_with("GET /api/health") {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}")
+                            .await;
+                    } else if first_line.starts_with("DELETE /api/sessions/s1/side-chat") {
+                        let attempt = sc_hits.fetch_add(1, Ordering::SeqCst) + 1;
+                        if attempt == 1 {
+                            // Drop connection right after processing without sending response.
+                            drop(sock);
+                            return;
+                        }
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}")
+                            .await;
+                    } else if first_line.starts_with("DELETE /api/sessions/s1 ") {
+                        let attempt = sd_hits.fetch_add(1, Ordering::SeqCst) + 1;
+                        if attempt == 1 {
+                            drop(sock);
+                            return;
+                        }
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{\"deleted\":true}")
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let hub_tok = "hub-del-retry-tok";
+        let hub_store = Arc::new(
+            ServerStore::open_isolated(
+                dir.path().join("hub.sqlite3").to_str().unwrap(),
+                "Hub".into(),
+                hub_tok.into(),
+            )
+            .unwrap(),
+        );
+        let mgr = RemoteServerManager::new(hub_store, dir.path().to_path_buf());
+        let tunnels = SshTunnelPool::new();
+        let pstate = RemoteProxyState::with_skills_hook(
+            mgr.clone(),
+            tunnels,
+            Arc::new(|_| {}),
+            Duration::from_secs(5),
+        );
+        let hub_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hub_addr = hub_listener.local_addr().unwrap();
+        let hub_srv = tokio::spawn(async move {
+            let _ = axum::serve(hub_listener, admin_router(mgr).merge(router_with_state(pstate))).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let reg: Value = client
+            .post(format!("http://{hub_addr}{ADMIN_PATH}"))
+            .header("X-AgentsDock-Token", hub_tok)
+            .json(&json!({
+                "ssh_host": format!("http://127.0.0.1:{up_port}"),
+                "install_dir": "~/.agentsdock-server",
+                "remote_port": up_port,
+                "token": "remote-token-0123456789abcdef0123456789"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let rem_id = reg["id"]
+            .as_str()
+            .or_else(|| reg["server"]["id"].as_str())
+            .unwrap_or_else(|| panic!("register remote failed: {reg}"))
+            .to_string();
+
+        // 1. Non-pinned side-chat clear DELETE must NOT be replayed when response drops.
+        let r1 = client
+            .delete(format!("http://{hub_addr}{PROXY_PREFIX}/{rem_id}/api/sessions/s1/side-chat"))
+            .header("X-AgentsDock-Token", hub_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(side_chat_hits.load(Ordering::SeqCst), 1, "side-chat DELETE must never be replayed");
+
+        // 2. Fixed-ID session DELETE safely retries once when pooled connection drops.
+        let r2 = client
+            .delete(format!("http://{hub_addr}{PROXY_PREFIX}/{rem_id}/api/sessions/s1"))
+            .header("X-AgentsDock-Token", hub_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        assert_eq!(session_del_hits.load(Ordering::SeqCst), 2, "fixed-ID session DELETE should retry once");
+
+        hub_srv.abort();
+        up_srv.abort();
     }
 }

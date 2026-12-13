@@ -36,7 +36,7 @@ async function renderSidebar(health: Health, { answer = async () => true, moved 
     setCollapsedFolders: (folders: string[]) => { calls.push(['collapsed', folders]) },
     setFolderOrder: (order: string[]) => { calls.push(['order', order]); return answer() },
     updateSession: async (id: string, patch: Partial<Session>) => { calls.push(['patch', id, patch]); return moved(id) },
-    updateSurface: async (id: string, patch: Partial<Surface>) => { calls.push(['tab', id, patch]) },
+    updateSurface: async (id: string, patch: Partial<Surface>) => { calls.push(['tab', id, patch]); return moved(id) },
     ...shown,
   } as never)
   await act(async () => {
@@ -308,10 +308,10 @@ test('New Subfolder adds the folder to the order and expands a collapsed parent'
 test('deleting a folder removes its subfolders and sends their chats to its parent; from a top-level folder they go to General', async () => {
   const calls = await renderSidebar(sharedOrder, { shown: { ...nested, collapsedFolders: ['Work/Papers/2026', 'General'] } })
   await folderAction('Work/Papers', 'delete')
-  // Tabs stay where they are, as before nesting.
   assert.deepEqual(calls, [
     ['patch', 'p1', { folder: 'Work' }],
     ['patch', 'y1', { folder: 'Work' }],
+    ['tab', 'term_p', { folder: 'Work' }],
     ['order', ['Work', 'Work/Code', 'Lab', 'Lab/Runs', 'General']],
     ['collapsed', ['General']],
   ])
@@ -319,6 +319,7 @@ test('deleting a folder removes its subfolders and sends their chats to its pare
   await folderAction('Work', 'delete')
   assert.deepEqual(calls, [
     ...['w1', 'p1', 'y1', 'c1'].map(id => ['patch', id, { folder: 'General' }]),
+    ['tab', 'term_p', { folder: 'General' }],
     ['order', ['Lab', 'Lab/Runs', 'General']],
     ['collapsed', ['General']],
   ])

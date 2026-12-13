@@ -40,7 +40,7 @@ test('each AgentsDock command runs through an existing mobile surface', () => {
   assert.match(composer, /case 'status': onShellAction\('details'\); break/)
   assert.match(composer, /case 'workdir': setWorkingDirectoryOpen\(true\); break/)
   assert.match(composer, /if \(command\.id === 'mail'\) \{ chooseMailCommand\(\); return \}/)
-  assert.match(composer, /<ComposerRuntimeSheet[\s\S]*?models=\{runtimeCatalogOptions\(runtime, backend, 'models', model\)\}[\s\S]*?efforts=\{backend === 'cursor' \? \[\] : runtimeEffortOptions\(runtime, backend, model, effort\)\}/)
+  assert.match(composer, /<ComposerRuntimeSheet[\s\S]*?models=\{hasModelChoices \? runtimeCatalogOptions\(runtime, backend, 'models', model\) : \[\]\}[\s\S]*?efforts=\{backend === 'cursor' \|\| !runtime\?\.backends\[backend\] \? \[\] : runtimeEffortOptions\(runtime, backend, model, effort\)\}/)
   assert.match(runtimeSheet, /const detail = locked \? option\.locked_reason\?\.trim\(\) : option\.description\?\.trim\(\)/)
   assert.match(composer, /<CodexGoalEditorSheet visible=\{goalEditorOpen\}/)
   assert.match(composer, /<CursorGoalEditorSheet visible=\{goalEditorOpen\}/)
@@ -48,7 +48,7 @@ test('each AgentsDock command runs through an existing mobile surface', () => {
   assert.match(composer, /testID="composer-goal-button"/)
   assert.match(chatScreen, /<CursorRuntimeProvider sessionId=\{sessionId\}>/)
   assert.match(chatScreen, /onShellAction=\{onShellAction\}/)
-  assert.match(appShell, /onShellAction=\{action => \{ if \(action === 'details'\) openOptions\(\); else if \(action === 'new-chat'\) void quickNewChat\(\); else openInspectorAction\(action\) \}\}/)
+  assert.match(appShell, /onShellAction=\{action => \{ if \(action === 'details'\) openOptions\(\); else if \(action === 'new-chat'\) void quickNewChat\(\); else openInspectorAction\(\{ kind: action \}\) \}\}/)
 })
 
 test('/goal and /compact follow the desktop server paths per backend', () => {

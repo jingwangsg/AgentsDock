@@ -20,6 +20,7 @@ import io
 import json
 import logging
 import os
+import posixpath
 import re
 import secrets
 import shlex
@@ -192,6 +193,9 @@ SSH_ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 
 NO_MULTIPLEX = ["-o", "ControlMaster=no", "-o", "ControlPath=none"]
 SSH_BATCH_OPTIONS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "StrictHostKeyChecking=accept-new", *NO_MULTIPLEX]
+# Measured 2026-12-08: covers SkyPilot OCI pod-proxy sessions (hedged at 12 s for fast
+# recovery on bimodal stalls while still fitting 30-45 s cluster-wide congestion).
+SLOW_PROXY_CONNECT_TIMEOUT = 60
 
 
 def validate_ssh_host(value: str) -> str:
@@ -870,7 +874,11 @@ async def isolated_proxy_args(ssh_host: str) -> list[str]:
     if not command.startswith("ssh "):
         return []
     command = rewrite_sky_ws_proxy_command(command)
-    return ["-o", "ProxyCommand=ssh -S none -o ControlMaster=no -o ControlPath=none -o ConnectTimeout=30 " + command.removeprefix("ssh ")]
+    return [
+        "-o",
+        f"ProxyCommand=ssh -S none -o ControlMaster=no -o ControlPath=none -o ConnectTimeout={SLOW_PROXY_CONNECT_TIMEOUT} "
+        + command.removeprefix("ssh "),
+    ]
 
 
 @dataclass
@@ -1183,9 +1191,9 @@ async def ssh_route(ssh_host: str) -> SSHRoute:
     """
 
     env = ssh_env()
-    # A Sky connection took 13-14 s end to end when measured; the 10-15 s ConnectTimeout
-    # used elsewhere is too short for either proxy. Route options come first, so this wins.
-    slow_proxy = ["-o", "ConnectTimeout=30"]
+    # Cluster proxies (SkyPilot/OSMO) routinely take 10-55 s across retries; the 10-15 s
+    # ConnectTimeout used elsewhere is too short. Route options come first, so this wins.
+    slow_proxy = ["-o", f"ConnectTimeout={SLOW_PROXY_CONNECT_TIMEOUT}"]
     if ssh_host.startswith("oci@"):
         cluster = ssh_host.removeprefix("oci@")
         if SKY_CA_BUNDLE.exists():
@@ -1692,7 +1700,7 @@ class Tunnel:
                 if backend != "gemini":
                     return await self._issue_provider_grant(backend, previous, refresh)
                 if self._on_gemini_grant is not None:
-                    # load-bearing: skill sync must never consume forward_requests's 15s grant
+                    # load-bearing: skill sync must never consume forward_requests's grant
                     # budget or head-of-line block other auth requests on this SSH relay.
                     on_grant = self._on_gemini_grant
                     if active_skill_sync is None or active_skill_sync.done():
@@ -1712,7 +1720,7 @@ class Tunnel:
                             stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
                             stderr=asyncio.subprocess.DEVNULL, env=route.env)
                         try:
-                            output, _ = await asyncio.wait_for(forward.communicate(), 8)
+                            output, _ = await asyncio.wait_for(forward.communicate(), 15)
                         finally:
                             if forward.returncode is None:
                                 forward.kill()
@@ -1935,6 +1943,7 @@ class DeployJob:
     target_server_id: str | None = None
     target_ssh_host: str = ""
     target_homes: set[str] = field(default_factory=set)
+    target_installs: set[str] = field(default_factory=set)
 
     def progress(self, phase: str, message: str, server: str = "", label: str = "") -> None:
         self.phase = phase
@@ -2313,6 +2322,9 @@ class RemoteServerManager:
         self._antigravity_skills_locks: dict[str, asyncio.Lock] = {}
         # Shared-$HOME lock for steps that mutate $HOME/.local or $HOME/.gemini/skills during concurrent deploys.
         self._home_cli_locks: dict[str, asyncio.Lock] = {}
+        # Per-(shared-home, canonical install_dir) lock serializing upload + bootstrap when distinct
+        # SSH aliases resolve to the same shared installation directory.
+        self._install_dir_locks: dict[str, asyncio.Lock] = {}
         # remote_id -> (rejected_token, monotonic deadline); invalidated immediately if the token changes.
         self._auth_mismatch: dict[str, tuple[str, float]] = {}
         http_options: dict[str, Any] = {
@@ -2909,9 +2921,34 @@ class RemoteServerManager:
         )
         return {home.rstrip("/") or "/" for home in (remote_home, inferred) if home}
 
+    @staticmethod
+    def _target_install_keys(ssh_host: str, install_dir: str, remote_home: str | None = None) -> set[str]:
+        homes = RemoteServerManager._target_homes(ssh_host, install_dir, remote_home)
+        clean_dir = install_dir.strip()
+        keys: set[str] = set()
+        for home in homes:
+            if clean_dir == "~":
+                resolved = home
+            elif clean_dir.startswith("~/"):
+                resolved = posixpath.normpath(f"{home}/{clean_dir[2:]}")
+            elif clean_dir.startswith("/"):
+                resolved = posixpath.normpath(clean_dir)
+            else:
+                resolved = posixpath.normpath(f"{home}/{clean_dir}")
+            keys.add(f"{home}:{resolved}")
+        return keys
+
     @asynccontextmanager
     async def _home_cli_lock(self, homes: set[str]) -> AsyncIterator[None]:
         locks = [self._home_cli_locks.setdefault(home, asyncio.Lock()) for home in sorted(homes)]
+        async with contextlib.AsyncExitStack() as stack:
+            for lock in locks:
+                await stack.enter_async_context(lock)
+            yield
+
+    @asynccontextmanager
+    async def _install_dir_lock(self, install_keys: set[str]) -> AsyncIterator[None]:
+        locks = [self._install_dir_locks.setdefault(key, asyncio.Lock()) for key in sorted(install_keys)]
         async with contextlib.AsyncExitStack() as stack:
             for lock in locks:
                 await stack.enter_async_context(lock)
@@ -2926,10 +2963,12 @@ class RemoteServerManager:
             raise HTTPException(status_code=400, detail="Loopback reverse-tunnel servers cannot be redeployed over SSH.")
         target_host = ""
         target_homes: set[str] = set()
+        target_installs: set[str] = set()
         if redeploy_id is not None:
             existing = self.servers[redeploy_id]
             target_host = existing.ssh_host
             target_homes = self._target_homes(existing.ssh_host, existing.install_dir, existing.remote_home)
+            target_installs = self._target_install_keys(existing.ssh_host, existing.install_dir, existing.remote_home)
         elif isinstance(request, RemoteDeployRequest):
             # A deploy naming a host and directory that already hold a registered server
             # is that server's update: keep its id (clients address it as /api/remote/<id>)
@@ -2940,8 +2979,10 @@ class RemoteServerManager:
             if same_install:
                 redeploy_id = same_install[0].id
                 target_homes = self._target_homes(same_install[0].ssh_host, same_install[0].install_dir, same_install[0].remote_home)
+                target_installs = self._target_install_keys(same_install[0].ssh_host, same_install[0].install_dir, same_install[0].remote_home)
             else:
                 target_homes = self._target_homes(request.ssh_host, install_dir)
+                target_installs = self._target_install_keys(request.ssh_host, install_dir)
             target_host = request.ssh_host
         rust_remote_mode = bool(os.environ.get("AGENTSDOCK_REMOTE_RUST_RELEASE_DIR"))
         for running in self.jobs.values():
@@ -2953,6 +2994,7 @@ class RemoteServerManager:
                 or (redeploy_id is not None and running.target_server_id == redeploy_id)
                 or (target_host and running.target_ssh_host == target_host)
                 or (not rust_remote_mode and bool(target_homes & running.target_homes))
+                or (rust_remote_mode and bool(target_installs & running.target_installs))
             ):
                 raise HTTPException(status_code=409, detail="Another remote deployment is already running.")
         if not shutil.which("ssh") and not Path(ssh_binary()).exists():
@@ -2963,6 +3005,7 @@ class RemoteServerManager:
             target_server_id=redeploy_id,
             target_ssh_host=target_host,
             target_homes=target_homes,
+            target_installs=target_installs,
         )
         self.jobs[job.job_id] = job
         del_ids = [job_id for job_id, old in list(self.jobs.items()) if old.done][:-20]
@@ -3201,7 +3244,9 @@ class RemoteServerManager:
                     # The next CLI would fail the same way: the server cannot be reached, or it still runs an update.
                     stopped = isinstance(exc, httpx.TransportError) or detail == CLI_UPDATE_RUNNING
                     lowered = detail.lower()
-                    if not stopped and attempt < len(retry_delays) and any(m in lowered for m in transient_markers):
+                    # curl 22 also covers authorization failures. Only the last host's result is final.
+                    denied = lowered.rstrip().endswith(("returned error: 401", "returned error: 403"))
+                    if not stopped and not denied and attempt < len(retry_delays) and any(m in lowered for m in transient_markers):
                         delay = retry_delays[attempt]
                         attempt += 1
                         job.progress("cli", f"{product}: transient download error; retrying in {int(delay)}s…")
@@ -3348,7 +3393,10 @@ class RemoteServerManager:
             groups: list[tuple[set[tuple[str, str]], list[RemoteServer]]] = []
             for server in servers:
                 links: set[tuple[str, str]] = {("host", server.ssh_host)}
-                if not rust_remote_mode:
+                if rust_remote_mode:
+                    install_keys = self._target_install_keys(server.ssh_host, server.install_dir, server.remote_home)
+                    links |= {("install", key) for key in install_keys}
+                else:
                     homes = self._target_homes(server.ssh_host, server.install_dir, server.remote_home)
                     links |= {("home", home) for home in homes}
                 members = [server]
@@ -3472,7 +3520,7 @@ class RemoteServerManager:
             if request is not None and request.password:
                 job.progress("connect", f"Installing this hub's SSH key on {ssh_host} with the password…")
                 await self._install_key(job, route, request.password)
-            probe_lines = await self._run_ssh(job, route, [*remote_shell_args(route.destination), *probe_dirs], stdin=PROBE_SCRIPT.read_bytes(), idle_timeout=60)
+            probe_lines = await self._run_ssh(job, route, [*remote_shell_args(route.destination), *probe_dirs], stdin=PROBE_SCRIPT.read_bytes(), idle_timeout=75)
             probe = parse_probe(probe_lines)
             if probe["candidate"] > 0:
                 if probe["existing_port"] is not None:
@@ -3536,64 +3584,68 @@ class RemoteServerManager:
                 job.progress("download", f"Uploading AgentsServer source to {ssh_host}…")
                 # update-all passes the one archive it built for all its remotes.
                 tarball = tarball or await asyncio.to_thread(build_source_tarball, self.source_dir)
-            await self._upload(job, route, install_dir, tarball)
-            job.progress("install", f"Installing AgentsServer on {ssh_host}…")
-            args = [*remote_shell_args(route.destination), install_dir, str(remote_port), probe["home"]]
-            if existing is not None:
-                args.append("restart")
-            # The hub's own long-lived Claude token (`claude setup-token`) rides at the head of the
-            # script on stdin: never in argv, ps output or the job log.
-            # When AGENTS_SERVER_CONFIG_DIR is configured (e.g. Rust hub's delegated SSH worker),
-            # read the latest token from its env file so live token updates propagate without restarting the worker.
-            token = ""
-            cfg_dir_env = os.environ.get("AGENTS_SERVER_CONFIG_DIR", "").strip()
-            if cfg_dir_env:
-                env_file = Path(cfg_dir_env).expanduser() / "env"
-                with suppress(OSError):
-                    if env_file.is_file():
-                        for raw_line in env_file.read_text(encoding="utf-8", errors="replace").splitlines():
-                            m = re.match(r"^\s*(?:export\s+)?CLAUDE_CODE_OAUTH_TOKEN\s*=\s*(.*)$", raw_line)
-                            if m:
-                                vals = shlex.split(m[1], comments=True)
-                                if len(vals) == 1 and vals[0]:
-                                    token = vals[0]
-            if not token:
-                token = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "")
-            prelude = f"AGENTSDOCK_CLAUDE_TOKEN={shlex.quote(token)}\n".encode() if token else b""
-            provider_auth_key = secrets.token_hex(32)
-            prelude += f"AGENTSDOCK_HUB_PROOF={provider_auth_key}\n".encode()
-            if force:
-                # The user confirmed that this server's running chats stop: remote_deploy_drain.py then signals
-                # the running server without waiting for them. Unset, it waits, at most its IDLE_WAIT_SECONDS.
-                prelude += b"AGENTSDOCK_DEPLOY_FORCE=1\n"
-            if rust_digest:
-                relay_b64 = base64.b64encode((SERVER_DIR / "hub_provider_auth.py").read_bytes()).decode("ascii")
-                prelude = (
-                    f"export AGENTSDOCK_HUB_PROOF={provider_auth_key} "
-                    f"AGENTSDOCK_RUST_SHA256={rust_digest} "
-                    f"AGENTSDOCK_HUB_AUTH_RELAY_B64={relay_b64}\n"
-                ).encode()
-                if token:
-                    prelude += f"export AGENTSDOCK_CLAUDE_TOKEN={shlex.quote(token)}\n".encode()
-                    claude_acct = _hub_claude_account_profile()
-                    if claude_acct:
-                        acct_b64 = base64.b64encode(claude_acct).decode("ascii")
-                        prelude += f"export AGENTSDOCK_CLAUDE_ACCOUNT_B64={acct_b64}\n".encode()
+            # Lock the remote path after symlink resolution, keeping the configured path for bootstrap and the registry.
+            probed_install_keys = self._target_install_keys(ssh_host, probe.get("canonical_install_dir") or install_dir, resolved_home)
+            job.target_installs |= probed_install_keys
+            async with self._install_dir_lock(probed_install_keys):
+                await self._upload(job, route, install_dir, tarball)
+                job.progress("install", f"Installing AgentsServer on {ssh_host}…")
+                args = [*remote_shell_args(route.destination), install_dir, str(remote_port), probe["home"]]
+                if existing is not None:
+                    args.append("restart")
+                # The hub's own long-lived Claude token (`claude setup-token`) rides at the head of the
+                # script on stdin: never in argv, ps output or the job log.
+                # When AGENTS_SERVER_CONFIG_DIR is configured (e.g. Rust hub's delegated SSH worker),
+                # read the latest token from its env file so live token updates propagate without restarting the worker.
+                token = ""
+                cfg_dir_env = os.environ.get("AGENTS_SERVER_CONFIG_DIR", "").strip()
+                if cfg_dir_env:
+                    env_file = Path(cfg_dir_env).expanduser() / "env"
+                    with suppress(OSError):
+                        if env_file.is_file():
+                            for raw_line in env_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                                m = re.match(r"^\s*(?:export\s+)?CLAUDE_CODE_OAUTH_TOKEN\s*=\s*(.*)$", raw_line)
+                                if m:
+                                    vals = shlex.split(m[1], comments=True)
+                                    if len(vals) == 1 and vals[0]:
+                                        token = vals[0]
+                if not token:
+                    token = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "")
+                prelude = f"AGENTSDOCK_CLAUDE_TOKEN={shlex.quote(token)}\n".encode() if token else b""
+                provider_auth_key = secrets.token_hex(32)
+                prelude += f"AGENTSDOCK_HUB_PROOF={provider_auth_key}\n".encode()
                 if force:
-                    prelude += b"export AGENTSDOCK_DEPLOY_FORCE=1\n"
-                bootstrap = b'exec python3 - "$@" <<\'AGENTSDOCK_RUST_INSTALLER\'\n' + (
-                    SERVER_DIR / "remote_rust_bootstrap.py"
-                ).read_bytes() + b"\nAGENTSDOCK_RUST_INSTALLER\n"
-            else:
-                bootstrap = BOOTSTRAP_SCRIPT.read_bytes()
-            self._bootstrapping.append(ssh_host)
-            try:
-                result_lines = await self._run_ssh(
-                    job, route, args, stdin=prelude + bootstrap, idle_timeout=180,
-                    on_line=lambda line: job.progress("install", setup_log_message(line) or "") if setup_log_message(line) else None,
-                )
-            finally:
-                self._bootstrapping.remove(ssh_host)
+                    # The user confirmed that this server's running chats stop: remote_deploy_drain.py then signals
+                    # the running server without waiting for them. Unset, it waits, at most its IDLE_WAIT_SECONDS.
+                    prelude += b"AGENTSDOCK_DEPLOY_FORCE=1\n"
+                if rust_digest:
+                    relay_b64 = base64.b64encode((SERVER_DIR / "hub_provider_auth.py").read_bytes()).decode("ascii")
+                    prelude = (
+                        f"export AGENTSDOCK_HUB_PROOF={provider_auth_key} "
+                        f"AGENTSDOCK_RUST_SHA256={rust_digest} "
+                        f"AGENTSDOCK_HUB_AUTH_RELAY_B64={relay_b64}\n"
+                    ).encode()
+                    if token:
+                        prelude += f"export AGENTSDOCK_CLAUDE_TOKEN={shlex.quote(token)}\n".encode()
+                        claude_acct = _hub_claude_account_profile()
+                        if claude_acct:
+                            acct_b64 = base64.b64encode(claude_acct).decode("ascii")
+                            prelude += f"export AGENTSDOCK_CLAUDE_ACCOUNT_B64={acct_b64}\n".encode()
+                    if force:
+                        prelude += b"export AGENTSDOCK_DEPLOY_FORCE=1\n"
+                    bootstrap = b'exec python3 - "$@" <<\'AGENTSDOCK_RUST_INSTALLER\'\n' + (
+                        SERVER_DIR / "remote_rust_bootstrap.py"
+                    ).read_bytes() + b"\nAGENTSDOCK_RUST_INSTALLER\n"
+                else:
+                    bootstrap = BOOTSTRAP_SCRIPT.read_bytes()
+                self._bootstrapping.append(ssh_host)
+                try:
+                    result_lines = await self._run_ssh(
+                        job, route, args, stdin=prelude + bootstrap, idle_timeout=180,
+                        on_line=lambda line: job.progress("install", setup_log_message(line) or "") if setup_log_message(line) else None,
+                    )
+                finally:
+                    self._bootstrapping.remove(ssh_host)
             result = parse_setup_result(result_lines)
             if rust_digest and not str(result.get("server_version", "")).startswith("2."):
                 raise RuntimeError("The remote installer did not report a Rust 2.x server.")
@@ -3777,7 +3829,7 @@ class RemoteServerManager:
     async def _uploaded_bytes(self, job: DeployJob, route: SSHRoute, install_dir: str) -> int:
         lines = await self._run_ssh(
             job, route, [*SSH_BATCH_OPTIONS, route.destination, f"wc -c < {install_dir}/upload.tgz 2>/dev/null || echo 0"],
-            stdin=b"", idle_timeout=60,
+            stdin=b"", idle_timeout=75,
         )
         # ssh warnings share the stream; the byte count is the last all-digit line.
         return next((int(line) for line in reversed(lines) if line.strip().isdigit()), 0)

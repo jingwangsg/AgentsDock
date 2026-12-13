@@ -1,5 +1,7 @@
 """Update a server's chat CLI or install a missing or unmanaged CLI."""
 
+import asyncio
+import fcntl
 import shutil
 import subprocess
 import sys
@@ -96,6 +98,40 @@ class RuntimeCliUpdateTests(unittest.TestCase):
             time.sleep(0.1)
         else:
             self.fail(f"the update's child process {pid} is still running")
+
+    def test_cancel_during_spawn_holds_the_home_lock_until_the_update_is_reaped(self):
+        self.chats_env("/bin")
+        self.cli("claude", "exec sleep 5")
+        lock = self.bin / "home/.cache/agentsdock-update/cli-update.lock"
+        spawned, release = threading.Event(), threading.Event()
+        processes = []
+        popen = subprocess.Popen
+
+        def paused_spawn(*args, **kwargs):
+            proc = popen(*args, **kwargs)
+            processes.append(proc)
+            spawned.set()
+            release.wait(5)
+            return proc
+
+        async def cancel_during_spawn():
+            task = asyncio.create_task(server.run_runtime_cli_update("claude"))
+            try:
+                self.assertTrue(await asyncio.to_thread(spawned.wait, 5))
+                task.cancel()
+                await asyncio.sleep(0)
+                with lock.open("rb") as probe, self.assertRaises(BlockingIOError):
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                release.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+            self.assertEqual(processes[0].returncode, -9)
+            with lock.open("rb") as probe:
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        with patch.object(subprocess, "Popen", paused_spawn):
+            asyncio.run(cancel_during_spawn())
 
     def chats_env(self, *directories):
         """The chats' HOME and PATH, limited to `directories`: no real CLI, curl or installer is reachable."""

@@ -665,8 +665,7 @@ async fn fetch_nvidia_hub_model_ids() -> HubModelsProbe {
                 };
             }
             Ok(Err(crate::hub_provider_auth::HubAuthError::Transport(e))) => {
-                return HubModelsProbe::DefinitiveError {
-                    status: 503,
+                return HubModelsProbe::TransientError {
                     message: e,
                     from_hub_relay: true,
                 };
@@ -872,6 +871,18 @@ fn probe_version(bin: Option<&str>) -> Option<String> {
     })
 }
 
+fn recent_codex_models(home: &Path) -> Option<String> {
+    // Codex writes the same models and per-model reasoning levels here. Don't
+    // resurrect an old list after an account change or follow a non-file.
+    let path = home.join("models_cache.json");
+    let meta = path.metadata().ok()?;
+    if !meta.is_file() || meta.len() > NATIVE_STORE_MAX_BYTES as u64
+        || meta.modified().ok()?.elapsed().ok()? > CATALOG_CACHE_TTL {
+        return None;
+    }
+    fs::read_to_string(path).ok()
+}
+
 fn discover_backend_blocking(backend: &str, checked_at: &str) -> Value {
     let bin = resolve_catalog_binary(backend);
     let installed = bin.is_some();
@@ -922,7 +933,8 @@ fn discover_backend_blocking(backend: &str, checked_at: &str) -> Value {
                 .map(|t| parse_codex_config_toml_defaults(&t)).unwrap_or((None, None));
             let (version, debug_raw, hub_grant) = std::thread::scope(|s| {
                 let h_ver = s.spawn(|| probe_version(bin_ref));
-                let h_mod = s.spawn(|| bin_ref.and_then(|p| run_bounded_probe(p, &["debug", "models"], PROBE_TIMEOUT)));
+                // Codex can spend five seconds refreshing before it returns its local catalog.
+                let h_mod = s.spawn(|| bin_ref.and_then(|p| run_bounded_probe(p, &["debug", "models"], Duration::from_secs(12))));
                 let h_auth = s.spawn(|| {
                     if installed {
                         hub_install.as_deref().map(|inst| crate::hub_provider_auth::request_codex_grant(inst, "", false))
@@ -932,7 +944,13 @@ fn discover_backend_blocking(backend: &str, checked_at: &str) -> Value {
                 });
                 (h_ver.join().ok().flatten(), h_mod.join().ok().flatten(), h_auth.join().ok().flatten())
             });
-            let (mut models, model_efforts) = debug_raw
+            let cached_raw = if installed && debug_raw.is_none() && !matches!(hub_grant, Some(Err(_))) {
+                recent_codex_models(&codex_home)
+            } else { None };
+            let source = if !installed { "Codex runtime unavailable" }
+                else if cached_raw.is_some() { "Codex model cache" }
+                else { "codex debug models" };
+            let (mut models, model_efforts) = debug_raw.or(cached_raw)
                 .map(|raw| parse_codex_debug_models(&raw)).unwrap_or_default();
             if models.is_empty() { if let Some(native) = NATIVE_STORE.cached("codex") { models = native; } }
             let mut diag = match hub_grant {
@@ -957,8 +975,7 @@ fn discover_backend_blocking(backend: &str, checked_at: &str) -> Value {
             }
             json!({
                 "available": diag["available"], "models": models, "efforts": [], "model_efforts": model_efforts,
-                "model_source": if installed { "codex debug models" } else { "Codex runtime unavailable" },
-                "effort_source": if installed { "codex debug models" } else { "none" },
+                "model_source": source, "effort_source": if installed { source } else { "none" },
                 "default_model": cfg_model.or_else(|| models.first().map(|m| m.value.clone())),
                 "default_effort": cfg_effort, "diagnostic": diag,
             })
@@ -1259,17 +1276,14 @@ pub async fn get_runtime_catalog_bytes(refresh: bool, _handoff: bool) -> axum::b
             if at.elapsed() < if degraded { CATALOG_DEGRADED_CACHE_TTL } else { CATALOG_CACHE_TTL } {
                 return bytes.clone();
             }
-            if !degraded {
-                // Stale-while-revalidate for healthy catalogs: serve immediately and refresh once in background.
-                let stale = bytes.clone();
-                if !CATALOG_BG_REFRESHING.swap(true, Ordering::AcqRel) {
-                    tokio::spawn(async move {
-                        let _guard = CATALOG_REFRESH_LOCK.lock().await;
-                        let _ = compute_and_store_catalog().await;
-                        CATALOG_BG_REFRESHING.store(false, Ordering::Release);
-                    });
-                }
-                return stale;
+            // A failed probe for one provider must not block the other pickers
+            // on every read after the five-second degraded TTL.
+            if !degraded || payload["backends"].as_object().is_some_and(|entries| {
+                entries.values().any(|entry| entry["available"] == true
+                    && entry["models"].as_array().is_some_and(|models| !models.is_empty()))
+            }) {
+                trigger_background_refresh();
+                return bytes.clone();
             }
         }
     }
@@ -1322,6 +1336,20 @@ pub async fn runtime_catalog_handler(Query(q): Query<RuntimeCatalogQuery>) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_native_cache_retains_reasoning_and_filters_hidden_models() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("models_cache.json");
+        fs::write(&path, r#"{"models":[{"slug":"visible","supported_reasoning_levels":[{"effort":"high"}]},{"slug":"hidden","visibility":"hide"}]}"#).unwrap();
+        let (models, levels) = parse_codex_debug_models(&recent_codex_models(home.path()).unwrap());
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].value, "visible");
+        assert_eq!(levels["visible"][0].value, "high");
+        let file = fs::File::open(&path).unwrap();
+        file.set_modified(std::time::SystemTime::now() - CATALOG_CACHE_TTL - Duration::from_secs(1)).unwrap();
+        assert!(recent_codex_models(home.path()).is_none());
+    }
 
     #[test]
     fn claude_picker_keeps_native_selection_values_labels_and_order() {

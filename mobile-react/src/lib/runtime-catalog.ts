@@ -1,8 +1,6 @@
 import type { Backend, Health, RuntimeCatalog, RuntimeDiagnostic, RuntimeOption, Session } from '../types'
 import { runtimeDiagnosticFor } from './runtime'
 
-const REQUIRED_BACKENDS = ['claude', 'codex'] as const
-
 /**
  * A chat's backend can only change until a provider session exists. Once the
  * agent has started (server sets `backend_locked`, or any provider session id
@@ -13,11 +11,6 @@ export function isBackendLocked(session: Pick<Session, 'backend_locked' | 'sessi
 }
 const EFFORT_ORDER = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'] as const
 export const CURSOR_BACKEND_CAPABILITY_VERSION = 2
-
-export function runtimeCatalogHasSelectableModels(catalog: RuntimeCatalog | null | undefined): catalog is RuntimeCatalog {
-  if (!catalog?.backends) return false
-  return REQUIRED_BACKENDS.every(backend => catalog.backends[backend]?.models?.some(option => Boolean(option.value.trim())))
-}
 
 export function geminiBackendSupported(health: Health | null | undefined): boolean {
   const capability = health?.capabilities?.gemini_backend

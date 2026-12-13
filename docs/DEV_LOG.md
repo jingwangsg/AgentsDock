@@ -1,5 +1,29 @@
 # Public development log
 
+## 2026-12-13 — Faster model selection and reliable Cursor tool calls
+
+- Android build 208 displays saved model and reasoning choices from the selected server while checking for updates. Opening the picker shares the connection's catalog request. Retry and Recheck still request fresh discovery. Saved choices do not supply login status or permissions.
+- Rust can serve existing choices while another provider is unavailable. If Codex discovery fails, the server can recover recently cached native choices with their reasoning levels. A successful probe takes precedence.
+- Cursor on Rust and Python now pairs tool starts and results when Astra supplies a two-part call ID. Text inside an unknown JSON event cannot trigger an interactive approval error. Rust also avoids treating digits in IDs as capacity errors and skips redundant session ID writes while streaming.
+- Tested on an isolated Android emulator against an authenticated Rust server, starting from build 207. With catalog delivery delayed by 15 seconds, saved choices were selectable before the response arrived. A native Cursor turn read a file containing approval-related text and returned the requested value. Editing a native Codex turn replaced the old exchange, and the revised exchange survived reopening.
+
+## 2026-12-13 — Reconnect, history and desktop fixes
+
+- Gemini retries temporary Hub relay failures while preserving the pending request. Explicit login denials still stop the turn. The SSH proxy allows slow first replies while replacing stalled connections. CLI updates keep the installation lock until canceled work exits, and path aliases share a lock.
+- Chat deletion and reconnect handling protect newer changes and keep server identities separate. Reopening a chat during connection setup avoids a duplicate timeline request. Rewinding invalidates earlier subagent reads. The Rust proxy accepts older upstream WebSocket protocol versions.
+- Chat order now survives refresh and restart. The Rust server restores saved drag positions, commits rank and folder changes together, and reports tab changes in health checks. On Android, dragging chats and browser tabs preserved the new order across a server restart. Parallel list reads during a 256-chat reorder returned complete rankings. An interrupted database write left the previous order intact.
+- Old list responses no longer remove newly forked chats or their drafts. Mobile batches deletion events and retains unsaved edits when a remote file grows beyond the preview limit. On the emulator, saving after an external edit displayed a conflict, Keep Editing retained the draft, and only a confirmed reload replaced it.
+- Android editing and resending a Cursor turn preserved the preceding exchange and ran the replacement through the native CLI. A simulated catalog outage kept the saved choices selectable and Retry restored the live list in the same sheet.
+- macOS validates each clipboard batch against its originating paste action and accepts multi-image fallback. Side chat preserves typed text during clearing and enables sending afterward. Electron writes changed rows in one transaction. The Rust desktop host groups deletion notifications and reconciles the offline list on reconnect.
+- Tested on the local working tree based on `3b9e7d04` with Android 208 and an isolated Rust server reporting `2.0.0-beta.1`. Verification included actual HTTP and WebSocket services, a real Antigravity turn with a simulated relay interruption, and hidden desktop clients. Clipboard checks used a separate pasteboard and synthetic paste events. Physical keyboard, device and production deployment checks were outside this run.
+
+## 2026-12-13 — Android Codex model selection
+
+- A connected chat can open **Model and reasoning** while other providers are unavailable. An empty model list triggers a refresh and offers Retry if the server still has no choices. The list updates in the open sheet when the request succeeds.
+- The mobile client displays the model catalog as soon as it arrives. A slow jobs request no longer holds it back. The Rust server gives Codex model discovery 12 seconds so the CLI can finish its own five-second refresh and return model and reasoning choices.
+- Reproduced on Android with a partial catalog. The previous APK disabled the button despite receiving nine Codex models. On Android build 207, selecting GPT-6.3 Astra saved the choice on the isolated Rust server, and a subsequent native Codex turn completed with that model. A simulated catalog HTTP 503 exposed Retry and a successful retry restored the saved selection in the open sheet.
+- Verified locally. The mobile change requires an updated app. The longer discovery timeout requires an updated Rust server.
+
 ## 2026-12-13 — Reuse downloads when updating the Claude and Codex CLIs
 
 - The Python and Rust servers now preserve partial archives across the official Codex installer's download hosts for managed Unix installations. On macOS, an already installed and signed Codex daemon release can also supply the standalone CLI package. The official updater still selects the release.
