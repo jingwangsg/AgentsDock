@@ -22,6 +22,7 @@ FILES = (
     "update_preparation.py",
     "update_handoff.py",
     "update_recovery.py",
+    "runtime_cli_cache.py",
     "execution_update_status.py",
     "execution_uninstall.py",
     "execution_recovery.py",

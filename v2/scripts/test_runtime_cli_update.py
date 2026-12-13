@@ -70,7 +70,17 @@ echo "echo installed > '$HOME/.local/bin/$name.version'"
                     with response:
                         return response.status, json.loads(response.read() or b"null")
                 route = "admin/runtimes/claude/update"
-                self.assertEqual(request("health")[1]["runtimes"]["claude"]["version"], "1.0")
+                def assert_health_version(backend, expected):
+                    # Provider discovery starts asynchronously and health snapshots are cached for 250 ms.
+                    deadline = time.monotonic() + 5
+                    while True:
+                        actual = request("health")[1]["runtimes"][backend]["version"]
+                        if actual == expected or time.monotonic() >= deadline:
+                            self.assertEqual(actual, expected)
+                            return
+                        time.sleep(.05)
+
+                assert_health_version("claude", "1.0")
                 for headers, status in (({}, 401), (auth | {"Origin": "http://localhost"}, 403),
                                         ({"Authorization": "Bearer test-only"}, 401),
                                         (auth | {"X-ZenithDock-Token": "test-only"}, 401)):
@@ -82,7 +92,7 @@ echo "echo installed > '$HOME/.local/bin/$name.version'"
                     self.assertEqual(status, 200, result)
                     self.assertEqual(result["action"], expected)
                     self.assertEqual(result["diagnostic"]["version"], version)
-                    self.assertEqual(request("health")[1]["runtimes"][backend]["version"], version)
+                    assert_health_version(backend, version)
                 for backend in ("cursor", "gemini"):
                     status, result = request(f"admin/runtimes/{backend}/update", "POST")
                     self.assertEqual((status, result.get("action")), (200, "update"), result)

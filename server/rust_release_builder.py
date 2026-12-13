@@ -41,6 +41,7 @@ BUILD_TIMEOUT_SECONDS = 45 * 60
 _FINGERPRINT_FILES = (
     "v2/Cargo.toml",
     "v2/Cargo.lock",
+    "server/runtime_cli_cache.py",
 )
 _FINGERPRINT_DIRS = (
     "v2/.cargo",

@@ -23,6 +23,7 @@ EXECUTION_MODULES = {
     "execution_activation.py",
     "execution_legacy_runner.py",
     "execution_preparation.py",
+    "runtime_cli_cache.py",
     "execution_update_status.py",
     "update_handoff.py",
     "update_preparation.py",

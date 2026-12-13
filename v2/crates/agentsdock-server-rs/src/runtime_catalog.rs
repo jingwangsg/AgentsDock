@@ -532,7 +532,10 @@ pub fn parse_cursor_models_list(output: &str, is_free_tier: bool) -> (Vec<ModelO
         if line.is_empty() || line.starts_with("Available models") || line.starts_with("Tip:") { continue; }
         let Some((id_raw, label_raw)) = line.split_once(" - ") else { continue };
         let id = id_raw.trim();
-        if id.is_empty() || id.starts_with("claude-") || id.starts_with("gpt-") || id.starts_with("cursor-grok-") { continue; }
+        let astra_6_3 = id == "gpt-6.3-astra" || id.starts_with("gpt-6.3-astra-");
+        if id.is_empty() || id.starts_with("claude-") || id.starts_with("cursor-grok-") || (id.starts_with("gpt-") && !astra_6_3) {
+            continue;
+        }
         let mut label = label_raw.trim().to_string();
         if let Some(open) = label.rfind('(') {
             if label.ends_with(')') && label[open..].to_ascii_lowercase().contains("default") {
@@ -1381,13 +1384,23 @@ printf '{"type":"control_response","response":{"subtype":"success","request_id":
         assert_eq!(x_models.len(), 1);
         assert_eq!(x_efforts["gpt-5.3-codex"].len(), 2);
 
-        let (cur_models, cur_def) = parse_cursor_models_list(
-            "Available models\nauto - Auto (current, default)\nclaude-4-sonnet - Claude\ngpt-5 - GPT\ncursor-grok-1 - Grok\ncomposer-1 - Composer 1\n", true,
-        );
+        let cursor_output = "\
+Available models
+auto - Auto (current, default)
+claude-4-sonnet - Claude
+gpt-5 - GPT
+gpt-6.2-astra-high - GPT-6.2 Astra High
+gpt-6.3-astra - GPT-6.3 Astra
+gpt-6.3-astra-max-fast - GPT-6.3 Astra Max Fast
+gpt-6.3-astral - Other GPT model
+cursor-grok-1 - Grok
+composer-1 - Composer 1";
+        let (cur_models, cur_def) = parse_cursor_models_list(cursor_output, true);
         assert_eq!(cur_def.as_deref(), Some("auto"));
-        assert_eq!(cur_models.len(), 2);
+        assert_eq!(cur_models.iter().map(|m| m.value.as_str()).collect::<Vec<_>>(),
+                   ["auto", "gpt-6.3-astra", "gpt-6.3-astra-max-fast", "composer-1"]);
         assert_eq!(cur_models[0].locked, None);
-        assert_eq!(cur_models[1].locked, Some(true));
+        assert!(cur_models[1..].iter().all(|m| m.locked == Some(true)));
         assert!(parse_cursor_is_free_tier("Subscription Tier   Free\n") && !parse_cursor_is_free_tier("Subscription Tier   Pro\n"));
 
         let agy = parse_agy_models("gemini-4-neon-high\tGemini 4 Neon (High)\ngemini-4-neon-low\tGemini 4 Neon (Low)\ngemini-old-high\tGemini Old (High)\n");

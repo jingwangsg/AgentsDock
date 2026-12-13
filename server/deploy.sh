@@ -23,6 +23,7 @@ RUNTIME_FILES=(
   "$SCRIPT_DIR/update_preparation.py"
   "$SCRIPT_DIR/update_handoff.py"
   "$SCRIPT_DIR/update_recovery.py"
+  "$SCRIPT_DIR/runtime_cli_cache.py"
   "$SCRIPT_DIR/execution_update_status.py"
   "$SCRIPT_DIR/execution_uninstall.py"
   "$SCRIPT_DIR/execution_recovery.py"

@@ -1122,12 +1122,16 @@ class RuntimeDiagnosticTests(unittest.TestCase):
                 self.assertEqual(result["models"][0]["label"], label)
                 self.assertEqual(result["default_model"], model)
 
-    def test_cursor_catalog_leaves_out_anthropic_openai_and_grok_models(self) -> None:
+    def test_cursor_catalog_allows_astra_6_3_among_filtered_models(self) -> None:
         output = (
             "Available models\n\n"
             "auto - Auto (default)\n"
             "claude-opus-5-thinking-high - Claude Opus 5 1M Thinking\n"
             "gpt-5.3-codex - Codex 5.3\n"
+            "gpt-6.2-astra-high - GPT-6.2 Astra High\n"
+            "gpt-6.3-astra - GPT-6.3 Astra\n"
+            "gpt-6.3-astra-max-fast - GPT-6.3 Astra Max Fast\n"
+            "gpt-6.3-astral - Other GPT model\n"
             "cursor-grok-4.6-high - Grok 4.6\n"
             "gemini-4-argon-high - Gemini 4 Argon High\n"
             "composer-2.5 - Composer 2.5\n"
@@ -1139,7 +1143,7 @@ class RuntimeDiagnosticTests(unittest.TestCase):
 
         self.assertEqual(
             [option["value"] for option in catalog["models"]],
-            ["", "auto", "gemini-4-argon-high", "composer-2.5"],
+            ["", "auto", "gpt-6.3-astra", "gpt-6.3-astra-max-fast", "gemini-4-argon-high", "composer-2.5"],
         )
         self.assertEqual(catalog["default_model"], "composer-2.5")
 

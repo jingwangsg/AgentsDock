@@ -1,5 +1,18 @@
 # Public development log
 
+## 2026-12-13 — Reuse downloads when updating the Claude and Codex CLIs
+
+- The Python and Rust servers now preserve partial archives across the official Codex installer's download hosts for managed Unix installations. On macOS, an already installed and signed Codex daemon release can also supply the standalone CLI package. The official updater still selects the release.
+- For an interrupted native Claude Code update on macOS, the server can resume an abandoned download. It uses the official compressed artifact when fewer bytes remain to transfer that way. It checks the release manifest, final binary digest and Anthropic signature before filling the native version cache. The Claude updater selects the active version.
+- Verified through the built Electron app and an isolated Rust server with real macOS releases. Updating Codex with a matching daemon package took 7.7 seconds. Updating Claude with 1 MiB missing took 7.4 seconds. Repeating the two update actions took 1.4 and 0.9 seconds respectively. A separate HTTP test interrupted the first Codex download and verified that the fallback requested only the remaining bytes.
+- Available in server source. Existing installations need a server update for these changes. Cold transfers still depend on the network.
+
+## 2026-12-13 — Select GPT-6.3 Astra in Cursor chats
+
+- The Rust and Python servers now include the GPT-6.3 Astra family in the Cursor model picker when the Cursor CLI offers it. Each reasoning level and Fast option keeps its native label and account lock.
+- Verified in the built Electron app against isolated Rust servers. The previous server showed zero Astra 6.3 choices. The updated server showed all ten entries offered by the test account. Selecting Low and then Low Fast in the same chat saved each model and produced a correct reply through the real Cursor CLI.
+- The Rust runtime catalog tests and the Python Cursor diagnostics tests passed. Available in source. Existing installations require a server update.
+
 ## 2026-12-10 — Fix Android file download URI encoding on collision renames and special filenames
 
 - **Root causes (`mobile-react/src/lib/native-file-transfer.ts`):**

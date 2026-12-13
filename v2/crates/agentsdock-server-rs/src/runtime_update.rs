@@ -340,13 +340,27 @@ async fn run(backend: Backend) -> Response {
     } else {
         "install"
     };
+    // Keep the standalone server usable on hosts without a Python interpreter.
+    let cache_helper = if cfg!(unix) && matches!(backend, Backend::Claude | Backend::Codex)
+        && env_map.get(override_key).is_none_or(|v| v.trim().is_empty() || v == backend.as_str())
+        && runtime_cli_installer_owns(backend, &env_map, executable.as_deref())
+    {
+        tempfile::NamedTempFile::new().ok().filter(|helper|
+            fs::write(helper.path(), include_bytes!("../../../../server/runtime_cli_cache.py")).is_ok())
+    } else {
+        None
+    };
     let mut attempt = 0usize;
     let (status, output) = loop {
         let mut cmd = Command::new("bash");
         cmd.args(["-o", "pipefail", "-c"]);
         if let Some(ref exe) = executable.as_ref().filter(|_| !unmanaged) {
-            cmd.args(["exec 2>&1; exec \"$1\" update", "agentsdock-update"])
-                .arg(exe);
+            if let Some(ref helper) = cache_helper {
+                cmd.args(["exec 2>&1; if command -v python3 >/dev/null; then exec python3 \"$2\" \"$3\" \"$1\"; fi; exec \"$1\" update", "agentsdock-update"])
+                    .arg(exe).arg(helper.path()).arg(backend.as_str());
+            } else {
+                cmd.args(["exec 2>&1; exec \"$1\" update", "agentsdock-update"]).arg(exe);
+            }
         } else {
             cmd.arg(format!("exec 2>&1; {installer}"));
         }

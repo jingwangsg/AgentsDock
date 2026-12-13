@@ -137,11 +137,14 @@ class RustReleaseBuilderTests(unittest.TestCase):
         (repo / "server" / "canvas_runtime" / "shell.html").write_text("<html>v2</html>", encoding="utf-8")
         fp_canvas = rrb.compute_source_fingerprint(repo, "linux-x86_64", "rustc 1.98.1|zig:0.17.1")
         self.assertNotEqual(fp_canvas, fp0)
+        (repo / "server" / "runtime_cli_cache.py").write_text("# new updater\n", encoding="utf-8")
+        fp_updater = rrb.compute_source_fingerprint(repo, "linux-x86_64", "rustc 1.98.1|zig:0.17.1")
+        self.assertNotEqual(fp_updater, fp_canvas)
 
         # Changing Rust source must invalidate.
         (repo / "v2" / "crates" / "agentsdock-server-rs" / "src" / "main.rs").write_text("fn main() { let _ = 2; }\n", encoding="utf-8")
         fp_rs = rrb.compute_source_fingerprint(repo, "linux-x86_64", "rustc 1.98.1|zig:0.17.1")
-        self.assertNotEqual(fp_rs, fp_canvas)
+        self.assertNotEqual(fp_rs, fp_updater)
 
         # Different target or toolchain must yield a distinct fingerprint.
         self.assertNotEqual(rrb.compute_source_fingerprint(repo, "linux-aarch64", "rustc 1.98.1|zig:0.17.1"), fp_rs)

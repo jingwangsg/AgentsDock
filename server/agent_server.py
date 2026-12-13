@@ -66090,10 +66090,11 @@ def discover_cursor_catalog(*, executable: str | None = None) -> dict[str, Any]:
             raise RuntimeError("no compatible Cursor executable is available")
         model_source = f"{Path(executable).name} --list-models"
         output = cursor_catalog_command([executable, "--list-models"])
-        # Left out of a Cursor chat's list: Anthropic and OpenAI models, which run through the Claude and Codex
-        # backends, and Grok models, by the project owner's choice. Cursor's list names them by these id prefixes.
-        parsed = [model for model in parse_cursor_models_list(output)
-                  if not model["id"].startswith(("claude-", "gpt-", "cursor-grok-"))]
+        parsed = [
+            model for model in parse_cursor_models_list(output)
+            if not model["id"].startswith(("claude-", "gpt-", "cursor-grok-"))
+            or model["id"] == "gpt-6.3-astra" or model["id"].startswith("gpt-6.3-astra-")
+        ]
     except Exception as exc:
         logger.warning(
             "cursor model discovery failed error_type=%s",
@@ -94223,6 +94224,9 @@ async def run_runtime_cli_update(backend: str) -> dict[str, Any]:
                     unmanaged = binary.read(2) != b"#!"
         if executable and not unmanaged:
             command = [executable, "update"]
+            if (os.name == "posix" and backend in (BACKEND_CODEX, BACKEND_CLAUDE) and configured == backend
+                    and runtime_cli_installer_owns(backend, env, executable)):
+                command = [sys.executable, str(Path(__file__).with_name("runtime_cli_cache.py")), backend, executable]
             action, label = "update", f"`{ {BACKEND_CURSOR: 'agent', BACKEND_GEMINI: 'agy'}.get(backend, backend)} update`"
         elif os.sep in configured or (backend == BACKEND_CURSOR and configured not in CURSOR_EXECUTABLE_CANDIDATES):
             # An installer cannot supply a custom path or a nonstandard Cursor launcher name.
