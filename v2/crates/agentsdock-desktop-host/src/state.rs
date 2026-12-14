@@ -7520,6 +7520,12 @@ pub(crate) fn reduce_cached_queued_turns_event(turns: &mut Vec<Value>, ev: &Valu
         });
     };
 
+    if ev_type == "turn_steered" && ev["native_goal_steer"] == true
+        && (ev["native_steer"] != true || ev["provider_user_authored"] != true
+            || ev["run_id"].as_str().is_none_or(|id| id.trim().is_empty()))
+    {
+        return;
+    }
     if matches!(ev_type, "turn_unqueued" | "turn_started" | "turn_steered") {
         if let Some(queued_id) = qid {
             turns.retain(|item| item.get("queued_id").and_then(|v| v.as_str()) != Some(queued_id));

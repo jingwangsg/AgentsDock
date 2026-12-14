@@ -5269,6 +5269,23 @@ mod tests {
     }
 
     #[test]
+    fn cached_goal_steer_requires_a_confirmed_user_followup() {
+        let mut event = json!({
+            "type":"turn_steered", "queued_id":"q1", "run_id":"run1",
+            "native_goal_steer":true, "native_steer":true, "provider_user_authored":true
+        });
+        let mut turns = vec![json!({"queued_id":"q1"})];
+        for field in ["run_id", "native_steer", "provider_user_authored"] {
+            let value = event[field].take();
+            state::reduce_cached_queued_turns_event(&mut turns, &event);
+            assert_eq!(turns.len(), 1, "missing {field}");
+            event[field] = value;
+        }
+        state::reduce_cached_queued_turns_event(&mut turns, &event);
+        assert!(turns.is_empty());
+    }
+
+    #[test]
     fn cached_timeline_reduces_queued_turns_on_turn_steered_and_late_delta_merge() {
         let dir = tempfile::tempdir().unwrap();
         let state = state::DesktopHostState::new(

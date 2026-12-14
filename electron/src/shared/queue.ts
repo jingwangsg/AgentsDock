@@ -55,7 +55,9 @@ export function updateQueuedTurns(current: QueuedTurn[], event: Event): QueuedTu
     })
     return changed ? next : current
   }
-  if ((event.type === 'turn_unqueued' || event.type === 'turn_started' || event.type === 'turn_steered' || isNativeSteerEvent(event)) && event.queued_id) {
+  // Legacy steers have only a queue ID. A native goal steer must identify the accepted user follow-up.
+  const acceptedSteer = event.type === 'turn_steered' && (!event.native_goal_steer || isNativeSteerEvent(event))
+  if ((event.type === 'turn_unqueued' || event.type === 'turn_started' || acceptedSteer) && event.queued_id) {
     return current.filter(turn => turn.queued_id !== event.queued_id)
   }
   if (event.type === 'turn_queue_run_now' && event.queued_id) {
