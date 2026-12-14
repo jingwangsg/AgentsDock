@@ -1,5 +1,13 @@
 # Public development log
 
+## 2026-12-14 — Restore Goal controls on macOS and Android
+
+- Codex chats retain the Goal button when the server supports goals but has disabled them. The editor offers the server setting to authorized clients. Older Rust servers that omit the configuration flag work again. An explicit read-only response still prevents changes.
+- The desktop editor displays a dash for missing usage counters. Both clients allow retry after a rejected Antigravity goal change and prevent duplicate Clear requests while waiting. Android also handles a command that starts and finishes in one update.
+- Verified macOS build 202 from `9afe649a` in an offscreen native WebView and Android build 209 from `75de130c` on an emulator upgraded from 208. Both enabled, saved, reopened and cleared a Codex goal on isolated servers. Android also paused and resumed it. The tests verified the saved settings and goal state. They did not measure autonomous Codex continuation.
+- On both clients, the Antigravity CLI reached the completed state with controlled model responses. Separate Rust server source changes preserve the previous goal on a rejected replacement or unconfirmed cancellation. Tests covered a provider denial, interruption of a running turn and confirmed cancellation. The production model did not complete the live probe. No server was deployed or restarted.
+- Both packages were uploaded to the requested private storage. Full macOS readback matched byte for byte. All 17 Android block hashes matched in order after full download failed.
+
 ## 2026-12-14 — Desktop chat navigation, startup and history search
 
 - Desktop opens a confirmed new chat or fork while it refreshes the list. It no longer reloads the previous panes first. Manual refresh still reloads both panes. Stable drag settings let unchanged sidebar rows skip rendering.

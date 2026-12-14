@@ -373,10 +373,12 @@ describe('Codex controls', () => {
       goal: { objective: 'Minimal goal', status: 'active' } as NonNullable<CodexRuntimeSnapshot['goal']> }
     renderControls(false, true)
     const user = userEvent.setup()
-    await user.click(await screen.findByRole('button', { name: 'Edit goal' }))
+    const summary = await screen.findByRole('region', { name: 'Persistent Codex goal' })
+    expect(summary).not.toHaveTextContent('NaN')
+    expect(summary).toHaveTextContent('—')
+    await user.click(screen.getByRole('button', { name: 'Edit goal' }))
     expect(await screen.findByRole('textbox', { name: 'Completion condition' })).toHaveValue('Minimal goal')
-    expect(screen.getByRole('dialog').textContent).not.toContain('NaN')
-    expect(screen.getByRole('region', { name: 'Persistent Codex goal' }).textContent).not.toContain('NaN')
+    expect(screen.getByRole('dialog')).not.toHaveTextContent('NaN')
   })
 
   it('keeps disabled goals visible but removes every failing goal mutation', async () => {
