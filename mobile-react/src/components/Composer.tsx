@@ -337,7 +337,7 @@ export function Composer({ sessionId, keyboardVisible, onSent, onOpenMcp, onShel
   const activeProviderCommandState = providerCommandState.key === providerCommandsKey
     ? providerCommandState
     : { key: providerCommandsKey, status: 'idle' as const, snapshot: null }
-  const codexGoalsAvailable = backend === 'codex' && codexRuntime.goalsSupported && codexRuntime.goalsEnabled
+  const codexGoalsAvailable = backend === 'codex' && codexRuntime.goalsSupported
   const claudeGoalsAvailable = backend === 'claude' && claudeRuntime.supported && claudeRuntime.runtime?.features?.goals === true
   const cursorGoalsAvailable = backend === 'cursor' && cursorRuntime.supported && cursorRuntime.runtime?.features?.goals === true
   const antigravityGoalsAvailable = backend === 'gemini' && health?.capabilities?.gemini_backend?.goals === true
@@ -961,6 +961,11 @@ export function Composer({ sessionId, keyboardVisible, onSent, onOpenMcp, onShel
     // For Antigravity only a bare /goal opens the editor: `/goal <objective>` goes to the CLI as the chat's message.
     if (goalArgument != null && (codexGoalsAvailable || claudeGoalsAvailable || cursorGoalsAvailable || (antigravityGoalsAvailable && !goalArgument))) {
       if (!composerScopeIsCurrent(activeProfileId, profileGeneration, sessionId)) return
+      if (goalArgument && codexGoalsAvailable && !codexRuntime.goalsEnabled) {
+        // Keep the objective in the draft until the server allows goal writes.
+        openGoalCommand()
+        return
+      }
       draftRef.current = ''
       setSessionDraft(sessionId, '', profileGeneration)
       inputRef.current?.clear()

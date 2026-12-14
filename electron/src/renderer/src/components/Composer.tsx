@@ -913,7 +913,6 @@ export const Composer = memo(function Composer({ dropActive = false, sessionId, 
     && codexControls?.available === true
     && codexControls.features?.goals !== false
     && codexRuntime.supported
-    && codexRuntime.runtime?.goals_enabled !== false
   // Each backend's goal controls: whether this chat has them, their title, the palette's text for /goal, and whether
   // they open as a dialog. Codex's open in its controls panel.
   const goalControlsByBackend: Partial<Record<Backend, { available: boolean; title: string; commandDescription?: string; dialog: boolean }>> = {
@@ -1461,7 +1460,7 @@ export const Composer = memo(function Composer({ dropActive = false, sessionId, 
     }
     // A bare /goal opens the goal dialog; `/goal <objective>` goes to the CLI as the chat's message. Claude's dialog
     // explains a server without goals; on the other backends a bare /goal without goal controls goes to the CLI.
-    const goalDialogCommand = goalControls?.dialog === true && (session.backend === 'claude' || goalControls.available)
+    const goalDialogCommand = (session.backend === 'claude' || goalControlsAvailable)
       && /^\s*\/goal\s*$/iu.test(outgoing)
     if (consumeComposer && ((session.backend === 'claude' && isStandaloneMcpCommand(outgoing)) || goalDialogCommand)) {
       draftRef.current = ''
@@ -1488,7 +1487,7 @@ export const Composer = memo(function Composer({ dropActive = false, sessionId, 
           setWorkspacePreference(draftPreferenceScope(draftContextRef.current), teamReferencesPreferenceKey(selectedId), [])
         ]).catch(() => undefined)
       }
-      if (goalDialogCommand) setGoalDialogOpen(true)
+      if (goalDialogCommand) openGoalControls()
       else setMcpDialogOpen(true)
       return
     }

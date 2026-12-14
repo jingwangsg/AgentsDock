@@ -56,8 +56,10 @@ export function CodexServerSettings({ connected, profileId, profileGeneration }:
     return () => { requestRef.current += 1 }
   }, [connected, profileGeneration, profileId])
 
+  // Rust servers can return only enabled and updated_at. An explicit read-only setting still wins.
+  const configurable = typeof configuration?.enabled === 'boolean' && configuration.configurable !== false
   const setEnabled = async (enabled: boolean) => {
-    if (!configuration?.configurable || saving) return
+    if (!configurable || saving) return
     const request = ++requestRef.current
     setSaving(true)
     setError(null)
@@ -104,7 +106,7 @@ export function CodexServerSettings({ connected, profileId, profileGeneration }:
       : <Switch.Root
           className="settings-switch"
           checked={enabled}
-          disabled={unavailable || saving || configuration == null}
+          disabled={unavailable || saving || !configurable}
           aria-label={t("ui.CodexServerSettings.CodexServerSettings.allow_persistent_codex_goals_on_this_serve_6cc1510")}
           onCheckedChange={value => void setEnabled(value)}
         >

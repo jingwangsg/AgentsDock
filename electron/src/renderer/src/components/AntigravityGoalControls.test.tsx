@@ -107,6 +107,19 @@ describe('Antigravity goals', () => {
     expect(within(dialog).getByRole('button', { name: 'Replace goal' })).toBeEnabled()
   })
 
+  it('does not leave a declined goal request waiting or accept a second clear', async () => {
+    clearGoal.mockResolvedValueOnce({ accepted: false })
+    render(surface(active))
+    const button = screen.getByRole('button', { name: 'Clear goal' })
+    const user = userEvent.setup()
+    await user.click(button)
+    expect(await screen.findByRole('alert')).toBeVisible()
+    expect(screen.queryByText(requested)).not.toBeInTheDocument()
+    await user.click(button)
+    expect(button).toBeDisabled()
+    expect(clearGoal).toHaveBeenCalledTimes(2)
+  })
+
   it('keeps a rejected request in the dialog with its reason', async () => {
     setGoal.mockRejectedValueOnce(new Error("Error invoking remote method 'gemini:goal:set': Error: Enter a goal for Antigravity"))
     render(surface(session, { open: true }))

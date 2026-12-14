@@ -3224,6 +3224,7 @@
   "antigravityGoal.close": "Close Antigravity goal",
   "antigravityGoal.current": "Goal progress",
   "antigravityGoal.elapsed": "Elapsed",
+  "antigravityGoal.declined": "Antigravity did not accept the goal change. Try again.",
   "antigravityGoal.requested": "Request sent to Antigravity. Waiting for goal status…",
   "antigravityGoal.commandDescription": "Run until the specified goal is completely finished",
   "antigravityGoal.status.active": "Active goal",

@@ -4,6 +4,7 @@ import { ActivityIndicator } from './material/ActivityIndicator'
 import { Alert } from '../lib/alert'
 import { ChevronDown, Goal, Pause, Pencil, Play, Trash2 } from 'lucide-react-native'
 import { dismissAppKeyboard } from '../lib/app-keyboard'
+import { CodexServerSettings } from './CodexServerSettings'
 import { buildCodexGoalInput, formatGoalBudget, goalElapsedSeconds, goalStatusLabel, goalViewState } from '../lib/codex-goals'
 import { useAppStore } from '../store/useAppStore'
 import { usePalette } from '../theme'
@@ -215,9 +216,12 @@ export function CodexGoalEditor() {
     }
   }
 
-  if (!goalsSupported || !goalsEnabled) return <Text testID="codex-goals-disabled" style={[styles.help, { color: colors.muted }]}>{!goalsSupported
-    ? 'Persistent goals are unavailable on this server.'
-    : 'Persistent goals are disabled on this server. Normal chats and scheduled jobs still run. Enable goals in Settings to create, edit, or continue a goal.'}</Text>
+  if (!goalsSupported || !goalsEnabled) return <>
+    <Text testID="codex-goals-disabled" style={[styles.help, { color: colors.muted }]}>{!goalsSupported
+      ? 'Persistent goals are unavailable on this server.'
+      : 'Persistent goals are disabled on this server. Normal chats and scheduled jobs still run.'}</Text>
+    {goalsSupported && <CodexServerSettings visible />}
+  </>
   const available = runtime?.available === true
   const view = goalViewState(goal, runtime)
   return <View testID="codex-goal-editor" style={styles.editor}>

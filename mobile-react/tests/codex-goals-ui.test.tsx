@@ -152,6 +152,23 @@ test('invalid budgets and failed saves are visible without clearing the draft', 
   assert.equal(node(tree, 'codex-goal-token-budget').props.value, '2000')
 })
 
+test('a disabled Rust server can enable goals in the editor without a configurable field', async () => {
+  let enabled = false
+  setTestClient({
+    isValidated: true,
+    codexRuntime: async () => ({ ...runtime(null), goals_enabled: enabled }),
+    codexServerGoals: async () => ({ enabled }),
+    setCodexServerGoals: async value => { enabled = value; return { enabled } },
+  })
+  const tree = await mount('editor')
+  assert.equal(enabled, false)
+  const toggle = node(tree, 'codex-server-goals-toggle')
+  assert.equal(toggle.props.disabled, false)
+  await act(async () => { toggle.props.onValueChange(true) })
+  assert.equal(enabled, true)
+  assert.equal(node(tree, 'codex-goal-objective-input').props.editable, true)
+})
+
 test('server configuration immediately disables actions and ignores other server scopes', async () => {
   const read = deferred<CodexRuntimeSnapshot>()
   let reads = 0

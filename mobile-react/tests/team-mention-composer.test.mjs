@@ -495,6 +495,22 @@ test('Cursor goal button and /goal commands drive native Cursor goals',async()=>
   }finally{delete fixture.cursorRuntime;await act(async()=>renderer.unmount())}
 })
 
+test('Codex keeps a goal entry while disabled but respects unsupported servers',async()=>{
+  for(const supported of [true,false]){
+    fixture.codexRuntime={goalsSupported:supported,goalsEnabled:false,runtime:{goals_enabled:false}}
+    reset({sessions:[{id:'chat',title:'Mobile',backend:'codex'}]})
+    const renderer=await render()
+    try{
+      assert.equal(byID(renderer,'composer-goal-button').length,supported?1:0)
+      if(supported){
+        await click(renderer,'composer-goal-button')
+        assert.equal(byID(renderer,'codex-goal-editor-sheet').length,1)
+        assert.equal(fixture.sends.length,0)
+      }
+    }finally{delete fixture.codexRuntime;await act(async()=>renderer.unmount())}
+  }
+})
+
 test('composer Goal button appears for Codex and Claude chats when goals are available and opens their editors',async()=>{
   fixture.codexRuntime={goalsSupported:true,goalsEnabled:true,runtime:{goal:null}}
   reset({sessions:[{id:'chat',title:'Mobile',backend:'codex'}]})

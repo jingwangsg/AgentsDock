@@ -49,6 +49,7 @@ import {
 import { useTransientClose } from '../lib/transient-close'
 import { CodexInteractionCard } from './CodexInteractionShelf'
 import { ContextUsageMeter, ContextUsageRing } from './ContextUsageRing'
+import { CodexServerSettings } from './CodexServerSettings'
 import { GoalConditionField, GoalDialogContent, GoalProgress, GoalSummaryBar } from './GoalDialog'
 import { ProviderStatusTrigger } from './ProviderStatusTrigger'
 import { ProviderUsagePanel } from './ProviderUsagePanel'
@@ -450,6 +451,10 @@ function ThreadStatusSection() {
 function GoalSettings({ onNotice, notice }: { onNotice(value: string): void; notice: string | null }) {
   useLocale()
   const { runtime, session, error, run, applyGoalSnapshot } = useCodexRuntime()
+  const profileId = useAppStore(state => state.activeProfileId)
+  const profileGeneration = useAppStore(state => state.profileGeneration)
+  const connected = useAppStore(state => state.connected)
+  const goalsSupported = useAppStore(state => state.health?.capabilities?.codex_controls?.features?.goals !== false)
   const sharedDisconnected = useAppStore(state => window.agentsDock.sharedChat === true && !state.connected)
   const switchingProfileId = useAppStore(state => state.switchingProfileId)
   const blocked = sharedDisconnected || Boolean(switchingProfileId)
@@ -503,6 +508,8 @@ function GoalSettings({ onNotice, notice }: { onNotice(value: string): void; not
         <strong>{t("ui.CodexControls.GoalSettings.persistent_goals_are_disabled_on_this_serv_d45e99e")}</strong>
         <small>{t("ui.CodexControls.GoalSettings.normal_chat_turns_and_scheduled_jobs_still_6371d49")}</small>
       </div>
+      {!window.agentsDock.sharedChat && goalsSupported && profileId && <CodexServerSettings
+        connected={connected && !switchingProfileId} profileId={profileId} profileGeneration={profileGeneration} />}
     </section>
   }
   const markDraftDirty = () => {

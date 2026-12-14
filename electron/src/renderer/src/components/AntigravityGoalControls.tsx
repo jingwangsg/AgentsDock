@@ -95,7 +95,7 @@ export function AntigravityGoalControls({ session, running, open, onOpenChange, 
   }, [active, visible, goal?.set_at])
 
   const changeGoal = async (next: string | null) => {
-    if (blocked || mutating) return
+    if (blocked || mutating || request.current) return
     const requestScope = scope
     setError(null)
     setMutating(true)
@@ -103,7 +103,8 @@ export function AntigravityGoalControls({ session, running, open, onOpenChange, 
     request.current = { goalKey, started: false }
     setWaiting(true)
     try {
-      await (next === null ? window.agentsDock.gemini.clearGoal(session.id) : window.agentsDock.gemini.setGoal(session.id, next))
+      const result = await (next === null ? window.agentsDock.gemini.clearGoal(session.id) : window.agentsDock.gemini.setGoal(session.id, next))
+      if (!result.accepted) throw new Error(t('antigravityGoal.declined'))
     } catch (cause) {
       if (scopeRef.current !== requestScope) return
       endWait()
@@ -122,11 +123,11 @@ export function AntigravityGoalControls({ session, running, open, onOpenChange, 
   return <>
     {active && goal && <GoalSummaryBar label={t('antigravityGoal.title')} condition={goal.objective}
       openLabel={t('antigravityGoal.title')} onOpen={() => onOpenChange(true)} metadata={elapsed}
-      actions={<button type="button" className="quiet-button" aria-label={clearHint} title={clearHint} disabled={blocked || mutating} onClick={() => void changeGoal(null)}>{clearLabel}</button>} />}
+      actions={<button type="button" className="quiet-button" aria-label={clearHint} title={clearHint} disabled={blocked || mutating || waiting} onClick={() => void changeGoal(null)}>{clearLabel}</button>} />}
     {!open && (error || waiting) && <p className={`goal-feedback${error ? ' error' : ''}`} role={error ? 'alert' : 'status'}>{error || t('antigravityGoal.requested')}</p>}
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <GoalDialogContent title={t('antigravityGoal.title')} description={t('antigravityGoal.description')} closeLabel={t('antigravityGoal.close')} busy={mutating}>
-        <form onSubmit={event => { event.preventDefault(); if (trimmedObjective && objective.length <= 4000) void changeGoal(trimmedObjective) }}>
+        <form onSubmit={event => { event.preventDefault(); if (!waiting && trimmedObjective && objective.length <= 4000) void changeGoal(trimmedObjective) }}>
           {goal && <GoalProgress label={t('antigravityGoal.current')} status={t(`antigravityGoal.status.${goal.status}`)} condition={goal.objective}
             metrics={[{ label: t('antigravityGoal.elapsed'), value: elapsed ?? '—' }]} />}
           <GoalConditionField label={t('antigravityGoal.objective')} placeholder={t('antigravityGoal.placeholder')}
@@ -135,7 +136,7 @@ export function AntigravityGoalControls({ session, running, open, onOpenChange, 
           {waiting && <p className="goal-feedback" role="status">{t('antigravityGoal.requested')}</p>}
           {running && <p className="goal-feedback">{t(active ? 'antigravityGoal.busyReplace' : 'antigravityGoal.busyStart')}</p>}
           <footer>
-            {active && <button type="button" className="quiet-button" aria-label={clearHint} title={clearHint} disabled={blocked || mutating} onClick={() => void changeGoal(null)}>{clearLabel}</button>}
+            {active && <button type="button" className="quiet-button" aria-label={clearHint} title={clearHint} disabled={blocked || mutating || waiting} onClick={() => void changeGoal(null)}>{clearLabel}</button>}
             <button type="submit" className="primary-button" disabled={blocked || mutating || waiting || !trimmedObjective || objective.length > 4000}>
               {mutating && <LoaderCircle size={14} className="spin" aria-hidden="true" />}
               {active ? t('antigravityGoal.replace') : t('antigravityGoal.start')}

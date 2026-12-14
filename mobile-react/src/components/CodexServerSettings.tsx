@@ -75,8 +75,10 @@ function ScopedGoalSettings({ connection, profileId, generation, ready }: {
     return () => { epoch.current += 1 }
   }, [connection, profileId, generation, ready, reload])
 
+  // Rust servers can return only enabled and updated_at. An explicit read-only setting still wins.
+  const configurable = typeof configuration?.enabled === 'boolean' && configuration.configurable !== false
   const save = async (enabled: boolean) => {
-    if (!current() || savingRef.current || !configuration?.configurable) return
+    if (!current() || savingRef.current || !configurable) return
     savingRef.current = true
     const request = ++epoch.current
     setSaving(true)
@@ -97,7 +99,7 @@ function ScopedGoalSettings({ connection, profileId, generation, ready }: {
   }
 
   const change = (enabled: boolean) => {
-    if (!current() || savingRef.current || confirmingRef.current || !configuration?.configurable) return
+    if (!current() || savingRef.current || confirmingRef.current || !configurable) return
     if (enabled) { void save(true); return }
     confirmingRef.current = true
     const request = epoch.current
@@ -120,7 +122,7 @@ function ScopedGoalSettings({ connection, profileId, generation, ready }: {
       <Text style={[styles.title, { color: colors.text }]}>Persistent Codex goals</Text>
       {loading ? <ActivityIndicator accessibilityLabel="Loading goal setting" color={colors.blue} />
         : <Switch testID="codex-server-goals-toggle" accessibilityLabel="Allow persistent Codex goals on this server"
-          disabled={!ready || saving || !configuration?.configurable} value={configuration?.enabled ?? false} onValueChange={change} />}
+          disabled={!ready || saving || !configurable} value={configuration?.enabled ?? false} onValueChange={change} />}
     </View>
     <Text accessibilityRole={error ? 'alert' : undefined} style={[styles.detail, { color: error ? colors.red : colors.muted }]}>{saving ? 'Saving goal setting…' : detail}</Text>
     {error ? <IconButton testID="codex-server-goals-retry" label="Retry goal setting" icon={RefreshCw} disabled={saving || loading} onPress={() => setReload(value => value + 1)} /> : null}

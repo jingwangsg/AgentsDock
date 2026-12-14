@@ -4863,6 +4863,39 @@ describe('Composer', () => {
     expect(screen.queryByRole('option', { name: /^Compact context/ })).not.toBeInTheDocument()
   })
 
+  it('opens disabled Codex goals and enables them on a Rust server that omits configurable', async () => {
+    const bridge = composerCodexBridge()
+    let enabled = false
+    bridge.runtime.mockImplementation(async () => ({
+      available: true, transport: 'app_server', interactive_capability: 'codex_interactive_v1',
+      thread_loaded: true, status: { type: 'idle' }, goal: null, goals_enabled: enabled,
+      time_budget_seconds: null, pending_interactions: [], permission_profiles: [], background_terminals_supported: true
+    }))
+    const setServerGoals = vi.fn(async (value: boolean) => { enabled = value; return { enabled } })
+    Object.defineProperty(window, 'agentsDock', { configurable: true, value: {
+      preferences: { get: vi.fn().mockResolvedValue(''), set: vi.fn().mockResolvedValue(undefined) },
+      codex: { ...bridge, serverGoals: async () => ({ enabled }), setServerGoals },
+      events: { on: vi.fn().mockReturnValue(() => undefined) }
+    } as unknown as AgentsDockAPI })
+    useAppStore.setState({
+      activeProfileId: 'local', connected: true, selectedSessionId: 'chat-1',
+      chatPanes: { primary: 'chat-1', secondary: null },
+      sessions: [{ id: 'chat-1', title: 'Selected', backend: 'codex' }],
+      health: { ok: true, capabilities: { codex_controls: {
+        available: true, required: false, message: '', action: null, features: { goals: true }
+      } } }
+    })
+    const user = userEvent.setup()
+    render(<CodexGoalComposerHarness />)
+    await screen.findByRole('button', { name: 'Codex controls: Idle' })
+    await user.click(screen.getByRole('button', { name: 'Codex goal' }))
+    const toggle = await screen.findByRole('switch', { name: 'Allow persistent Codex goals on this server' })
+    expect(setServerGoals).not.toHaveBeenCalled()
+    await user.click(toggle)
+    expect(setServerGoals).toHaveBeenCalledExactlyOnceWith(true)
+    expect(await screen.findByRole('textbox', { name: 'Completion condition' })).toBeEnabled()
+  })
+
   it.each(['shortcut', 'add menu'] as const)('opens the selected Codex chat goal from the %s and only starts work on submission', async path => {
     const send = vi.fn()
     const setGoal = vi.fn().mockResolvedValue({

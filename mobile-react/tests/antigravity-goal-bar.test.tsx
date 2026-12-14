@@ -131,6 +131,34 @@ test('AntigravityGoalControls editor submits, shows waiting feedback until goal 
   assert.equal(open, false)
 })
 
+test('a declined goal leaves the editor open and a batched failed turn releases waiting', async () => {
+  reset(null)
+  let accepted = false
+  let open = true
+  setTestClient({ setGeminiGoal: async () => ({ accepted }) })
+  let tree!: ReactTestRenderer
+  await act(async () => {
+    tree = create(<AntigravityGoalControls sessionId="chat-a" open onOpenChange={value => { open = value }} onEdit={() => {}} />)
+  })
+  mounted.push(tree)
+  await act(async () => nodes(tree, 'antigravity-goal-objective-input')[0].props.onChangeText('Retry me'))
+  const submit = () => nodes(tree, 'antigravity-goal-submit')[0].props.onPress()
+  await act(submit)
+  assert.equal(open, true)
+  assert.equal(nodes(tree, 'antigravity-goal-editor-error').length, 1)
+  accepted = true
+  await act(submit)
+  assert.equal(nodes(tree, 'antigravity-goal-editor-waiting').length, 1)
+  await act(async () => {
+    useAppStore.setState({ snapshots: { 'chat-a': { events: [
+      { seq: 3, type: 'turn_started', run_id: 'goal' },
+      { seq: 4, type: 'error', run_id: 'goal', message: 'Denied' },
+      { seq: 5, type: 'turn_finished', run_id: 'goal' },
+    ] } } } as never)
+  })
+  assert.equal(nodes(tree, 'antigravity-goal-editor-waiting').length, 0)
+})
+
 test('AntigravityGoalControls preserves draft and displays inline error when save fails, allowing retry', async () => {
   reset({ ...goal, status: 'achieved', ended_at: new Date().toISOString() })
   let failOnce = true

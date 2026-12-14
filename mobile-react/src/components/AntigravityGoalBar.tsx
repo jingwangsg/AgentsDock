@@ -51,7 +51,7 @@ export function AntigravityGoalBar({ sessionId, waiting = false, error = null, o
   if (!active && !waiting && !error) return null
   return <>
     {active && goal ? <GoalBar testID="antigravity-goal" label="Antigravity goal" text={goal.objective}
-      metadata={goal.set_at ? goalElapsed(now - Date.parse(goal.set_at)) : null} busy={busy} disabled={clearing} onEdit={onEdit}
+      metadata={goal.set_at ? goalElapsed(now - Date.parse(goal.set_at)) : null} busy={busy} disabled={clearing} clearDisabled={clearing || waiting} onEdit={onEdit}
       onClear={() => {
         setClearing(true)
         void onClear().finally(() => setClearing(false))
@@ -94,7 +94,7 @@ export function AntigravityGoalControls({ sessionId, open, onOpenChange, onEdit 
   const [mutating, setMutating] = useState(false)
   const [waiting, setWaiting] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const pendingRef = useRef<{ goalKey: string; started: boolean } | null>(null)
+  const pendingRef = useRef<{ goalKey: string; started: boolean; wasBusy: boolean } | null>(null)
   const prevBusyRef = useRef(busy)
   const prevLifecycleRef = useRef(lifecycleSignal)
 
@@ -122,7 +122,8 @@ export function AntigravityGoalControls({ sessionId, open, onOpenChange, onEdit 
     if (!pendingRef.current || !lifecycleSignal || lifecycleSignal === prev) return
     const type = lifecycleSignal.slice(lifecycleSignal.indexOf(':') + 1)
     if (type === 'turn_started') pendingRef.current.started = true
-    else if (pendingRef.current.started ? type === 'turn_finished' || type === 'turn_stopped' : type === 'turn_unqueued') endWait()
+    // A short command can start and finish in one snapshot. Ignore an interrupted predecessor.
+    else if (type === 'turn_unqueued' ? !pendingRef.current.started : pendingRef.current.started || !pendingRef.current.wasBusy) endWait()
   }, [endWait, lifecycleSignal])
 
   useEffect(() => {
@@ -142,17 +143,18 @@ export function AntigravityGoalControls({ sessionId, open, onOpenChange, onEdit 
       !available
       || Boolean(switchingProfileId)
       || mutating
+      || pendingRef.current
       || !expectedProfileId
       || !capturedConnectionIsCurrent(connection, expectedProfileId, expectedGeneration)
       || useAppStore.getState().selectedSessionId !== sessionId
     ) return false
     setError(null)
     setMutating(true)
-    pendingRef.current = { goalKey, started: false }
+    pendingRef.current = { goalKey, started: false, wasBusy: useAppStore.getState().activeSessionIds.has(sessionId) }
     setWaiting(true)
     try {
-      if (next === null) await connection.clearGeminiGoal(sessionId)
-      else await connection.setGeminiGoal(sessionId, next)
+      const result = next === null ? await connection.clearGeminiGoal(sessionId) : await connection.setGeminiGoal(sessionId, next)
+      if (!result.accepted) throw new Error('Antigravity did not accept the goal change. Try again.')
       return scopeRef.current === expectedScope
     } catch (cause) {
       if (scopeRef.current === expectedScope) {
@@ -308,7 +310,7 @@ export function AntigravityGoalEditorSheet({ visible, goal, busy, mutating, wait
           accessibilityLabel={busy ? 'Clear the goal and stop current work' : 'Clear Antigravity goal'}
           icon={Trash2}
           danger
-          disabled={mutating}
+          disabled={mutating || waiting}
           onPress={confirmClear}
         /> : null}
         <GoalSheetAction

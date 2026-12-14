@@ -3224,6 +3224,7 @@
   "antigravityGoal.close": "关闭 Antigravity 目标",
   "antigravityGoal.current": "目标进度",
   "antigravityGoal.elapsed": "已用时间",
+  "antigravityGoal.declined": "Antigravity 未接受本次目标更改，请重试。",
   "antigravityGoal.requested": "请求已发送至 Antigravity。正在等待目标状态…",
   "antigravityGoal.commandDescription": "一直运行，直到指定目标完全完成",
   "antigravityGoal.status.active": "进行中的目标",
