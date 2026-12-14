@@ -50,6 +50,7 @@ const DIRECT_UNREACHABLE_COOLDOWN_SECS: u64 = 300;
 const GATEWAY_RETRY_WAITS_MS: [u64; 3] = [500, 1500, 3000];
 const NETWORK_RETRY_WAITS_MS: [u64; 2] = [250, 750];
 const MODELS_RETRY_WAITS_MS: [u64; 2] = [500, 1500];
+const UNCONFIRMED_GOAL_CLEAR: &str = "Antigravity did not confirm clearing the goal. Check its status and retry.";
 const GOAL_MARKERS: &[(&str, &str)] = &[
     ("<!-- GOAL_COMPLETE -->", "achieved"),
     ("<!-- GOAL_CANCELLED -->", "cleared"),
@@ -3186,6 +3187,7 @@ pub fn map_public_acp_failure(raw: &str) -> String {
         gateway_error_message(429, false),
         gateway_error_message(502, false),
         "Antigravity response exceeds the output limit.",
+        UNCONFIRMED_GOAL_CLEAR,
         "The model declined to answer.",
         "Antigravity CLI timed out.",
         "The original Antigravity workspace is unavailable.",
@@ -3561,9 +3563,11 @@ pub async fn run_gemini_acp_turn(
     let _ = crate::canvas_api::provision_session_canvas_dir(&state_dir, &session_id);
     let additional_dirs = collect_additional_directories(&state_dir, home.as_deref(), &session_id, &extra_dirs);
     let goal_objective = gemini_history::gemini_goal_objective(&prompt);
-    let trimmed_prompt_lower = prompt.trim().to_ascii_lowercase();
-    let is_goal_clear = trimmed_prompt_lower == "/goal clear"
-        || trimmed_prompt_lower.starts_with("/goal clear ");
+    // "clear the cache" is an objective. Only the entire argument "clear" cancels a goal.
+    let is_goal_clear = goal_objective.is_none() && gemini_history::strip_chat_route_blocks(&prompt)
+        .trim().strip_prefix("/goal").is_some_and(|rest| {
+            rest.starts_with(char::is_whitespace) && rest.trim().eq_ignore_ascii_case("clear")
+        });
     let mut goal_before: Option<gemini_history::GeminiGoalRecord> = None;
     let mut goal_replaced = false;
     let mut goal_set_this_turn = false;
@@ -4815,6 +4819,17 @@ pub async fn run_gemini_acp_turn(
             }
         }
 
+        // agy can finish the RPC normally after returning a provider error as its last text chunk.
+        // Do this after retry handling so an earlier, recovered banner cannot undo a successful goal.
+        if (goal_set_this_turn || is_goal_clear) && attempt_error.is_none() && final_goal_status.is_none() {
+            let warning = projector.attempt_text_acc.lines().rev().find(|line| !line.trim().is_empty())
+                .and_then(strip_gemini_warning_banner_line);
+            if let Some(detail) = warning {
+                attempt_error = Some(detail.to_owned());
+            } else if is_goal_clear {
+                attempt_error = Some(UNCONFIRMED_GOAL_CLEAR.into());
+            }
+        }
         if let Some(ref err_raw) = attempt_error {
             let public_msg = map_public_acp_failure(err_raw);
             let _ = store.append_event(
@@ -4855,15 +4870,6 @@ pub async fn run_gemini_acp_turn(
         } else if status == "cleared" {
             let _ = gemini_history::clear_goal(&store, &session_id);
         }
-    } else if is_goal_clear && !stopped && !last_attempt_had_error {
-        // Explicit `/goal clear` succeeded even if the CLI reported no active goal marker.
-        if let Some(mut g) = gemini_history::get_gemini_goal(&store, &session_id) {
-            if g.status == "active" {
-                g.status = "cleared".into();
-                g.ended_at = Some(chrono::Utc::now().to_rfc3339());
-                let _ = gemini_history::set_goal(&store, &session_id, Some(g));
-            }
-        }
     }
 
     let conversation_saved = initial_resume_id.is_some()
@@ -4871,8 +4877,8 @@ pub async fn run_gemini_acp_turn(
             .as_deref()
             .and_then(|rid| home.as_deref().and_then(|h| gemini_history::conversation_path(h, rid).ok()))
             .is_some_and(|p| p.is_file());
-    if goal_replaced && initial_resume_id.is_none() && !conversation_saved {
-        // The CLI kept no conversation, so roll back any newly set goal badge.
+    // Opening a conversation is not confirmation that the subsequent goal command succeeded.
+    if goal_replaced && (last_attempt_had_error || !conversation_saved) {
         let _ = gemini_history::set_goal(&store, &session_id, goal_before);
     }
 
@@ -5824,6 +5830,61 @@ mod tests {
             .lock()
             .iter()
             .all(|a| a == "Bearer nvapi-test-secret-key"));
+    }
+
+    #[tokio::test]
+    async fn goal_commands_require_a_successful_native_turn() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ServerStore::open(dir.path().join("goal.db").to_str().unwrap(), "test".into(), "".into()).unwrap());
+        let program = dir.path().join("agy");
+        // agy reports a denied generation as a warning followed by a normal end_turn.
+        std::fs::write(&program, r#"#!/usr/bin/env python3
+import json, sys, os
+for line in sys.stdin:
+    req = json.loads(line)
+    result = {}
+    if req.get('method') == 'initialize':
+        result = {'protocolVersion': 1}
+    if req.get('method') == 'session/prompt':
+        update = {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': os.environ['TEST_AGY_REPLY']}}
+        print(json.dumps({'jsonrpc':'2.0', 'method':'session/update', 'params':{'sessionId': req['params']['sessionId'], 'update':update}}), flush=True)
+        result = {'stopReason':'end_turn'}
+    print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':result}), flush=True)
+"#).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let denied = "⚠ agent executor error: generating and executing: Error 403, Message: This credential cannot access the requested Inference Hub model.";
+        for (prompt, reply, expected, failed) in [
+            ("/goal Replacement", denied, ("Original","active"), true),
+            ("/goal clear", denied, ("Original","active"), true),
+            ("/goal clear", "Still working", ("Original","active"), true),
+            ("/goal clear the cache", "Working", ("clear the cache","active"), false),
+            ("/goal clear", "<!-- GOAL_CANCELLED -->", ("Original","cleared"), false),
+            ("/goal Replacement", "Done <!-- GOAL_COMPLETE -->", ("Replacement","achieved"), false),
+        ] {
+            let mut sess = store.create_session(None, "Goals".into(), Backend::Gemini, None,
+                Some(dir.path().to_string_lossy().into_owned()), None, None).unwrap();
+            sess.provider_session_id = Some(Uuid::new_v4().to_string());
+            gemini_history::set_goal(&store, &sess.id, Some(gemini_history::GeminiGoalRecord {
+                objective: "Original".into(), status: "active".into(),
+                set_at: chrono::Utc::now().to_rfc3339(), ended_at: None,
+            })).unwrap();
+            let id = sess.id.clone();
+            let (_tx, rx) = oneshot::channel();
+            run_gemini_acp_turn(store.clone(), sess, Uuid::new_v4().to_string(), prompt.into(), rx,
+                Some(GeminiRunOverrides {
+                    program: Some(program.to_string_lossy().into_owned()),
+                    home_dir: Some(dir.path().to_owned()), state_dir: Some(dir.path().to_owned()),
+                    hub_key: Some("test-key".into()), upstream_base: Some("http://127.0.0.1:9".into()),
+                    extra_env: BTreeMap::from([("TEST_AGY_REPLY".into(), reply.into())]),
+                    isolate_app_data: Some(false), retry_waits: Some(vec![]), ..Default::default()
+                })).await;
+            gemini_history::set_cached_gemini_goal(&id, None);
+            let goal = gemini_history::get_gemini_goal(&store, &id).unwrap();
+            assert_eq!((goal.objective.as_str(), goal.status.as_str()), expected, "{prompt}: {reply}");
+            let events = store.load_events_page(&id, 0, None, 100).unwrap();
+            assert_eq!(events.iter().any(|e| e.event_type == "error"), failed, "{prompt}: {reply}");
+        }
     }
 
     #[tokio::test]
