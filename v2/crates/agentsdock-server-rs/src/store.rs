@@ -2155,6 +2155,12 @@ impl ServerStore {
             sess.extra.remove("codex_goal");
             sess.codex_goal = if cg.is_null() { None } else { Some(cg.clone()) };
         }
+        if let Some(budget) = patch.get("codex_goal_time_budget_seconds") {
+            sess.codex_goal_time_budget_seconds = budget.as_u64();
+        }
+        if let Some(exhausted) = patch.get("codex_goal_time_budget_exhausted").and_then(|v| v.as_bool()) {
+            sess.codex_goal_time_budget_exhausted = exhausted;
+        }
         if let Some(sjr) = patch.get("scheduled_job_run") {
             sess.scheduled_job_run = if sjr.is_null() { None } else { Some(sjr.clone()) };
             sess.extra.remove("scheduled_job_run");

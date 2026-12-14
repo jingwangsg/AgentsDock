@@ -1352,6 +1352,41 @@ fn turn_has_internal_purpose(store: &ServerStore, session_id: &str, run_id: &str
     })
 }
 
+pub(crate) fn codex_manager(sess: &Session) -> anyhow::Result<Arc<CodexAppServerSupervisor>> {
+    if let Some(manager) = active_codex_manager() {
+        return Ok(manager);
+    }
+    let bin = resolve_provider_binary(Backend::Codex)
+        .ok_or_else(|| anyhow::anyhow!("Codex CLI not installed"))?;
+    let manager = CodexAppServerSupervisor::new(bin, Vec::new(), resolved_cwd(sess), 16);
+    set_active_codex_manager(manager.clone());
+    Ok(manager)
+}
+
+struct CodexGoalStart {
+    manager: Arc<CodexAppServerSupervisor>,
+    params: serde_json::Value,
+    budget: Option<u64>,
+    ack: oneshot::Sender<Result<(), String>>,
+}
+
+pub(crate) async fn start_codex_goal(
+    store: Arc<ServerStore>, sess: Session, manager: Arc<CodexAppServerSupervisor>,
+    params: serde_json::Value, budget: Option<u64>,
+) -> anyhow::Result<()> {
+    let run_id = format!("codexgoal_{}", uuid::Uuid::new_v4().simple());
+    let (ack, result) = oneshot::channel();
+    store.append_event(&sess.id, Event {
+        event_type: "turn_started".into(), run_id: Some(run_id.clone()), backend: Some(Backend::Codex),
+        purpose: Some("codex_goal_resume".into()), ..Default::default()
+    }, 4096)?;
+    // Registration is synchronous under the same admission lock as an ordinary user turn.
+    // The runner owns the subscription even if the HTTP caller disconnects.
+    let goal = CodexGoalStart { manager, params, budget, ack };
+    spawn_provider_turn_inner(store, sess, run_id, String::new(), None, None, None, Some(goal));
+    result.await.map_err(|_| anyhow::anyhow!("Goal activation interrupted"))?.map_err(anyhow::Error::msg)
+}
+
 /// Dispatch a Codex turn through the persistent multiplexed `CodexAppServerSupervisor`.
 /// Returns `Ok(())` when the turn ran to completion or cancellation via app-server, or `Err`
 /// when app-server is unavailable so caller can cleanly fall back to hardened `codex exec`.
@@ -1364,16 +1399,11 @@ async fn run_codex_app_server_turn(
     agent_cli_env: &BTreeMap<String, String>,
     skill_selection: Option<&crate::provider_shared::ProviderCommandRecord>,
     cancel_rx: &mut oneshot::Receiver<()>,
+    goal_start: &mut Option<CodexGoalStart>,
 ) -> anyhow::Result<()> {
-    let codex_bin = resolve_provider_binary(Backend::Codex)
-        .ok_or_else(|| anyhow::anyhow!("Codex CLI not installed"))?;
-    let manager = match active_codex_manager() {
-        Some(m) => m,
-        None => {
-            let created = CodexAppServerSupervisor::new(codex_bin, Vec::new(), cwd.to_path_buf(), 16);
-            set_active_codex_manager(created.clone());
-            created
-        }
+    let manager = match goal_start.as_ref() {
+        Some(goal) => goal.manager.clone(),
+        None => codex_manager(sess)?,
     };
     manager.attach_store(store.clone());
     manager.set_interactive(true);
@@ -1397,6 +1427,9 @@ async fn run_codex_app_server_turn(
         "features.default_mode_request_user_input".into(),
         serde_json::json!(true),
     );
+    if goal_start.is_some() {
+        codex_cfg_map.insert("features.goals".into(), serde_json::json!(true));
+    }
     let mcp_cfg = Some(serde_json::Value::Object(codex_cfg_map));
     let mcp_ref = (!agent_cli_env.is_empty()).then(|| {
         format!(
@@ -1455,6 +1488,8 @@ async fn run_codex_app_server_turn(
                 resumed_existing = true;
                 tid
             }
+            // Never move a saved objective to an unrelated, context-free thread.
+            Err(err) if goal_start.is_some() => return Err(err),
             Err(_) => {
                 manager
                     .start_thread(ThreadStartOptions {
@@ -1501,7 +1536,14 @@ async fn run_codex_app_server_turn(
             .await;
     }
     manager.bind_thread_session(&thread_id, &sess.id);
-    let _ = store.record_provider_session_id(&sess.id, Backend::Codex, &thread_id);
+    if goal_start.is_some() {
+        if let Some(previous) = existing_resume_id(sess) {
+            anyhow::ensure!(thread_id == previous, "Codex resumed a different thread");
+        }
+        store.record_provider_session_id(&sess.id, Backend::Codex, &thread_id)?;
+    } else {
+        let _ = store.record_provider_session_id(&sess.id, Backend::Codex, &thread_id);
+    }
     if policy_changed {
         let _ = store.patch_session(
             &sess.id,
@@ -1542,14 +1584,54 @@ async fn run_codex_app_server_turn(
     let turn_overrides = serde_json::Value::Object(turn_overrides_map);
 
     let mut notif_rx = manager.subscribe_notifications();
-    let turn_input = crate::provider_shared::codex_skill_turn_input(prompt, skill_selection);
-    let handle = manager
-        .start_turn(
-            &thread_id,
-            turn_input,
-            turn_overrides,
-        )
-        .await?;
+    let generation = manager.generation();
+    let count_iteration = || {
+        if let Ok(Some(session)) = store.get_session(&sess.id) {
+            if let Some(mut goal) = session.goal {
+                goal.iterations = goal.iterations.saturating_add(1);
+                let _ = store.patch_session(&sess.id, &serde_json::json!({"goal":goal}));
+            }
+        }
+    };
+    let mut goal_active = goal_start.is_some();
+    let mut goal_deadline = None;
+    let mut turn_id = if let Some(start) = goal_start.as_mut() {
+        // Setting the goal launches it. Sending turn/start too would duplicate the work.
+        let params = std::mem::take(&mut start.params);
+        let goal = crate::codex_routes::set_native_goal(&manager, &thread_id, params).await?;
+        if goal["status"] != "active" {
+            crate::codex_routes::save_codex_goal(store, &sess.id, Some(&goal), start.budget, false)?;
+            anyhow::bail!("Codex did not activate the goal ({}).", goal["status"]);
+        }
+        // thread/resume can replay the old paused snapshot before goal/set's reply.
+        // Subscribe before the RPC, but only publish the new goal once its turn starts.
+        let started = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while let Ok(n) = notif_rx.recv().await {
+                if n.method == "turn/started" && n.params["threadId"] == thread_id {
+                    return n.params.pointer("/turn/id").and_then(|v| v.as_str()).map(str::to_owned);
+                }
+            }
+            None
+        }).await;
+        let Ok(Some(id)) = started else {
+            let pause = serde_json::json!({"status":"paused", "origin":"automatic"});
+            let paused = crate::codex_routes::set_native_goal(&manager, &thread_id, pause).await?;
+            crate::codex_routes::save_codex_goal(store, &sess.id, Some(&paused), start.budget, false)?;
+            anyhow::bail!("Codex did not start the goal. Check the thread and resume it.");
+        };
+        let used = goal["timeUsedSeconds"].as_u64().unwrap_or(0);
+        goal_deadline = start.budget.and_then(|b| tokio::time::Instant::now().checked_add(
+            std::time::Duration::from_secs(b.saturating_sub(used))));
+        crate::codex_routes::save_codex_goal(store, &sess.id, Some(&goal), start.budget, false)?;
+        count_iteration();
+        let _ = goal_start.take().unwrap().ack.send(Ok(()));
+        id
+    } else {
+        let input = crate::provider_shared::codex_skill_turn_input(prompt, skill_selection);
+        manager.start_turn(&thread_id, input, turn_overrides).await?.turn_id
+    };
+    let mut between_turns = false;
+    let mut budget_expired = false;
 
     let mut projector = CodexEventProjector::new(run_id.to_string());
     let mut watchdog = IdleWatchdog::new(IDLE_WARN_SECONDS, IDLE_KILL_SECONDS);
@@ -1564,10 +1646,23 @@ async fn run_codex_app_server_turn(
             _ = &mut *cancel_rx => {
                 stopped = true;
                 manager.decline_pending_for_session(&sess.id);
-                let _ = manager.interrupt_turn(&thread_id, &handle.turn_id).await;
+                break;
+            }
+            _ = async {
+                match goal_deadline {
+                    Some(t) => tokio::time::sleep_until(t).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                budget_expired = true;
+                stopped = true;
                 break;
             }
             _ = tick.tick() => {
+                if !manager.ready() || manager.generation() != generation {
+                    had_error = true;
+                    break;
+                }
                 if manager.interactions.pending_count_for_session(&sess.id) > 0 {
                     watchdog.record_activity(std::time::Instant::now());
                     continue;
@@ -1578,7 +1673,6 @@ async fn run_codex_app_server_turn(
                         let _ = IdleWatchdog::emit_idle_warning(store, &sess.id, run_id, Backend::Codex, idle_seconds);
                     }
                     IdleAction::Kill { idle_seconds } => {
-                        let _ = manager.interrupt_turn(&thread_id, &handle.turn_id).await;
                         let _ = store.emit_runner_event(&sess.id, Event {
                             event_type: "error".into(),
                             run_id: Some(run_id.to_string()),
@@ -1599,6 +1693,33 @@ async fn run_codex_app_server_turn(
                             continue;
                         }
                         watchdog.record_activity(std::time::Instant::now());
+                        if n.method == "thread/goal/updated" || n.method == "thread/goal/cleared" {
+                            if n_tid != thread_id { continue; }
+                            let goal = n.params.get("goal").filter(|g| g["threadId"] == thread_id);
+                            if goal.is_none() && n.method != "thread/goal/cleared" { continue; }
+                            let Ok(Some(current)) = store.get_session(&sess.id) else { break };
+                            let budget = goal.and(current.codex_goal_time_budget_seconds);
+                            goal_active = goal.is_some_and(|g| g["status"] == "active");
+                            let used = goal.and_then(|g| g["timeUsedSeconds"].as_u64()).unwrap_or(0);
+                            let exhausted = budget.is_some_and(|b| used >= b || current.codex_goal_time_budget_exhausted);
+                            goal_deadline = budget.filter(|_| goal_active).and_then(|b|
+                                tokio::time::Instant::now().checked_add(std::time::Duration::from_secs(b.saturating_sub(used))));
+                            // After a live turn starts, returning Err would replay its prompt via codex exec.
+                            if let Err(e) = crate::codex_routes::save_codex_goal(store, &sess.id, goal, budget, exhausted) {
+                                tracing::warn!(error = %e, "Could not persist the native goal");
+                                had_error = true;
+                                break;
+                            }
+                            if !goal_active && between_turns { break; }
+                            continue;
+                        }
+                        if n.method == "turn/started" && n_tid == thread_id {
+                            if let Some(id) = n.params.pointer("/turn/id").and_then(|v| v.as_str()) {
+                                if between_turns && id != turn_id { count_iteration(); }
+                                turn_id = id.to_owned();
+                                between_turns = false;
+                            }
+                        }
                         if n.method == "thread/name/updated" {
                             if let Some(clean) = n
                                 .params
@@ -1634,7 +1755,13 @@ async fn run_codex_app_server_turn(
                             let _ = store.emit_runner_event(&sess.id, ev, 4096);
                         }
                         if matches!(n.method.as_str(), "turn/completed" | "turn/failed") {
-                            stopped = n.params.pointer("/turn/status").and_then(|s| s.as_str()) == Some("interrupted");
+                            let status = n.params.pointer("/turn/status").and_then(|s| s.as_str());
+                            stopped = status == Some("interrupted");
+                            if goal_active && status == Some("completed") && !had_error {
+                                // Codex starts the next iteration on this same subscription.
+                                between_turns = true;
+                                continue;
+                            }
                             break;
                         }
                     }
@@ -1644,14 +1771,28 @@ async fn run_codex_app_server_turn(
             }
         }
     }
+    if manager.ready() && manager.generation() == generation && (stopped || had_error) {
+        if goal_active {
+            let params = serde_json::json!({"status":"paused", "origin":"automatic"});
+            if let Ok(goal) = crate::codex_routes::set_native_goal(&manager, &thread_id, params).await {
+                if let Ok(Some(s)) = store.get_session(&sess.id) {
+                    let _ = crate::codex_routes::save_codex_goal(store, &sess.id, Some(&goal),
+                        s.codex_goal_time_budget_seconds, budget_expired || s.codex_goal_time_budget_exhausted);
+                }
+            }
+        }
+        if !between_turns && !turn_id.is_empty() {
+            let _ = manager.interrupt_turn(&thread_id, &turn_id).await;
+        }
+    }
     for ev in projector.flush_interrupted() {
         let _ = store.emit_runner_event(&sess.id, ev, 4096);
     }
     manager.decline_pending_for_session(&sess.id);
     manager.release_turn(&thread_id);
     let mut turn_extra = BTreeMap::new();
-    if !handle.turn_id.trim().is_empty() {
-        turn_extra.insert("provider_turn_id".into(), serde_json::json!(handle.turn_id));
+    if !turn_id.trim().is_empty() {
+        turn_extra.insert("provider_turn_id".into(), serde_json::json!(turn_id));
     }
     turn_extra.insert("provider_thread_id".into(), serde_json::json!(thread_id));
     if stopped {
@@ -1659,7 +1800,7 @@ async fn run_codex_app_server_turn(
             event_type: "turn_stopped".into(),
             run_id: Some(run_id.to_string()),
             backend: Some(Backend::Codex),
-            message: Some("Stopped by user".into()),
+            message: Some(if budget_expired { "Goal time budget exhausted." } else { "Stopped by user" }.into()),
             extra: turn_extra,
             ..Default::default()
         }, 4096);
@@ -1702,7 +1843,7 @@ pub fn spawn_provider_turn(
     run_id: String,
     prompt: String,
 ) {
-    spawn_provider_turn_inner(store, sess, run_id, prompt, None, None, None);
+    spawn_provider_turn_inner(store, sess, run_id, prompt, None, None, None, None);
 }
 
 pub fn spawn_provider_turn_with_skill(
@@ -1712,7 +1853,7 @@ pub fn spawn_provider_turn_with_skill(
     prompt: String,
     skill_selection: Option<crate::provider_shared::ProviderCommandRecord>,
 ) {
-    spawn_provider_turn_inner(store, sess, run_id, prompt, skill_selection, None, None);
+    spawn_provider_turn_inner(store, sess, run_id, prompt, skill_selection, None, None, None);
 }
 
 fn spawn_provider_turn_inner(
@@ -1723,6 +1864,7 @@ fn spawn_provider_turn_inner(
     skill_selection: Option<crate::provider_shared::ProviderCommandRecord>,
     program_override: Option<String>,
     retry_waits_override: Option<Vec<std::time::Duration>>,
+    mut goal_start: Option<CodexGoalStart>,
 ) {
     let session_id = sess.id.clone();
     let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
@@ -2036,7 +2178,8 @@ fn spawn_provider_turn_inner(
         }
 
         if backend == Backend::Codex && program_override.is_none() && codex_app_server_enabled() {
-            match run_codex_app_server_turn(&store, &sess, &run_id, &prompt, &effective_cwd, &agent_cli_env, skill_selection.as_ref(), &mut cancel_rx).await {
+            let native_goal = goal_start.is_some();
+            match run_codex_app_server_turn(&store, &sess, &run_id, &prompt, &effective_cwd, &agent_cli_env, skill_selection.as_ref(), &mut cancel_rx, &mut goal_start).await {
                 Ok(()) => {
                     if let Some(base) = git_baseline {
                         let st_d = store.clone();
@@ -2060,8 +2203,11 @@ fn spawn_provider_turn_inner(
                     store.finish_active_run(&session_id, &run_id);
                     return;
                 }
-                Err(err) if crate::hub_provider_auth::hub_provider_install().is_some() => {
-                    // Hub-authenticated remotes cannot fall back to `codex exec`, which cannot accept external chatgptAuthTokens.
+                Err(err) if native_goal || crate::hub_provider_auth::hub_provider_install().is_some() => {
+                    if let Some(start) = goal_start {
+                        let _ = start.ack.send(Err(err.to_string()));
+                    }
+                    // codex exec cannot resume a native goal or accept external chatgptAuthTokens.
                     let msg = err.to_string();
                     record_runtime_failure("codex", &msg, false, None);
                     let _ = store.append_event(
@@ -3663,6 +3809,7 @@ mod tests {
             None,
             Some(fake_agy.to_string_lossy().to_string()),
             Some(vec![std::time::Duration::from_millis(15)]),
+            None,
         );
 
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -3815,6 +3962,7 @@ mod tests {
             None,
             Some(script.to_string_lossy().into_owned()),
             None,
+            None,
         );
 
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -3898,6 +4046,7 @@ sleep 30
             "check status".into(),
             None,
             Some(fake_cursor.to_string_lossy().into_owned()),
+            None,
             None,
         );
 
@@ -3984,6 +4133,7 @@ sleep 30
             "ping".into(),
             None,
             Some(script.to_string_lossy().into_owned()),
+            None,
             None,
         );
 

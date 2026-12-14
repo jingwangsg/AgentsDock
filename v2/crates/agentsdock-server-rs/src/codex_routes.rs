@@ -12,7 +12,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chrono::Utc;
-use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -26,16 +25,13 @@ const CODEX_PROVIDER_REL: &str = "admin/codex-provider/config.json";
 const CODEX_GOAL_STATUSES: &[&str] = &["active", "paused", "blocked", "usageLimited", "budgetLimited", "complete"];
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-struct CodexGoalEntry { goal: Option<serde_json::Value>, time_budget_seconds: Option<u64>, time_budget_exhausted: bool, started_at_epoch: Option<i64> }
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct CodexAdminSettings { #[serde(default)] goals_enabled: bool, #[serde(default)] max_concurrent_threads_per_session: Option<u32>, #[serde(default)] updated_at: Option<String> }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredCustomProvider { credential_id: String, base_url: String, model: Option<String>, api_key: String, #[serde(default)] discovered_models: Vec<serde_json::Value>, #[serde(default)] compatibility: HashMap<String, String>, updated_at: String }
 
 #[derive(Clone)]
-struct CodexRouteState { store: Arc<ServerStore>, state_dir: PathBuf, supervisor: Option<Arc<CodexAppServerSupervisor>>, use_global_supervisor: bool, interactions: Arc<PendingInteractionRegistry>, goals: Arc<Mutex<HashMap<String, CodexGoalEntry>>>, http_client: reqwest::Client }
+struct CodexRouteState { store: Arc<ServerStore>, state_dir: PathBuf, supervisor: Option<Arc<CodexAppServerSupervisor>>, use_global_supervisor: bool, interactions: Arc<PendingInteractionRegistry>, http_client: reqwest::Client }
 
 impl CodexRouteState {
     fn supervisor(&self) -> Option<Arc<CodexAppServerSupervisor>> {
@@ -136,9 +132,63 @@ fn require_codex_session(store: &ServerStore, session_id: &str) -> Result<Sessio
     Ok(sess)
 }
 
-fn is_goal_budget_exhausted(entry: &CodexGoalEntry) -> bool {
-    entry.time_budget_exhausted || entry.time_budget_seconds.zip(entry.started_at_epoch)
-        .map(|(budget, started)| Utc::now().timestamp().saturating_sub(started) >= budget as i64).unwrap_or(false)
+fn session_goal(sess: &Session) -> Option<serde_json::Value> {
+    // Earlier Rust servers wrote only the generic goal, even when no Codex turn was started.
+    // Keep the objective recoverable, but never replay a saved goal just because the server booted.
+    let mut goal = sess.codex_goal.clone().or_else(|| {
+        let g = sess.goal.as_ref().filter(|g| g.backend == Backend::Codex)?;
+        Some(serde_json::json!({
+            "objective": g.objective, "status": g.status, "tokenBudget": g.token_budget,
+            "tokensUsed": g.tokens_used, "timeUsedSeconds": g.time_used_seconds,
+        }))
+    })?;
+    if goal["status"] == "active" && (!sess.running || goal.get("threadId").is_none()) {
+        goal["status"] = "paused".into();
+    }
+    Some(goal)
+}
+
+pub(crate) fn save_codex_goal(
+    store: &ServerStore, id: &str, goal: Option<&serde_json::Value>, budget: Option<u64>, exhausted: bool,
+) -> anyhow::Result<()> {
+    let sess = store.get_session(id)?.ok_or_else(|| anyhow::anyhow!("session not found"))?;
+    if sess.codex_goal.as_ref() == goal && sess.codex_goal_time_budget_seconds == budget
+        && sess.codex_goal_time_budget_exhausted == exhausted && (goal.is_some() || sess.goal.is_none()) {
+        return Ok(());
+    }
+    let iterations = sess.goal.as_ref().filter(|g| goal.is_some_and(|v| v["objective"] == g.objective))
+        .map_or(0, |g| g.iterations);
+    let summary = goal.map(|g| GoalState {
+        backend: Backend::Codex, objective: g["objective"].as_str().unwrap_or_default().to_string(),
+        status: g["status"].as_str().unwrap_or("paused").into(),
+        token_budget: g["tokenBudget"].as_u64(), tokens_used: g["tokensUsed"].as_u64().unwrap_or(0),
+        time_budget_seconds: budget, time_used_seconds: g["timeUsedSeconds"].as_u64().unwrap_or(0),
+        iterations, updated_at: Some(Utc::now().to_rfc3339()),
+    });
+    store.patch_session(id, &serde_json::json!({
+        "goal": summary, "codex_goal": goal, "codex_goal_time_budget_seconds": budget,
+        "codex_goal_time_budget_exhausted": exhausted,
+    }))?;
+    let mut event = Event {
+        event_type: if goal.is_some() { "codex_goal_updated" } else { "codex_goal_cleared" }.into(),
+        backend: Some(Backend::Codex), run_id: store.active_run_id(id), ..Default::default()
+    };
+    event.extra.insert("goal".into(), serde_json::json!(goal));
+    event.extra.insert("time_budget_seconds".into(), serde_json::json!(budget));
+    store.append_event(id, event, 4096)?;
+    Ok(())
+}
+
+pub(crate) async fn set_native_goal(
+    mgr: &Arc<CodexAppServerSupervisor>, tid: &str, mut params: serde_json::Value,
+) -> anyhow::Result<serde_json::Value> {
+    params["threadId"] = tid.into();
+    let result = mgr.request("thread/goal/set", params).await?;
+    let goal = &result["goal"];
+    anyhow::ensure!(goal["threadId"] == tid && goal["objective"].is_string()
+        && goal["status"].as_str().is_some_and(|s| CODEX_GOAL_STATUSES.contains(&s)),
+        "Codex did not confirm the goal for this thread");
+    Ok(goal.clone())
 }
 
 fn build_runtime_snapshot(st: &CodexRouteState, sess: &Session) -> serde_json::Value {
@@ -148,7 +198,6 @@ fn build_runtime_snapshot(st: &CodexRouteState, sess: &Session) -> serde_json::V
     let loaded = !thread_id.is_empty() && mgr.as_ref().map(|m| m.is_thread_loaded(&thread_id)).unwrap_or(false);
     let mut pending = st.interactions.list_for_session(&sess.id);
     if let Some(ref m) = mgr { pending.extend(m.interactions.list_for_session(&sess.id)); }
-    let goal_entry = st.goals.lock().get(&sess.id).cloned().unwrap_or_default();
     let status = if !pending.is_empty() {
         let mut active_flags: Vec<&str> = Vec::new();
         if pending.iter().any(|p| p.method == "item/tool/requestUserInput") {
@@ -168,9 +217,9 @@ fn build_runtime_snapshot(st: &CodexRouteState, sess: &Session) -> serde_json::V
         "interactive_capability": crate::codex_app_server::CODEX_INTERACTIVE_CLIENT_CAPABILITY,
         "goals_enabled": settings.goals_enabled,
         "persisted_thread": !thread_id.is_empty(), "thread_loaded": loaded, "status": status, "compacting": false,
-        "goal": goal_entry.goal.as_ref().or(sess.codex_goal.as_ref()),
-        "time_budget_seconds": goal_entry.time_budget_seconds.or(sess.codex_goal_time_budget_seconds),
-        "time_budget_exhausted": is_goal_budget_exhausted(&goal_entry) || sess.codex_goal_time_budget_exhausted,
+        "goal": session_goal(sess),
+        "time_budget_seconds": sess.codex_goal_time_budget_seconds,
+        "time_budget_exhausted": sess.codex_goal_time_budget_exhausted,
         "pending_interactions": pending, "permission_profiles": [], "background_terminals_supported": true,
         "policy": {
             "approval_policy": policy.approval_policy,
@@ -379,61 +428,137 @@ async fn get_permission_profiles(State(st): State<CodexRouteState>, headers: Hea
     (StatusCode::OK, Json(serde_json::json!({ "profiles": [] }))).into_response()
 }
 
+fn goal_snapshot(sess: &Session, enabled: bool) -> Response {
+    Json(serde_json::json!({
+        "enabled": enabled, "goal": session_goal(sess),
+        "time_budget_seconds": sess.codex_goal_time_budget_seconds,
+        "time_budget_exhausted": sess.codex_goal_time_budget_exhausted,
+        "codex_goal_time_budget_exhausted": sess.codex_goal_time_budget_exhausted,
+    })).into_response()
+}
+
 async fn get_codex_goal(State(st): State<CodexRouteState>, headers: HeaderMap, AxumPath(id): AxumPath<String>) -> Response {
     if let Err(r) = check_session_auth(&st.store, &headers) { return r; }
-    let sess = match st.store.get_session(&id) { Ok(Some(s)) => s, Ok(None) => return json_err(StatusCode::NOT_FOUND, "session not found"), Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) };
-    let entry = st.goals.lock().get(&id).cloned().unwrap_or_default();
-    let exhausted = is_goal_budget_exhausted(&entry) || sess.codex_goal_time_budget_exhausted;
-    (StatusCode::OK, Json(serde_json::json!({
-        "enabled": st.read_settings().goals_enabled, "goal": entry.goal.or(sess.codex_goal),
-        "time_budget_seconds": entry.time_budget_seconds.or(sess.codex_goal_time_budget_seconds),
-        "time_budget_exhausted": exhausted, "codex_goal_time_budget_exhausted": exhausted,
-    }))).into_response()
+    match require_codex_session(&st.store, &id) {
+        Ok(sess) => goal_snapshot(&sess, st.read_settings().goals_enabled),
+        Err(r) => r,
+    }
+}
+
+// Missing keeps a budget, explicit null removes it.
+fn goal_budget<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<u64>>, D::Error> {
+    Option::deserialize(d).map(Some)
 }
 
 #[derive(Deserialize)]
-struct CodexGoalReq { #[serde(default)] objective: Option<String>, #[serde(default)] status: Option<String>, #[serde(default)] time_budget_seconds: Option<Option<u64>>, #[serde(default)] time_budget_exhausted: Option<bool> }
+struct CodexGoalReq {
+    objective: Option<String>,
+    status: Option<String>,
+    #[serde(default, deserialize_with = "goal_budget")]
+    token_budget: Option<Option<u64>>,
+    #[serde(default, deserialize_with = "goal_budget")]
+    time_budget_seconds: Option<Option<u64>>,
+    time_budget_exhausted: Option<bool>,
+}
 
 async fn put_codex_goal(State(st): State<CodexRouteState>, headers: HeaderMap, AxumPath(id): AxumPath<String>, Json(req): Json<CodexGoalReq>) -> Response {
     if let Err(r) = check_session_auth(&st.store, &headers) { return r; }
-    if let Err(r) = require_codex_session(&st.store, &id) { return r; }
-    if !st.read_settings().goals_enabled { return json_err(StatusCode::CONFLICT, "Persistent Codex goals are disabled for this server."); }
-    let status = req.status.as_deref().unwrap_or("active");
-    if !CODEX_GOAL_STATUSES.contains(&status) { return json_err(StatusCode::BAD_REQUEST, format!("Invalid Codex goal status: {status}")); }
-    let (goal_json, next_obj, budget, exhausted) = {
-        let mut goals = st.goals.lock();
-        let cur = goals.entry(id.clone()).or_default();
-        let prev_obj = cur.goal.as_ref().and_then(|g| g.get("objective")).and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-        let next_obj = req.objective.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string).unwrap_or_else(|| prev_obj.clone());
-        if next_obj.is_empty() { return json_err(StatusCode::BAD_REQUEST, "Codex goal requires an objective"); }
-        let same_obj = !prev_obj.is_empty() && prev_obj == next_obj;
-        if !same_obj { cur.time_budget_exhausted = false; cur.started_at_epoch = Some(Utc::now().timestamp()); }
-        else if cur.started_at_epoch.is_none() && status == "active" { cur.started_at_epoch = Some(Utc::now().timestamp()); }
-        if let Some(nb) = req.time_budget_seconds {
-            let prev_b = cur.time_budget_seconds;
-            cur.time_budget_seconds = nb;
-            if nb.is_none() || prev_b.map(|p| nb.unwrap_or(0) > p).unwrap_or(false) { cur.time_budget_exhausted = false; }
-        }
-        if let Some(ex) = req.time_budget_exhausted { cur.time_budget_exhausted = ex; }
-        if status == "active" && same_obj && is_goal_budget_exhausted(cur) {
-            return json_err(StatusCode::CONFLICT, "The goal's time budget is exhausted. Increase or clear the time limit before resuming.");
-        }
-        let gj = serde_json::json!({ "objective": next_obj, "status": status, "updated_at": Utc::now().to_rfc3339() });
-        cur.goal = Some(gj.clone());
-        (gj, next_obj, cur.time_budget_seconds, is_goal_budget_exhausted(cur))
-    };
-    let gs = GoalState { backend: Backend::Codex, objective: next_obj, status: status.into(), token_budget: None, tokens_used: 0, time_budget_seconds: budget, time_used_seconds: 0, iterations: 0, updated_at: Some(Utc::now().to_rfc3339()) };
-    let _ = st.store.patch_session(&id, &serde_json::json!({ "goal": gs }));
-    (StatusCode::OK, Json(serde_json::json!({ "goal": goal_json, "time_budget_seconds": budget, "time_budget_exhausted": exhausted, "codex_goal_time_budget_exhausted": exhausted }))).into_response()
+    mutate_goal(st, id, Some(req)).await.unwrap_or_else(|r| r)
 }
 
 async fn delete_codex_goal(State(st): State<CodexRouteState>, headers: HeaderMap, AxumPath(id): AxumPath<String>) -> Response {
     if let Err(r) = check_session_auth(&st.store, &headers) { return r; }
-    if let Err(r) = require_codex_session(&st.store, &id) { return r; }
-    if !st.read_settings().goals_enabled { return json_err(StatusCode::CONFLICT, "Persistent Codex goals are disabled for this server."); }
-    st.goals.lock().remove(&id);
-    let _ = st.store.patch_session(&id, &serde_json::json!({ "goal": null }));
-    (StatusCode::OK, Json(serde_json::json!({ "goal": null, "time_budget_seconds": null, "time_budget_exhausted": false, "codex_goal_time_budget_exhausted": false }))).into_response()
+    mutate_goal(st, id, None).await.unwrap_or_else(|r| r)
+}
+
+async fn mutate_goal(st: CodexRouteState, id: String, req: Option<CodexGoalReq>) -> Result<Response, Response> {
+    use serde_json::json;
+    let conflict = |s: &str| json_err(StatusCode::CONFLICT, s);
+    let failure = |e: anyhow::Error| json_err(StatusCode::BAD_GATEWAY, e.to_string());
+    let queue = st.store.queue_owner.read().upgrade();
+    let lock = queue.as_ref().map(|q| q.admission_lock(&id)).transpose()
+        .map_err(|(code, msg)| json_err(code, msg.to_string()))?;
+    let _guard = match lock { Some(lock) => Some(lock.lock_owned().await), None => None };
+    let sess = require_codex_session(&st.store, &id)?;
+    if !st.read_settings().goals_enabled {
+        return Err(conflict("Persistent Codex goals are disabled for this server."));
+    }
+    let previous = session_goal(&sess);
+    let native_tid = previous.as_ref().and_then(|g| g["threadId"].as_str());
+    let tid = crate::providers::existing_resume_id(&sess);
+    if native_tid.is_some() && native_tid != tid.as_deref() {
+        return Err(conflict("The Codex thread changed. Reopen this chat before editing the goal."));
+    }
+    let manager = || match st.supervisor() {
+        Some(mgr) => Ok(mgr),
+        None if st.use_global_supervisor => crate::providers::codex_manager(&sess).map_err(failure),
+        None => Err(conflict("No Codex app-server available.")),
+    };
+    let Some(req) = req else {
+        if let Some(tid) = native_tid {
+            let mgr = manager()?;
+            let result = mgr.request("thread/goal/clear", json!({"threadId": tid, "origin":"user"})).await
+                .map_err(|e| failure(e.into()))?;
+            if result["cleared"] != true {
+                let state = mgr.request("thread/goal/get", json!({"threadId":tid})).await.map_err(|e| failure(e.into()))?;
+                if state.get("goal") != Some(&serde_json::Value::Null) {
+                    return Err(conflict("Codex did not confirm clearing the goal."));
+                }
+            }
+        }
+        save_codex_goal(&st.store, &id, None, None, false).map_err(failure)?;
+        return Ok(goal_snapshot(&require_codex_session(&st.store, &id)?, true));
+    };
+    let prev = previous.as_ref().unwrap_or(&serde_json::Value::Null);
+    let status = req.status.as_deref().or_else(|| prev["status"].as_str()).unwrap_or("active");
+    let objective = req.objective.as_deref().or_else(|| prev["objective"].as_str()).unwrap_or_default().trim();
+    if !CODEX_GOAL_STATUSES.contains(&status) || objective.is_empty() || objective.chars().count() > 4000
+        || req.token_budget == Some(Some(0)) || req.time_budget_seconds == Some(Some(0)) {
+        return Err(json_err(StatusCode::BAD_REQUEST, "Invalid Codex goal objective, status or budget."));
+    }
+    let same = prev["objective"] == objective;
+    let budget = req.time_budget_seconds.unwrap_or(sess.codex_goal_time_budget_seconds);
+    let used = if same { prev["timeUsedSeconds"].as_u64().unwrap_or(0) } else { 0 };
+    let exhausted = req.time_budget_exhausted.unwrap_or(false) || budget.is_some_and(|b| used >= b
+        || (same && sess.codex_goal_time_budget_exhausted && Some(b) <= sess.codex_goal_time_budget_seconds));
+    if status == "active" && exhausted {
+        return Err(conflict("The goal's time budget is exhausted. Increase or clear the time limit before resuming."));
+    }
+    let mut params = json!({"status":status, "origin":"user"});
+    if !same || native_tid.is_none() { params["objective"] = objective.into(); }
+    if let Some(tokens) = req.token_budget { params["tokenBudget"] = json!(tokens); }
+    else if native_tid.is_none() && same { params["tokenBudget"] = prev["tokenBudget"].clone(); }
+
+    if status == "active" {
+        if let Some(q) = &queue {
+            q.validate_session_admissible(&sess).map_err(|(code, msg)| json_err(code, msg.to_string()))?;
+        }
+    }
+    if status == "active" && !sess.running {
+        if sess.archived || st.store.is_session_rewinding(&id) || queue.as_ref().is_some_and(|q| q.has_any_queued_turn_or_fence(&id)) {
+            return Err(conflict("Cannot resume a goal while this chat is archived, rewinding, stopping or has queued work."));
+        }
+        if !crate::providers::codex_app_server_enabled() || crate::providers::use_mock_provider() {
+            return Err(conflict("Codex goals require the native app-server."));
+        }
+        let mgr = manager()?;
+        crate::providers::start_codex_goal(st.store.clone(), sess, mgr, params, budget).await.map_err(failure)?;
+    } else {
+        let goal = if native_tid.is_some() || sess.running {
+            let tid = tid.as_deref().ok_or_else(|| conflict("Codex is starting. Retry the goal when the thread is ready."))?;
+            let mgr = manager()?;
+            if sess.running && !mgr.is_thread_loaded(tid) {
+                return Err(conflict("The running Codex thread is not available for goal changes."));
+            }
+            set_native_goal(&mgr, tid, params).await.map_err(failure)?
+        } else {
+            // A paused draft before the first message needs no provider process.
+            json!({"objective":objective, "status":status, "tokenBudget":params["tokenBudget"],
+                "tokensUsed":0, "timeUsedSeconds":used})
+        };
+        save_codex_goal(&st.store, &id, Some(&goal), budget, exhausted).map_err(failure)?;
+    }
+    Ok(goal_snapshot(&require_codex_session(&st.store, &id)?, true))
 }
 
 #[derive(Deserialize)]
@@ -706,6 +831,17 @@ async fn post_provider_tools_mcp(State(st): State<CodexRouteState>, headers: Hea
             let (tid, turn_id, call_id) = (tm.get("thread_id").and_then(|v| v.as_str()).unwrap_or(""), tm.get("turn_id").and_then(|v| v.as_str()).unwrap_or(""), meta.get("callId").and_then(|v| v.as_str()).unwrap_or(""));
             let cm = tm.get("responsesapi_client_metadata").or_else(|| tm.get("responsesapiClientMetadata")).and_then(|v| v.as_object()).unwrap_or(tm);
             let (run_id, proof) = (cm.get("agentsdock_run_id").and_then(|v| v.as_str()).unwrap_or(""), cm.get("agentsdock_run_proof").and_then(|v| v.as_str()).unwrap_or(""));
+            // Codex creates goal turns without turn/start client metadata. Only the authenticated
+            // provider and the exact native turn bound to this live run can use its helper lease.
+            let native = if mcp_header_ok && run_id.is_empty() && proof.is_empty() {
+                st.supervisor().and_then(|m| m.active_goal_turn(&st.store, tid))
+                    .filter(|(_, _, current)| current == turn_id)
+                    .map(|(sid, run, _)| {
+                        let proof = crate::provider_mcp::codex_provider_mcp_run_proof(&sid, tid, &run);
+                        (run, proof)
+                    })
+            } else { None };
+            let (run_id, proof) = native.as_ref().map(|(r, p)| (r.as_str(), p.as_str())).unwrap_or((run_id, proof));
             if tid.is_empty() || turn_id.is_empty() || call_id.is_empty() || run_id.is_empty() || proof.len() != 64 || !proof.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
                 return mcp_err(req_id, -32602, "Incomplete turn metadata");
             }
@@ -742,7 +878,6 @@ fn build_router_inner(store: Arc<ServerStore>, state_dir: PathBuf, supervisor: O
     let state = CodexRouteState {
         store, state_dir, supervisor, use_global_supervisor,
         interactions: Arc::new(PendingInteractionRegistry::default()),
-        goals: Arc::new(Mutex::new(HashMap::new())),
         http_client: reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap_or_default(),
     };
     Router::new()
@@ -775,6 +910,96 @@ fn build_router_inner(store: Arc<ServerStore>, state_dir: PathBuf, supervisor: O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_goal_runs_native_turns_without_sending_a_user_message() {
+        use serde_json::json;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let cli = root.join("codex");
+        std::fs::write(&cli, r#"#!/usr/bin/env python3
+import json, sys
+if '--version' in sys.argv:
+    print('codex-cli 0.177.4')
+    sys.exit()
+def send(**msg):
+    print(json.dumps(msg),flush=True)
+def event(method, **fields):
+    send(method=method, params=dict(threadId='original', **fields))
+for line in sys.stdin:
+    req = json.loads(line)
+    if 'id' not in req: continue
+    i,m,p = req['id'], req['method'], req.get('params',{})
+    with open('methods', 'a') as out: print(m,file=out)
+    if m == 'thread/resume':
+        assert p['threadId'] == 'original'
+        send(id=i,result={'thread':{'id':'original'}})
+    elif m == 'thread/goal/set':
+        if p.get('objective') == 'reject':
+            send(id=i,error={'code':-32000,'message':'goal rejected'})
+            continue
+        assert p['threadId']=='original' and p['origin']=='user' and p['tokenBudget']==500
+        goal=dict(threadId='original',objective=p['objective'],status='active',tokensUsed=0,timeUsedSeconds=0,tokenBudget=500,createdAt=10,updatedAt=10)
+        # A cold thread/resume can publish its previous snapshot while goal/set is in flight.
+        event('thread/goal/updated',goal=dict(goal,status='paused',objective='old',updatedAt=1))
+        event('thread/goal/updated',goal=goal)
+        event('turn/started',turn=dict(id='one',status='inProgress'))
+        send(id=i,result={'goal':goal})
+        for n,turn in enumerate(['one','two'],1):
+            if n>1: event('turn/started',turn=dict(id=turn,status='inProgress'))
+            event('item/completed',turnId=turn,item=dict(type='agentMessage',id=turn,phase='final_answer',text=turn))
+            goal.update(status='complete' if n==2 else 'active',tokensUsed=10*n,timeUsedSeconds=n,updatedAt=10+n)
+            event('thread/goal/updated',goal=goal)
+            event('turn/completed',turn=dict(id=turn,status='completed'))
+    elif m == 'thread/goal/clear':
+        send(id=i,result={'cleared':True})
+    elif m == 'thread/goal/get': send(id=i,result={'goal':goal})
+    else: send(id=i,result={})
+"#).unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mgr = CodexAppServerSupervisor::new_with_hub_auth(cli.to_string_lossy().into(), vec![], root.into(), 4, None);
+        let store = Arc::new(ServerStore::open(root.join("db").to_str().unwrap(), "test".into(), "adm".into()).unwrap());
+        store.create_session(Some("s".into()), "Test".into(), Backend::Codex, None, Some(root.to_string_lossy().into()), None, None).unwrap();
+        store.record_provider_session_id("s", Backend::Codex, "original").unwrap();
+        let router = router_with_config(store.clone(), root.into(), Some(mgr.clone()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/api",listener.local_addr().unwrap());
+        let srv = tokio::spawn(async move { axum::serve(listener,router).await.unwrap() });
+        let client = reqwest::Client::new();
+        let put = |url: &str| client.put(url).header("x-agentsdock-token","adm");
+        let url = format!("{base}/sessions/s/codex/goal");
+        put(&format!("{base}/admin/codex/goals")).json(&json!({"enabled":true})).send().await.unwrap().error_for_status().unwrap();
+        let res = put(&url).json(&json!({"objective":"iterate","status":"active","token_budget":500})).send().await.unwrap();
+        assert_eq!(res.status(),200,"{}",res.text().await.unwrap());
+        let wait = || async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while store.is_session_running("s") { tokio::time::sleep(Duration::from_millis(10)).await; }
+            }).await.unwrap();
+        };
+        wait().await;
+        let saved = store.get_session("s").unwrap().unwrap();
+        assert_eq!(saved.goal.as_ref().map(|g| g.iterations), Some(2));
+        let goal = saved.codex_goal.expect("missing native goal");
+        assert_eq!((goal["status"].as_str(),goal["tokensUsed"].as_u64()),(Some("complete"),Some(20)));
+        let events = store.load_events_page("s",0,None,100).unwrap();
+        assert!(!events.iter().any(|e| e.extra.get("goal").is_some_and(|g| g["objective"] == "old")));
+        assert_eq!(events.iter().filter(|e| e.event_type=="turn_started" && e.prompt.is_none()).count(),1);
+        assert_eq!(events.iter().filter(|e| e.event_type=="turn_finished").count(),1);
+        assert_eq!(events.iter().filter(|e| e.event_type=="assistant_text").filter_map(|e|e.text.as_deref()).collect::<Vec<_>>(),["one","two"]);
+        let rejected = put(&url).json(&json!({"objective":"reject","status":"active"})).send().await.unwrap();
+        assert_eq!(rejected.status(),502);
+        wait().await;
+        assert_eq!(store.get_session("s").unwrap().unwrap().codex_goal,Some(goal));
+        client.delete(&url).header("x-agentsdock-token","adm").send().await.unwrap().error_for_status().unwrap();
+        assert!(store.get_session("s").unwrap().unwrap().codex_goal.is_none());
+        let methods = std::fs::read_to_string(root.join("methods")).unwrap();
+        assert!(!methods.contains("turn/start") && !methods.contains("thread/start"));
+        assert!(methods.contains("thread/goal/clear"));
+        mgr.close().await;
+        srv.abort();
+    }
 
     #[tokio::test]
     async fn codex_session_admin_provider_and_mcp_routes_work_end_to_end() {

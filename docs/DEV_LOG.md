@@ -7,6 +7,18 @@
 - Tested real streaming, non-streaming and token-count requests through the Python gateways, including a two-turn Argon conversation through a local relay. The relay used loopback. Remote SSH transport was not tested.
 - The Rust type check, optimized build, 33 Rust Gemini tests and 20 Python gateway tests passed. The broader Python run passed 101 of 103 tests. Two side-chat assertions also failed on the unchanged base. The change is available in source only.
 
+## 2026-12-14 — Run Codex goals on the native thread
+
+- Saving or resuming an active goal on an idle chat now asks Codex to start work on that chat's thread. The Rust server follows native continuation turns and reports progress, elapsed time, token usage and completion. An idle goal saved by an earlier server appears paused until the user resumes it.
+- Pause, resume, clear and stop now reach Codex. Explicit steering can reach a running goal without starting an extra user turn. An unavailable original thread causes an error and keeps the existing chat identity.
+- On an Android emulator with build 209, a saved goal resumed on an isolated server, showed a running chat and finished with the native usage counters. The result and counters remained visible after restarting that test server. Separate tests exercised native steering, tool access, a time limit, rejection and multiple continuation turns.
+
+## 2026-12-14 — Codex updates on shared npm installations
+
+- The CLI updater skips a global npm reinstall when the running Codex command reports the same version as the registry. If npm cannot rename the package because its old directory is still occupied, the updater preserves that directory and retries once. Other errors remain visible.
+- An SSH deployment that loses its input pipe while connecting now reports the SSH diagnostic when available.
+- Android build 209 reproduced the npm failure against an isolated Rust server. With the updated server, the same installation upgraded from Codex 0.175.0 to 0.177.4 and a second update left the package unchanged. Three isolated Rust servers sharing one installation also verified the current version without reinstalling it.
+
 ## 2026-12-14 — SSH tunnel recovery
 
 - Managed tunnels verify that OpenSSH created the local listener, retry stalled starts and reconnect after a drop without waiting for Sky diagnostics. Closing TCP connections no longer cause the manager to change saved ports on restart.

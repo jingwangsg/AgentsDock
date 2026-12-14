@@ -94246,8 +94246,11 @@ async def _run_runtime_cli_update_locked(backend: str, env: dict[str, str]) -> d
                     unmanaged = binary.read(2) != b"#!"
         if executable and not unmanaged:
             command = [executable, "update"]
-            if (os.name == "posix" and backend in (BACKEND_CODEX, BACKEND_CLAUDE) and configured == backend
-                    and runtime_cli_installer_owns(backend, env, executable)):
+            npm_codex = backend == BACKEND_CODEX and Path(executable).resolve().parts[-6:] == (
+                "lib", "node_modules", "@openai", "codex", "bin", "codex.js")
+            if os.name == "posix" and (npm_codex or (
+                    backend in (BACKEND_CODEX, BACKEND_CLAUDE) and configured == backend
+                    and runtime_cli_installer_owns(backend, env, executable))):
                 command = [sys.executable, str(Path(__file__).with_name("runtime_cli_cache.py")), backend, executable]
             action, label = "update", f"`{ {BACKEND_CURSOR: 'agent', BACKEND_GEMINI: 'agy'}.get(backend, backend)} update`"
         elif os.sep in configured or (backend == BACKEND_CURSOR and configured not in CURSOR_EXECUTABLE_CANDIDATES):

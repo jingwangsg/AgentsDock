@@ -156,7 +156,7 @@ impl QueueCoordinator {
         Ok(())
     }
 
-    fn validate_session_admissible(&self, sess: &Session) -> Result<(), (StatusCode, Value)> {
+    pub(crate) fn validate_session_admissible(&self, sess: &Session) -> Result<(), (StatusCode, Value)> {
         if sess.archived { return Err((StatusCode::CONFLICT, Value::String("archived chats cannot start turns".into()))); }
         if ["_fork_initializing", "_history_import_initializing"].iter().any(|k| sess.extra.get(*k).and_then(|v| v.as_bool()).unwrap_or(false)) {
             return Err((StatusCode::CONFLICT, Value::String("session is still initializing".into())));
@@ -225,12 +225,12 @@ impl QueueCoordinator {
         // across all backends (including Antigravity/Gemini). Native mid-turn steering runs
         // only when the user explicitly requests "Run now" / "插队" (`run_queued_turn_now`)
         // or passes `mode == "steer"`.
-        let explicit_steer_gemini = req.mode.as_deref() == Some("steer")
+        let explicit_steer = req.mode.as_deref() == Some("steer")
             && req.purpose.is_none()
             && !req.prompt.trim_start().starts_with('/')
-            && sess.backend == Backend::Gemini
             && self.steer_hook.lock().is_none()
-            && crate::gemini_acp::is_gemini_session_steerable(session_id);
+            && ((sess.backend == Backend::Gemini && crate::gemini_acp::is_gemini_session_steerable(session_id))
+                || (sess.backend == Backend::Codex && self.store.active_run_id(session_id).is_some_and(|r| r.starts_with("codexgoal_"))));
         let receipt = if is_running || is_fenced || has_active_queue {
             self.enqueue_locked(&sess, req)?
         } else {
@@ -241,7 +241,7 @@ impl QueueCoordinator {
             if r.len() >= 2048 { r.clear(); }
             r.insert((session_id.to_string(), req_id.to_string()), receipt.clone());
         }
-        let queued_id_for_steer = if explicit_steer_gemini
+        let queued_id_for_steer = if explicit_steer
             && receipt.status_code == StatusCode::ACCEPTED.as_u16()
         {
             receipt
@@ -1110,7 +1110,15 @@ impl QueueCoordinator {
         let is_running = sess.running || self.store.is_session_running(session_id);
         if is_running {
             let hook_opt = self.steer_hook.lock().clone();
-            if let Some(hook) = hook_opt {
+            let goal_turn = if sess.backend == Backend::Codex && item.purpose.is_none()
+                && item.skill_selection.is_none() && !item.prompt.trim_start().starts_with('/') {
+                crate::codex_app_server::active_codex_manager().and_then(|manager| {
+                    let thread = sess.provider_session_id.as_deref()?;
+                    let (owner, run, turn) = manager.active_goal_turn(&self.store, thread)?;
+                    (owner == session_id).then_some((manager, thread, run, turn))
+                })
+            } else { None };
+            if hook_opt.is_some() || goal_turn.is_some() {
                 let remaining = {
                     let _guard = lock.lock().await;
                     let mut q = self.queues.lock();
@@ -1130,7 +1138,16 @@ impl QueueCoordinator {
                     hook_item.display_prompt = Some(item.prompt.clone());
                 }
                 hook_item.prompt = self.build_provider_prompt(&sess, &item.prompt, &item.file_ids, &item.chat_references);
-                match hook(session_id, &hook_item) {
+                let steer = if let Some(hook) = hook_opt {
+                    hook(session_id, &hook_item)
+                } else {
+                    let (manager, thread, run, turn) = goal_turn.unwrap();
+                    let input = crate::provider_shared::codex_skill_turn_input(&hook_item.prompt, None);
+                    manager.steer_turn_with_watermark(thread, &turn, input).await
+                        .map(|_| serde_json::json!({"run_id":run, "provider_turn_id":turn, "native_goal_steer":true}))
+                        .map_err(|e| ForceSendError::DeliveryUncertain(e.to_string()))
+                };
+                match steer {
                     Ok(steer_res) => {
                         let run_id = steer_res
                             .get("run_id")
@@ -1138,6 +1155,10 @@ impl QueueCoordinator {
                             .map(ToString::to_string)
                             .unwrap_or_else(|| format!("run_{}", &Uuid::new_v4().simple().to_string()[..12]));
                         let mut extra = BTreeMap::new();
+                        if steer_res["native_goal_steer"] == true {
+                            extra.insert("native_goal_steer".into(), Value::Bool(true));
+                            extra.insert("provider_turn_id".into(), steer_res["provider_turn_id"].clone());
+                        }
                         extra.insert("native_steer".into(), Value::Bool(true));
                         extra.insert("provider_user_authored".into(), Value::Bool(true));
                         let ev = self.store.append_event(session_id, Event {

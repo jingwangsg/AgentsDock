@@ -205,8 +205,46 @@ def resume_claude_release(executable):
     print(f"Resumed and verified Claude Code {target.name}.", flush=True)
 
 
+def update_npm_codex(executable, package):
+    # The caller holds the shared HOME lock. Reinstalling the same release on each host
+    # can leave NFS holding npm's retirement directory open under a running Codex process.
+    try:
+        latest = subprocess.check_output(
+            ["npm", "view", "@openai/codex@latest", "version", "--prefer-online", "--fetch-retries=0"],
+            text=True, stderr=subprocess.DEVNULL, timeout=12,
+        ).strip()
+        if re.fullmatch(VERSION, latest):
+            version = subprocess.check_output([executable, "--version"], text=True, timeout=10).strip()
+            if version in (latest, f"codex-cli {latest}"):
+                print(f"Codex {latest} is up to date.")
+                return 0
+    except (OSError, subprocess.SubprocessError):
+        # Only a confirmed match can skip the vendor updater.
+        pass
+
+    result = subprocess.run([executable, "update"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    output = result.stdout.decode("utf-8", "replace")
+    match = re.search(r"ENOTEMPTY: directory not empty, rename '([^'\n]+)' -> '([^'\n]+)'", output)
+    if result.returncode and match:
+        source, retired = map(Path, match.groups())
+        # Never delete a tree or trust an arbitrary path printed by a CLI. Preserve even
+        # open .nfs files by moving just the conflicting sibling on the same filesystem.
+        if (source.name == "codex" and source.parent == retired.parent
+                and source.parent.resolve() == package.parent and not source.is_symlink()
+                and re.fullmatch(r"\.codex-[A-Za-z0-9]{8}", retired.name)
+                and retired.is_dir() and not retired.is_symlink()):
+            backup = Path(tempfile.mkdtemp(prefix=".agentsdock-retired-", dir=package.parent))
+            retired.rename(backup / retired.name)
+            print("Preserved npm's previous Codex directory. Retrying the update once.", flush=True)
+            return subprocess.run([executable, "update"]).returncode
+    print(output, end="")
+    return result.returncode
+
+
 def update(backend, executable):
     executable = Path(executable)
+    if backend == "codex" and executable.resolve().parts[-6:] == ("lib", "node_modules", "@openai", "codex", "bin", "codex.js"):
+        return update_npm_codex(executable, executable.resolve().parent.parent)
     codex_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
     standalone = codex_home / "packages" / "standalone"
     try:

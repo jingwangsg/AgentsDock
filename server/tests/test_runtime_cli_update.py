@@ -61,6 +61,69 @@ class RuntimeCliUpdateTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.refresh_codex.assert_awaited_once_with(force=True)
 
+    def test_npm_codex_update_recovers_only_its_reported_stale_directory_and_skips_reinstall(self):
+        package = self.bin / "lib/node_modules/@openai/codex"
+        (package / "bin").mkdir(parents=True)
+        stale = package.parent / ".codex-1234Abcd"
+        (stale / "node_modules").mkdir(parents=True)
+        (stale / "node_modules/.nfs-live").write_text("still open")
+        other = package.parent / ".codex-unrelated"
+        other.mkdir()
+        calls = self.bin / "calls"
+        self.cli("codex", f"""
+echo update >> '{calls}'
+if [ -d '{stale}' ]; then
+  echo "npm error ENOTEMPTY: directory not empty, rename '{package}' -> '{stale}'" >&2
+  exit 1
+fi
+echo 'updated'
+""")
+        script = package / "bin/codex.js"
+        (self.bin / "codex").rename(script)
+        (self.bin / "codex").symlink_to(script)
+        npm = self.bin / "npm"
+        npm.write_text(f"""#!/bin/sh
+[ "$1" = view ] || exit 3
+if [ -f '{calls}' ]; then echo 2.0.0; else echo 2.1.0; fi
+""")
+        npm.chmod(0o755)
+        self.chats_env(self.bin)
+        for _ in range(2):
+            response = self.client.post("/api/admin/runtimes/codex/update", headers=HEADERS)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["diagnostic"]["version"], "2.0.0")
+        self.assertEqual(calls.read_text().splitlines(), ["update", "update"])
+        self.assertFalse(stale.exists())
+        self.assertTrue(other.is_dir())
+        backups = [d for d in package.parent.iterdir() if d.name.startswith(".agentsdock-retired-")]
+        self.assertEqual([(d / stale.name / "node_modules/.nfs-live").read_text() for d in backups], ["still open"])
+
+    def test_npm_codex_rejects_a_symlink_or_a_conflict_outside_its_package_scope(self):
+        self.chats_env(self.bin)
+        package = self.bin / "lib/node_modules/@openai/codex"
+        (package / "bin").mkdir(parents=True)
+        script = package / "bin/codex.js"
+        (self.bin / "codex").symlink_to(script)
+        foreign = self.bin / ".codex-abcd1234"
+        foreign.mkdir()
+        link = package.parent / foreign.name
+        link.symlink_to(foreign)
+        calls = self.bin / "calls"
+        for target in (link, foreign):
+            with self.subTest(target=target):
+                script.write_text(f"""#!/bin/sh
+echo "$1" >> '{calls}'
+[ "$1" = update ] || exit 0
+echo "npm error ENOTEMPTY: directory not empty, rename '{package}' -> '{target}'" >&2
+exit 1
+""")
+                script.chmod(0o755)
+                response = self.client.post("/api/admin/runtimes/codex/update", headers=HEADERS)
+                self.assertEqual(response.status_code, 500)
+                self.assertIn("ENOTEMPTY", response.json()["detail"])
+                self.assertTrue(link.is_symlink() and foreign.is_dir())
+        self.assertEqual(calls.read_text().splitlines().count("update"), 2)
+
     def test_a_failed_update_reports_its_exit_code_and_output(self):
         self.cli("claude", 'echo "npm ERR! EACCES: permission denied" >&2\nexit 3')
 

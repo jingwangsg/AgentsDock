@@ -987,6 +987,23 @@ asyncio.run(main())
 
         assert asyncio.run(survivors()) == []
 
+    def test_early_ssh_close_reports_the_resolver_error_even_with_unwritten_stdin(self) -> None:
+        script = self.tmp_path / "ssh"
+        script.write_text("#!/bin/sh\necho 'ssh: Could not resolve hostname missing.example' >&2\nexit 255\n")
+        script.chmod(0o700)
+        self.enterContext(mock.patch.object(rs, "ssh_binary", return_value=str(script)))
+
+        async def main():
+            manager = rs.RemoteServerManager(self.tmp_path, source_dir=self.tmp_path, manage_tunnels=False)
+            try:
+                with self.assertRaisesRegex(rs.SSHConnectionLost, "Could not resolve hostname"):
+                    await manager._run_ssh(rs.DeployJob(job_id="earlyclose"), await rs.ssh_route("missing.example"),
+                                           ["missing.example"], stdin=b"x" * 1048576, idle_timeout=5)
+            finally:
+                await manager.stop()
+
+        asyncio.run(main())
+
     def test_one_shot_ssh_commands_end_when_ssh_exits_while_a_proxycommand_child_holds_their_output(self) -> None:
         # They read ssh's output until end of file; seen live 2026-10-13 on a hub running older code, the git
         # rewrite waited out its 120 s timeout behind a Sky websocket proxy that outlived ssh.

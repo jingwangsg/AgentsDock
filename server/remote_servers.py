@@ -3794,8 +3794,14 @@ class RemoteServerManager:
         assert proc.stdin is not None and proc.stdout is not None
         try:
             async with ssh_process_group(proc):
-                proc.stdin.write(stdin)
-                await proc.stdin.drain()
+                # SSH can reject the host before reading the script. Keep its diagnostic
+                # instead of replacing it with asyncio's generic "Connection lost".
+                input_error = None
+                try:
+                    proc.stdin.write(stdin)
+                    await proc.stdin.drain()
+                except (BrokenPipeError, ConnectionResetError) as exc:
+                    input_error = exc
                 proc.stdin.close()
                 while True:
                     try:
@@ -3830,6 +3836,8 @@ class RemoteServerManager:
                 job.progress(job.phase, line)
             detail = next((line.strip() for line in step_output if line.startswith("error") or line.lstrip().startswith("×")), detail)
             raise RuntimeError(detail or f"ssh exited {code}")
+        if input_error is not None:
+            raise input_error
         return lines
 
     async def _upload(self, job: DeployJob, route: SSHRoute, install_dir: str, data: bytes) -> None:

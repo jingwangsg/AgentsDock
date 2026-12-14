@@ -492,6 +492,18 @@ impl CodexAppServerSupervisor {
     pub fn ready(&self) -> bool { self.inner.lock().stdin_tx.is_some() }
     pub fn is_thread_loaded(&self, thread_id: &str) -> bool { self.inner.lock().loaded_threads.iter().any(|t| t == thread_id) }
     pub fn active_turn_count(&self) -> usize { self.inner.lock().active_turns.len() }
+    pub(crate) fn active_goal_turn(&self, store: &crate::store::ServerStore, tid: &str) -> Option<(String, String, String)> {
+        let (sid, turn_id) = {
+            let g = self.inner.lock();
+            let turn = g.active_turns.get(tid)?;
+            if turn.provisional || turn.generation != g.generation || turn.turn_id.is_empty() { return None; }
+            (g.thread_sessions.get(tid)?.clone(), turn.turn_id.clone())
+        };
+        let run = store.active_run_id(&sid)?;
+        if !run.starts_with("codexgoal_") || !store.is_run_active(&sid, &run) { return None; }
+        let session = store.get_session(&sid).ok()??;
+        (session.provider_session_id.as_deref() == Some(tid)).then_some((sid, run, turn_id))
+    }
     pub fn pending_rpc_count(&self) -> usize { self.inner.lock().pending.len() }
     pub fn loaded_threads(&self) -> Vec<String> { self.inner.lock().loaded_threads.iter().cloned().collect() }
     pub fn bind_thread_session(&self, thread_id: &str, session_id: &str) { self.inner.lock().thread_sessions.insert(thread_id.to_string(), session_id.to_string()); }
@@ -646,7 +658,13 @@ impl CodexAppServerSupervisor {
                     let seq = sup.notification_seq.fetch_add(1, Ordering::AcqRel) + 1;
                     if method == "turn/started" {
                         if let (Some(tid), Some(turn_id)) = (params.get("threadId").and_then(|v| v.as_str()), params.pointer("/turn/id").or_else(|| params.get("turnId")).and_then(|v| v.as_str())) {
-                            if let Some(h) = sup.inner.lock().active_turns.get_mut(tid) { if h.turn_id.is_empty() { h.turn_id = turn_id.to_string(); h.provisional = false; } }
+                            // A native goal starts turns without a turn/start RPC or provisional handle.
+                            let mut g = sup.inner.lock();
+                            if g.generation == generation && (g.active_turns.contains_key(tid) || g.thread_sessions.contains_key(tid)) {
+                                g.active_turns.insert(tid.to_owned(), ActiveTurnHandle {
+                                    thread_id: tid.to_owned(), turn_id: turn_id.to_owned(), generation, provisional: false,
+                                });
+                            }
                         }
                     } else if method == "turn/completed" || method == "turn/failed" {
                         if let Some(tid) = params.get("threadId").and_then(|v| v.as_str()) { sup.inner.lock().active_turns.remove(tid); }

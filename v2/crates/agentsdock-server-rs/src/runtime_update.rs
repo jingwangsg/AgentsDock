@@ -378,10 +378,13 @@ async fn run(backend: Backend) -> Response {
         "install"
     };
     // Keep the standalone server usable on hosts without a Python interpreter.
-    let cache_helper = if cfg!(unix) && matches!(backend, Backend::Claude | Backend::Codex)
+    let npm_codex = backend == Backend::Codex && executable.as_deref()
+        .and_then(|exe| exe.canonicalize().ok())
+        .is_some_and(|path| path.ends_with("lib/node_modules/@openai/codex/bin/codex.js"));
+    let vendor_managed = matches!(backend, Backend::Claude | Backend::Codex)
         && env_map.get(override_key).is_none_or(|v| v.trim().is_empty() || v == backend.as_str())
-        && runtime_cli_installer_owns(backend, &env_map, executable.as_deref())
-    {
+        && runtime_cli_installer_owns(backend, &env_map, executable.as_deref());
+    let cache_helper = if cfg!(unix) && (npm_codex || vendor_managed) {
         tempfile::NamedTempFile::new().ok().filter(|helper|
             fs::write(helper.path(), include_bytes!("../../../../server/runtime_cli_cache.py")).is_ok())
     } else {
