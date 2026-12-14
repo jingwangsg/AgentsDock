@@ -44,6 +44,15 @@ beforeEach(() => {
 })
 afterEach(async () => { for (const tree of mounted.splice(0)) await act(async () => tree.unmount()) })
 
+test('a saved active goal needs a running chat or thread to show progress', async () => {
+  const tree = await mount()
+  assert.equal(contents(node(tree, 'codex-goal-state')), 'Goal saved · Not running')
+  await act(async () => useAppStore.setState({ activeSessionIds: new Set(['chat-a']) }))
+  assert.equal(contents(node(tree, 'codex-goal-state')), 'Pursuing goal')
+  await act(async () => useAppStore.setState({ activeSessionIds: new Set() }))
+  assert.equal(contents(node(tree, 'codex-goal-state')), 'Goal saved · Not running')
+})
+
 test('goal actions start collapsed and Pause applies the returned snapshot before stale refreshes settle', async () => {
   const staleRead = deferred<CodexRuntimeSnapshot>()
   const freshRead = deferred<CodexRuntimeSnapshot>()

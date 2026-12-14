@@ -374,10 +374,12 @@ describe('Codex controls', () => {
     renderControls(false, true)
     const user = userEvent.setup()
     const summary = await screen.findByRole('region', { name: 'Persistent Codex goal' })
+    expect(summary).toHaveTextContent('Goal saved · Not running')
     expect(summary).not.toHaveTextContent('NaN')
     expect(summary).toHaveTextContent('—')
     await user.click(screen.getByRole('button', { name: 'Edit goal' }))
     expect(await screen.findByRole('textbox', { name: 'Completion condition' })).toHaveValue('Minimal goal')
+    expect(screen.getByRole('dialog')).toHaveTextContent('Goal saved · Not running')
     expect(screen.getByRole('dialog')).not.toHaveTextContent('NaN')
   })
 

@@ -467,6 +467,7 @@
   "codexGoal.retryPause": "重试暂停目标",
   "codexGoal.retryResume": "重试继续目标",
   "codexGoal.pausedMessageRunning": "目标已暂停 · 消息正在运行",
+  "codexGoal.savedIdle": "目标已保存 · 未运行",
   "codexGoal.inactiveMessageRunning": "{status} · 消息正在运行",
   "composer.sendNowDuringGoal": "向正在运行的代理发送这条消息",
   "composer.queueMessageDuringGoal": "将消息加入队列 · 立即发送会将消息发送给正在运行的代理",

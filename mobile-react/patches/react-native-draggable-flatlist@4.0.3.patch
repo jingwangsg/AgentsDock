@@ -11,7 +11,7 @@ index 9c22bbe2..ad167286 100644
        heldTanslate.value = translate.value;
      }
      const t = activeKey ? translate.value : heldTanslate.value;
-@@ -104,6 +104,23 @@ function CellRendererComponent<T>(props: Props<T>) {
+@@ -104,5 +104,23 @@ function CellRendererComponent<T>(props: Props<T>) {
      if (onLayout && e) onLayout(e);
    });
  
@@ -32,7 +32,7 @@ index 9c22bbe2..ad167286 100644
 +      if (frame2) cancelAnimationFrame(frame2);
 +    };
 +  }, [activeKey, index, heldTanslate]);
- 
++
    useEffect(() => {
      if (isWeb) {
 diff --git a/src/components/DraggableFlatList.tsx b/src/components/DraggableFlatList.tsx

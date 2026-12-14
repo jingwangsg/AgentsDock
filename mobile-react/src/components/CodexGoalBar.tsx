@@ -61,7 +61,8 @@ export function CodexGoalBar() {
 
   if (!supported || !session || !goal || !view) return null
   const elapsed = goalElapsedSeconds(goal, { threadActive: goalsEnabled && threadActive, observedAt, now: clock })
-  const accent = !goalsEnabled || goal.status === 'paused' || view.tone === 'warning' ? colors.orange : view.tone === 'success' ? colors.green : colors.blue
+  const savedIdle = view.status === 'active' && !threadActive
+  const accent = !goalsEnabled || savedIdle || goal.status === 'paused' || view.tone === 'warning' ? colors.orange : view.tone === 'success' ? colors.green : colors.blue
   const available = goalsSupported && goalsEnabled && runtime?.available === true
   const toggle = async () => {
     if (!available || mutating || !(view.canPause || view.canResume)) return
@@ -86,7 +87,7 @@ export function CodexGoalBar() {
       >
         <Goal size={18} color={accent} />
         <View style={styles.grow}>
-          <Text testID="codex-goal-state" style={[styles.status, { color: accent }]}>{!goalsSupported ? 'Goals unavailable' : !goalsEnabled ? 'Goals disabled' : view.label}</Text>
+          <Text testID="codex-goal-state" style={[styles.status, { color: accent }]}>{!goalsSupported ? 'Goals unavailable' : !goalsEnabled ? 'Goals disabled' : savedIdle ? 'Goal saved · Not running' : view.label}</Text>
           <Text testID="codex-goal-objective" style={[styles.objective, { color: colors.text }]} numberOfLines={1}>{goal.objective}</Text>
         </View>
         <ChevronDown size={18} color={colors.muted} style={{ transform: [{ rotate: expanded ? '180deg' : '0deg' }] }} />

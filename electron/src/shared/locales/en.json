@@ -467,6 +467,7 @@
   "codexGoal.retryPause": "Retry pause goal",
   "codexGoal.retryResume": "Retry resume goal",
   "codexGoal.pausedMessageRunning": "Goal paused · Message running",
+  "codexGoal.savedIdle": "Goal saved · Not running",
   "codexGoal.inactiveMessageRunning": "{status} · Message running",
   "composer.sendNowDuringGoal": "Send this message to the running agent",
   "composer.queueMessageDuringGoal": "Queue message · Send now sends it to the running agent",

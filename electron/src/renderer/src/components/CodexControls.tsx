@@ -285,9 +285,10 @@ export function CodexGoalBar() {
   const resolvedStatusError = statusAction?.error && statusAction.status === goal.status
     && statusAction.error === error
   const displayedError = unresolvedStatusError || (resolvedStatusError ? null : error)
+  const status = goalStatusLabel(goal.status, threadActive || lifecycleActive)
   const displayedStatus = goal.status !== 'active' && lifecycleActive
-    ? t('codexGoal.inactiveMessageRunning', { status: goalStatusLabel(goal.status) })
-    : goalStatusLabel(goal.status)
+    ? t('codexGoal.inactiveMessageRunning', { status })
+    : status
 
   return <Dialog.Root open={dialogOpen} onOpenChange={setDialogOpen}>
     <GoalSummaryBar label={t('ui.CodexControls.CodexGoalBar.persistent_codex_goal_bb0d41b')} condition={goal.objective}
@@ -451,6 +452,7 @@ function ThreadStatusSection() {
 function GoalSettings({ onNotice, notice }: { onNotice(value: string): void; notice: string | null }) {
   useLocale()
   const { runtime, session, error, run, applyGoalSnapshot } = useCodexRuntime()
+  const lifecycleActive = useAppStore(state => session ? state.activeSessionIds.has(session.id) : false)
   const profileId = useAppStore(state => state.activeProfileId)
   const profileGeneration = useAppStore(state => state.profileGeneration)
   const connected = useAppStore(state => state.connected)
@@ -591,7 +593,7 @@ function GoalSettings({ onNotice, notice }: { onNotice(value: string): void; not
 
   return <form noValidate onSubmit={save}>
       {sharedDisconnected && <p className="goal-feedback" role="status">{t('chatShare.web.disconnected')}</p>}
-      {goal && <GoalProgress label={t('codexGoal.current')} status={goalStatusLabel(goal.status)} condition={goal.objective}
+      {goal && <GoalProgress label={t('codexGoal.current')} status={goalStatusLabel(goal.status, runtime?.status?.type === 'active' || lifecycleActive)} condition={goal.objective}
         metrics={[{ label: t('ui.CodexControls.CodexGoalBar.tokens_a039dfb'), value: formatGoalBudget(goal.tokensUsed, goal.tokenBudget) },
           { label: t('ui.CodexControls.CodexGoalBar.time_33b9347'), value: formatGoalBudget(goal.timeUsedSeconds, runtime?.time_budget_seconds, true) }]} />}
       <GoalConditionField label={t('codexGoal.condition')} placeholder={t('ui.CodexControls.GoalSettings.what_should_codex_keep_working_toward_da42c7b')}
@@ -949,7 +951,8 @@ function optionalPositiveInteger(value: string, label: string): { value: number 
   return { value: parsed, error: null }
 }
 
-function goalStatusLabel(status: CodexGoalStatus): string {
+function goalStatusLabel(status: CodexGoalStatus, running: boolean): string {
+  if (status === 'active' && !running) return t('codexGoal.savedIdle')
   if (status === 'active') return t("ui.CodexControls.goalStatusLabel.pursuing_goal_fc97a3f")
   if (status === 'paused') return t("ui.CodexControls.goalStatusLabel.goal_paused_2f66cdd")
   if (status === 'blocked') return t("ui.CodexControls.goalStatusLabel.goal_blocked_12fd7aa")
