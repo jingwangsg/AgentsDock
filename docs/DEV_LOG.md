@@ -1,5 +1,12 @@
 # Public development log
 
+## 2026-12-14 — Antigravity requests through Vertex AI
+
+- Rust and Python servers now send Gemini generation and token counts to the NVIDIA Inference Hub Vertex AI endpoint. The CLI and peer gateways keep their existing local routes. Servers that connect directly to Inference Hub need the update.
+- Verified on the source branch based on `803a08cc` with an offscreen macOS 2.0.0 (201) client, an isolated Rust 2.0.0-beta.1 server and Antigravity CLI 1.5.30. The old path returned 403. Gemini 4 Neon answered a question and a contextual follow-up with Low on the debug build and XHigh on the optimized build. Both answers remained after switching chats and reopening. A new message succeeded after stopping a turn.
+- Tested real streaming, non-streaming and token-count requests through the Python gateways, including a two-turn Argon conversation through a local relay. The relay used loopback. Remote SSH transport was not tested.
+- The Rust type check, optimized build, 33 Rust Gemini tests and 20 Python gateway tests passed. The broader Python run passed 101 of 103 tests. Two side-chat assertions also failed on the unchanged base. The change is available in source only.
+
 ## 2026-12-14 — SSH tunnel recovery
 
 - Managed tunnels verify that OpenSSH created the local listener, retry stalled starts and reconnect after a drop without waiting for Sky diagnostics. Closing TCP connections no longer cause the manager to change saved ports on restart.

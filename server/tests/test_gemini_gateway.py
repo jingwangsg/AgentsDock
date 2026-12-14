@@ -14,6 +14,8 @@ import gemini_gateway as gateway
 
 MODEL = "gcp/google/gemini-fixture"
 PATH = f"/v1beta/models/{MODEL}:streamGenerateContent?alt=sse"
+VERTEX_MODELS = "/vertex_ai/v1/projects/-/locations/global/publishers/google/models"
+VERTEX_PATH = f"{VERTEX_MODELS}/{MODEL}:streamGenerateContent?alt=sse"
 PART = b'data: {"candidates":[{"content":{"parts":[{"text":"one"}]}}]}\n\n'
 
 
@@ -95,7 +97,7 @@ class GeminiGatewayTests(unittest.TestCase):
             self.upstream.finish.set()
             self.assertEqual(response.read(), b"data: {}\n\n")
         [(path, sent, body)] = self.upstream.calls
-        self.assertEqual((path, body, sent["Authorization"]), (PATH, native, "Bearer fixture-key"))
+        self.assertEqual((path, body, sent["Authorization"]), (VERTEX_PATH, native, "Bearer fixture-key"))
         self.assertFalse({"x-goog-api-key", "cookie", "x-forwarded-host"} & {k.lower() for k in sent})
 
     def test_antigravity_api_key_and_model_name_reach_the_hub_under_its_model_id(self):
@@ -110,7 +112,7 @@ class GeminiGatewayTests(unittest.TestCase):
                 response.read()
             path, sent, _ = self.upstream.calls[-1]
             self.assertEqual((path, sent["Authorization"]),
-                             (f"/v1beta/models/{forwarded}:streamGenerateContent?alt=sse", "Bearer fixture-key"))
+                             (f"{VERTEX_MODELS}/{forwarded}:streamGenerateContent?alt=sse", "Bearer fixture-key"))
             self.assertNotIn("x-goog-api-key", {name.lower() for name in sent})
         self.assertEqual([path for path, _, _ in self.upstream.calls].count("/v1/models"), 1)
         with self.request(path="/v1beta/models/gemini-fixture:generateContent", headers={"X-Goog-Api-Key": "wrong"}) as response:
@@ -130,7 +132,7 @@ class GeminiGatewayTests(unittest.TestCase):
                 self.assertEqual(response.status, 200)
                 response.read()
                 path, forwarded_headers, forwarded_body = self.upstream.calls[-1]
-                self.assertEqual(path, argon + method)
+                self.assertEqual(path, f"{VERTEX_MODELS}/gcp/google/gemini-4-argon:{method}")
                 self.assertNotIn(gateway.EFFORT_HEADER, forwarded_headers)
                 self.assertEqual(json.loads(forwarded_body), {**native, "generationConfig": {
                     **generation, "thinkingConfig": {"includeThoughts": True, "thinkingLevel": level.upper()},
@@ -141,6 +143,7 @@ class GeminiGatewayTests(unittest.TestCase):
             with self.subTest(path=path), self.request(path=path, body=body, headers=headers) as response:
                 self.assertEqual(response.status, 200)
                 response.read()
+                self.assertEqual(self.upstream.calls[-1][0], path.replace("/v1beta/models", VERTEX_MODELS))
                 self.assertEqual(self.upstream.calls[-1][2], body)
                 self.assertNotIn(gateway.EFFORT_HEADER, self.upstream.calls[-1][1])
 
@@ -327,7 +330,7 @@ class GeminiGatewayDirectFirstFallbackTests(unittest.TestCase):
                     self.assertEqual(resp.status, 200)
                     self.assertEqual(resp.read(), PART + b"data: {}\n\n")
         self.assertEqual(len(self.relay_upstream.calls), 0)
-        self.assertEqual(self.direct_upstream.calls[-1][0], PATH)
+        self.assertEqual(self.direct_upstream.calls[-1][0], VERTEX_PATH)
         self.assertEqual(self.direct_upstream.calls[-1][1]["Authorization"], "Bearer " + self.direct_key)
         self.assertFalse(gateway.direct_in_cooldown())
 

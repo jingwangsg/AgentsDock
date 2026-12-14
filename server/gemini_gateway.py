@@ -14,6 +14,8 @@ import time
 import httpx
 
 HUB = "https://inference-api.nvidia.com"
+# The Hub supplies the Vertex project. Only the CLI and peer gateways speak /v1beta.
+VERTEX_MODELS = "/vertex_ai/v1/projects/-/locations/global/publishers/google/models"
 # Captured from the server configuration before spawning any provider.
 hub_key = ""
 HUB_MODEL_PREFIX = "gcp/google/"
@@ -386,7 +388,7 @@ def open_gateway(config_dir=None, *, direct_key="", relay=None, refresh_route=No
                                         offered.extend(models(HUB, upstream_token))
                                     resolved_offered = list(offered)
                                 model = hub_model(model, resolved_offered)
-                            target = self.path.replace(generate["model"], model, 1)
+                            target = f"{VERTEX_MODELS}/{model}{self.path[generate.end('model'):]}"
                             connect_timeout = DIRECT_CONNECT_TIMEOUT if has_fallback else 10
                             trust_env = True
                         else:

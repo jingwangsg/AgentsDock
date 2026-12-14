@@ -967,12 +967,16 @@ async fn gateway_generate_handler(
                 resolve_hub_model(raw_model, &offered)
             };
 
+            // The Hub supplies the Vertex project. Peer gateways still accept the CLI's /v1beta path.
+            let models_path = match route.kind {
+                UpstreamRouteKind::Direct => {
+                    "/vertex_ai/v1/projects/-/locations/global/publishers/google/models"
+                }
+                UpstreamRouteKind::Relay => "/v1beta/models",
+            };
             let upstream_url = format!(
-                "{}/v1beta/models/{}:{}{}",
-                route.base.trim_end_matches('/'),
-                target_model,
-                method,
-                query_suffix
+                "{}{models_path}/{target_model}:{method}{query_suffix}",
+                route.base.trim_end_matches('/')
             );
 
             let resp = state
@@ -5698,6 +5702,7 @@ mod tests {
 
     #[tokio::test]
     async fn gateway_enforces_auth_rewrites_hub_model_and_retries_transient_503() {
+        let _guard = DIRECT_STATE_TEST_LOCK.lock();
         let attempts = Arc::new(AtomicUsize::new(0));
         let seen_paths = Arc::new(Mutex::new(Vec::<String>::new()));
         let seen_auth = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -5738,13 +5743,13 @@ mod tests {
                 }),
             )
             .route(
-                "/v1beta/models/*rest",
-                post(move |AxumPath(rest): AxumPath<String>, headers: HeaderMap| {
+                "/*rest",
+                post(move |uri: axum::http::Uri, headers: HeaderMap| {
                     let att = att_clone.clone();
                     let paths = paths_clone.clone();
                     let auth = auth_clone.clone();
                     async move {
-                        paths.lock().push(rest);
+                        paths.lock().push(uri.to_string());
                         if let Some(a) =
                             headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok())
                         {
@@ -5824,7 +5829,7 @@ mod tests {
         assert_eq!(attempts.load(Ordering::Acquire), 2);
         assert_eq!(
             seen_paths.lock()[0],
-            "gcp/google/gemini-3.1-flash-lite:streamGenerateContent"
+            "/vertex_ai/v1/projects/-/locations/global/publishers/google/models/gcp/google/gemini-3.1-flash-lite:streamGenerateContent?alt=sse"
         );
         assert!(seen_auth
             .lock()
@@ -6205,6 +6210,7 @@ for raw in sys.stdin:
 
     #[tokio::test]
     async fn gateway_accepts_multimodal_payloads_above_16mib_and_still_rejects_above_limit() {
+        let _guard = DIRECT_STATE_TEST_LOCK.lock();
         let received_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = received_bytes.clone();
         let upstream_app = Router::new()
@@ -6215,7 +6221,7 @@ for raw in sys.stdin:
                 }),
             )
             .route(
-                "/v1beta/models/*rest",
+                "/vertex_ai/v1/projects/-/locations/global/publishers/google/models/*rest",
                 post(move |req: Request| {
                     let counter = counter.clone();
                     async move {
