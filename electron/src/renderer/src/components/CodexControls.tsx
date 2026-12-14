@@ -959,6 +959,7 @@ function goalStatusLabel(status: CodexGoalStatus): string {
 }
 
 function formatGoalDuration(seconds: number): string {
+  if (!Number.isFinite(seconds)) return '—'
   const whole = Math.max(0, Math.floor(seconds))
   if (whole < 60) return t("ui.CodexControls.formatGoalDuration.s_5307d20", { "seconds": String(whole) })
   const minutes = Math.floor(whole / 60)
@@ -969,7 +970,8 @@ function formatGoalDuration(seconds: number): string {
 }
 
 function formatGoalBudget(value: number, maximum?: number | null, duration = false): string {
-  const current = duration ? formatGoalDuration(value) : value.toLocaleString()
+  // Older Rust servers return only objective and status. Leave unknown usage blank.
+  const current = !Number.isFinite(value) ? '—' : duration ? formatGoalDuration(value) : value.toLocaleString()
   if (!maximum || maximum <= 0) return current
   const limit = duration ? formatGoalDuration(maximum) : maximum.toLocaleString()
   return `${current} / ${limit}`
