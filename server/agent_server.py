@@ -113327,7 +113327,10 @@ async def relay_delegated_group_event(event: dict[str, Any]) -> None:
 
 
 REMOTE_SERVERS = remote_servers.RemoteServerManager(STATE_DIR, source_dir=SERVER_ROOT,
-    ssh_aliases=STATE_DIR == Path.home() / ".agentsdock",
+    # In Rust hub mode the local worker owns the SSH routes and must refresh the same aliases.
+    ssh_aliases=STATE_DIR == Path.home() / ".agentsdock" or (
+        STATE_DIR == Path.home() / ".agentsdock" / "ssh-worker" and bool(os.environ.get("AGENTSDOCK_RUST_HUB_URL"))
+    ),
     provider_auth_source=None if HUB_PROVIDER_INSTALL else issue_hub_provider_grant,
     # Its start() goes on with an Update & redeploy all that restarted this hub before the remotes' redeploys.
     hub_update_cli=update_hub_cli,

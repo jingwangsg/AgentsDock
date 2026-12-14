@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import textwrap
 import time
 import types
 import unittest
@@ -103,6 +104,15 @@ elif tail is not None:  # bootstrap: bash -s -- <install_dir> <port> <home> [res
     print("[AgentsDock setup] Starting AgentsServer on port " + tail[1])
     print("AGENTSDOCK_SETUP_RESULT=" + json.dumps(dict(access_token=host["token"], remote_port=int(tail[1]), install_dir=tail[0], server_version="1.2.3")))
 '''
+
+
+# The two OpenSSH records that bracket a successful local bind.
+SSH_LISTENER = r"""
+import sys
+port = sys.argv[sys.argv.index("-L") + 1].split(":")[-3]
+print(f"debug1: Local forwarding listening on 127.0.0.1 port {port}.", file=sys.stderr)
+print("debug1: channel 0: new port-listener [port listener]", file=sys.stderr, flush=True)
+"""
 
 
 def make_server(**overrides) -> rs.RemoteServer:
@@ -607,6 +617,20 @@ class RemoteServerTests(unittest.TestCase):
             rs.SSHForward(id="abcdef123456", created_at="2026-09-28T00:00:00Z",
                           name="bad", ssh_host="jing-debug-1e47", local_port=9000, remote_port=0)
 
+    def test_restart_preserves_a_port_while_an_old_connection_is_in_time_wait(self) -> None:
+        # Have the forward close first, as when its worker exits with a live HTTP connection.
+        with socket.socket() as listener:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            address = listener.getsockname()
+            assert not rs.local_port_free(address[1])
+            with socket.create_connection(address, timeout=2) as client:
+                connection, _ = listener.accept()
+                connection.close()
+                assert client.recv(1) == b""
+        assert rs.local_port_free(address[1])
+
     def test_restart_moves_a_busy_port_clear_of_every_registered_port(self) -> None:
         # Seen live: the first server's port was still held by the old hub's ssh, and the
         # replacement was the port the second server, loaded later, was registered with.
@@ -673,14 +697,12 @@ binding = args[args.index("-L") + 1].split(":")
 with socket.socket() as listener:
     listener.bind((binding[0], int(binding[1])))
     listener.listen(1)
-    print("debug1: Local forwarding listening on %s port %s." % (binding[0], binding[1]),
-          file=sys.stderr, flush=True)
+{textwrap.indent(SSH_LISTENER, '    ')}
     time.sleep(30)
 ''')
         script.chmod(0o700)
         self.enterContext(mock.patch.object(rs, "ssh_binary", return_value=str(script)))
         self.enterContext(mock.patch.object(rs, "MIN_BACKOFF", 0.05))
-        self.enterContext(mock.patch.object(rs, "SETTLE_SECONDS", 0.05))
         local_port = free_port()
         manager = rs.RemoteServerManager(self.tmp_path / "state", source_dir=self.tmp_path)
         forward = rs.SSHForward(
@@ -721,6 +743,119 @@ with socket.socket() as listener:
             for record in records
         )
 
+    def test_stalled_ssh_never_claims_the_port_and_retries_after_its_deadline(self) -> None:
+        # ssh prints "listening" before bind(2), including when another process wins the port.
+        script = self.tmp_path / "ssh"
+        calls = self.tmp_path / "starts"
+        script.write_text(f"""#!{sys.executable}
+import socket, sys, time
+from pathlib import Path
+host, port = sys.argv[sys.argv.index("-L") + 1].split(":")[:2]
+attempt = Path({str(calls)!r})
+first = not attempt.exists()
+attempt.touch()
+print(f"debug1: Local forwarding listening on {{host}} port {{port}}.", file=sys.stderr, flush=True)
+if first:
+    time.sleep(30)
+listener = socket.socket()
+listener.bind((host, int(port)))
+listener.listen()
+print("debug1: channel 0: new [port listener]", file=sys.stderr, flush=True)
+time.sleep(30)
+""")
+        script.chmod(0o700)
+        self.enterContext(mock.patch.object(rs, "ssh_binary", return_value=str(script)))
+        self.enterContext(mock.patch.object(rs, "MIN_BACKOFF", 0.05))
+        server = make_server(ssh_host="lab", local_port=free_port())
+        manager = rs.RemoteServerManager(self.tmp_path, source_dir=self.tmp_path, manage_tunnels=False)
+        ready = []
+        tunnel = manager.tunnels[server.id] = rs.Tunnel(server, None, on_connected=lambda: ready.append(tunnel._proc.pid))
+
+        async def main() -> None:
+            try:
+                # Only the deliberately stalled attempt gets the short deadline.
+                with mock.patch.object(rs, "TUNNEL_START_TIMEOUT", 0.6):
+                    tunnel.start()
+                    await until(calls.exists, "first handshake")
+                    first = tunnel._proc.pid
+                    assert manager.tunnel_down_on(server.local_port) is tunnel
+                    await until(lambda: tunnel.status["restarts"], "startup timeout")
+                await until(lambda: bool(ready), "successful retry")
+                assert ready == [tunnel._proc.pid] and first != ready[0]
+                assert tunnel.status["restarts"] == 1
+                assert manager.tunnel_down_on(server.local_port) is None
+                with socket.create_connection(("127.0.0.1", server.local_port), timeout=1):
+                    pass
+            finally:
+                await manager.stop()
+
+        asyncio.run(main())
+
+    def test_a_slow_sky_login_probe_cannot_delay_the_next_connection_attempt(self) -> None:
+        async def main() -> None:
+            retried = asyncio.Event()
+            probes = []
+
+            async def route(_host):
+                if probes:
+                    retried.set()
+                raise OSError("Sky entry unavailable")
+
+            async def diagnose(host):
+                probes.append(host)
+                await asyncio.sleep(30)
+
+            tunnel = rs.Tunnel(make_server(ssh_host="oci@cluster", local_port=free_port()), None)
+            with mock.patch.object(rs, "ssh_route", route), mock.patch.object(rs, "sky_login_reason", diagnose):
+                tunnel._backoff = 0.05
+                tunnel.start()
+                try:
+                    await asyncio.wait_for(retried.wait(), 1)
+                    assert tunnel.status["state"] == "reconnecting"
+                finally:
+                    await tunnel.stop()
+
+        asyncio.run(main())
+
+    def test_a_closed_sky_forward_reconnects_before_diagnosing_a_stale_cluster_entry(self) -> None:
+        script = self.tmp_path / "ssh"
+        calls = self.tmp_path / "calls"
+        script.write_text(f"""#!{sys.executable}
+import socket, sys, time
+from pathlib import Path
+host, port = sys.argv[sys.argv.index("-L") + 1].split(":")[:2]
+listener = socket.socket()
+listener.bind((host, int(port)))
+listener.listen()
+print(f"debug1: Local forwarding listening on {{host}} port {{port}}.", file=sys.stderr)
+print("debug1: channel 0: new port-listener [port listener]", file=sys.stderr, flush=True)
+if not Path({str(calls)!r}).exists():
+    Path({str(calls)!r}).touch()
+    time.sleep(0.15)
+    print("Connection closed by UNKNOWN port 65535", file=sys.stderr)
+    sys.exit(255)
+time.sleep(30)
+""")
+        script.chmod(0o700)
+        self.enterContext(mock.patch.object(rs, "ssh_binary", return_value=str(script)))
+        self.enterContext(mock.patch.object(rs, "MIN_BACKOFF", 0.05))
+        self.enterContext(mock.patch.object(rs, "ssh_route", mock.AsyncMock(return_value=rs.SSHRoute([], "cluster", {}))))
+        login = self.enterContext(mock.patch.object(rs, "sky_login_reason", mock.AsyncMock(return_value=None)))
+        server = make_server(ssh_host="oci@cluster", local_port=free_port())
+        tunnel = rs.Tunnel(server, None)
+
+        async def main() -> None:
+            tunnel.start()
+            try:
+                await asyncio.wait_for(until(lambda: tunnel.status["state"] == "connected"
+                                            and tunnel.status["restarts"] == 1, "reconnected"), 6)
+                login.assert_not_awaited()
+                self.refresh_sky_ssh_entry.assert_not_awaited()
+            finally:
+                await tunnel.stop()
+
+        asyncio.run(main())
+
     def test_a_tunnel_restarts_when_its_ssh_exits_while_a_proxycommand_child_holds_stderr(self) -> None:
         # Seen live 2026-10-13 after a Sky proxy blip: ssh exited, the websocket proxy its ProxyCommand had
         # started lived on with ssh's stderr, and the tunnel never restarted while it still said "connected".
@@ -728,6 +863,7 @@ with socket.socket() as listener:
         children = self.tmp_path / "children"
         script.write_text(f'''#!{sys.executable}
 import subprocess, sys, time
+{SSH_LISTENER}
 # Plays the ProxyCommand's child: it inherits stderr and outlives ssh.
 child = subprocess.Popen(["sleep", "30"])
 with open({str(children)!r}, "a") as out:
@@ -742,7 +878,6 @@ time.sleep(30)
         self.enterContext(mock.patch.object(rs, "ssh_binary", return_value=str(script)))
         # Long enough to observe the state between the exit and the next ssh.
         self.enterContext(mock.patch.object(rs, "MIN_BACKOFF", 0.5))
-        self.enterContext(mock.patch.object(rs, "SETTLE_SECONDS", 0.05))
         server = make_server(ssh_host="lab", local_port=free_port())
         manager = rs.RemoteServerManager(self.tmp_path / "state", source_dir=self.tmp_path, manage_tunnels=False)
         tunnel = manager.tunnels[server.id] = rs.Tunnel(server, None)
@@ -920,12 +1055,12 @@ except OSError:
     print("Could not request local forwarding.", file=sys.stderr)
     sys.exit(255)
 listener.listen()
+{SSH_LISTENER}
 time.sleep(30)
 ''')
         script.chmod(0o700)
         self.enterContext(mock.patch.object(rs, "ssh_binary", return_value=str(script)))
         self.enterContext(mock.patch.object(rs, "MIN_BACKOFF", 0.2))
-        self.enterContext(mock.patch.object(rs, "SETTLE_SECONDS", 0.05))
         received = 0
 
         async def answer_401(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -1944,7 +2079,7 @@ else:
         asyncio.run(main())
 
     def test_a_relaunched_cluster_gets_a_new_sky_ssh_entry_from_its_tunnel_and_its_deploy(self) -> None:
-        # A stale entry ends ssh with "UNKNOWN port 65535" after SETTLE_SECONDS, when the tunnel already counted as connected.
+        # A stale entry closes the proxy before it has forwarded a port.
         self.enterContext(mock.patch.object(rs, "sky_login_reason", mock.AsyncMock(return_value=None)))
         refresh = self.refresh_sky_ssh_entry
         script = self.tmp_path / "ssh"
@@ -1956,7 +2091,6 @@ sys.exit(255)
 """)
         script.chmod(0o700)
         self.enterContext(mock.patch.object(rs, "ssh_binary", return_value=str(script)))
-        self.enterContext(mock.patch.object(rs, "SETTLE_SECONDS", 0.05))
         self.enterContext(mock.patch.object(rs, "ssh_route", mock.AsyncMock(return_value=rs.SSHRoute([], "sky-cluster", {}))))
         tunnel = rs.Tunnel(make_server(ssh_host="oci@sky-cluster", local_port=free_port()), None)
 
@@ -2017,7 +2151,7 @@ sys.exit(255)
             return rs.SKY_LOGIN_ERROR
 
         sky_login_reason = self.enterContext(mock.patch.object(rs, "sky_login_reason", mock.AsyncMock(side_effect=expired)))
-        # Sky's proxy refuses an expired login only after the tunnel already counted as connected.
+        # A slow handshake can still end in a login refusal.
         script = self.tmp_path / "ssh"
         script.write_text(f"""#!{sys.executable}
 import sys, time
@@ -2027,7 +2161,6 @@ sys.exit(255)
 """)
         script.chmod(0o700)
         self.enterContext(mock.patch.object(rs, "ssh_binary", return_value=str(script)))
-        self.enterContext(mock.patch.object(rs, "SETTLE_SECONDS", 0.05))
         route = self.enterContext(mock.patch.object(rs, "ssh_route", mock.AsyncMock(return_value=rs.SSHRoute([], "sky-cluster", {}))))
         tunnel = rs.Tunnel(make_server(ssh_host="oci@sky-cluster", local_port=free_port()), None)
 
@@ -2063,11 +2196,11 @@ sys.exit(255)
         refresh_entry = self.enterContext(mock.patch.object(rs, "refresh_sky_ssh_entry", mock.AsyncMock()))
         self.enterContext(mock.patch.object(rs, "ssh_route", mock.AsyncMock(return_value=rs.SSHRoute([], "sky-cluster", {}))))
         self.enterContext(mock.patch.object(rs, "MIN_BACKOFF", 0.2))
-        self.enterContext(mock.patch.object(rs, "SETTLE_SECONDS", 0.05))
         script = self.tmp_path / "ssh"
         children = self.tmp_path / "children"
         script.write_text(f"""#!{sys.executable}
 import subprocess, sys, time
+{SSH_LISTENER}
 child = subprocess.Popen(["sleep", "30"])
 with open({str(children)!r}, "a") as out:
     out.write(f"{{child.pid}}\\n")
@@ -2123,6 +2256,33 @@ time.sleep(30)
         self.enterContext(mock.patch.object(rs, "resolved_proxy_command", mock.AsyncMock(return_value="aws ssm start-session")))
         with self.assertRaisesRegex(OSError, "aws-cluster is an AWS cluster; use aws@aws-cluster"):
             asyncio.run(rs.ssh_route("oci@aws-cluster"))
+
+    def test_cluster_alias_preserves_the_verified_host_key_and_keeps_both_hops_isolated(self) -> None:
+        # A cluster carrier ends on 127.0.0.1. ssh must check the named host, never a shared loopback key.
+        config = self.tmp_path / "cluster"
+        config.write_text("Host cluster\n  HostName 127.0.0.1\n  User root\n"
+                          "  StrictHostKeyChecking yes\n  HostKeyAlias head-1\n"
+                          "  UserKnownHostsFile /tmp/known-hosts\n  ProxyCommand ssh -W %h:%p inner\n")
+        read = rs.resolved_ssh_options
+
+        async def resolve(host, config_file=None):
+            return await read(host, config_file or config)
+
+        async def main():
+            with mock.patch.object(rs, "resolved_ssh_options", resolve):
+                route = await rs.ssh_route("oci@cluster")
+                content = await rs.ssh_alias_content("lab", "oci@cluster", route)
+            alias = self.tmp_path / "lab"
+            alias.write_text(content)
+            opts = await read("lab", alias)
+            assert opts["hostkeyalias"] == ["head-1"]
+            assert opts["stricthostkeychecking"][0] in ("true", "yes")
+            assert opts["userknownhostsfile"] == ["/tmp/known-hosts"]
+            assert opts.get("controlpath", ["none"]) == ["none"]
+            assert opts["serveraliveinterval"] == ["10"]
+            assert "ssh -S none -o ControlMaster=no -o ControlPath=none" in opts["proxycommand"][0]
+
+        asyncio.run(main())
 
     def test_ssh_alias_takes_the_route_of_each_host_notation(self) -> None:
         self.fake_osmo()
@@ -2189,6 +2349,7 @@ time.sleep(30)
         script.write_text(f"""#!{sys.executable}
 import sys, time
 if "-N" in sys.argv:
+{textwrap.indent(SSH_LISTENER, '    ')}
     time.sleep(30)
 """)
         script.chmod(0o700)
@@ -2557,13 +2718,13 @@ import json, sys, time
 with open({str(calls)!r}, "a") as out:
     out.write(json.dumps(sys.argv[1:]) + "\\n")
 if "-N" in sys.argv:
+{textwrap.indent(SSH_LISTENER, '    ')}
     time.sleep(30)
 """)
         script.chmod(0o700)
         self.enterContext(mock.patch.object(rs, "ssh_binary", return_value=str(script)))
         self.enterContext(mock.patch.object(rs, "isolated_proxy_args", mock.AsyncMock(return_value=["-o", "ProxyCommand=x"])))
         self.enterContext(mock.patch.dict(os.environ, {"AGENTSDOCK_OCI_TUNNEL_SSH_ARGS": "-R 12052:git.example:12051 -o ExitOnForwardFailure=no"}))
-        self.enterContext(mock.patch.object(rs, "SETTLE_SECONDS", 0.05))
         oci_port = free_port()
         manager = rs.RemoteServerManager(self.tmp_path / "state", source_dir=self.tmp_path)
         rs.save_registry(manager.path, [
@@ -2607,11 +2768,11 @@ if "-N" in sys.argv:
 import json, sys, time
 with open({str(calls)!r}, "a") as out:
     out.write(json.dumps(sys.argv[1:]) + "\\n")
+{SSH_LISTENER}
 time.sleep(30)
 """)
         script.chmod(0o700)
         self.enterContext(mock.patch.object(rs, "ssh_binary", return_value=str(script)))
-        self.enterContext(mock.patch.object(rs, "SETTLE_SECONDS", 0.05))
         manager = rs.RemoteServerManager(self.tmp_path / "state", source_dir=self.tmp_path)
         running_port = free_port()
         rs.save_registry(manager.path, [

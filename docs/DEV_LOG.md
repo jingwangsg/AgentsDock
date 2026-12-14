@@ -1,5 +1,11 @@
 # Public development log
 
+## 2026-12-14 — SSH tunnel recovery
+
+- Managed tunnels verify that OpenSSH created the local listener, retry stalled starts and reconnect after a drop without waiting for Sky diagnostics. Closing TCP connections no longer cause the manager to change saved ports on restart.
+- The local Rust hub's SSH worker refreshes managed cluster aliases on reconnect. OCI aliases preserve host key names and isolate both SSH hops when several servers share a loopback address.
+- An offscreen macOS build 201 opened chats through a real OpenSSH tunnel to an isolated Rust server. After each of two forced disconnects, the app opened a different chat with the expected title and last message. Separate tests exercised a silent network interruption and verified server identity after reconnection.
+
 ## 2026-12-14 — Restore Goal controls on macOS and Android
 
 - Codex chats retain the Goal button when the server supports goals but has disabled them. The editor offers the server setting to authorized clients. Older Rust servers that omit the configuration flag work again. An explicit read-only response still prevents changes.

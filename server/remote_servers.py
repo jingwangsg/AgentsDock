@@ -82,7 +82,6 @@ MIN_BACKOFF = 2.0
 # for half a minute after ssh was already back.
 MAX_BACKOFF = 10.0
 REVIVE_INTERVAL = 120.0
-SETTLE_SECONDS = 3.0
 SSH_FORWARD_PROBE_INTERVAL = 10.0
 # Measured through an osmo exec relay: 20-40 s to open an ssh session, then 3-8 s per request
 # (0.09 s on the host itself). A deploy waits DEPLOY_HEALTH_WAIT_SECONDS for the tunnel and a fresh server.
@@ -196,6 +195,8 @@ SSH_BATCH_OPTIONS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "St
 # Measured 2026-12-08: covers SkyPilot OCI pod-proxy sessions (hedged at 12 s for fast
 # recovery on bimodal stalls while still fitting 30-45 s cluster-wide congestion).
 SLOW_PROXY_CONNECT_TIMEOUT = 60
+# ConnectTimeout does not bound the authentication phase or a wedged proxy after key exchange.
+TUNNEL_START_TIMEOUT = SLOW_PROXY_CONNECT_TIMEOUT + 10
 
 
 def validate_ssh_host(value: str) -> str:
@@ -1242,7 +1243,7 @@ async def ssh_route(ssh_host: str) -> SSHRoute:
 SSH_ALIAS_OPTIONS = [
     ("hostname", "HostName"), ("user", "User"), ("port", "Port"), ("identityfile", "IdentityFile"),
     ("identitiesonly", "IdentitiesOnly"), ("forwardagent", "ForwardAgent"), ("stricthostkeychecking", "StrictHostKeyChecking"),
-    ("userknownhostsfile", "UserKnownHostsFile"), ("globalknownhostsfile", "GlobalKnownHostsFile"), ("setenv", "SetEnv"),
+    ("hostkeyalias", "HostKeyAlias"), ("userknownhostsfile", "UserKnownHostsFile"), ("globalknownhostsfile", "GlobalKnownHostsFile"), ("setenv", "SetEnv"),
     ("serveraliveinterval", "ServerAliveInterval"), ("proxyjump", "ProxyJump"), ("proxycommand", "ProxyCommand"),
 ]
 
@@ -1263,6 +1264,11 @@ async def ssh_alias_content(name: str, ssh_host: str, route: SSHRoute) -> str:
                 lines.append(f"  {key} {value}")
     else:  # oci@ or aws@ (_keep_ssh_alias writes no alias for a plain host): Sky's entry, as ssh -G resolves it
         resolved = await resolved_ssh_options(route.destination)
+        if ssh_host.startswith("oci@"):
+            # Distinct cluster heads can all resolve to the same user@127.0.0.1:22.
+            lines += ["  ControlMaster no", "  ControlPath none"]
+            if resolved.get("serveraliveinterval", ["0"]) == ["0"]:
+                lines += ["  ServerAliveInterval 10", "  ServerAliveCountMax 3"]
         for key, option in SSH_ALIAS_OPTIONS:
             for value in resolved.get(key, []):
                 # ssh -G prints StrictHostKeyChecking as true/false; the config file wants yes/no.
@@ -1270,7 +1276,9 @@ async def ssh_alias_content(name: str, ssh_host: str, route: SSHRoute) -> str:
                 if value == "none" or (key == "serveraliveinterval" and value == "0"):
                     continue
                 if key == "proxycommand":
-                    value = rewrite_sky_ws_proxy_command(value)
+                    # Keep the same inner SSH isolation as the tunnel, even for interactive logins.
+                    value = next((opt.removeprefix("ProxyCommand=") for opt in route.options
+                                  if opt.startswith("ProxyCommand=")), value)
                     # Sky's proxy needs the environment the hub's route sets: Sky's CA bundle, and for aws@ the
                     # STS session, relayed again when it nears its end. This file's __main__ sets it up and runs
                     # the command; ssh still expands the command's % tokens.
@@ -1340,6 +1348,8 @@ def next_backoff(current: float) -> float:
 
 def local_port_free(port: int) -> bool:
     with socket.socket() as probe:
+        # Match OpenSSH's bind. A closing connection in TIME_WAIT must not move a saved port on restart.
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             probe.bind(("127.0.0.1", port))
         except OSError:
@@ -1562,8 +1572,7 @@ class Tunnel:
                     # ssh binds its -L port only after the full connect, and a taken port then ends it
                     # (ExitOnForwardFailure). Failing here costs no connection and keeps the tunnel down
                     # (see RemoteServerManager.tunnel_down_on), so no remote's token goes to whoever holds
-                    # the port. With SO_REUSEADDR, as ssh binds and unlike local_port_free, connections
-                    # left in TIME_WAIT on the port do not make it taken.
+                    # the port. Match ssh's SO_REUSEADDR here as in local_port_free.
                     with socket.socket() as probe:
                         probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                         try:
@@ -1574,7 +1583,7 @@ class Tunnel:
                     # which ssh compresses well; the bulk tunnel carries file bodies, mostly already compressed.
                     args = tunnel_args(
                         route.destination, self.server.local_port, self.server.remote_port,
-                        compress=self.role in ("main", "stream", "surface"),
+                        compress=self.role in ("main", "stream", "surface"), verbose=True,
                         reverse_forward=self.reverse_forward if self.role == "main" else None,
                     )
                     # Site forwards the cluster's chats need, e.g. a git server that only this
@@ -1592,46 +1601,59 @@ class Tunnel:
                 )
             except (OSError, asyncio.TimeoutError) as exc:
                 # With Sky's login expired, ssh_route fails as "Sky has no ssh entry for …" or in the aws@ relay.
-                reason = f"could not start ssh: {await sky_login_reason(self.server.ssh_host) or exc}"
+                retry_at = time.monotonic() + self._backoff
+                diagnosis = None
+                with suppress(asyncio.TimeoutError):
+                    diagnosis = await asyncio.wait_for(sky_login_reason(self.server.ssh_host), self._backoff)
+                reason = f"could not start ssh: {diagnosis or exc}"
                 # Logged only when the reason changes: a taken port or an ended OSMO workflow fails here on every retry.
                 if reason != self.status["last_error"]:
                     logger.warning("ssh tunnel %s %s", self.label, reason)
                 self._mark_reconnecting(reason)
-                await asyncio.sleep(self._backoff)
+                await asyncio.sleep(max(0, retry_at - time.monotonic()))
                 self._backoff = next_backoff(self._backoff)
                 continue
             self._proc = proc
             tell_group_killer(f"+{proc.pid}")
             logger.info("ssh tunnel %s started (pid %d)", self.label, proc.pid)
-            # The forward is established quickly; a process that survives the
-            # connect window counts as connected and resets the backoff.
-            settle = (None if isinstance(self.server, SSHForward)
-                      else asyncio.get_running_loop().call_later(SETTLE_SECONDS, self._mark_connected, proc))
+            deadline = time.monotonic() + TUNNEL_START_TIMEOUT
             tail = ""
 
             async def read_stderr() -> None:
                 nonlocal tail
                 assert proc.stderr is not None
+                binding = False
                 async for raw in proc.stderr:
-                    line = raw.decode("utf-8", "replace")
-                    tail = (tail + line)[-4000:]
-                    if isinstance(self.server, SSHForward) and (
-                        f"Local forwarding listening on 127.0.0.1 port {self.server.local_port}." in line
+                    line = raw.decode("utf-8", "replace").strip()
+                    # OpenSSH prints "listening" before bind(), even on EADDRINUSE. Only the
+                    # matching new listener proves ownership, especially with optional -R forwards.
+                    if line.startswith("debug1: Local forwarding listening on "):
+                        binding = line == f"debug1: Local forwarding listening on 127.0.0.1 port {self.server.local_port}."
+                    elif binding and line.startswith("debug1: channel ") and (
+                        ": new port-listener" in line or ": new [port listener]" in line
                     ):
+                        binding = False
                         self._mark_connected(proc)
+                    elif binding and line.startswith(("bind [", "channel_setup_fwd_listener_tcpip: cannot listen")):
+                        tail = line
+                        kill_process_group(proc)
+                        return
+                    # Debug output can contain the proxy command. Never expose it in tunnel status.
+                    if line.startswith(("debug1:", "debug2:", "debug3:", "Authenticated to ", "Transferred:", "Bytes per second:")):
+                        continue
+                    tail = (tail + line + "\n")[-4000:]
                     if needs_revive(line):
                         self._schedule_revive()
 
             reader = asyncio.create_task(read_stderr(), name=f"ssh-tunnel-stderr:{self.label}")
-            self._auth_channel = None
-            if self._issue_provider_grant and isinstance(self.server, RemoteServer) and self.role == "main" and self.server.provider_auth_key:
-                self._auth_channel = asyncio.create_task(self._serve_provider_auth(route))
-
             try:
                 # Poll the exit status, which is set as soon as ssh exits. stderr's EOF, which proc.wait()
                 # also waits for, comes only when every holder of the pipe has exited, and a ProxyCommand
                 # child can outlive ssh.
                 while proc.returncode is None:
+                    if self.status["state"] != "connected" and time.monotonic() >= deadline:
+                        tail = f"ssh did not open local port {self.server.local_port} within {TUNNEL_START_TIMEOUT:g}s"
+                        kill_process_group(proc)
                     await asyncio.sleep(1)
                 if self.server.ssh_host.startswith("oci@"):
                     # Sky's websocket proxy holds no remote SSM session and may never exit on its own;
@@ -1652,8 +1674,6 @@ class Tunnel:
                     await asyncio.gather(self._auth_channel, return_exceptions=True)
                     self._auth_channel = None
             code = proc.returncode
-            if settle is not None:
-                settle.cancel()
             if self._monitor_task is not None:
                 self._monitor_task.cancel()
                 await asyncio.gather(self._monitor_task, return_exceptions=True)
@@ -1661,19 +1681,21 @@ class Tunnel:
             self._proc = None
             if self._stopped:
                 return
+            connected = self.status["state"] == "connected"
             self._mark_reconnecting(last_line(tail) or f"ssh exited ({code})")
-            # An expired Sky login or a relaunched Sky pod ends ssh with "Connection closed by UNKNOWN
-            # port 65535", and only after SETTLE_SECONDS, when the tunnel already counted as connected.
-            # Exits on an already-authenticated tunnel (such as Broken pipe) skip the slow `sky api info`
-            # probe and restart immediately. The tunnel is marked down first: while Sky answers, no
-            # request may go to its free local port.
-            if "port 65535" in self.status["last_error"]:
-                if self.server.ssh_host.startswith("oci@") and (sky_reason := await sky_login_reason(self.server.ssh_host)):
-                    self.status = {**self.status, "last_error": sky_reason}
-                else:
-                    await refresh_sky_ssh_entry(self.server.ssh_host)
-            logger.warning("ssh tunnel %s exited; restarting in %.0fs: %s", self.label, self._backoff, self.status["last_error"])
-            await asyncio.sleep(self._backoff)
+            # A dropped working connection gets a fresh attempt before any Sky CLI diagnostics.
+            # Keep shared probes running, but never let a 90 s listing hold up the next retry.
+            retry_at = time.monotonic() + self._backoff
+            if not connected and "port 65535" in self.status["last_error"]:
+                with suppress(asyncio.TimeoutError):
+                    reason = await asyncio.wait_for(sky_login_reason(self.server.ssh_host), self._backoff)
+                    if reason:
+                        self.status = {**self.status, "last_error": reason}
+                    else:
+                        await asyncio.wait_for(refresh_sky_ssh_entry(self.server.ssh_host), max(0, retry_at - time.monotonic()))
+            delay = max(0, retry_at - time.monotonic())
+            logger.warning("ssh tunnel %s exited; restarting in %.0fs: %s", self.label, delay, self.status["last_error"])
+            await asyncio.sleep(delay)
             self._backoff = next_backoff(self._backoff)
 
     async def _serve_provider_auth(self, route: SSHRoute) -> None:
@@ -1766,6 +1788,9 @@ class Tunnel:
         if self._proc is proc and proc.returncode is None:
             self.status = {**self.status, "state": "connected", "last_error": None}
             self._backoff = MIN_BACKOFF
+            if self._issue_provider_grant and isinstance(self.server, RemoteServer) and self.role == "main" and self.server.provider_auth_key:
+                assert self._route is not None
+                self._auth_channel = asyncio.create_task(self._serve_provider_auth(self._route))
             if self._on_connected is not None:
                 self._on_connected()
             if self._site_args and (self._git_task is None or self._git_task.done()):
@@ -2622,7 +2647,7 @@ class RemoteServerManager:
         return dict(tunnel.status) if tunnel else None
 
     def tunnel_down_on(self, port: int | None) -> Tunnel | None:
-        """The tunnel on this local port from its ssh's exit or failed start until the next ssh starts.
+        """Refuse the port until ssh owns its listener and as soon as ssh exits.
 
         No ssh holds the port then, so a listener there is another process: no request carrying a
         remote's token may go to it.
@@ -2631,7 +2656,9 @@ class RemoteServerManager:
         tunnels = [*self.tunnels.values(), *self.bulk_tunnels.values(), *self.stream_tunnels.values(), *self.surface_tunnels.values()]
         return next((tunnel for tunnel in tunnels if tunnel.server.local_port == port and (
             # An exited ssh stays in _proc while its ProxyCommand children get time to exit by themselves.
-            tunnel._proc.returncode is not None if tunnel._proc is not None else tunnel.status["state"] == "reconnecting")), None)
+            tunnel.status["state"] == "reconnecting"
+            or (tunnel._task is not None and tunnel.status["state"] != "connected")
+            or (tunnel._proc is not None and tunnel._proc.returncode is not None))), None)
 
     async def _refuse_down_tunnel(self, request: httpx.Request) -> None:
         # Every user of these clients (the proxy, health probes, CLI updates, the cross-server mail relay)
