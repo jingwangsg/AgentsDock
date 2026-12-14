@@ -1,5 +1,12 @@
 # Public development log
 
+## 2026-12-14 — Goal status on macOS 203 and Android 210
+
+- The clients show “Goal saved · Not running” when the server has an active goal but the thread and chat are idle. The Mac client keeps queued follow-ups until it receives a confirmed native goal steer. The Android build also corrects the draggable list patch context and its lockfile checksum.
+- Built the private Apple silicon installer from `7736df25` and the Android arm64 sideload APK from `87bcc92a`. The later commit changes only the Mac client. The Mac app is ad hoc signed and its installer is unsigned and unnotarized. Android retains the build 209 signing certificate.
+- Reproduced the misleading status with macOS 202 and Android 209 against isolated older Rust servers. The new builds showed the idle state for the same chats. Android retained its connection across the upgrade. Against isolated Rust servers with native Goal support, both clients resumed a goal and displayed the completed result and native counters. The Mac test used offscreen WKWebView and the Android test used an emulator.
+- Both type checks, targeted Goal, queue, localization and Android package tests passed. The Mac package passed startup, reopen and failure checks. Both packages were uploaded to private storage, downloaded and matched byte for byte. Native goal execution requires the server update. No production service was restarted or deployed as part of this build.
+
 ## 2026-12-14 — Antigravity requests through Vertex AI
 
 - Rust and Python servers now send Gemini generation and token counts to the NVIDIA Inference Hub Vertex AI endpoint. The CLI and peer gateways keep their existing local routes. Servers that connect directly to Inference Hub need the update.
