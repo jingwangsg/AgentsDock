@@ -259,8 +259,8 @@ struct MediaSource {
 
 struct MediaWindow {
     source: MediaSource,
-    first: u64,
-    last: u64,
+    // None is a whole-file GET, never interchangeable with a 206 response.
+    range: Option<(u64, u64)>,
     data: tokio::sync::Mutex<Option<(HeaderMap, Bytes, u64)>>,
 }
 
@@ -2657,28 +2657,29 @@ impl DesktopHostState {
         self.request_profile_media(&profile, method, path, range_header).await
     }
 
-    pub(crate) async fn session_file_range(
+    pub(crate) async fn session_file_media(
         &self,
         profile_id: &str,
         generation: &str,
         path: &str,
-        range: &str,
+        range: Option<&str>,
     ) -> Result<(u16, HeaderMap, Bytes)> {
         // WebKit reads MP4 atoms in serial 2–8 byte requests. Keep thumbnail probes small;
         // only read a playback-sized window once the player asks for actual frame data.
         const MAX_PROBE_REQUEST: u64 = 4096;
         const PROBE_BYTES: u64 = 64 * 1024;
         const PLAYBACK_BYTES: u64 = 2 * 1024 * 1024;
-        const MAX_WINDOWS: usize = 32;
+        const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
+        const CACHE_BYTES: u64 = 64 * 1024 * 1024;
         let profile = self.bound_profile(profile_id)?;
-        let closed = range.strip_prefix("bytes=")
+        let closed = range.and_then(|r| r.strip_prefix("bytes="))
             .and_then(|spec| spec.split_once('-'))
             .filter(|(a, b)| a.bytes().chain(b.bytes()).all(|c| c.is_ascii_digit()))
             .and_then(|(a, b)| Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?)))
             .filter(|&(a, b)| b >= a && b - a < PLAYBACK_BYTES);
-        let Some((start, end)) = closed else {
-            return self.request_profile_media(&profile, reqwest::Method::GET, path, Some(range)).await;
-        };
+        if range.is_some() && closed.is_none() {
+            return self.request_profile_media(&profile, reqwest::Method::GET, path, range).await;
+        }
 
         // Mirrored profiles can inherit new Hub credentials without changing generation.
         let source = MediaSource {
@@ -2692,45 +2693,61 @@ impl DesktopHostState {
         // Reserve the window before I/O so the thumbnail and dialog share one fetch.
         let window = {
             let mut windows = self.media_windows.lock();
-            let hit = windows.iter().position(|w| w.source == source && w.first <= start && end <= w.last);
+            let hit = windows.iter().position(|w| w.source == source && match (w.range, closed) {
+                (None, None) => true,
+                (Some((first, last)), Some((start, end))) => first <= start && end <= last,
+                _ => false,
+            });
             let window = match hit {
                 Some(index) => windows.remove(index).unwrap(),
-                None => {
-                    let size = if end - start < MAX_PROBE_REQUEST { PROBE_BYTES } else { PLAYBACK_BYTES };
-                    Arc::new(MediaWindow {
-                        source,
-                        first: start,
-                        last: start.saturating_add(size - 1),
-                        data: tokio::sync::Mutex::new(None),
-                    })
-                }
+                None => Arc::new(MediaWindow {
+                    source,
+                    range: closed.map(|(start, end)| {
+                        let size = if end - start < MAX_PROBE_REQUEST { PROBE_BYTES } else { PLAYBACK_BYTES };
+                        (start, start.saturating_add(size - 1))
+                    }),
+                    data: tokio::sync::Mutex::new(None),
+                }),
             };
             windows.push_front(window.clone());
-            windows.truncate(MAX_WINDOWS);
+            // Charge in-flight entries too, retaining at most the previous 32 range windows.
+            let mut reserved = 0;
+            windows.retain(|w| {
+                reserved += if w.range.is_some() { PLAYBACK_BYTES } else { MAX_FILE_BYTES };
+                reserved <= CACHE_BYTES
+            });
             window
         };
         let mut data = window.data.lock().await;
         let (mut headers, bytes, total) = if let Some(cached) = data.as_ref() {
             cached.clone()
         } else {
-            let expanded = format!("bytes={}-{}", window.first, window.last);
-            let (status, headers, bytes) = self.request_profile_media(&profile, reqwest::Method::GET, path, Some(&expanded)).await?;
-            if status != 206 {
-                return Ok((status, headers, bytes));
-            }
-            let content_range = headers.get("content-range").context("Missing media range")?.to_str()?;
-            let total = content_range.split_once('/').context("Missing media size")?.1.parse::<u64>()?;
-            let last = window.last.min(total.saturating_sub(1));
-            if total <= window.first || content_range != format!("bytes {}-{last}/{total}", window.first)
-                || bytes.len() as u64 != last - window.first + 1
-            {
-                return Err(anyhow!("Inconsistent media range"));
-            }
-            let policy = headers.get("cache-control").and_then(|v| v.to_str().ok()).unwrap_or("");
-            let mut directives = policy.split(',').map(str::trim);
-            if directives.clone().any(|d| d.eq_ignore_ascii_case("immutable"))
-                && !directives.any(|d| d.eq_ignore_ascii_case("no-store") || d.eq_ignore_ascii_case("no-cache"))
-            {
+            let expanded = window.range.map(|(first, last)| format!("bytes={first}-{last}"));
+            let (status, headers, bytes) = self.request_profile_media(&profile, reqwest::Method::GET, path, expanded.as_deref()).await?;
+            let total = match (window.range, status) {
+                (None, 200) if !headers.contains_key("content-range") => bytes.len() as u64,
+                (Some((first, last)), 206) => {
+                    let content_range = headers.get("content-range").context("Missing media range")?.to_str()?;
+                    let total = content_range.split_once('/').context("Missing media size")?.1.parse::<u64>()?;
+                    let last = last.min(total.saturating_sub(1));
+                    if total <= first || content_range != format!("bytes {first}-{last}/{total}")
+                        || bytes.len() as u64 != last - first + 1
+                    {
+                        return Err(anyhow!("Inconsistent media range"));
+                    }
+                    total
+                }
+                _ => return Ok((status, headers, bytes)),
+            };
+            let mut immutable = false;
+            let allowed = headers.get_all("cache-control").iter()
+                .flat_map(|value| value.to_str().unwrap_or("no-store").split(','))
+                .all(|directive| {
+                    let name = directive.split('=').next().unwrap_or("").trim();
+                    immutable |= name.eq_ignore_ascii_case("immutable");
+                    !name.eq_ignore_ascii_case("no-store") && !name.eq_ignore_ascii_case("no-cache")
+                });
+            if allowed && immutable && bytes.len() as u64 <= MAX_FILE_BYTES {
                 *data = Some((headers.clone(), bytes.clone(), total));
             }
             (headers, bytes, total)
@@ -2738,13 +2755,16 @@ impl DesktopHostState {
         if !self.endpoint_matches(&profile) {
             return Err(anyhow!("Media server changed"));
         }
+        let (Some((start, end)), Some((first, _))) = (closed, window.range) else {
+            return Ok((200, headers, bytes));
+        };
         if start >= total {
             headers.insert("content-range", format!("bytes */{total}").parse()?);
             headers.insert("content-length", HeaderValue::from_static("0"));
             return Ok((416, headers, Bytes::new()));
         }
         let end = end.min(total - 1);
-        let part = bytes.slice((start - window.first) as usize..=(end - window.first) as usize);
+        let part = bytes.slice((start - first) as usize..=(end - first) as usize);
         headers.insert("content-range", format!("bytes {start}-{end}/{total}").parse()?);
         headers.insert("content-length", part.len().into());
         Ok((206, headers, part))
@@ -2783,9 +2803,9 @@ impl DesktopHostState {
             if key == "content-length" && has_content_encoding {
                 continue;
             }
-            if let Some(v) = resp.headers().get(key) {
+            for v in resp.headers().get_all(key) {
                 if let (Ok(hn), Ok(hv)) = (HeaderName::from_bytes(key.as_bytes()), HeaderValue::from_bytes(v.as_bytes())) {
-                    out_headers.insert(hn, hv);
+                    out_headers.append(hn, hv);
                 }
             }
         }

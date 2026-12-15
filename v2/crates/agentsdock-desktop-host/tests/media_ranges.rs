@@ -1,4 +1,4 @@
-use agentsdock_desktop_host::start_async;
+use agentsdock_desktop_host::{ipc::dispatch_ipc, start_async};
 use agentsdock_server_rs::files_api::serve_file_path;
 use axum::extract::Path;
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
@@ -162,6 +162,102 @@ async fn webkit_video_probes_share_bounded_reads_without_changing_range_response
         .unwrap();
     assert_range(get(clip, "bytes=0-1").await.unwrap(), &file, 0, 1).await;
     assert_eq!(reads.lock().len(), 4, "profile edits must evict earlier media");
+    shutdown.send(()).unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn attachment_previews_share_complete_reads_and_bound_text_without_caching_live_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sample");
+    let text_limit = 2 * 1024 * 1024;
+    std::fs::write(&path, vec![b'x'; text_limit + 40]).unwrap();
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let captured = reads.clone();
+    let hub = Router::new().route(
+        "/api/sessions/:sid/files/:fid",
+        get(
+            move |Path((sid, fid)): Path<(String, String)>, method: Method, headers: HeaderMap| {
+                let path = path.clone();
+                let captured = captured.clone();
+                async move {
+                    if headers[header::AUTHORIZATION] != "Bearer test" {
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    captured.lock().push((fid.clone(), headers.get(header::RANGE).cloned()));
+                    if sid != "chat" {
+                        return StatusCode::NOT_FOUND.into_response();
+                    }
+                    let mut response = serve_file_path(
+                        &path,
+                        &fid,
+                        if fid.ends_with(".pdf") { "application/pdf" } else { "image/png" },
+                        &headers,
+                        method == Method::HEAD,
+                        fid != "mutable",
+                    )
+                    .await;
+                    if fid == "private" {
+                        response.headers_mut().append(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                    }
+                    response
+                }
+            },
+        ),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, hub).await.unwrap() });
+    let (port, token, state, shutdown) = start_async(
+        dir.path().join("profile"),
+        dir.path().join("renderer"),
+        Some(format!("http://{addr}")),
+        Some("test".into()),
+    )
+    .await
+    .unwrap();
+    let pid = state.active_profile_id();
+    let base = format!("http://127.0.0.1:{port}/__bridge/media/file/{pid}");
+    let client = reqwest::Client::new();
+    let get = |suffix: &str| {
+        client
+            .get(format!("{base}/{suffix}"))
+            .header("X-AgentsDock-Bridge-Token", &token)
+            .send()
+    };
+    let image = "1/chat/plot.png";
+    let (tile, dialog) = tokio::join!(get(image), get(image));
+    for response in [tile, dialog, get(image).await] {
+        let response = response.unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "image/png");
+        assert_eq!(response.bytes().await.unwrap().len(), text_limit + 40);
+    }
+    assert_eq!(reads.lock().len(), 1, "one GET for grid, dialog and reopen");
+    for _ in 0..2 {
+        assert_eq!(get("1/chat/report.pdf").await.unwrap().status(), 200);
+    }
+    assert_eq!(reads.lock().len(), 2);
+    assert_eq!(get("1/other/plot.png").await.unwrap().status(), 404);
+    assert_eq!(get("2/chat/plot.png").await.unwrap().status(), 200);
+    assert_eq!(client.get(format!("{base}/{image}")).send().await.unwrap().status(), 401);
+    for id in ["private", "mutable"] {
+        for _ in 0..2 {
+            assert_eq!(get(&format!("1/chat/{id}")).await.unwrap().status(), 200);
+        }
+    }
+    assert_eq!(reads.lock().len(), 8, "isolate chats, generations and non-cacheable files");
+    reads.lock().clear();
+    let args = [json!("chat"), json!({"id": "log", "filename": "log.txt", "size": text_limit + 40})];
+    for _ in 0..2 {
+        let preview = dispatch_ipc(&state, "files:read-text", &args).await.unwrap();
+        assert_eq!(preview["size"], text_limit + 40);
+        assert_eq!(preview["content"].as_str().unwrap().len(), text_limit);
+        assert_eq!(preview["truncated"], true);
+    }
+    assert_eq!(*reads.lock(), vec![("log".to_owned(), Some(HeaderValue::from_static("bytes=0-2097151")))]);
+    state.upsert_profile(Some(&pid), &json!({"accessToken": "rotated"}), false).unwrap();
+    assert_eq!(get(image).await.unwrap().status(), 401);
     shutdown.send(()).unwrap();
     server.abort();
 }

@@ -2523,7 +2523,7 @@ describe('timeline pin state', () => {
     expect(writeClipboard).toHaveBeenCalledWith('First update\n\nFinal update')
   })
 
-  it('renders a generic-MIME PNG inside its user message bubble', () => {
+  it('renders a generic-MIME PNG inside its user message bubble', async () => {
     const event: Event = {
       id: 'event-user', session_id: 'chat-1', seq: 1, type: 'turn_started',
       ts: '2026-07-10T14:29:00Z', prompt: 'What is this?', file_ids: ['input-image']
@@ -2539,7 +2539,8 @@ describe('timeline pin state', () => {
     const surface = container.querySelector('.message-row.user .message-surface')
 
     expect(surface).not.toBeNull()
-    expect(within(surface as HTMLElement).getByRole('img', { name: 'question.png' })).toHaveAttribute('src', 'agentsdock-media://file/input-image')
+    const image = within(surface as HTMLElement).getByRole('img', { name: 'question.png' })
+    await waitFor(() => expect(image).toHaveAttribute('src', 'agentsdock-media://file/input-image'))
   })
 
   it('shows the omission marker for an oversized tool result', () => {

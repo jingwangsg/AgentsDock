@@ -1,7 +1,7 @@
 // Localized display strings use semantic catalog keys.
 import { t } from '@shared/i18n'
 import { useLocale } from '../lib/i18n'
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import * as Dialog from '@radix-ui/react-dialog'
 import { Check, ChevronLeft, ChevronRight, Copy, Download, ExternalLink, File, FileCode2, FolderOpen, Frame, Maximize2, Pin, Play, Search, X } from 'lucide-react'
 import { agentFileCanvasName } from '@shared/canvas'
@@ -127,7 +127,7 @@ const MediaTile = memo(function MediaTile({ file, sessionId, profileScope, works
       className={`media-tile ${media ? 'has-preview' : 'file-only'}`}
     >
       <button type="button" className="media-preview" onClick={media ? onPreview : () => runMediaAction(window.agentsDock.files.open(sessionId, file))}>
-        {type.startsWith('image/') ? <img src={source} alt={file.title || file.filename} loading="lazy" draggable={false} />
+        {type.startsWith('image/') ? <LazyImageThumbnail source={source} size={file.size} alt={file.title || file.filename} />
           : type.startsWith('video/') && source ? <><LazyVideoThumbnail source={source} /><span className="play-badge"><Play size={16} fill="currentColor" /></span></>
           : <span className="file-glyph"><File size={22} /></span>}
       </button>
@@ -136,6 +136,60 @@ const MediaTile = memo(function MediaTile({ file, sessionId, profileScope, works
     </NativeFileDragSurface>
   )
 })
+
+// The server supplies originals, even for tiles. WebKit keeps fetching an image
+// after its src is removed, so bound starts across the timeline and inspector.
+const pendingImages = new Map<HTMLImageElement, () => void>()
+let activeImage: HTMLImageElement | null = null
+let openViewers = 0
+
+function startNextImage() {
+  if (activeImage || openViewers) return
+  for (const [image, start] of pendingImages) {
+    pendingImages.delete(image)
+    if (!image.isConnected) continue
+    activeImage = image
+    start()
+    return
+  }
+}
+
+export function LazyImageThumbnail({ source, size, alt }: { source?: string; size?: AgentFile['size']; alt: string }) {
+  const queued = source?.startsWith('agentsdock-media://file/') && (size == null || size >= 512 * 1024)
+  const [requested, setRequested] = useState<string>()
+  const observe = useCallback((image: HTMLImageElement | null) => {
+    if (!image || !source || !queued || image.hasAttribute('src')) return
+    const finish = () => {
+      observer?.disconnect()
+      pendingImages.delete(image)
+      if (activeImage !== image) return
+      activeImage = null
+      startNextImage()
+    }
+    const enqueue = (visible: boolean) => {
+      if (!image.isConnected || image.hasAttribute('src')) return
+      if (!visible) { pendingImages.delete(image); return }
+      pendingImages.set(image, () => setRequested(source))
+      // Let a foreground selection in the same paint take precedence.
+      if (pendingImages.size === 1) requestAnimationFrame(startNextImage)
+    }
+    image.addEventListener('load', finish)
+    image.addEventListener('error', finish)
+    const observer = 'IntersectionObserver' in window
+      ? new IntersectionObserver(entries => enqueue(entries.some(entry => entry.isIntersecting)), { rootMargin: '240px' })
+      : null
+    if (observer) observer.observe(image)
+    else enqueue(true)
+    return () => {
+      image.removeEventListener('load', finish)
+      image.removeEventListener('error', finish)
+      finish()
+    }
+  }, [source, queued])
+  const waiting = queued && requested !== source
+  return <img key={source} ref={observe} src={waiting ? undefined : source} style={waiting ? { opacity: 0 } : undefined}
+    alt={alt} loading={queued ? 'eager' : 'lazy'} draggable={false} />
+}
 
 export function LazyVideoThumbnail({ source }: { source: string }) {
   useLocale()
@@ -167,7 +221,16 @@ export function MediaPreviewDialog({ sessionId, file, files = EMPTY_MEDIA_FILES,
   const activeProfileId = useAppStore(state => state.activeProfileId)
   const profileGeneration = useAppStore(state => state.profileGeneration)
   const shared = window.agentsDock.sharedChat === true
-  useTransientClose(Boolean(file), onClose)
+  const open = Boolean(file)
+  useTransientClose(open, onClose)
+  useLayoutEffect(() => {
+    if (!open) return
+    openViewers++
+    return () => {
+      openViewers--
+      startNextImage()
+    }
+  }, [open])
   const gallery = useMemo(() => {
     const media = files.filter(candidate => isPreviewableFile(candidate) && (!shared || Boolean(activeProfileId
       && window.agentsDock.files.mediaURL(activeProfileId, profileGeneration, sessionId, candidate.id))))

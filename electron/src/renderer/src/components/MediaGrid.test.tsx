@@ -21,6 +21,36 @@ describe('MediaPreviewDialog', () => {
   beforeEach(() => useAppStore.setState({ activeProfileId: 'profile-a' }))
   afterEach(() => { cleanup(); resetTransientCloseStackForTests() })
 
+  it('lets a click bypass the large thumbnail queue and resumes it after closing, failure or unmount', async () => {
+    const mediaURL = (profile: string, generation: number, session: string, id: string) =>
+      `agentsdock-media://file/${profile}/${generation}/${session}/${id}`
+    Object.defineProperty(window, 'agentsDock', {
+      configurable: true,
+      value: { files: { mediaURL } } as unknown as AgentsDockAPI
+    })
+    const files = ['a', 'b', 'c', 'icon'].map(id => ({
+      id, filename: `${id}.png`, content_type: 'image/png', size: id === 'icon' ? 1000 : 4_000_000
+    }))
+    const view = render(<MediaGrid files={files} sessionId="chat-1" />)
+    const sources = () => [...view.container.querySelectorAll<HTMLImageElement>('.media-preview img[src]')].map(img => img.alt)
+    fireEvent.click(view.container.querySelectorAll('.media-preview')[1])
+    await act(() => new Promise<void>(resolve => requestAnimationFrame(() => resolve())))
+    expect(sources()).toEqual(['icon.png'])
+    expect(document.querySelector('.media-dialog img')).toHaveAttribute('src', mediaURL('profile-a', 0, 'chat-1', 'b'))
+    fireEvent.click(screen.getByRole('button', { name: 'Close media preview' }))
+    expect(sources()).toEqual(['a.png', 'icon.png'])
+    fireEvent.click(view.container.querySelectorAll('.media-preview')[2])
+    expect(document.querySelector('.media-dialog img')).toHaveAttribute('src', mediaURL('profile-a', 0, 'chat-1', 'c'))
+    fireEvent.load(view.container.querySelector('.media-preview img[src]')!)
+    expect(sources()).toEqual(['a.png', 'icon.png'])
+    fireEvent.click(screen.getByRole('button', { name: 'Close media preview' }))
+    expect(sources()).toContain('b.png')
+    fireEvent.error(view.container.querySelector('img[alt="b.png"]')!)
+    expect(sources()).toContain('c.png')
+    view.rerender(<MediaGrid files={[files[0]]} sessionId="chat-2" />)
+    await waitFor(() => expect(view.container.querySelector('img')).toHaveAttribute('src', mediaURL('profile-a', 0, 'chat-2', 'a')))
+  })
+
   it('owns the top-level close command while the viewer is open', () => {
     Object.defineProperty(window, 'agentsDock', {
       configurable: true,
@@ -297,7 +327,7 @@ describe('MediaGrid documents', () => {
     await waitFor(() => expect(put).not.toHaveBeenCalled())
   })
 
-  it('previews an image whose upload metadata used the generic binary MIME type', () => {
+  it('previews an image whose upload metadata used the generic binary MIME type', async () => {
     Object.defineProperty(window, 'agentsDock', {
       configurable: true,
       value: {
@@ -313,7 +343,8 @@ describe('MediaGrid documents', () => {
     const file: AgentFile = { id: 'image-1', filename: 'screen.png', content_type: 'application/octet-stream' }
     const view = render(<MediaGrid files={[file]} sessionId="chat-1" />)
 
-    expect(screen.getByRole('img', { name: 'screen.png' })).toHaveAttribute('src', 'agentsdock-media://file/profile-a/image-1')
+    const tile = screen.getByRole('img', { name: 'screen.png' })
+    await waitFor(() => expect(tile).toHaveAttribute('src', 'agentsdock-media://file/profile-a/image-1'))
     expect(view.container.querySelector('.media-preview')).toBeInTheDocument()
     expect(view.container.querySelector('.media-file-row')).not.toBeInTheDocument()
   })

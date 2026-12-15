@@ -3695,19 +3695,19 @@ async fn dispatch_sessions_and_workspace(state: &Arc<DesktopHostState>, channel:
                 .to_string();
             let pid = state.active_profile_id();
             let path = format!("/api/sessions/{}/files/{}", pct_encode(sid), pct_encode(fid));
-            let (status, headers, raw_bytes) = state.hub_raw_media(&pid, &path, None).await?;
+            let size = file.get("size").and_then(|v| v.as_u64());
+            // Keep gzip for normal text; a large log only needs its visible prefix.
+            let range = size.filter(|&n| n > MAX_AGENT_TEXT_PREVIEW_BYTES as u64)
+                .map(|_| format!("bytes=0-{}", MAX_AGENT_TEXT_PREVIEW_BYTES - 1));
+            let (status, headers, raw_bytes) = state
+                .session_file_media(&pid, &state.profile_generation().to_string(), &path, range.as_deref())
+                .await?;
             if !(200..300).contains(&status) {
                 return Err(anyhow!("Artifact download failed (HTTP {status})."));
             }
-            let total_size = file
-                .get("size")
-                .and_then(|v| v.as_u64())
-                .or_else(|| {
-                    headers
-                        .get("content-length")
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|s| s.parse::<u64>().ok())
-                })
+            let total_size = headers.get("content-range")
+                .and_then(|v| v.to_str().ok()?.split_once('/')?.1.parse::<u64>().ok())
+                .or(size)
                 .unwrap_or(raw_bytes.len() as u64);
             let content_type = file
                 .get("content_type")
@@ -3719,12 +3719,8 @@ async fn dispatch_sessions_and_workspace(state: &Arc<DesktopHostState>, channel:
                         .and_then(|v| v.to_str().ok())
                         .map(|s| s.split(';').next().unwrap_or(s).trim().to_string())
                 });
-            let truncated = raw_bytes.len() > MAX_AGENT_TEXT_PREVIEW_BYTES;
-            let slice = if truncated {
-                &raw_bytes[..MAX_AGENT_TEXT_PREVIEW_BYTES]
-            } else {
-                &raw_bytes[..]
-            };
+            let slice = &raw_bytes[..raw_bytes.len().min(MAX_AGENT_TEXT_PREVIEW_BYTES)];
+            let truncated = raw_bytes.len() > slice.len() || (status == 206 && total_size > slice.len() as u64);
             if slice.contains(&0u8) {
                 return Err(anyhow!("Artifact appears to be binary and cannot be viewed as text."));
             }
