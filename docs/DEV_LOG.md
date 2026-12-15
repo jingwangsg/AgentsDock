@@ -1,5 +1,16 @@
 # Public development log
 
+## 2026-12-15 — Open file links in mobile progress updates
+
+- Live progress and expanded reasoning traces now pass the owning chat to the Markdown renderer. Relative file links open in the same server file viewer as links in a final reply.
+- Reproduced the failed taps on Android 210. On a local build from `673b1ef6` plus working tree changes, an Android emulator opened a relative HTML link from both live and completed Codex updates against an isolated Rust server (2.0.0-beta.1). The report filter worked, the CSV opened, and reopening the app preserved the correct session for authenticated reads.
+- TypeScript, the Android build, 10 timeline and path tests, 9 preview component tests and the file viewer and HTML page checks passed. Eight broader contract assertions also failed on the unmodified baseline. Android was exercised locally. No release or server update was made.
+
+## 2026-12-15 — Empty message on Codex goal resume
+
+- The desktop timeline hides automatic goal starts that have no visible text or attachments. Working, real user follow-ups and subsequent replies remain visible.
+- Reproduced with macOS build 203. Verified the production renderer based on `673b1ef6` in the same offscreen WKWebView against an isolated Rust server and Codex CLI 0.177.4. The empty row disappeared from existing history and stayed absent during another resume and after reopening. TypeScript, production compilation and 245 timeline tests passed. No installer was published.
+
 ## 2026-12-14 — Goal status on macOS 203 and Android 210
 
 - The clients show “Goal saved · Not running” when the server has an active goal but the thread and chat are idle. The Mac client keeps queued follow-ups until it receives a confirmed native goal steer. The Android build also corrects the draggable list patch context and its lockfile checksum.

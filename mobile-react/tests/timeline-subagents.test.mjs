@@ -15,6 +15,7 @@ const fixture = {
     profileGeneration: 1,
     pins: [],
     snapshots: {},
+    reasoningStreams: {},
     historyWindow: null,
     loadingSessionId: null,
     loadingOlder: {},
@@ -128,6 +129,36 @@ const ev = (seq, run_id, type, extra = {}) => ({
 const buttons = renderer => renderer.root
   .findAll(node => typeof node.type === 'string' && node.props.accessibilityRole === 'button')
   .map(node => String(node.props.accessibilityLabel ?? ''))
+
+for (const kind of ['progress', 'trace']) {
+  test(`file links in Codex commentary keep their chat in the ${kind} row`, async () => {
+    const text = '[Report](../../tmp/report.html) and [Results](../../tmp/results.csv)'
+    const events = [
+      ev(1, 'run', 'turn_started', { backend: 'codex' }),
+      ev(2, 'run', 'reasoning_summary', { phase: 'commentary', text }),
+    ]
+    if (kind === 'trace') events.push(ev(3, 'run', 'turn_finished'))
+    const row = projectTimeline(events, [], 'codex').find(item => item.kind === kind)
+    assert.ok(row)
+    let renderer
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(TimelineRowView, {
+        row, sessionId: 'chat', fontScale: 1, layoutWidth: 420, onReview() {},
+      }))
+    })
+    try {
+      if (kind === 'trace') {
+        const label = buttons(renderer).find(value => value.startsWith('Reasoning trace.'))
+        await act(async () => renderer.root.findByProps({ accessibilityLabel: label }).props.onPress())
+      }
+      const markdown = renderer.root.findByType('MarkdownContent')
+      assert.equal(markdown.props.value, text)
+      assert.equal(markdown.props.sourceSessionId, 'chat')
+    } finally {
+      await act(async () => renderer.unmount())
+    }
+  })
+}
 
 test('an interrupted Cursor turn keeps its stopped subagents visible on its timeline trace once Send now starts the next turn', async () => {
   const events = [

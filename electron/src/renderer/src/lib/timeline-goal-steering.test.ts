@@ -31,6 +31,33 @@ const history = (): Event[] => [
 describe('native goal steering presentation', () => {
   beforeEach(clearTimelineProjectionCache)
 
+  it('keeps an automatic goal resume as a run boundary without an empty user message', () => {
+    const start = event(1, 'turn_started', { purpose: 'codex_goal_resume' })
+    const live = cachedTimelineProjection('goal-resume', [start], [])
+    expect(live.rendered).toEqual([])
+    expect(projectTimeline([start], [])).toMatchObject([{ kind: 'turn', runId: 'goal-owner', startedAt: start.ts }])
+
+    const events = [start, event(2, 'reasoning_summary', { text: 'Checking' })]
+    expect(cachedTimelineProjection('goal-resume', events, []).rendered).toMatchObject([
+      { kind: 'progress', active: true, startedAt: start.ts }
+    ])
+    const done = [...events, steer(3), event(4, 'assistant_text', { text: 'Done' }), event(5, 'turn_finished')]
+    const rows = cachedTimelineProjection('goal-resume', done, []).rendered
+    expect(rows).toEqual(renderTimelineItems(projectTimeline(done, [])))
+    expect(rows.filter(row => row.kind === 'message').map(row => [row.role, row.seq])).toEqual([
+      ['user', 3], ['assistant', 4]
+    ])
+  })
+
+  it('preserves goal input text and attachment-only messages', () => {
+    const file = { id: 'file-1', session_id: 'chat', filename: 'result.txt', kind: 'text' } as AgentFile
+    for (const input of [{ prompt: 'Continue' }, { prompt: '', file_ids: [file.id] }]) {
+      const start = event(1, 'turn_started', { purpose: 'codex_goal_resume', ...input })
+      const rows = renderTimelineItems(projectTimeline([start], [file]))
+      expect(rows[0]).toMatchObject({ kind: 'message', role: 'user', event: start, files: input.file_ids ? [file] : [] })
+    }
+  })
+
   it('adds chronological user segments without rebinding, stopping, or replacing the goal owner', () => {
     const items = projectTimeline(history(), [])
     expect(items.filter(item => item.kind === 'turn').map(item => [item.key, item.runId])).toEqual([

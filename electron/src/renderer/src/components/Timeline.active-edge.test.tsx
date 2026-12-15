@@ -104,6 +104,15 @@ describe('authoritative live status outside loaded timeline history', () => {
     expect(screen.getByText('Original completed answer')).toBeInTheDocument()
   })
 
+  it('shows Working without a second user bubble when Codex resumes an idle goal', () => {
+    const start = event(14, 'turn_started', { run_id: 'current-native-run', purpose: 'codex_goal_resume', prompt: '  ' })
+    useAppStore.setState({ snapshots: { [SESSION_ID]: snapshot([...completedHistory(), start]) } })
+    const { container } = render(<Timeline />)
+    expect(screen.getByRole('status')).toHaveTextContent('Working')
+    expect(container.querySelectorAll('.message-row.user')).toHaveLength(1)
+    expect(screen.getByText('Original human question')).toBeVisible()
+  })
+
   it('covers a silent mailbox start, survives imported finish, and yields to actual native activity', () => {
     const wake = event(14, 'turn_started', { run_id: 'current-native-run', prompt: '', purpose: 'chat_mailbox_wake',
       provider_generated: true, mailbox_wake_id: `mailwake_${'a'.repeat(32)}`,

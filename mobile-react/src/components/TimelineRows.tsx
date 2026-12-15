@@ -87,7 +87,7 @@ export const TimelineRowView = memo(function TimelineRowView({ row, sessionId, o
   void layoutWidth
   if (row.kind === 'message') return <MessageRowView row={row} sessionId={sessionId} fontScale={fontScale} />
   if (row.kind === 'trace') return <TraceRowView row={row} sessionId={sessionId} onReview={onReview} fontScale={fontScale} onTraceExpanded={onTraceExpanded} />
-  if (row.kind === 'progress') return <ProgressRowView row={row} fontScale={fontScale} />
+  if (row.kind === 'progress') return <ProgressRowView row={row} sessionId={sessionId} fontScale={fontScale} />
   if (row.kind === 'media') return <MediaRowView row={row} sessionId={sessionId} />
   if (row.kind === 'job') return <JobRowView row={row} sessionId={sessionId} onReview={onReview} fontScale={fontScale} onTraceExpanded={onTraceExpanded} />
   if (row.importedDelivery) return <ImportedCrossChatDeliveryCard row={row} fontScale={fontScale} />
@@ -542,7 +542,7 @@ function TraceRowView({ row, sessionId, onReview, fontScale, anchorSeq, includeC
                   : event.type.replaceAll('_', ' ')}</Text>
               {text.trim()
                 ? isReasoning
-                  ? <MarkdownContent value={text} fontScale={fontScale} />
+                  ? <MarkdownContent value={text} sourceSessionId={sessionId} fontScale={fontScale} />
                   : <View style={styles.traceCode}>
                     <Text selectable style={[styles.traceText, styles.traceCodeText, { color: colors.text }]}>{text}</Text>
                     <CopyTextButton text={text} label="Copy" testID="trace-text-copy" />
@@ -689,7 +689,7 @@ function TraceToolRow({ entry }: { entry: MobileTraceToolEntry }) {
   </View>
 }
 
-function ProgressRowView({ row, fontScale }: { row: Extract<TimelineRow, { kind: 'progress' }>; fontScale: number }) {
+function ProgressRowView({ row, sessionId, fontScale }: { row: Extract<TimelineRow, { kind: 'progress' }>; sessionId: string; fontScale: number }) {
   const colors = usePalette()
   const commentary = row.events.filter(event => event.phase === 'commentary')
   const latest = commentary.at(-1)
@@ -710,20 +710,21 @@ function ProgressRowView({ row, fontScale }: { row: Extract<TimelineRow, { kind:
     {commentary.map((event, index) => <ProgressLineView
       key={event.id}
       event={event}
+      sessionId={sessionId}
       first={index === 0}
       fontScale={fontScale}
     />)}
   </View>
 }
 
-const ProgressLineView = memo(function ProgressLineView({ event, first, fontScale }: { event: Event; first: boolean; fontScale: number }) {
+const ProgressLineView = memo(function ProgressLineView({ event, sessionId, first, fontScale }: { event: Event; sessionId: string; first: boolean; fontScale: number }) {
   const colors = usePalette()
   return <View
     testID={`trace-live-update-${event.id}`}
     style={[styles.progressItem, !first && { borderTopColor: colors.border, borderTopWidth: StyleSheet.hairlineWidth }]}
   >
     {/* Complete, like the desktop's live commentary: a reader follows the turn here, not in the trace. */}
-    <MarkdownContent value={event.text?.trim() || ''} fontScale={fontScale} />
+    <MarkdownContent value={event.text?.trim() || ''} sourceSessionId={sessionId} fontScale={fontScale} />
   </View>
 })
 

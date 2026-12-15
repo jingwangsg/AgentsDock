@@ -829,9 +829,11 @@ export class TimelineProjector {
       const recovered = event.purpose === 'restart_resume' && event.provider_generated === true
         && event.prompt === '' && !event.imported && !hasProviderUserProvenance(event)
         && Boolean(event.resumed_from_run_id) && (event.resumed_from_seq ?? 0) > 0
+      // Native goal turns can start without a user message. Keep the run for live progress.
+      const emptyGoalResume = event.purpose === 'codex_goal_resume' && !event.file_ids?.length && !messageText(event).trim()
       if (recovered) {
         this.addItem({ kind: 'system', id: `event:${event.id}`, key: `event:${event.id}`, seq: event.seq, event })
-      } else if (!isDigestDeliveryTurn(event) && !isNativeMailboxWakeInput(event)) {
+      } else if (!emptyGoalResume && !isDigestDeliveryTurn(event) && !isNativeMailboxWakeInput(event)) {
         this.activeTurn.user = event
       }
       this.activeTurn.seq = Math.min(this.activeTurn.seq, event.seq)
