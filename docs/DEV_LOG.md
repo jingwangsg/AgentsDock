@@ -1,5 +1,12 @@
 # Public development log
 
+## 2026-12-16 — Android video replay and automatic reconnection (213)
+
+- Android now treats the last frame as completed playback. On an emulator upgraded from 212 to 213, a 32-frame clip kept its replay controls past the old 45-second timeout. Verified replay and file switching in narrow and wide layouts. A 16-second streamed clip played through again after an app restart with no further attachment requests.
+- After a temporary failure, the foreground app checks the selected server after 1, 2 and 4 seconds, then every 8 seconds. Network restoration and foreground return can retry immediately. Authentication and server identity errors do not trigger rapid retries.
+- Through an isolated Rust 2.0.0-beta.1 Hub and remote, the open chat recovered without a tap after both 6- and 43-second outages. The draft and latest messages remained visible. On a disconnected cold start, only the cached end of the chat was available until the connection recovered and earlier messages returned automatically. Also verified recovery on foreground return.
+- Android 0.1.1 (213) from `0b5a59b6` passed type checking, focused regressions and the production build. Two unrelated server-profile source assertions also fail on the baseline. The private arm64 download matched the APK byte for byte. No physical Android device or iOS testing; no server update required.
+
 ## 2026-12-16 — Read-only Hugging Face snapshot previews
 
 - Rust and Python AgentsServer now open explicit links to cached snapshot files under their original names. Only direct links to a blob in the same repository qualify. Relative workspace paths, writes, linked directories and chained links retain their restrictions.
