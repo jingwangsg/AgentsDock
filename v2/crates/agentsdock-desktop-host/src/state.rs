@@ -11,7 +11,8 @@ use parking_lot::{Mutex, RwLock};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -246,6 +247,23 @@ pub enum HubAuthMode {
     NativeAdmin,
 }
 
+#[derive(PartialEq, Eq)]
+struct MediaSource {
+    profile_id: String,
+    server_url: String,
+    server_identity: Option<String>,
+    token_hash: [u8; 32],
+    generation: String,
+    path: String,
+}
+
+struct MediaWindow {
+    source: MediaSource,
+    first: u64,
+    last: u64,
+    data: tokio::sync::Mutex<Option<(HeaderMap, Bytes, u64)>>,
+}
+
 pub struct DesktopHostState {
     pub user_data_dir: PathBuf,
     pub renderer_dir: PathBuf,
@@ -273,6 +291,7 @@ pub struct DesktopHostState {
     timeline_cache: RwLock<HashMap<(String, String), (u64, Value)>>,
     etag_cache: Mutex<HashMap<String, (String, Value, u64)>>,
     blob_cache: Mutex<HashMap<(String, String), (Value, u64)>>,
+    media_windows: Mutex<VecDeque<Arc<MediaWindow>>>,
     files_refreshed_at: Mutex<HashMap<(String, String), Instant>>,
     canvas_cache: RwLock<HashMap<(String, String, String), Value>>,
     staged_files: RwLock<HashMap<String, PathBuf>>,
@@ -428,6 +447,7 @@ impl DesktopHostState {
             timeline_cache: RwLock::new(HashMap::new()),
             etag_cache: Mutex::new(HashMap::new()),
             blob_cache: Mutex::new(HashMap::new()),
+            media_windows: Mutex::new(VecDeque::new()),
             files_refreshed_at: Mutex::new(HashMap::new()),
             canvas_cache: RwLock::new(HashMap::new()),
             staged_files: RwLock::new(HashMap::new()),
@@ -513,6 +533,7 @@ impl DesktopHostState {
         let prefix = format!("{profile_id}|");
         self.etag_cache.lock().retain(|k, _| !k.starts_with(&prefix));
         self.blob_cache.lock().retain(|(pid, _), _| pid != profile_id);
+        self.media_windows.lock().retain(|w| w.source.profile_id != profile_id);
         self.files_refreshed_at.lock().retain(|(pid, _), _| pid != profile_id);
         self.warmed_chats.lock().retain(|(pid, _), _| pid != profile_id);
     }
@@ -2633,6 +2654,109 @@ impl DesktopHostState {
             .profile_by_id(profile_id)
             .or_else(|| self.active_profile().ok())
             .ok_or_else(|| anyhow!("No profile for media request"))?;
+        self.request_profile_media(&profile, method, path, range_header).await
+    }
+
+    pub(crate) async fn session_file_range(
+        &self,
+        profile_id: &str,
+        generation: &str,
+        path: &str,
+        range: &str,
+    ) -> Result<(u16, HeaderMap, Bytes)> {
+        // WebKit reads MP4 atoms in serial 2–8 byte requests. Keep thumbnail probes small;
+        // only read a playback-sized window once the player asks for actual frame data.
+        const MAX_PROBE_REQUEST: u64 = 4096;
+        const PROBE_BYTES: u64 = 64 * 1024;
+        const PLAYBACK_BYTES: u64 = 2 * 1024 * 1024;
+        const MAX_WINDOWS: usize = 32;
+        let profile = self.bound_profile(profile_id)?;
+        let closed = range.strip_prefix("bytes=")
+            .and_then(|spec| spec.split_once('-'))
+            .filter(|(a, b)| a.bytes().chain(b.bytes()).all(|c| c.is_ascii_digit()))
+            .and_then(|(a, b)| Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?)))
+            .filter(|&(a, b)| b >= a && b - a < PLAYBACK_BYTES);
+        let Some((start, end)) = closed else {
+            return self.request_profile_media(&profile, reqwest::Method::GET, path, Some(range)).await;
+        };
+
+        // Mirrored profiles can inherit new Hub credentials without changing generation.
+        let source = MediaSource {
+            profile_id: profile_id.to_owned(),
+            server_url: profile.server_url.clone(),
+            server_identity: profile.server_identity.clone(),
+            token_hash: Sha256::digest(&profile.access_token).into(),
+            generation: generation.to_owned(),
+            path: path.to_owned(),
+        };
+        // Reserve the window before I/O so the thumbnail and dialog share one fetch.
+        let window = {
+            let mut windows = self.media_windows.lock();
+            let hit = windows.iter().position(|w| w.source == source && w.first <= start && end <= w.last);
+            let window = match hit {
+                Some(index) => windows.remove(index).unwrap(),
+                None => {
+                    let size = if end - start < MAX_PROBE_REQUEST { PROBE_BYTES } else { PLAYBACK_BYTES };
+                    Arc::new(MediaWindow {
+                        source,
+                        first: start,
+                        last: start.saturating_add(size - 1),
+                        data: tokio::sync::Mutex::new(None),
+                    })
+                }
+            };
+            windows.push_front(window.clone());
+            windows.truncate(MAX_WINDOWS);
+            window
+        };
+        let mut data = window.data.lock().await;
+        let (mut headers, bytes, total) = if let Some(cached) = data.as_ref() {
+            cached.clone()
+        } else {
+            let expanded = format!("bytes={}-{}", window.first, window.last);
+            let (status, headers, bytes) = self.request_profile_media(&profile, reqwest::Method::GET, path, Some(&expanded)).await?;
+            if status != 206 {
+                return Ok((status, headers, bytes));
+            }
+            let content_range = headers.get("content-range").context("Missing media range")?.to_str()?;
+            let total = content_range.split_once('/').context("Missing media size")?.1.parse::<u64>()?;
+            let last = window.last.min(total.saturating_sub(1));
+            if total <= window.first || content_range != format!("bytes {}-{last}/{total}", window.first)
+                || bytes.len() as u64 != last - window.first + 1
+            {
+                return Err(anyhow!("Inconsistent media range"));
+            }
+            let policy = headers.get("cache-control").and_then(|v| v.to_str().ok()).unwrap_or("");
+            let mut directives = policy.split(',').map(str::trim);
+            if directives.clone().any(|d| d.eq_ignore_ascii_case("immutable"))
+                && !directives.any(|d| d.eq_ignore_ascii_case("no-store") || d.eq_ignore_ascii_case("no-cache"))
+            {
+                *data = Some((headers.clone(), bytes.clone(), total));
+            }
+            (headers, bytes, total)
+        };
+        if !self.endpoint_matches(&profile) {
+            return Err(anyhow!("Media server changed"));
+        }
+        if start >= total {
+            headers.insert("content-range", format!("bytes */{total}").parse()?);
+            headers.insert("content-length", HeaderValue::from_static("0"));
+            return Ok((416, headers, Bytes::new()));
+        }
+        let end = end.min(total - 1);
+        let part = bytes.slice((start - window.first) as usize..=(end - window.first) as usize);
+        headers.insert("content-range", format!("bytes {start}-{end}/{total}").parse()?);
+        headers.insert("content-length", part.len().into());
+        Ok((206, headers, part))
+    }
+
+    async fn request_profile_media(
+        &self,
+        profile: &StoredProfile,
+        method: reqwest::Method,
+        path: &str,
+        range_header: Option<&str>,
+    ) -> Result<(u16, HeaderMap, Bytes)> {
         let url = format!("{}{}", profile.server_url.trim_end_matches('/'), path);
         let is_head = method == reqwest::Method::HEAD;
         let mut req = self.download_http.request(method, &url);

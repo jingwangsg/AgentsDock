@@ -293,8 +293,11 @@ async fn handle_media_proxy(
         _ => return (StatusCode::NOT_FOUND, "Unknown media kind").into_response(),
     };
     let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
-    let req_method = if is_head { reqwest::Method::HEAD } else { reqwest::Method::GET };
-    match state.hub_raw_media_request(&profile_id, req_method, &hub_path, range).await {
+    let response = match (kind.as_str(), is_head, range) {
+        ("file", false, Some(range)) => state.session_file_range(&profile_id, raw_segs[2], &hub_path, range).await,
+        _ => state.hub_raw_media_request(&profile_id, method, &hub_path, range).await,
+    };
+    match response {
         Ok((status, out_headers, bytes)) => {
             let mut builder = Response::builder().status(status);
             if let Some(hm) = builder.headers_mut() {
