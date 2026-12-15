@@ -1,5 +1,11 @@
 # Public development log
 
+## 2026-12-16 — Faster video previews on macOS
+
+- The Mac app now shares bounded reads of immutable chat attachments between thumbnails and the video player. WebKit can read adjacent MP4 metadata without a server round trip for every few bytes. Downloads are unchanged.
+- In offscreen macOS 2.0.0 (205) against an isolated Rust 2.0.0-beta.1 server, opening the second of six synthetic 2.1 MB videos took 20.15 s to the first frame before the fix and 1.69 s on `1244f84c`. Requests for that video before the first frame fell from 151 to 3. Downloads took 0.91 s in both runs and matched byte for byte. The test link added 250 ms per request and shared 4 MiB/s.
+- Through an isolated Rust Hub and remote, verified all 32 frames, seeking, switching, reopening during loading, recovery after a missing file and playback to the end of a 17 MB clip. The save destination was automated. Rust and TypeScript checks, 59 desktop host tests, 16 media grid tests, the optimized Mac build and package smoke checks passed. Source only; no installation or server update.
+
 ## 2026-12-15 — Persistent SSH aliases for managed deployments
 
 - The local SSH worker keeps a compressed connection for each eligible alias and reconnects it independently of the Hub tunnels. Supported OpenSSH clients send file transfers over separate connections. Renaming, removing and resolving name conflicts update the aliases automatically.
