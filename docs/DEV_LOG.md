@@ -1,5 +1,18 @@
 # Public development log
 
+## 2026-12-16 — Read-only Hugging Face snapshot previews
+
+- Rust and Python AgentsServer now open explicit links to cached snapshot files under their original names. Only direct links to a blob in the same repository qualify. Relative workspace paths, writes, linked directories and chained links retain their restrictions.
+- Reproduced HTTP 403 with a synthetic model cache. With `27afeef9`, the offscreen Mac app (207) and Android emulator (212) opened Python source read-only, displayed a PNG and PDF, and reopened the source against isolated Rust 2.0.0-beta.1 and Python 1.0.7-beta.11 services. Android distinguished a missing file on retry, and the saved source matched the blob byte for byte.
+- Python compilation and 73 tests passed. Rust type checks and 268 server tests passed, including 11 rerun with inherited service settings removed. Built the optimized macOS server and cross-compiled Linux x86-64 and arm64 binaries. Linux was not run. The server hosting the file needs the update. No live service was deployed or restarted.
+
+## 2026-12-16 — Persistent attachment previews in private Mac 207 and Android 212 builds
+
+- Both clients reuse cached attachment data after closing the viewer, switching chats and restarting. Workspace files are read again so edits remain visible. Android shares cached video ranges between thumbnails and playback and renders large text in visible sections.
+- Through an isolated Rust Hub and remote, the offscreen Mac app made zero attachment requests on relaunch for a video group that previously needed ten. Four large PNGs also reopened without a transfer. Verified JPEG, GIF, WebP, PDF, HTML, Markdown, CSV, text, changed workspace images and original downloads.
+- On the Android emulator, upgrading from 211 restored the prompt and answer above a collapsed tool trace. Verified fast chat switches, cold starts, scrolling during 28 scripted updates, keyboard changes and reconnection. A cached 16-second clip replayed fully without another file request. For the first 2 MiB of a 12 MiB text attachment, cached time to visible text fell from 9.37 s to 1.26 s.
+- Client type checks, production builds and focused regressions passed. Seven source-pattern assertions in the broader mobile interaction suite also fail on the original baseline. Both arm64 packages matched their full private-storage downloads byte for byte: macOS 2.0.0 (207) from `7d68e0de` and Android 0.1.1 (212) from `de8cba60`. The Mac app is ad hoc signed; the installer is unsigned and unnotarized. No administrator installation or physical Android device was tested.
+
 ## 2026-12-16 — Attachment previews, chat history and live scrolling
 
 - macOS and Android prioritize the opened attachment over background thumbnails. The Mac host reuses bounded immutable reads and requests just the visible prefix of large text files. Android shares a short clip between its thumbnail and player, streams larger videos, and starts the offline PDF viewer during the download. Saving the original is independent of preview limits.
