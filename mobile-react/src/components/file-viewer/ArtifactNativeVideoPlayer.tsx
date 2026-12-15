@@ -1,4 +1,4 @@
-import { useEvent } from 'expo'
+import { useEvent, useEventListener } from 'expo'
 import { VideoView, useVideoPlayer } from 'expo-video'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
@@ -67,6 +67,10 @@ export function ArtifactNativeVideoPlayer({ source, layout, registerPause, onDow
   const [loadAttempt, setLoadAttempt] = useState(0)
   const [loadProblem, setLoadProblem] = useState<string | null>(null)
   const [videoFit, setVideoFit] = useState<VideoContentFitMode>('contain')
+  // Expo maps ExoPlayer's successful STATE_ENDED to idle, just like a player with no source.
+  const [playedToEnd, setPlayedToEnd] = useState(false)
+  useEventListener(player, 'playToEnd', () => setPlayedToEnd(true))
+  const ready = !loadProblem && (status === 'readyToPlay' || (status === 'idle' && playedToEnd))
   const customControls = Platform.OS === 'ios' && layout === 'phone'
   const duration = validVideoDuration(sourceLoad?.duration ?? 0) || validVideoDuration(player.duration)
   const dismissible = customControls && adaptiveViewerDismissAllowed(layout, { source: 'content', kind: 'video', scrubbing })
@@ -100,6 +104,7 @@ export function ArtifactNativeVideoPlayer({ source, layout, registerPause, onDow
     let active = true
     setVideoFit('contain')
     setLoadProblem(null)
+    setPlayedToEnd(false)
     void player.replaceAsync(source).catch(cause => {
       if (!active) return
       const detail = cause instanceof Error ? cause.message.trim() : ''
@@ -109,6 +114,7 @@ export function ArtifactNativeVideoPlayer({ source, layout, registerPause, onDow
   }, [loadAttempt, player, source, surfaceReady])
   useEffect(() => {
     if (status === 'readyToPlay') {
+      setPlayedToEnd(false)
       setLoadProblem(null)
       return
     }
@@ -118,12 +124,12 @@ export function ArtifactNativeVideoPlayer({ source, layout, registerPause, onDow
     }
   }, [status, statusChange.error?.message])
   useEffect(() => {
-    if (!appActive || loadProblem || status === 'readyToPlay' || status === 'error') return
+    if (!appActive || loadProblem || ready || status === 'error') return
     const timeout = setTimeout(() => {
       setLoadProblem('Video loading took too long. Retry, download it, or close the viewer.')
     }, VIDEO_LOAD_TIMEOUT_MS)
     return () => clearTimeout(timeout)
-  }, [appActive, loadAttempt, loadProblem, status])
+  }, [appActive, loadAttempt, loadProblem, ready, status])
 
   useEffect(() => {
     const subscription = NativeAppState.addEventListener('change', state => {
@@ -146,7 +152,6 @@ export function ArtifactNativeVideoPlayer({ source, layout, registerPause, onDow
     if (onRetrySource) onRetrySource()
     else setLoadAttempt(value => value + 1)
   }, [onRetrySource, pause])
-  const ready = status === 'readyToPlay' && !loadProblem
 
   return <View testID="artifact-video-viewport" style={styles.videoViewport}>
     <VideoView

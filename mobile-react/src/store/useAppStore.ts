@@ -220,7 +220,6 @@ let refreshTimer: ReturnType<typeof setInterval> | null = null
 let periodicRefreshInFlight = false
 let inactiveProbeInFlight = false
 let appStateSubscription: { remove(): void } | null = null
-let healthFailureCount = 0
 let syncInFlight: { sessionId: string; epoch: number; promise: Promise<void> } | null = null
 let syncRecovery: { key: string; attempt: number; timer: ReturnType<typeof setTimeout> | null } | null = null
 let refreshSessionsInFlight: { scope: ConnectionScope; promise: Promise<void> } | null = null
@@ -451,6 +450,8 @@ interface ConnectionScope {
   namespaceAdopting: boolean
   pendingDeletions?: Set<string>
   catalogRead?: { revision: number; promise: Promise<void> }
+  healthFailures: number
+  healthRetry?: { timer: ReturnType<typeof setTimeout>; retry: () => void }
   jobsMutationRevision: number
   readonly client: AgentServerClient
 }
@@ -461,6 +462,7 @@ let activeConnection: ConnectionScope = {
   generation: connectionGeneration,
   namespace: 'profile:uninitialized',
   namespaceAdopting: false,
+  healthFailures: 0,
   jobsMutationRevision: 0,
   client: new AgentServerClient(DEFAULT_SERVER_URL, '', { requireValidation: true }),
 }
@@ -576,6 +578,7 @@ function installConnection(
   set: (value: Partial<AppState> | ((state: AppState) => Partial<AppState>)) => void,
 ): ConnectionScope {
   const previous = activeConnection
+  cancelHealthRetry(previous)
   filePageInFlight.clear()
   let next: ConnectionScope
   next = {
@@ -583,6 +586,7 @@ function installConnection(
     generation: ++connectionGeneration,
     namespace,
     namespaceAdopting: false,
+    healthFailures: 0,
     jobsMutationRevision: 0,
     client: new AgentServerClient(serverURL, token, {
       requireValidation: true,
@@ -1911,6 +1915,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   async reconnect() {
     if (NativeAppState.currentState !== 'active' || !shouldAutoConnectServer(get())) return
     const requestedScope = captureConnection()
+    const probingOffline = !get().connected && !!requestedScope.healthRetry
+    cancelHealthRetry(requestedScope)
     // A second address whose proof was forgotten is closed: routing proves it again or moves to the primary, then reconnects.
     if (!requestedScope.client.isAddressOpen) return routeActiveConnection()
     if (reconnectInFlight?.scope === requestedScope) return reconnectInFlight.promise
@@ -1918,20 +1924,23 @@ export const useAppStore = create<AppState>((set, get) => ({
       if (NativeAppState.currentState !== 'active' || get().connecting) return
       const scope = requestedScope
       scope.client.revokeValidation()
-      set(emptyAgentRouteState())
-      stopSelectedStream()
-      set(state => ({
-      connecting: true,
-      error: null,
-      profiles: updateProfileRuntime(state.profiles, scope.profileId, {
-        connectionState: state.connected ? 'retrying' : 'connecting',
-        lastConnectionError: null,
-      }),
-      syncStatus: state.selectedSessionId
-        ? (state.syncStatus === 'offline' || state.syncStatus === 'reconnecting' ? 'reconnecting' : 'syncing')
-        : state.syncStatus,
-      syncError: null,
-    }))
+      // Keep the cached chat and its offline notice stable during automatic health probes.
+      if (!probingOffline) {
+        set(emptyAgentRouteState())
+        stopSelectedStream()
+        set(state => ({
+          connecting: true,
+          error: null,
+          profiles: updateProfileRuntime(state.profiles, scope.profileId, {
+            connectionState: state.connected ? 'retrying' : 'connecting',
+            lastConnectionError: null,
+          }),
+          syncStatus: state.selectedSessionId
+            ? (state.syncStatus === 'offline' || state.syncStatus === 'reconnecting' ? 'reconnecting' : 'syncing')
+            : state.syncStatus,
+          syncError: null,
+        }))
+      }
     const activeRevisionAtRequest = activeSessionRevision
     const healthValidationRevision = scope.client.validationRevision
     let health: Health
@@ -1948,7 +1957,9 @@ export const useAppStore = create<AppState>((set, get) => ({
       if (pauseReconnectForInactiveApp(scope, set)) return
       if (isStaleConnectionError(error, scope)) return
       const message = errorMessage(error)
+      scope.healthFailures += 1
       forceValidationOffline(scope, message, set)
+      scheduleHealthRetry(scope, error)
       const owner = secondAddressOwnerOf(scope.profileId)
       // A primary that fails tries the second address, if this server ever advertised the proof on the primary, also
       // one that lost the connection before on this network.
@@ -1968,7 +1979,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     const acceptedValidationRevision = scope.client.validationRevision
     if (pauseReconnectForInactiveApp(scope, set)) return
     if (!validatedRevisionIsCurrent(scope, acceptedValidationRevision)) return
-    healthFailureCount = 0
+    scope.healthFailures = 0
     scope.client.nudgeStreams()
     if (!usesSecondAddress(scope) && hubProxyRemoteId(get().serverURL) === null) learnConnectProof(scope.profileId, health)
     set(state => ({
@@ -1977,6 +1988,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       // succeeds. Do not keep the composer disabled while the independent
       // session-list refresh finishes (it may be slow on a busy server).
       connecting: false,
+      error: null,
+      syncError: null,
       serverConfigured: true,
       health,
       activeSessionIds: reconcileHealthActiveSessions(health, state.activeSessionIds, activeRevisionAtRequest, activeSessionRevision),
@@ -2104,6 +2117,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     const { connected, connecting, liveConnected, selectedSessionId } = get()
     if (connecting) return
     if (!connected) {
+      cancelHealthRetry(captureConnection())
       stopSelectedStream()
       await get().reconnect()
       return
@@ -2200,6 +2214,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (NativeAppState.currentState !== 'active' || !get().connected) return
     const scope = captureConnection()
     if (expectedGeneration !== undefined && expectedGeneration !== scope.generation) return
+    cancelHealthRetry(scope)
     // A second address whose proof no longer holds (its hub profile removed, the identity reset) is closed: routing
     // proves it again or moves the connection to the primary.
     if (!scope.client.isAddressOpen) return routeActiveConnection()
@@ -2221,8 +2236,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         if (isStaleConnectionError(error, scope)) return
         const message = errorMessage(error)
         const validationFailure = isDefinitiveValidationFailure(error, message)
-        healthFailureCount = validationFailure ? 2 : healthFailureCount + 1
-        const offline = healthFailureCount >= 2
+        scope.healthFailures += 1
+        const offline = validationFailure || scope.healthFailures >= 2
         if (offline) {
           scope.client.revokeValidation()
           stopSelectedStream()
@@ -2243,12 +2258,13 @@ export const useAppStore = create<AppState>((set, get) => ({
             lastConnectionCheckedAt: Date.now(),
           }),
         }))
+        scheduleHealthRetry(scope, error)
         return
       }
 
       const acceptedValidationRevision = scope.client.validationRevision
       if (!validatedRevisionIsCurrent(scope, acceptedValidationRevision)) return
-      healthFailureCount = 0
+      scope.healthFailures = 0
       if (!get().liveConnected) scope.client.nudgeStreams()
       let sessions: Session[]
       const sessionRead = sessionMutations.captureRead()
@@ -5634,7 +5650,6 @@ async function prepareServerProfileActivation(
     foregroundRepairInFlight = null
     if (readReceiptTimer) clearTimeout(readReceiptTimer)
     readReceiptTimer = null
-    healthFailureCount = 0
     activeSessionRevision += 1
     const address = profileAddress(profile, get().profiles)
     const scope = installConnection(profileId, address, token, namespace, set)
@@ -6193,7 +6208,7 @@ function forceValidationOffline(
   set: (value: Partial<AppState> | ((state: AppState) => Partial<AppState>)) => void,
 ): void {
   if (!connectionIsCurrent(scope)) return
-  healthFailureCount = 2
+  cancelHealthRetry(scope)
   scope.client.revokeValidation()
   stopSelectedStream()
   set(state => ({
@@ -6826,6 +6841,30 @@ async function reloadRuntimeIfUnchanged(
   }
 }
 
+function cancelHealthRetry(scope: ConnectionScope): void {
+  if (!scope.healthRetry) return
+  clearTimeout(scope.healthRetry.timer)
+  scope.healthRetry = undefined
+}
+
+// Revoking validation stops the streams' own retries. Probe just this server until it recovers.
+function scheduleHealthRetry(scope: ConnectionScope, error: unknown): void {
+  if (isDefinitiveValidationFailure(error, errorMessage(error)) || !syncFailureIsTransient(error)) return
+  const retry = () => {
+    if (!connectionIsCurrent(scope) || scope.healthRetry?.timer !== timer) return
+    const state = useAppStore.getState()
+    if (NativeAppState.currentState !== 'active' || state.switchingProfileId || !shouldAutoConnectServer(state)) {
+      cancelHealthRetry(scope)
+      return
+    }
+    if (state.connected) void state.refreshSessions(scope.generation)
+    else void state.reconnect()
+  }
+  const delay = Math.min(8_000, 1_000 * 2 ** (scope.healthFailures - 1))
+  const timer = setTimeout(retry, delay)
+  scope.healthRetry = { timer, retry }
+}
+
 function startForegroundRefreshTimer(get: () => AppState, set: (value: Partial<AppState> | ((state: AppState) => Partial<AppState>)) => void): void {
   if (refreshTimer || NativeAppState.currentState !== 'active') return
   refreshTimer = setInterval(() => {
@@ -6836,7 +6875,7 @@ function startForegroundRefreshTimer(get: () => AppState, set: (value: Partial<A
       inactiveProbeInFlight = true
       void get().probeInactiveProfiles().finally(() => { inactiveProbeInFlight = false })
     }
-    if (periodicRefreshInFlight) return
+    if (periodicRefreshInFlight || activeConnection.healthRetry || reconnectInFlight) return
     periodicRefreshInFlight = true
     const operation = get().connected ? get().refreshSessions() : get().reconnect()
     reloadRuntimeIfUnchanged(get, set)
@@ -6951,6 +6990,10 @@ function installAppLifecycle(
       networkGeneration += 1
       failedSecondAddressProfileIds.clear()
       forgetSecondAddresses()
+      if (network.isConnected && NativeAppState.currentState === 'active') {
+        activeConnection.healthRetry?.retry()
+        activeConnection.client.nudgeStreams()
+      }
     }
     networkFingerprint = fingerprint
     void routeActiveConnection()
@@ -6963,6 +7006,7 @@ function installAppLifecycle(
       failedSecondAddressProfileIds.clear()
       const revokedSecondAddress = usesSecondAddress(activeConnection)
       if (revokedSecondAddress) activeConnection.client.revokeValidation()
+      cancelHealthRetry(activeConnection)
       cancelSyncRecovery(set)
       stopForegroundRefreshTimer()
       stopSubagentPoll()

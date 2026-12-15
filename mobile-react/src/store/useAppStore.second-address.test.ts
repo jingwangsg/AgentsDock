@@ -155,6 +155,16 @@ try {
   await settle()
   assert.equal(store.client.baseURL, `${secondURL}/api/remote/r1`)
   assert.equal(after(mark, 'primary').length, 0, 'a remote that is down does not send the connection back to the primary')
+  remoteDown = false
+  await waitFor(() => useAppStore.getState().connected, 'the remote should automatically reconnect through the proven hub address')
+  assert.equal(store.client.baseURL, `${secondURL}/api/remote/r1`)
+  assert.equal(after(mark, 'second').filter(entry => entry.path === '/api/remote/r1/api/health').length, 2)
+  assert.equal(after(mark, 'primary').length, 0)
+  await settle()
+  remoteDown = true
+  await useAppStore.getState().reconnect()
+  assert.equal(useAppStore.getState().connected, false)
+  const switchedAway = log.length
   assert.equal(await useAppStore.getState().switchServerProfile('mac'), true)
   await waitFor(() => store.client.baseURL === secondURL && useAppStore.getState().connected, 'the hub did not come back at its second address')
 
@@ -252,7 +262,9 @@ try {
   assert.equal(useAppStore.getState().pendingQueuedRunIds.has('q-paused'), false, 'connection move must not strand Run now spinning forever')
   assert.equal(useAppStore.getState().loadingOlder['sess-q'], undefined, 'connection move must not strand Loading… forever')
   hangSecondQueueAndHistory = false
-  await waitFor(() => useAppStore.getState().connected && useAppStore.getState().profileGeneration > preMoveGen, 'the connection did not recover after the move')
+  // The temporary primary can validate before the second address finishes proving itself.
+  await waitFor(() => store.client.baseURL === secondURL && useAppStore.getState().connected && useAppStore.getState().profileGeneration > preMoveGen, 'the connection did not recover after the move')
+  assert.equal(log.slice(switchedAway).some(entry => entry.path.startsWith('/api/remote/r1/')), false, 'switching away cancels remote retries')
   const postMoveGen = useAppStore.getState().profileGeneration
   useAppStore.setState({
     sessions: [queuedSession as never],
@@ -322,6 +334,7 @@ try {
   assert.equal(store.client.isAddressOpen, false)
   await useAppStore.getState().refreshSessions()
   await waitFor(() => store.client.baseURL === `${primaryURL}/api/remote/r1`, 'the remote stayed on the closed second address')
+  appState.__emitAppState('background')
 } finally {
   globalThis.setInterval = originalSetInterval
   for (const value of servers) {

@@ -333,6 +333,55 @@ try {
     assert.equal(pageStartedBeforeSessionsResolved, true, 'reconnect must start open-chat timeline sync in parallel with sessions()')
     releaseSessionsList?.([sessionA, sessionB])
     await reconnectPromise
+
+    const state = useAppStore.getState
+    let checks = 0
+    let failure: Error | null = new ServerError(502, 'Could not connect to remote server for /api/health: Connection refused')
+    client.health = async () => {
+      checks++
+      if (failure) throw failure
+      return health
+    }
+    client.sessions = async () => [sessionA, sessionB]
+    useAppStore.setState({ drafts: { [sessionA.id]: 'unsent' } })
+    const pagesBeforeDrop = pageCalls.length
+    const streamsBeforeDrop = streamStarts.length
+    await state().refreshSessions()
+    assert.equal(state().connected, true, 'one failed health check does not evict a live connection')
+    for (const delay of [1_000, 2_000, 4_000, 8_000, 8_000, 8_000, 8_000]) {
+      assert.deepEqual(activeRecoveryTimers().map(timer => timer.delay), [delay], 'one health retry, even after the chat retry budget')
+      activeRecoveryTimers()[0].callback()
+      await flushRecoveryWork()
+      assert.equal(state().connected, false)
+      assert.equal(client.isValidated, false)
+      assert.equal(pageCalls.length, pagesBeforeDrop, 'only check health until the server validates')
+    }
+    assert.equal(checks, 8)
+    failure = null
+    activeRecoveryTimers()[0].callback()
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(checks, 9)
+    assert.equal(state().syncStatus, 'live')
+    assert.equal(state().error, null)
+    assert.equal(state().drafts[sessionA.id], 'unsent')
+    assert.equal(pageCalls.length, pagesBeforeDrop + 1)
+    assert.equal(streamStarts.length, streamsBeforeDrop + 1)
+    assert.equal(activeRecoveryTimers().length, 0)
+
+    failure = new TypeError('Network request failed')
+    await state().reconnect()
+    assert.deepEqual(activeRecoveryTimers().map(timer => timer.delay), [1_000], 'direct network failures start fresh')
+    const pending = activeRecoveryTimers()[0]
+    failure = new ServerError(401, 'Invalid token')
+    await state().retryConnection()
+    assert.equal(pending.canceled, true)
+    assert.equal(activeRecoveryTimers().length, 0, 'no rapid retries after a credential rejection')
+    failure = null
+    client.health = async () => ({ ...health, server_identity: 'different' })
+    await state().reconnect()
+    assert.equal(state().connected, false)
+    assert.match(state().error ?? '', /identity mismatch/i)
+    assert.equal(activeRecoveryTimers().length, 0)
   } finally {
     client.health = originalHealth
     client.sessions = originalSessions

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import AsyncStorage from '@react-native-async-storage/async-storage'
+import NetInfo from '@react-native-community/netinfo'
 import * as Notifications from 'expo-notifications'
 import * as SecureStore from 'expo-secure-store'
 import * as RustCore from 'agentsdock-rust-core'
@@ -466,6 +467,32 @@ try {
   useAppStore.setState({ activeSessionIds: new Set() })
   await useAppStore.getState().syncSelectedSession('manual')
   assert.equal(useAppStore.getState().activeSessionIds.has(session.id), false, 'stale page.session.running must not resurrect an idle chat')
+
+  const network = NetInfo as typeof NetInfo & { __emit(state: { type: string; isConnected: boolean; details: null }): void }
+  const healthCount = () => requests.filter(request => request.pathname === '/api/health').length
+  network.__emit({ type: 'none', isConnected: false, details: null })
+  heldHealth = Promise.resolve(new Response('Unavailable', { status: 502 }))
+  await useAppStore.getState().reconnect()
+  assert.equal(useAppStore.getState().connected, false)
+  const offlineCount = healthCount()
+  heldHealth = null
+  network.__emit({ type: 'wifi', isConnected: true, details: null })
+  network.__emit({ type: 'wifi', isConnected: true, details: null })
+  await waitFor(() => useAppStore.getState().connected, 'network return must wake the pending retry without waiting for its deadline')
+  await nextTurn()
+  assert.equal(healthCount(), offlineCount + 1)
+
+  heldHealth = Promise.resolve(new Response('Unavailable', { status: 503 }))
+  await useAppStore.getState().reconnect()
+  appState.__emitAppState('background')
+  const backgroundCount = healthCount()
+  heldHealth = null
+  network.__emit({ type: 'cellular', isConnected: true, details: null })
+  await nextTurn()
+  assert.equal(healthCount(), backgroundCount, 'a network change in background cannot start health checks')
+  appState.__emitAppState('active')
+  await waitFor(() => useAppStore.getState().connected, 'foreground return must recover immediately')
+  assert.equal(healthCount(), backgroundCount + 1)
 
   console.log('store lifecycle, runtime invalidation, passive trace, and read-receipt regressions passed')
 } finally {

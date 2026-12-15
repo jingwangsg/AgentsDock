@@ -1,10 +1,58 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { File, Paths } from 'expo-file-system'
+import { VideoView } from 'expo-video'
 import { Platform } from 'react-native'
 import { act, create, type ReactTestRenderer } from 'react-test-renderer'
+import { ArtifactNativeVideoPlayer } from '../src/components/file-viewer/ArtifactNativeVideoPlayer'
 import { useAndroidVideoPreview } from '../src/components/file-viewer/useAndroidVideoPreview'
 import { artifactVideoStageCacheKey } from '../src/lib/artifact-video-staging'
+
+test('Android keeps replay controls at end of playback without masking genuine loading or failure', async t => {
+  const os = Platform.OS
+  Object.assign(Platform, { OS: 'android' })
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let view: ReactTestRenderer
+  t.after(async () => {
+    await act(async () => view?.unmount())
+    Object.assign(Platform, { OS: os })
+  })
+  const preview = (uri: string) => <ArtifactNativeVideoPlayer source={{ uri }} layout="phone"
+    registerPause={() => () => {}} onDownload={() => {}} onClose={() => {}} />
+  await act(async () => { view = create(preview('file:///first.mp4')) })
+  const video = () => view.root.findByType(VideoView).props
+  const loading = () => view.root.findAllByProps({ accessibilityLabel: 'Loading video…' }).length > 0
+  const failed = () => view.root.findAllByProps({ testID: 'artifact-video-problem' }).length > 0
+  act(() => {
+    video().onLayout({ nativeEvent: { layout: { width: 640, height: 360 } } })
+    t.mock.timers.tick(1)
+  })
+  assert.equal(loading(), true, 'initial idle is not a completed video')
+  const player = video().player
+  for (let play = 0; play < 2; play++) {
+    act(() => player.emit('statusChange', { status: 'loading' }))
+    assert.equal(loading(), true)
+    act(() => player.emit('statusChange', { status: 'readyToPlay' }))
+    assert.equal(loading(), false)
+    act(() => {
+      player.emit('playToEnd')
+      player.emit('statusChange', { oldStatus: 'readyToPlay', status: 'idle' })
+    })
+    assert.equal(loading(), false, 'ExoPlayer reports idle on the last frame')
+    assert.equal(video().nativeControls, true)
+    assert.equal(video().pointerEvents, 'auto')
+    act(() => t.mock.timers.tick(46_000))
+    assert.equal(failed(), false)
+  }
+  await act(async () => view.update(preview('file:///second.mp4')))
+  assert.equal(loading(), true, 'the next source starts from idle')
+  act(() => t.mock.timers.tick(46_000))
+  assert.equal(failed(), true, 'a genuinely stalled load still times out')
+  act(() => view.root.findByProps({ testID: 'artifact-video-retry' }).props.onPress())
+  assert.equal(loading(), true)
+  act(() => player.emit('statusChange', { status: 'error', error: { message: 'decode failed' } }))
+  assert.equal(failed(), true)
+})
 
 test('Android shares a small clip between the thumbnail and player, checks its bytes, and streams larger files', async t => {
   const os = Platform.OS

@@ -59,6 +59,7 @@ export const Keyboard = {
 export const BackHandler = {
   addEventListener(_event: string, _callback: () => boolean) { return { remove() {} } },
 }
+export const PanResponder = { create: () => ({ panHandlers: {} }) }
 // Animations finish at once; Animated.View is a host like View.
 class AnimatedValue { constructor(public value: number) {} }
 const finished = { start(callback?: (result: { finished: boolean }) => void) { callback?.({ finished: true }) } }

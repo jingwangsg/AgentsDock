@@ -1,3 +1,6 @@
+import { useState } from 'react'
+import { DeviceEventEmitter } from './react-native'
+
 export const SafeAreaView = 'SafeAreaView'
 export const useSafeAreaInsets = () => ({ top: 0, right: 0, bottom: 0, left: 0 })
 // Selectable AppText renders UITextView on iOS; as a 'Text' host it stays readable to text queries.
@@ -25,6 +28,13 @@ export async function getDocumentAsync() { return mockDocumentPickerResult }
 export const FullWindowOverlay = 'FullWindowOverlay'
 // expo-font: the material fonts load at once.
 export async function loadAsync(_fonts: unknown) {}
+export const VideoView = 'VideoView'
+export function useVideoPlayer() {
+  const [player] = useState(() => ({
+    ...DeviceEventEmitter, status: 'idle', playing: false, duration: 0, pause() {}, async replaceAsync() {},
+  }))
+  return player
+}
 // FilePreview's Markdown, zoomable-image and editor children, as host elements.
 export const MarkdownContent = 'MarkdownContent'
 export const SwipeDismissImage = 'SwipeDismissImage'

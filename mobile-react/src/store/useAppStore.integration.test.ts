@@ -2629,6 +2629,20 @@ try {
   assert.equal((await cache.loadWorkspacePreferences('server-b')).drafts['shared-session'], 'draft-b-live')
   assert.equal((Notifications as typeof Notifications & { __notificationPermissionRequests(): number }).__notificationPermissionRequests(), 1)
 
+  await waitFor(() => !useAppStore.getState().connecting, 'Alpha should finish the failed health check')
+  const checksBeforeRetry = serverA.requests.filter(request => request.path === '/api/health').length
+  const recovery = serverA.delayNextHealth()
+  serverA.healthStatus = 200
+  serverA.sessionTitle = 'A recovered'
+  assert.notEqual(await Promise.race([recovery.started, after(3_000)]), 'timeout', 'an offline server retries with no selected chat')
+  const manualRetry = useAppStore.getState().retryConnection()
+  refreshTick()
+  recovery.release()
+  await manualRetry
+  assert.equal(serverA.requests.filter(request => request.path === '/api/health').length, checksBeforeRetry + 1, 'manual, timer and automatic recovery share one health request')
+  assert.equal(useAppStore.getState().sessions[0]?.title, 'A recovered')
+  assert.equal(useAppStore.getState().drafts['shared-session'], 'draft-a-live')
+  appState.__emitAppState('background')
   console.log('multi-server store integration regressions passed')
 } finally {
   globalThis.setInterval = originalSetInterval
