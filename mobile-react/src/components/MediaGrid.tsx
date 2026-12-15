@@ -1,7 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { AppState as NativeAppState, Platform, Pressable, StyleSheet, View, type LayoutChangeEvent } from 'react-native'
 import { Image } from 'expo-image'
-import type { VideoThumbnail } from 'expo-video'
 import { Download, File, Frame, Images, Maximize2, Pin, Play } from 'lucide-react-native'
 import type { AgentServerClient } from '../api/AgentServerClient'
 import { attachmentImageSource, capturedConnectionIsCurrent, client, useAppStore } from '../store/useAppStore'
@@ -23,9 +22,7 @@ import { artifactTransferRequest } from '../lib/file-transfer'
 import { useFileTransfer } from './file-viewer/useFileTransfer'
 import { FileTransferNotice } from './file-viewer/FileTransferNotice'
 
-// Importing expo-video registers and patches its native shared-object class at
-// module scope. Defer that work until a visible video has won the bounded
-// thumbnail queue rather than doing it during every app launch.
+// Only a visible tile that has won the thumbnail queue needs native video.
 const VideoThumbnailLoader = lazy(() => importWithDeadline(
   () => import('./VideoThumbnailLoader'),
   'Video thumbnail loader',
@@ -47,8 +44,7 @@ interface AutomaticVideoThumbnailScope {
   listeners: Set<() => void>
 }
 const automaticVideoThumbnailScopes = new Map<string, AutomaticVideoThumbnailScope>()
-// Android hands back expo-video's frame; iOS a data URI read without a player.
-type VideoThumbnailImage = VideoThumbnail | { uri: string }
+type VideoThumbnailImage = { uri: string }
 interface MediaConnectionScope {
   readonly client: AgentServerClient
   readonly key: string
@@ -372,7 +368,7 @@ function RemoteImagePreview({ file, connection }: { file: AgentFile; connection:
 
   if (result === 'failed') return <View style={[styles.center, { backgroundColor: colors.raised }]}><Images size={22} color={colors.muted} /></View>
   if (android && !result && (waitingForViewer || (queued && !granted))) return null
-  return <Image source={source} contentFit="contain" style={StyleSheet.absoluteFill}
+  return <Image source={source} cachePolicy="memory-disk" contentFit="contain" style={StyleSheet.absoluteFill}
     priority={android ? 'low' : 'normal'} transition={android ? 0 : 120}
     onLoad={() => setResult('loaded')} onError={() => setResult('failed')} />
 }

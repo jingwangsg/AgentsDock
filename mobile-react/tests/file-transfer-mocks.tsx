@@ -68,7 +68,10 @@ export class Directory {
     try { return decodeURIComponent(raw) } catch { return raw }
   }
   create() { directories.add(this.uri) }
-  list() { return [...directories].filter(uri => uri.slice(0, uri.lastIndexOf('/')) === this.uri).map(uri => new Directory(uri)) }
+  list(): Array<Directory | File> {
+    const child = (uri: string) => uri.slice(0, uri.lastIndexOf('/')) === this.uri
+    return [...[...directories].filter(child).map(uri => new Directory(uri)), ...[...data.keys()].filter(child).map(uri => new File(uri))]
+  }
   delete() {
     nativeTransfer.deleted.push(this.uri)
     directories.delete(this.uri)
@@ -147,11 +150,13 @@ export function FlashList({ data: items = [], renderItem, ListEmptyComponent }: 
 // public fallback Download callback so that production viewer routing runs.
 export const previewProps: {
   loadText?: (limit: number, options?: { signal?: AbortSignal; onProgress?: (progress: { loadedBytes: number; totalBytes: number | null; bytesPerSecond: number | null; label?: string }) => void }) => Promise<{ content: string; truncated: boolean }>
+  loadLocalPreview?: () => Promise<string>
   previewURL?: string
   headers?: Record<string, string>
 } = {}
-export function FilePreview({ onDownload, loadText, previewURL, headers }: any) {
+export function FilePreview({ onDownload, loadText, loadLocalPreview, previewURL, headers }: any) {
   previewProps.loadText = loadText
+  previewProps.loadLocalPreview = loadLocalPreview
   previewProps.previewURL = previewURL
   previewProps.headers = headers
   return createElement('Pressable', { testID: 'preview-fallback-download', onPress: onDownload })

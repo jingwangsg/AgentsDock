@@ -26,6 +26,7 @@ assert(artifactVideoStageCacheKey('server\u0000chat\u0000file') === artifactVide
 assert(artifactVideoStageCacheKey('server\u0000chat\u0000file') !== artifactVideoStageCacheKey('other\u0000chat\u0000file'), 'cache key should be server scoped')
 
 const videoClient = {
+  serverIdentity: null as string | null,
   validationRevision: 1,
   fileURL: (session: string, file: string) => `https://server.invalid/api/sessions/${session}/files/${file}`,
   authHeaders: () => ({ Authorization: 'Bearer synthetic' }),
@@ -39,3 +40,11 @@ assert(source.uri !== androidArtifactVideoSource(videoClient, 'other', 'clip').u
 assert(source.uri !== androidArtifactVideoSource({ ...videoClient }, 'session', 'clip').uri, 'do not share a URL cache between clients')
 videoClient.validationRevision++
 assert(source.uri !== androidArtifactVideoSource(videoClient, 'session', 'clip').uri, 'revalidation starts a new cache scope')
+
+const validated = { ...videoClient, serverIdentity: 'one', authHeaders: () => ({ 'X-ZenithDock-Token': 'synthetic' }) }
+const saved = androidArtifactVideoSource(validated, 'session', 'clip')
+assert(saved.uri === androidArtifactVideoSource({ ...validated }, 'session', 'clip').uri, 'a verified server can recover cached ranges after a restart')
+assert(!saved.uri.includes('synthetic') && !saved.uri.includes('one'), 'omit credentials and identity from the local fragment')
+assert(saved.uri !== androidArtifactVideoSource({ ...validated, serverIdentity: 'two' }, 'session', 'clip').uri, 'a different server at the same URL must miss')
+assert(saved.uri !== androidArtifactVideoSource({ ...validated, authHeaders: () => ({ 'X-ZenithDock-Token': 'changed' }) }, 'session', 'clip').uri, 'rotated credentials must miss')
+assert(saved.uri !== androidArtifactVideoSource(validated, 'session', 'other').uri, 'isolate attachments in a chat')

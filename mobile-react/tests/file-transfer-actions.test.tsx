@@ -452,6 +452,8 @@ for (const os of ['ios', 'android'] as const) {
 // gzip runs, and reuses the disk cache on subsequent opens.
 {
   reset()
+  const interrupted = 'file:///synthetic-cache/agentsdock-preview-cache/pending-123-1.part'
+  nativeTransfer.put(interrupted, 1_000_000)
   await mount({ name: 'artifact text preview', family: 'artifact' })
   const fullPayload = 'line 1\nline 2\n'.padEnd(100, ' ')
   const progressEvents: Array<{ loadedBytes: number; totalBytes: number | null; label?: string }> = []
@@ -472,6 +474,7 @@ for (const os of ['ios', 'android'] as const) {
       onProgress: progress => progressEvents.push({ loadedBytes: progress.loadedBytes, totalBytes: progress.totalBytes, label: progress.label }),
     })
     assert.deepEqual(loaded, { content: fullPayload, truncated: false })
+    assert.equal(nativeTransfer.files().has(interrupted), false, 'discard partial downloads left when a previous process stopped')
     assert.equal(nativeTransfer.downloads.length, 2)
     assert.equal(nativeTransfer.downloads[0].url, 'https://synthetic.invalid/api/sessions/session-a/files/file%2Fone')
     assert.equal(nativeTransfer.downloads[0].options.headers?.Range, undefined, 'files <= 8 MiB omit Range so gzip runs')
@@ -486,6 +489,48 @@ for (const os of ['ios', 'android'] as const) {
   }
   await close()
   console.log('PASS the artifact text preview uses native download, retries 502, reports progress, and caches to disk')
+}
+{
+  reset()
+  Platform.OS = 'android'
+  const file = { ...baseFile, size: 12 * 1024 * 1024 }
+  const request = { kind: 'artifacts' as const, sessionId: 'session-a', files: [file], initialId: file.id, ownerKey: 'test' }
+  nativeTransfer.download = async (destination, _url, options) => {
+    const end = Number(options?.headers?.Range?.split('-')[1])
+    nativeTransfer.putText(destination.uri, 'x'.repeat(end + 1))
+    return destination
+  }
+  for (const limit of [12, 12, 16, 16]) {
+    await act(async () => {
+      renderer = create(<ArtifactFileViewerModal request={request} modalInsets={insets} onClose={() => {}} />)
+    })
+    assert.deepEqual(await previewProps.loadText!(limit), { content: 'x'.repeat(limit), truncated: true })
+    await close()
+  }
+  assert.deepEqual(nativeTransfer.downloads.map(row => row.options.headers?.Range), ['bytes=0-11', 'bytes=0-15'])
+  console.log('PASS a remounted large-text preview reuses only a complete matching prefix')
+}
+{
+  reset()
+  const oversized = 'file:///synthetic-cache/agentsdock-preview-cache/artifact-old.pdf'
+  nativeTransfer.put(oversized, 256 * 1024 * 1024)
+  let saved = ''
+  for (const attempt of [0, 1]) {
+    await mount({ name: 'cached PDF', family: 'artifact', filename: 'guide.pdf' })
+    const uri = await previewProps.loadLocalPreview!()
+    if (attempt) assert.equal(uri, saved)
+    saved = uri
+    assert.equal(nativeTransfer.files().get(uri), baseFile.size)
+    await close()
+  }
+  assert.equal(nativeTransfer.downloads.length, 1)
+  assert.equal(nativeTransfer.files().has(oversized), false, 'trim old files without removing the just-opened PDF')
+  nativeTransfer.put(saved, 3)
+  await mount({ name: 'incomplete PDF', family: 'artifact', filename: 'guide.pdf' })
+  assert.equal(await previewProps.loadLocalPreview!(), saved)
+  assert.equal(nativeTransfer.downloads.length, 2)
+  await close()
+  console.log('PASS PDF cache reuse, budget and incomplete local file recovery')
 }
 Platform.OS = 'ios'
 

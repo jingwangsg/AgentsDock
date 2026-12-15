@@ -40,7 +40,7 @@ export function requireAgentsDockNativeVideo(): NativeVideoComponent {
 }
 
 type NativeVideoModule = {
-  generateThumbnailAsync(requestId: string, uri: string, headers: Record<string, string>): Promise<string>
+  generateThumbnailAsync(requestId: string, uri: string, headers: Record<string, string>, size?: number): Promise<string>
   cancelThumbnail(requestId: string): void
 }
 
@@ -51,7 +51,7 @@ let thumbnailRequestCount = 0
  * Read one frame of a remote video as a JPEG data URI without creating a
  * player. `cancel` stops the request's network reads; the promise then rejects.
  */
-export function generateAgentsDockVideoThumbnail(uri: string, headers: Record<string, string>): {
+export function generateAgentsDockVideoThumbnail(uri: string, headers: Record<string, string>, size?: number): {
   result: Promise<string>
   cancel: () => void
 } {
@@ -59,8 +59,10 @@ export function generateAgentsDockVideoThumbnail(uri: string, headers: Record<st
   const module = cachedModule
   const requestId = `thumbnail-${++thumbnailRequestCount}`
   let settled = false
-  const result = module.generateThumbnailAsync(requestId, uri, headers)
-    .finally(() => { settled = true })
+  // Only the Android range reader takes a byte count; the Apple bridge expects exactly three arguments.
+  const result = (size === undefined
+    ? module.generateThumbnailAsync(requestId, uri, headers)
+    : module.generateThumbnailAsync(requestId, uri, headers, size)).finally(() => { settled = true })
   return {
     result,
     cancel: () => { if (!settled) module.cancelThumbnail(requestId) },

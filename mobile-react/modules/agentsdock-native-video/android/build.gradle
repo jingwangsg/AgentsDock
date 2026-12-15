@@ -1,0 +1,21 @@
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
+
+group = 'com.zhengyiluo.agentsdock'
+version = '1.0.0'
+
+android {
+  namespace 'com.zhengyiluo.agentsdock.video'
+  defaultConfig {
+    versionCode 1
+    versionName '1.0.0'
+  }
+}
+
+dependencies {
+  // Share the player's Media3 cache, including when Expo is built from source.
+  implementation(rootProject.findProject(':expo-video') ?: 'host.exp.exponent:expo.modules.video:57.0.2')
+  implementation 'androidx.media3:media3-datasource:1.9.0'
+}

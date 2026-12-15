@@ -251,7 +251,7 @@ function ScopedArtifactFileViewer({ request, connection, modalPadding, onClose }
         if (options?.signal?.aborted || !artifactConnectionIsCurrent(connection)) throw cause
       }
     }
-    return downloadArtifactToCache(file, connection, 'pdf', options)
+    return (await downloadArtifactToCache(file, connection, 'pdf', options)).uri
   }, [connection, file, kind, workspaceInfo, workspacePath])
 
   if (!file || !kind) {
@@ -536,6 +536,7 @@ function scopedArtifactFiles(files: readonly AgentFile[], sessionId: string): Ag
 }
 
 const FULL_GZIP_TEXT_DOWNLOAD_MAX_BYTES = 8 * 1024 * 1024
+const ARTIFACT_CACHE_MAX_BYTES = 256 * 1024 * 1024
 let previewDownloadSequence = 0
 
 async function loadBoundedArtifactText(
@@ -548,61 +549,15 @@ async function loadBoundedArtifactText(
   if (file.size === 0) return { content: '', truncated: false }
   const limit = Math.max(1, Math.min(Math.floor(requestedLimit), 8 * 1024 * 1024))
   const knownSize = typeof file.size === 'number' && Number.isSafeInteger(file.size) && file.size > 0 ? file.size : null
-  // Files up to 8 MiB skip Range so the server can gzip-compress HTML/text (5-10x faster over
-  // slow links) and the full immutable file is cached on disk for instant reopens. Larger or
-  // unknown-size files stay range-bounded via the same native File.downloadFileAsync transport.
-  const downloadFull = knownSize != null && knownSize <= Math.max(limit, FULL_GZIP_TEXT_DOWNLOAD_MAX_BYTES)
-
-  if (downloadFull) {
-    const cached = artifactCacheFile(file, connection)
-    if (cached.exists && cached.size === knownSize) {
-      if (!artifactConnectionIsCurrent(connection)) throw new Error('The active server or chat changed while opening this file.')
-      return readBoundedCachedText(cached, limit, knownSize)
-    }
-    const downloaded = await downloadWithNativeProgress({
-      url: () => connection.client.fileURL(connection.sessionId, file.id),
-      headers: () => connection.client.authHeaders(),
-      destination: cached,
-      expectedBytes: knownSize,
-      signal: options?.signal,
-      onProgress: options?.onProgress,
-      isCurrent: () => artifactConnectionIsCurrent(connection),
-      assertScope: () => assertArtifactFileScope(file, connection),
-      label: `Opening ${file.filename}…`,
-    })
-    if (!downloaded.exists || downloaded.size == null) throw new Error('The downloaded file is unavailable.')
-    if (downloaded.size !== knownSize) {
-      safeDeleteFile(downloaded)
-      throw new Error('The downloaded file did not match the server metadata.')
-    }
-    return readBoundedCachedText(downloaded, limit, knownSize)
+  // Skip Range on small files so HTML and text still benefit from server gzip.
+  if (knownSize != null && knownSize <= FULL_GZIP_TEXT_DOWNLOAD_MAX_BYTES) {
+    const cached = await downloadArtifactToCache(file, connection, 'text', options)
+    return readBoundedCachedText(cached, limit, knownSize)
   }
-
-  const tempDir = previewTempDirectory()
-  const tempFile = new File(tempDir, `text-${Date.now()}-${++previewDownloadSequence}.part`)
-  const boundedTotal = knownSize != null ? Math.min(knownSize, limit) : limit
-  try {
-    const downloaded = await downloadWithNativeProgress({
-      url: () => connection.client.fileURL(connection.sessionId, file.id),
-      headers: () => ({ ...connection.client.authHeaders(), Range: `bytes=0-${limit - 1}` }),
-      destination: tempFile,
-      expectedBytes: boundedTotal,
-      maxBytes: limit,
-      signal: options?.signal,
-      onProgress: options?.onProgress,
-      isCurrent: () => artifactConnectionIsCurrent(connection),
-      assertScope: () => assertArtifactFileScope(file, connection),
-      label: `Opening ${file.filename}…`,
-    })
-    const actualSize = downloaded.size ?? 0
-    if (actualSize > limit) throw new Error('The text preview response exceeded its memory limit.')
-    const content = (await downloaded.text()).replace(/^\uFEFF/, '')
-    return {
-      content,
-      truncated: knownSize != null ? knownSize > actualSize : actualSize >= limit,
-    }
-  } finally {
-    safeDeleteFile(tempFile)
+  const prefix = await downloadArtifactToCache(file, connection, { prefix: limit }, options)
+  return {
+    content: (await prefix.text()).replace(/^\uFEFF/, ''),
+    truncated: knownSize != null || prefix.size >= limit,
   }
 }
 
@@ -691,45 +646,68 @@ async function downloadWorkspaceArtifactPreview(
 async function downloadArtifactToCache(
   file: AgentFile,
   connection: ArtifactConnectionScope,
-  forcedExtension = '',
+  preview: 'pdf' | 'text' | { prefix: number },
   options?: FilePreviewLoadOptions,
-): Promise<string> {
+): Promise<File> {
   assertArtifactFileScope(file, connection)
-  const isPdf = forcedExtension.replace(/^\.+/, '').toLocaleLowerCase() === 'pdf'
-  const destination = artifactCacheFile(file, connection, forcedExtension)
-  const expected = typeof file.size === 'number' && Number.isSafeInteger(file.size) && file.size >= 0 ? file.size : null
-  if (destination.exists && (expected == null || destination.size === expected)) {
-    if (isPdf && destination.size != null && destination.size > PDF_PREVIEW_MAX_BYTES) {
-      safeDeleteFile(destination)
-      throw new Error(PDF_PREVIEW_LIMIT_ERROR)
+  const limit = typeof preview === 'object' ? preview.prefix : undefined
+  const maxBytes = limit ?? (preview === 'pdf' ? PDF_PREVIEW_MAX_BYTES : FULL_GZIP_TEXT_DOWNLOAD_MAX_BYTES)
+  const limitError = preview === 'pdf' ? PDF_PREVIEW_LIMIT_ERROR : 'The text preview response exceeded its memory limit.'
+  const expected = typeof file.size === 'number' && Number.isSafeInteger(file.size) && file.size >= 0 ? limit ?? file.size : null
+  const dir = previewCacheDirectory()
+  // A phone prefix must never be served as a full file or a longer tablet prefix.
+  const id = limit ? `${file.id}\u0000prefix:${limit}` : file.id
+  const scope = artifactCacheScopeHash(connection.cacheNamespace, connection.sessionId, id)
+  const name = `artifact-${scope}-${shortCacheFilename(file.filename, preview === 'pdf' ? 'pdf' : '')}`
+  const cached = new File(dir, name)
+  if (cached.exists && cached.size > 0 && cached.size <= maxBytes && (expected == null || cached.size === expected)) {
+    return cached
+  }
+  safeDeleteFile(cached)
+  // Until this process starts its first download, every staging file is abandoned.
+  if (!previewDownloadSequence) {
+    try {
+      for (const item of dir.list()) {
+        if (item instanceof File && item.name.endsWith('.part')) safeDeleteFile(item)
+      }
+    } catch { /* A failed sweep must not prevent opening the file. */ }
+  }
+  const staging = new File(dir, `pending-${Date.now()}-${++previewDownloadSequence}.part`)
+  try {
+    const downloaded = await downloadWithNativeProgress({
+      url: () => connection.client.fileURL(connection.sessionId, file.id),
+      headers: () => limit ? { ...connection.client.authHeaders(), Range: `bytes=0-${limit - 1}` } : connection.client.authHeaders(),
+      destination: staging,
+      expectedBytes: expected ?? limit ?? null,
+      maxBytes,
+      limitError,
+      signal: options?.signal,
+      onProgress: options?.onProgress,
+      isCurrent: () => artifactConnectionIsCurrent(connection),
+      assertScope: () => assertArtifactFileScope(file, connection),
+      label: `Opening ${file.filename}…`,
+    })
+    if (!downloaded.exists || downloaded.size == null) throw new Error('The downloaded file is unavailable.')
+    if (downloaded.size > maxBytes) throw new Error(limitError)
+    if (expected != null && downloaded.size !== expected) throw new Error('The downloaded file did not match the server metadata.')
+    downloaded.rename(name)
+  } catch (cause) {
+    safeDeleteFile(staging)
+    throw cause
+  }
+  try {
+    const files = dir.list()
+      .filter((item): item is File => item instanceof File && item.name.startsWith('artifact-') && item.name !== name)
+      .map(item => ({ item, time: item.modificationTime ?? 0, size: item.size }))
+    let total = cached.size
+    for (const [index, { item, size }] of files.sort((a, b) => b.time - a.time).entries()) {
+      total += size
+      if (index >= 127 || total > ARTIFACT_CACHE_MAX_BYTES) safeDeleteFile(item)
     }
-    if (!artifactConnectionIsCurrent(connection)) throw new Error('The active server or chat changed while opening this file.')
-    return destination.uri
+  } catch {
+    // Cache maintenance must not block displaying a completed file.
   }
-  safeDeleteFile(destination)
-  const downloaded = await downloadWithNativeProgress({
-    url: () => connection.client.fileURL(connection.sessionId, file.id),
-    headers: () => connection.client.authHeaders(),
-    destination,
-    expectedBytes: expected,
-    maxBytes: isPdf ? PDF_PREVIEW_MAX_BYTES : undefined,
-    limitError: isPdf ? PDF_PREVIEW_LIMIT_ERROR : undefined,
-    signal: options?.signal,
-    onProgress: options?.onProgress,
-    isCurrent: () => artifactConnectionIsCurrent(connection),
-    assertScope: () => assertArtifactFileScope(file, connection),
-    label: `Opening ${file.filename}…`,
-  })
-  if (!downloaded.exists || downloaded.size == null) throw new Error('The downloaded file is unavailable.')
-  if (expected != null && downloaded.size !== expected) {
-    safeDeleteFile(downloaded)
-    throw new Error('The downloaded file did not match the server metadata.')
-  }
-  if (isPdf && downloaded.size > PDF_PREVIEW_MAX_BYTES) {
-    safeDeleteFile(downloaded)
-    throw new Error(PDF_PREVIEW_LIMIT_ERROR)
-  }
-  return downloaded.uri
+  return cached
 }
 
 async function downloadWithNativeProgress(config: {
@@ -810,19 +788,6 @@ function previewCacheDirectory(): Directory {
   const dir = new Directory(Paths.cache, 'agentsdock-preview-cache')
   dir.create({ idempotent: true, intermediates: true })
   return dir
-}
-
-function previewTempDirectory(): Directory {
-  const dir = new Directory(Paths.cache, 'agentsdock-preview-temp')
-  dir.create({ idempotent: true, intermediates: true })
-  return dir
-}
-
-function artifactCacheFile(file: AgentFile, connection: ArtifactConnectionScope, forcedExtension = ''): File {
-  const extension = forcedExtension.replace(/^\.+/, '').toLocaleLowerCase()
-  const shortName = shortCacheFilename(file.filename, extension)
-  const scopeHash = artifactCacheScopeHash(connection.cacheNamespace, connection.sessionId, file.id)
-  return new File(previewCacheDirectory(), `artifact-${scopeHash}-${shortName}`)
 }
 
 function safeDeleteFile(file: File): void {

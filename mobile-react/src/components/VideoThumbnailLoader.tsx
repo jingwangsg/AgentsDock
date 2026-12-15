@@ -1,8 +1,7 @@
-import { useEvent } from 'expo'
+import { generateAgentsDockVideoThumbnail } from 'agentsdock-native-video'
 import { useEffect, useMemo } from 'react'
 import { StyleSheet, View } from 'react-native'
 import { ActivityIndicator } from './material/ActivityIndicator'
-import { useVideoPlayer, type VideoThumbnail } from 'expo-video'
 import type { AgentServerClient } from '../api/AgentServerClient'
 import { androidArtifactVideoSource } from '../lib/artifact-video-staging'
 import { usePalette } from '../theme'
@@ -18,7 +17,7 @@ export function VideoThumbnailLoader({ file, connection, paused, onThumbnail, on
   file: AgentFile
   connection: VideoThumbnailConnection
   paused: boolean
-  onThumbnail: (value: VideoThumbnail) => void
+  onThumbnail: (value: { uri: string }) => void
   onFailure: () => void
 }) {
   const colors = usePalette()
@@ -26,37 +25,20 @@ export function VideoThumbnailLoader({ file, connection, paused, onThumbnail, on
     () => androidArtifactVideoSource(connection.client, connection.sessionId, file.id),
     [connection, connection.client.validationRevision, file.id],
   )
-  const clip = useAndroidVideoPreview(remoteSource, file.size)
-  const source = paused ? null : clip ?? null
-  const player = useVideoPlayer(source, value => {
-    value.muted = true
-    value.timeUpdateEventInterval = 0
-    value.keepScreenOnWhilePlaying = false
-    value.staysActiveInBackground = false
-    value.showNowPlayingNotification = false
-    value.allowsExternalPlayback = false
-    value.bufferOptions = { preferredForwardBufferDuration: 2, waitsToMinimizeStalling: false, minBufferForPlayback: 0.5 }
-  })
-  const { status } = useEvent(player, 'statusChange', { status: player.status })
+  const source = useAndroidVideoPreview(remoteSource, file.size)
 
   useEffect(() => {
-    if (!source) return
-    if (status === 'error') {
-      onFailure()
-      return
-    }
-    if (status !== 'readyToPlay') return
+    if (paused || !source) return
     let active = true
-    const requestedTime = Math.min(0.5, Math.max(0, player.duration * 0.05))
-    void player.generateThumbnailsAsync(requestedTime, { maxWidth: 320, maxHeight: 180 })
-      .then(values => {
-        if (!active) return
-        if (values[0]) onThumbnail(values[0])
-        else onFailure()
-      })
+    const request = generateAgentsDockVideoThumbnail(source.uri, source.headers ?? {}, file.size ?? -1)
+    void request.result
+      .then(uri => { if (active) onThumbnail({ uri }) })
       .catch(() => { if (active) onFailure() })
-    return () => { active = false }
-  }, [onFailure, onThumbnail, player, source, status])
+    return () => {
+      active = false
+      request.cancel()
+    }
+  }, [file.size, onFailure, onThumbnail, paused, source])
   useEffect(() => {
     if (paused) return
     const timeout = setTimeout(onFailure, 8_000)

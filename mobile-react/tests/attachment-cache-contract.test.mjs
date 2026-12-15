@@ -9,7 +9,7 @@ test('chat attachment images use the disk cache key without the server address',
   const composer = read('src/components/Composer.tsx')
   const artifact = read('src/components/file-viewer/ArtifactFileViewerModal.tsx')
   const preview = read('src/components/file-viewer/FilePreview.tsx')
-  assert.match(grid, /<Image source=\{attachmentImageSource\(connection\.client, connection\.sessionId, file\.id\)\}/)
+  assert.match(grid, /const source = attachmentImageSource\(connection\.client, connection\.sessionId, file\.id\)[\s\S]*?<Image source=\{source\} cachePolicy="memory-disk"/)
   assert.equal(composer.match(/attachmentImageSource\(client, sessionId, (?:file\.id|fileId)\)/g)?.length, 2)
   // The full-screen preview reads the thumbnail's cached copy.
   assert.match(artifact, /imageCacheKeys=\{kind === 'image' \? \{ \[artifactURL\]: attachmentCacheKey\(connection\.sessionId, file\.id\) \}/)

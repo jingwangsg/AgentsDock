@@ -26,8 +26,9 @@ export async function deleteAsync(uri: string): Promise<void> {
 }
 
 export class File {
-  readonly uri: string
+  uri: string
   constructor(...parts: Array<string | { uri: string }>) { this.uri = joined(parts) }
+  get name(): string { return this.uri.slice(this.uri.lastIndexOf('/') + 1) }
 
   // Opt-in failure hook: a URI carrying the "#unreadable" fragment models an
   // iOS photo whose bytes cannot be materialized (iCloud not downloaded,
@@ -44,5 +45,12 @@ export class File {
     return file.text
   }
   write(text: string): void { mockCacheFiles.set(this.uri, { text, modified: Date.now() }) }
+  rename(name: string): void {
+    const data = mockCacheFiles.get(this.uri)
+    if (!data) throw new Error(`no such file: ${this.uri}`)
+    mockCacheFiles.delete(this.uri)
+    this.uri = `${this.uri.slice(0, this.uri.lastIndexOf('/') + 1)}${name}`
+    mockCacheFiles.set(this.uri, data)
+  }
   delete(): void { mockCacheFiles.delete(this.uri) }
 }

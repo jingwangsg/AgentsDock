@@ -1,17 +1,20 @@
 import type { AgentServerClient } from '../api/AgentServerClient'
+import { hmacSha256Hex } from './connect-proof'
 
 export const IOS_VIDEO_STAGE_STALL_MS = 30_000
 export const IOS_VIDEO_STAGE_PLAYER_DELAY_MS = 300
 
-type VideoClient = Pick<AgentServerClient, 'fileURL' | 'authHeaders' | 'validationRevision'>
+type VideoClient = Pick<AgentServerClient, 'fileURL' | 'authHeaders' | 'serverIdentity' | 'validationRevision'>
 const videoScopes = new WeakMap<VideoClient, string>()
 
 export function androidArtifactVideoSource(client: VideoClient, sessionId: string, fileId: string) {
-  // Media3 keys cached ranges by URI, ignoring auth headers. A fragment is local
-  // to the player and keeps each validated client distinct even at the same URL.
+  // Media3 keys ranges by URI, ignoring auth headers. Only a verified server
+  // can reuse a previous process's ranges; the fragment never goes on the wire.
   const uri = client.fileURL(sessionId, fileId)
   const headers = client.authHeaders()
-  let scope = videoScopes.get(client)
+  let scope = client.serverIdentity
+    ? hmacSha256Hex(JSON.stringify(headers), JSON.stringify(['attachment-video', client.serverIdentity, sessionId, fileId]))
+    : videoScopes.get(client)
   if (!scope) {
     scope = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`
     videoScopes.set(client, scope)
