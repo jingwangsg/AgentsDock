@@ -1,5 +1,12 @@
 # Public development log
 
+## 2026-12-15 — Private macOS 204 and Android 211 packages
+
+- Built the Apple silicon PKG and Android arm64 APK from `bebc1c20`. Both packages matched their full downloads from private storage byte for byte. No server was deployed or restarted.
+- The Mac build hides empty user messages on automatic Goal resumes. The extracted app passed startup, reopen, crash page and bridge rejection checks. The app is ad hoc signed. The installer is unsigned and unnotarized.
+- Android retained the build 210 signing certificate. On an emulator, installing 211 over 210 preserved the connection and chat. The same HTML link that failed in 210 opened from the previous turn’s expanded trace after upgrade. Fresh Codex updates opened both HTML and CSV through an isolated Rust server.
+- Both type checks, 208 desktop timeline tests, 22 Android platform, timeline and link tests, and 9 preview tests passed.
+
 ## 2026-12-15 — Open file links in mobile progress updates
 
 - Live progress and expanded reasoning traces now pass the owning chat to the Markdown renderer. Relative file links open in the same server file viewer as links in a final reply.
