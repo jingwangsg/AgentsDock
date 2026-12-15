@@ -14,9 +14,10 @@ interface VideoThumbnailConnection {
   readonly sessionId: string
 }
 
-export function VideoThumbnailLoader({ file, connection, onThumbnail, onFailure }: {
+export function VideoThumbnailLoader({ file, connection, paused, onThumbnail, onFailure }: {
   file: AgentFile
   connection: VideoThumbnailConnection
+  paused: boolean
   onThumbnail: (value: VideoThumbnail) => void
   onFailure: () => void
 }) {
@@ -25,8 +26,9 @@ export function VideoThumbnailLoader({ file, connection, onThumbnail, onFailure 
     () => androidArtifactVideoSource(connection.client, connection.sessionId, file.id),
     [connection, connection.client.validationRevision, file.id],
   )
-  const source = useAndroidVideoPreview(remoteSource, file.size)
-  const player = useVideoPlayer(source ?? null, value => {
+  const clip = useAndroidVideoPreview(remoteSource, file.size)
+  const source = paused ? null : clip ?? null
+  const player = useVideoPlayer(source, value => {
     value.muted = true
     value.timeUpdateEventInterval = 0
     value.keepScreenOnWhilePlaying = false
@@ -38,6 +40,7 @@ export function VideoThumbnailLoader({ file, connection, onThumbnail, onFailure 
   const { status } = useEvent(player, 'statusChange', { status: player.status })
 
   useEffect(() => {
+    if (!source) return
     if (status === 'error') {
       onFailure()
       return
@@ -53,11 +56,12 @@ export function VideoThumbnailLoader({ file, connection, onThumbnail, onFailure 
       })
       .catch(() => { if (active) onFailure() })
     return () => { active = false }
-  }, [onFailure, onThumbnail, player, status])
+  }, [onFailure, onThumbnail, player, source, status])
   useEffect(() => {
+    if (paused) return
     const timeout = setTimeout(onFailure, 8_000)
     return () => clearTimeout(timeout)
-  }, [onFailure])
+  }, [onFailure, paused])
 
   return <View style={[styles.loading, { backgroundColor: colors.surface }]}><ActivityIndicator color={colors.muted} /></View>
 }

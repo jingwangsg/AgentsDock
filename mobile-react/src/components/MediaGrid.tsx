@@ -10,7 +10,7 @@ import { Text } from './AppText'
 import { DeferredLoadBoundary } from './DeferredLoadBoundary'
 import type { AgentFile } from '../types'
 import { agentFileAbsolutePath, filesNewestFirst, formatBytes, isImage, isMedia, isVideo } from '../lib/format'
-import { boundedMediaClaimsForOwner, nextBoundedVisibleCount } from '../lib/media-viewer-state'
+import { boundedMediaClaimsForOwner, nextBoundedVisibleCount, pendingImageThumbnails } from '../lib/media-viewer-state'
 import { importWithDeadline } from '../lib/deferred-import'
 import { SerialWorkQueue } from '../lib/serial-work-queue'
 import { dismissAppKeyboard } from '../lib/app-keyboard'
@@ -145,7 +145,7 @@ function ScopedMediaGrid({ files, sessionId, compact, onViewerRequested, onOpenC
   const automaticVideoThumbnailIds = useAutomaticVideoThumbnailClaims(
     `${connectionKey}:${sessionId}`,
     thumbnailOwnerKey,
-    viewerActive ? [] : media.filter(isVideo).map(file => file.id),
+    Platform.OS !== 'android' && viewerActive ? [] : media.filter(isVideo).map(file => file.id),
   )
   const visibleMedia = media.slice(0, visibleMediaCount)
   const visibleDocuments = documents.slice(0, visibleFileCount)
@@ -344,21 +344,35 @@ function RemoteImagePreview({ file, connection }: { file: AgentFile; connection:
   const colors = usePalette()
   const { viewerActive } = useFileViewer()
   const android = Platform.OS === 'android'
+  const source = attachmentImageSource(connection.client, connection.sessionId, file.id)
   const queued = android && (file.size == null || file.size >= 512 * 1024)
+  const sharedKey = queued && file.size != null && file.size <= 8 * 1024 * 1024 ? source.cacheKey : null
   const [granted, setGranted] = useState(false)
   const [result, setResult] = useState<'loaded' | 'failed' | null>(null)
+  const waitingForViewer = viewerActive && !(sharedKey && granted)
 
-  // Glide uses different in-flight jobs for the tile and full-screen sizes,
-  // even with a shared disk key. Don't keep unfinished originals behind the viewer.
+  // Let at most one bounded read finish across viewer opens. Larger and
+  // unknown originals must still yield the link to the selected file.
   useEffect(() => {
     if (!queued || result) return
-    if (viewerActive) { setGranted(false); return }
-    return imageThumbnailQueue.enqueue(() => setGranted(true))
-  }, [queued, result, viewerActive])
+    if (waitingForViewer) { setGranted(false); return }
+    let finish: (() => void) | undefined
+    const cancel = imageThumbnailQueue.enqueue(() => {
+      if (sharedKey) pendingImageThumbnails.set(sharedKey, new Promise<void>(resolve => { finish = resolve }))
+      setGranted(true)
+    })
+    return () => {
+      if (sharedKey && finish) {
+        pendingImageThumbnails.delete(sharedKey)
+        finish()
+      }
+      cancel()
+    }
+  }, [queued, result, sharedKey, waitingForViewer])
 
   if (result === 'failed') return <View style={[styles.center, { backgroundColor: colors.raised }]}><Images size={22} color={colors.muted} /></View>
-  if (android && !result && (viewerActive || (queued && !granted))) return null
-  return <Image source={attachmentImageSource(connection.client, connection.sessionId, file.id)} contentFit="contain" style={StyleSheet.absoluteFill}
+  if (android && !result && (waitingForViewer || (queued && !granted))) return null
+  return <Image source={source} contentFit="contain" style={StyleSheet.absoluteFill}
     priority={android ? 'low' : 'normal'} transition={android ? 0 : 120}
     onLoad={() => setResult('loaded')} onError={() => setResult('failed')} />
 }
@@ -377,9 +391,13 @@ function VideoThumbnailPreview({ file, connection, enabled }: { file: AgentFile;
 
 function QueuedVideoThumbnailLoader({ file, connection, onThumbnail, onFailure }: { file: AgentFile; connection: MediaConnectionScope; onThumbnail: (value: VideoThumbnailImage) => void; onFailure: () => void }) {
   const colors = usePalette()
+  const { viewerActive } = useFileViewer()
   const [granted, setGranted] = useState(false)
   const [appActive, setAppActive] = useState(NativeAppState.currentState === 'active')
   const finishRef = useRef<(() => void) | null>(null)
+  // Revoking the active Android slot discards a partial clip on every open.
+  // Keep its download mounted, but pause decoding and all other thumbnails.
+  const waitingForViewer = viewerActive && !granted
 
   useEffect(() => {
     const subscription = NativeAppState.addEventListener('change', state => setAppActive(state === 'active'))
@@ -390,6 +408,7 @@ function QueuedVideoThumbnailLoader({ file, connection, onThumbnail, onFailure }
       setGranted(false)
       return
     }
+    if (waitingForViewer) return
     const cancel = videoThumbnailQueue.enqueue(finish => {
       finishRef.current = finish
       setGranted(true)
@@ -398,7 +417,7 @@ function QueuedVideoThumbnailLoader({ file, connection, onThumbnail, onFailure }
       finishRef.current = null
       cancel()
     }
-  }, [appActive, file.id])
+  }, [appActive, file.id, waitingForViewer])
 
   const finish = useCallback(() => {
     const complete = finishRef.current
@@ -419,7 +438,7 @@ function QueuedVideoThumbnailLoader({ file, connection, onThumbnail, onFailure }
   const placeholder = <View style={[styles.center, { backgroundColor: colors.surface }]}><File size={22} color={colors.muted} /></View>
   return <DeferredLoadBoundary resetKey={file.id} fallback={placeholder} onError={rejectThumbnail}>
     <Suspense fallback={placeholder}>
-      <VideoThumbnailLoader file={file} connection={connection} onThumbnail={acceptThumbnail} onFailure={rejectThumbnail} />
+      <VideoThumbnailLoader file={file} connection={connection} paused={viewerActive} onThumbnail={acceptThumbnail} onFailure={rejectThumbnail} />
     </Suspense>
   </DeferredLoadBoundary>
 }

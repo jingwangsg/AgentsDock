@@ -17,6 +17,7 @@ import {
 import { createDownloadSpeedTracker, type DownloadProgress } from '../../lib/download-progress'
 import { mobileFileViewerKind, mobilePreviewByteLimit, mobileTextPreviewLimit, PDF_PREVIEW_MAX_BYTES, type MobileFileViewerLayout } from '../../lib/file-viewer'
 import { HTML_PAGE_BASE_URL, buildHtmlPage, htmlPageNamesExternalResources } from '../../lib/html-page'
+import { pendingImageThumbnails } from '../../lib/media-viewer-state'
 import { dismissAppKeyboard } from '../../lib/app-keyboard'
 import { utf8ByteLength, workspaceTextIsDirectlyEditable } from '../../lib/workspace-file-editing'
 import { usePalette } from '../../theme'
@@ -102,7 +103,9 @@ export function FilePreview({ name, path, contentType, size, layout, previewURL,
   const [revision, setRevision] = useState(0)
   const [localPreview, setLocalPreview] = useState<string | null>(null)
   const [activePreviewURL, setActivePreviewURL] = useState(previewURL)
-  const [loading, setLoading] = useState(() => Boolean((textual && !tooLargeForText && loadText) || (kind === 'pdf' && !tooLargeForPdf && loadLocalPreview)))
+  const imageKey = previewURL && imageCacheKeys?.[previewURL]
+  const thumbnailRead = useMemo(() => imageKey ? pendingImageThumbnails.get(imageKey) : undefined, [imageKey])
+  const [loading, setLoading] = useState(() => Boolean(thumbnailRead || (textual && !tooLargeForText && loadText) || (kind === 'pdf' && !tooLargeForPdf && loadLocalPreview)))
   const [downloadProgress, setDownloadProgress] = useState<DownloadProgress | null>(null)
   const [imageLoading, setImageLoading] = useState(kind === 'image' && Boolean(previewURL))
   const [imageProgress, setImageProgress] = useState<DownloadProgress | null>(null)
@@ -219,7 +222,10 @@ export function FilePreview({ name, path, contentType, size, layout, previewURL,
     const reportProgress = (next: DownloadProgress) => {
       if (current) setDownloadProgress(next)
     }
-    if (textual && !tooLargeForText && loadText) {
+    if (thumbnailRead) {
+      setLoading(true)
+      void thumbnailRead.then(() => { if (current) setLoading(false) })
+    } else if (textual && !tooLargeForText && loadText) {
       setLoading(true)
       setDownloadProgress({ loadedBytes: 0, totalBytes: initialTotal, bytesPerSecond: null })
       void loadText(effectivePreviewLimit, { signal: controller.signal, onProgress: reportProgress }).then(value => {
@@ -272,7 +278,7 @@ export function FilePreview({ name, path, contentType, size, layout, previewURL,
       current = false
       controller.abort()
     }
-  }, [effectivePreviewLimit, effectiveTextLimit, kind, loadLocalPreview, loadText, previewURL, revision, tooLargeForPdf, tooLargeForText])
+  }, [effectivePreviewLimit, effectiveTextLimit, kind, loadLocalPreview, loadText, previewURL, revision, thumbnailRead, tooLargeForPdf, tooLargeForText])
 
   useEffect(() => {
     setMarkdownMode(current => workspaceMarkdownModeForLayout(current, layout))

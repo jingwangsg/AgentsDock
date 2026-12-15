@@ -3,6 +3,7 @@ import { afterEach, test } from 'node:test'
 import { Linking, Platform } from 'react-native'
 import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer'
 import { FilePreview, type LoadedFileText } from '../src/components/file-viewer/FilePreview'
+import { pendingImageThumbnails } from '../src/lib/media-viewer-state'
 import { resetComponentStore } from './component-mocks/app-store'
 
 const PAGE = '<!doctype html><html><body><button onclick="next()">Next</button><a href="https://example.com/docs">Docs</a><script>function next() {}</script></body></html>'
@@ -185,6 +186,26 @@ test('HTML preview displays a download progress bar and transfer speed while loa
   await act(async () => { for (let turn = 0; turn < 10; turn += 1) await Promise.resolve() })
   assert.equal(byTestID('download-progress-view'), undefined, 'progress view clears once loaded')
   assert.ok(byTestID('file-viewer-html'), 'HTML renders after download completes')
+})
+
+test('an Android image joins only its own thumbnail read, not a live workspace URL', async t => {
+  resetComponentStore()
+  const os = Platform.OS
+  const key = 'server/chat/image'
+  const url = 'https://example.invalid/artifact'
+  Object.assign(Platform, { OS: 'android' })
+  t.after(() => { pendingImageThumbnails.delete(key); Object.assign(Platform, { OS: os }) })
+  let finish!: () => void
+  pendingImageThumbnails.set(key, new Promise<void>(resolve => { finish = resolve }))
+  const preview = (uri: string) => <FilePreview key={uri} name="image.png" layout="phone" previewURL={uri} imageCacheKeys={{ [url]: key }} onDownload={() => {}} />
+  const images = () => tree!.root.findAll(node => node.type === 'Image' && node.props.source?.uri)
+  await act(async () => { tree = create(preview('https://example.invalid/workspace')) })
+  assert.equal(images()[0].props.source.uri, 'https://example.invalid/workspace')
+  await act(async () => { tree!.update(preview(url)) })
+  assert.equal(images().length, 0, 'a second native image would download the same bytes twice')
+  assert.ok(byTestID('download-progress-view'))
+  await act(async () => { pendingImageThumbnails.delete(key); finish() })
+  assert.equal(images()[0].props.source.cacheKey, key)
 })
 
 test('Android starts the offline PDF viewer during the download and keeps that same WebView', async t => {

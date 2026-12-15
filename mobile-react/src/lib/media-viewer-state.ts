@@ -1,3 +1,7 @@
+// Android Glide shares cached originals, but not in-flight loads at different
+// display sizes. A tile releases its scoped key on load, error or unmount.
+export const pendingImageThumbnails = new Map<string, Promise<void>>()
+
 export function nextBoundedVisibleCount(
   current: number,
   total: number,

@@ -10,7 +10,7 @@ import { FileViewerContext, useFileViewer } from '../src/components/file-viewer/
 import { FileViewerProvider } from '../src/components/file-viewer/FileViewerHost'
 import { useFileTransfer } from '../src/components/file-viewer/useFileTransfer'
 import { FileTransferNotice } from '../src/components/file-viewer/FileTransferNotice'
-import { Alert, DeviceEventEmitter, Directory, File, Platform, clipboardWrites, nativeTransfer, previewProps, setTestWidth } from './file-transfer-mocks'
+import { Alert, AppState, DeviceEventEmitter, Directory, File, Platform, VideoThumbnailLoader, clipboardWrites, nativeTransfer, previewProps, setTestWidth } from './file-transfer-mocks'
 import { OPEN_CANVAS_EVENT, type OpenCanvasRequest } from '../src/lib/canvas-links'
 import { resetComponentStore, setTestClient, useAppStore } from './component-mocks/app-store'
 import type { AgentFile, CanvasSummary, Event, WorkspaceInfo } from '../src/types'
@@ -82,25 +82,59 @@ async function mount(variant: Variant) {
 for (const compact of [false, true]) {
   reset()
   Platform.OS = 'android'
-  const files = ['a', 'b', 'c'].map(id => ({ ...baseFile, id, filename: `${id}.png`, size: 4_000_000 }))
+  const files = ['a', 'b', 'c'].map(id => ({ ...baseFile, id, filename: `${id}.png`, size: id === 'c' ? 12_000_000 : 4_000_000 }))
   const grid = (viewerActive: boolean) => <FileViewerContext.Provider value={{ ...viewerContext, viewerActive }}>
     <MediaGrid sessionId="session-a" files={files} compact={compact} />
   </FileViewerContext.Provider>
   const tiles = () => renderer.root.findAll(node => node.type === 'Image' && node.props.source?.cacheKey)
   await act(async () => { renderer = create(grid(false)) })
   assert.equal(tiles().length, 1, 'only one large original loads for thumbnails at a time')
-  const active = tiles()[0].props.source.cacheKey
-  await act(async () => { renderer.update(grid(true)) })
-  assert.equal(tiles().length, 0, 'unfinished tiles yield to the full-screen viewer')
+  const active = tiles()[0]
+  for (const viewerActive of [true, false, true]) {
+    await act(async () => { renderer.update(grid(viewerActive)) })
+    assert.equal(tiles().length, 1, 'a bounded background image is not discarded on every open')
+    assert.equal(tiles()[0], active)
+  }
+  await act(async () => { active.props.onLoad() })
+  assert.equal(tiles().length, 1, 'the next thumbnail waits for the viewer to close')
   await act(async () => { renderer.update(grid(false)) })
-  assert.equal(tiles().length, 1)
-  assert.equal(tiles()[0].props.source.cacheKey, active)
-  await act(async () => { tiles()[0].props.onLoad() })
-  assert.equal(tiles().length, 2, 'the next tile starts after a successful load')
+  assert.equal(tiles().length, 2)
   await act(async () => { tiles()[1].props.onError() })
   assert.equal(tiles().length, 2, 'a failed tile releases its slot')
   await act(async () => { renderer.update(grid(true)) })
-  assert.deepEqual(tiles().map(tile => tile.props.source.cacheKey), [active], 'ready tiles stay mounted')
+  assert.equal(tiles().length, 1, 'an oversized unfinished original yields to the viewer')
+  assert.equal(tiles()[0], active, 'ready tiles stay mounted')
+  await close()
+}
+{
+  reset()
+  Platform.OS = 'android'
+  const files = ['a', 'b', 'c'].map(id => ({ ...baseFile, id, filename: `${id}.mp4`, size: 1_900_000 }))
+  const grid = (viewerActive: boolean) => <FileViewerContext.Provider value={{ ...viewerContext, viewerActive }}>
+    <MediaGrid sessionId="session-a" files={files} />
+  </FileViewerContext.Provider>
+  const loaders = () => renderer.root.findAllByType(VideoThumbnailLoader)
+  await act(async () => { renderer = create(grid(true)) })
+  assert.equal(loaders().length, 0, 'do not start thumbnails behind a viewer')
+  await act(async () => { renderer.update(grid(false)) })
+  assert.equal(loaders().length, 1)
+  const first = loaders()[0]
+  for (const viewerActive of [true, false, true]) {
+    await act(async () => { renderer.update(grid(viewerActive)) })
+    assert.equal(loaders().length, 1, 'keep the one in-flight clip instead of restarting its transfer')
+    assert.equal(loaders()[0], first)
+    assert.equal(first.props.paused, viewerActive)
+  }
+  await act(async () => { AppState.__emitAppState('background') })
+  assert.equal(loaders().length, 0, 'backgrounding still cancels the transfer')
+  await act(async () => { AppState.__emitAppState('active') })
+  assert.equal(loaders().length, 0)
+  await act(async () => { renderer.update(grid(false)) })
+  assert.equal(loaders().length, 1)
+  const next = loaders()[0]
+  await act(async () => { next.props.onThumbnail({ uri: 'file:///thumbnail.jpg' }) })
+  assert.equal(loaders().length, 1)
+  assert.notEqual(loaders()[0], next, 'the next clip waits for the previous thumbnail to finish')
   await close()
 }
 Platform.OS = 'ios'
