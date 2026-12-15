@@ -1,6 +1,8 @@
 //! Multi-server desktop host state: local profiles, `agentsdock-core` SQLite WAL + ADK2 QUIC
 //! sync, live Hub WebSocket event pump, interactive Terminal WebSocket bridge, and port tunnels.
 
+mod media_cache;
+
 use agentsdock_core::storage::LocalStore;
 use agentsdock_core::sync::DualTransportClient;
 use agentsdock_proto::model::{BandwidthMode, ServerProfile, Session, TransportKind};
@@ -261,7 +263,7 @@ struct MediaWindow {
     source: MediaSource,
     // None is a whole-file GET, never interchangeable with a 206 response.
     range: Option<(u64, u64)>,
-    data: tokio::sync::Mutex<Option<(HeaderMap, Bytes, u64)>>,
+    data: tokio::sync::Mutex<Option<media_cache::Preview>>,
 }
 
 pub struct DesktopHostState {
@@ -534,6 +536,7 @@ impl DesktopHostState {
         self.etag_cache.lock().retain(|k, _| !k.starts_with(&prefix));
         self.blob_cache.lock().retain(|(pid, _), _| pid != profile_id);
         self.media_windows.lock().retain(|w| w.source.profile_id != profile_id);
+        media_cache::purge(&self.user_data_dir, profile_id);
         self.files_refreshed_at.lock().retain(|(pid, _), _| pid != profile_id);
         self.warmed_chats.lock().retain(|(pid, _), _| pid != profile_id);
     }
@@ -2719,8 +2722,26 @@ impl DesktopHostState {
             window
         };
         let mut data = window.data.lock().await;
-        let (mut headers, bytes, total) = if let Some(cached) = data.as_ref() {
-            cached.clone()
+        let mut cached = data.take().filter(|c| c.expires > std::time::SystemTime::now());
+        let mut disk_path = None;
+        if cached.is_none() && generation == self.profile_generation().to_string() {
+            let validated = self.runtimes.read().get(profile_id)
+                .and_then(|rt| rt.health.as_ref())
+                .and_then(|h| h["server_identity"].as_str())
+                .is_some_and(|id| Some(id) == profile.server_identity.as_deref());
+            if validated {
+                disk_path = window.cache_path(&self.user_data_dir);
+            }
+            if let Some(path) = disk_path.clone() {
+                cached = tokio::task::spawn_blocking(move || media_cache::Preview::read(&path).ok())
+                    .await.unwrap_or_default();
+            }
+        }
+        let (mut headers, bytes, total) = if let Some(hit) = cached {
+            if hit.bytes.len() as u64 <= MAX_FILE_BYTES {
+                *data = Some(hit.clone());
+            }
+            (hit.headers, hit.bytes, hit.total)
         } else {
             let expanded = window.range.map(|(first, last)| format!("bytes={first}-{last}"));
             let (status, headers, bytes) = self.request_profile_media(&profile, reqwest::Method::GET, path, expanded.as_deref()).await?;
@@ -2739,16 +2760,16 @@ impl DesktopHostState {
                 }
                 _ => return Ok((status, headers, bytes)),
             };
-            let mut immutable = false;
-            let allowed = headers.get_all("cache-control").iter()
-                .flat_map(|value| value.to_str().unwrap_or("no-store").split(','))
-                .all(|directive| {
-                    let name = directive.split('=').next().unwrap_or("").trim();
-                    immutable |= name.eq_ignore_ascii_case("immutable");
-                    !name.eq_ignore_ascii_case("no-store") && !name.eq_ignore_ascii_case("no-cache")
-                });
-            if allowed && immutable && bytes.len() as u64 <= MAX_FILE_BYTES {
-                *data = Some((headers.clone(), bytes.clone(), total));
+            if let Some(expires) = media_cache::expiration(&headers) {
+                let entry = media_cache::Preview { headers: headers.clone(), bytes: bytes.clone(), total, expires };
+                if bytes.len() as u64 <= MAX_FILE_BYTES {
+                    *data = Some(entry.clone());
+                }
+                if let Some(path) = disk_path.filter(|_| self.endpoint_matches(&profile)) {
+                    // Keep the per-window lock until the atomic rename. Even a file too
+                    // large for RAM can then satisfy a simultaneous dialog from disk.
+                    let _ = tokio::task::spawn_blocking(move || entry.write(&path)).await;
+                }
             }
             (headers, bytes, total)
         };

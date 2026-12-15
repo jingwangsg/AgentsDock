@@ -261,3 +261,75 @@ async fn attachment_previews_share_complete_reads_and_bound_text_without_caching
     shutdown.send(()).unwrap();
     server.abort();
 }
+
+#[tokio::test]
+async fn relaunch_reuses_only_complete_immutable_previews_for_the_same_authority() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("large.png");
+    let size = 9 * 1024 * 1024;
+    std::fs::write(&path, vec![b'x'; size]).unwrap();
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let captured = reads.clone();
+    let hub = Router::new().route(
+        "/api/sessions/chat/files/:fid",
+        get(move |Path(fid): Path<String>, headers: HeaderMap| {
+            let path = path.clone();
+            captured.lock().push(fid.clone());
+            async move {
+                if headers[header::AUTHORIZATION] != "Bearer test" {
+                    return StatusCode::UNAUTHORIZED.into_response();
+                }
+                let mut response = serve_file_path(&path, &fid, "image/png", &headers, false, true).await;
+                if fid == "private" {
+                    response.headers_mut().append(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                }
+                response
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, hub).await.unwrap() });
+    let client = reqwest::Client::new();
+    for (server_id, token, expected) in [
+        ("one", "test", vec!["large", "video", "log", "private"]),
+        ("one", "test", vec!["private"]),
+        ("two", "test", vec!["large", "video", "log", "private"]),
+        ("two", "changed", vec!["large"]),
+    ] {
+        let (port, bridge, state, shutdown) = start_async(
+            dir.path().join("profile"),
+            dir.path().join("renderer"),
+            Some(format!("http://{addr}")),
+            Some(token.into()),
+        )
+        .await
+        .unwrap();
+        let pid = state.active_profile_id();
+        state.set_runtime_health(&pid, json!({"server_identity": server_id}));
+        let get = |id: &str| {
+            client
+                .get(format!("http://127.0.0.1:{port}/__bridge/media/file/{pid}/1/chat/{id}"))
+                .header("X-AgentsDock-Bridge-Token", &bridge)
+        };
+        let image = get("large").send().await.unwrap();
+        if token == "test" {
+            assert_eq!(image.headers()[header::CONTENT_TYPE], "image/png");
+            assert_eq!(image.bytes().await.unwrap().len(), size);
+            let range = get("video").header(header::RANGE, "bytes=8-11").send().await.unwrap();
+            assert_eq!(range.status(), 206);
+            assert_eq!(range.headers()[header::CONTENT_RANGE], format!("bytes 8-11/{size}"));
+            assert_eq!(range.bytes().await.unwrap().as_ref(), b"xxxx");
+            let args = [json!("chat"), json!({"id":"log", "size":size})];
+            let text = dispatch_ipc(&state, "files:read-text", &args).await.unwrap();
+            assert_eq!(text["size"], size);
+            assert_eq!(text["truncated"], true);
+            assert_eq!(get("private").header(header::RANGE, "bytes=0-1").send().await.unwrap().status(), 206);
+        } else {
+            assert_eq!(image.status(), 401);
+        }
+        assert_eq!(std::mem::take(&mut *reads.lock()), expected);
+        shutdown.send(()).unwrap();
+    }
+    server.abort();
+}
