@@ -11,6 +11,7 @@ const harness = vi.hoisted(() => ({
   rows: [] as RenderTimelineItem[],
   scrollToIndex: vi.fn(),
   initialLocations: [] as unknown[],
+  totalListHeightChanged: null as ((height: number) => void) | null,
   atBottomStateChange: null as ((value: boolean) => void) | null
 }))
 
@@ -23,10 +24,12 @@ vi.mock('react-virtuoso', async () => {
       itemContent: (index: number, item: RenderTimelineItem) => React.ReactNode
       initialTopMostItemIndex?: unknown
       atBottomStateChange?: (value: boolean) => void
+      totalListHeightChanged?: (height: number) => void
       scrollerRef?: (node: HTMLElement | Window | null) => void
     }, ref: React.ForwardedRef<unknown>) {
       harness.rows = props.data
       harness.atBottomStateChange = props.atBottomStateChange ?? null
+      harness.totalListHeightChanged = props.totalListHeightChanged ?? null
       React.useEffect(() => {
         harness.initialLocations.push(props.initialTopMostItemIndex)
       }, [])
@@ -116,8 +119,87 @@ describe('post-sync timeline landing', () => {
     cleanup()
     clearTimelineProjectionCache()
     clearTimelineViewStates()
+    vi.unstubAllGlobals()
     vi.restoreAllMocks()
     vi.useRealTimers()
+  })
+
+  it.each(['cached', 'live'] as const)('opens a %s chat at the tail without briefly seeking its previous reading position', status => {
+    around.mockReturnValue(new Promise(() => {}))
+    useAppStore.setState({
+      selectedSessionId: SESSION_ID,
+      snapshots: { [SESSION_ID]: makeSnapshot([ev(90, 'turn_started', { prompt: 'Latest' })], {
+        viewState: { sessionId: SESSION_ID, topItemId: 'old', topItemSeq: 5, atBottom: false, updatedAt: Date.now() }
+      }) },
+      syncBySession: { [SESSION_ID]: { status, error: null } }
+    })
+    render(<Timeline />)
+    expect(around).not.toHaveBeenCalled()
+    expect(harness.initialLocations[0]).toEqual({ index: 'LAST', align: 'end' })
+  })
+
+  it('tracks the measured bottom after settling, including shrink and viewport resize, without overriding the reader', () => {
+    let resize: () => void
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(private callback: () => void) {}
+      observe(node: HTMLElement) {
+        if (node.dataset.testid === 'sync-scroll-list') resize = this.callback
+      }
+      unobserve() {}
+      disconnect() {}
+    })
+    useAppStore.setState({
+      selectedSessionId: SESSION_ID,
+      snapshots: { [SESSION_ID]: makeSnapshot([ev(1, 'turn_started', { prompt: 'Latest' })]) },
+      syncBySession: { [SESSION_ID]: { status: 'live', error: null } }
+    })
+    const { container, getByTestId } = render(<Timeline />)
+    const list = getByTestId('sync-scroll-list')
+    let height = 1200
+    let viewport = 400
+    Object.defineProperties(list, {
+      scrollHeight: { get: () => height },
+      clientHeight: { get: () => viewport }
+    })
+    list.scrollTop = 800
+    act(() => { flushRafs(); vi.advanceTimersByTime(5000) })
+    harness.scrollToIndex.mockClear()
+    const grow = (by: number) => act(() => {
+      height += by
+      harness.atBottomStateChange?.(false)
+      harness.totalListHeightChanged?.(height)
+      flushRafs()
+    })
+    grow(350)
+    expect(list.scrollTop).toBe(1150)
+    expect(container.querySelector('.latest-button')).toBeNull()
+    fireEvent.scroll(list)
+    // Virtuoso adjusts the offset upwards as the first live row replaces
+    // estimates, even though no wheel, keyboard or pointer action occurred.
+    height += 95
+    list.scrollTop -= 24
+    fireEvent.scroll(list)
+    grow(32)
+    expect(list.scrollTop).toBe(1277)
+    expect(container.querySelector('.latest-button')).toBeNull()
+    height = 1050
+    list.scrollTop = 650
+    fireEvent.scroll(list)
+    viewport = 300
+    act(() => { resize(); flushRafs() })
+    expect(list.scrollTop).toBe(750)
+    expect(harness.scrollToIndex).not.toHaveBeenCalled()
+
+    fireEvent.wheel(list, { deltaY: -250 })
+    list.scrollTop = 500
+    fireEvent.scroll(list)
+    grow(240)
+    expect(list.scrollTop).toBe(500)
+    expect(container.querySelector('.latest-button')).not.toBeNull()
+    list.scrollTop = 990
+    act(() => harness.atBottomStateChange?.(true))
+    grow(200)
+    expect(list.scrollTop).toBe(1190)
   })
 
   it('lands on latest after a slow remote sync (> 4s) even with a pre-sync saved viewState and replacement generation', () => {

@@ -165,7 +165,11 @@ function TimelineSession({ profileId, profileGeneration, serverIdentity, session
   const projectionSource = useRef('live')
   const firstItemIndex = useRef(FIRST_INDEX)
   const workspaceKey = `${profileSessionKey(profileId, sessionId, serverIdentity)}:generation:${profileGeneration}`
-  const initialViewState = useRef(timelineViewStates.get(workspaceKey) ?? snapshot.viewState).current
+  const isSyncing = syncStatus === 'syncing' || syncStatus === 'reconnecting'
+  // A warm switch can already be live, without a later sync transition to
+  // correct an old saved position. Do not issue a history seek on that path.
+  const initialViewState = useRef(isSyncing || syncStatus === 'cached' || syncStatus === 'live'
+    ? null : timelineViewStates.get(workspaceKey) ?? snapshot.viewState).current
   const previousLastKey = useRef<string | null>(null)
   const atBottomRef = useRef(initialViewState?.atBottom ?? true)
   const topItemIdRef = useRef<string | null>(initialViewState?.topItemId ?? null)
@@ -281,8 +285,16 @@ function TimelineSession({ profileId, profileGeneration, serverIdentity, session
   }, [])
   const userPointerOnScrollerRef = useRef(false)
   const lastScrollTopRef = useRef(0)
-  const programmaticScrollUntilRef = useRef(0)
   const cancelSavedViewRestoreRef = useRef<() => void>(() => {})
+  // The virtual list's atBottom flag reports geometry, not reading intent.
+  // ResizeObserver runs before paint, including late media and composer layout.
+  const pinMeasuredBottom = useCallback(() => {
+    const node = scroller.current
+    if (!node || userScrolledAwayRef.current || historicalWindowRef.current || restoringSavedViewRef.current
+      || workspaceLayoutAnchor.current?.atBottom === false) return
+    const bottom = node.scrollHeight - node.clientHeight
+    if (bottom > node.scrollTop + 1) node.scrollTop = bottom
+  }, [])
   const cancelAutoLanding = useCallback(() => {
     userScrolledAwayRef.current = true
     syncLandingActiveRef.current = false
@@ -298,15 +310,22 @@ function TimelineSession({ profileId, profileGeneration, serverIdentity, session
       const nextTop = node.scrollTop
       const prevTop = lastScrollTopRef.current
       lastScrollTopRef.current = nextTop
-      const scrolledUp = nextTop < prevTop - 2
-      const inProgrammaticScroll = Date.now() <= programmaticScrollUntilRef.current
-      if (scrolledUp && (userPointerOnScrollerRef.current || !inProgrammaticScroll)) {
-        cancelSavedViewRestoreRef.current()
-        cancelAutoLanding()
+      // Virtuoso can move the offset up several times when the new turn
+      // replaces estimated heights. Wheels and keys signal intent separately.
+      if (nextTop < prevTop - 2 && nextTop + node.clientHeight < node.scrollHeight - 1) {
+        if (userPointerOnScrollerRef.current) {
+          cancelSavedViewRestoreRef.current()
+          cancelAutoLanding()
+        } else {
+          pinMeasuredBottom()
+        }
+      } else if (userScrolledAwayRef.current && !historicalWindowRef.current && nextTop > prevTop
+        && nextTop + node.clientHeight >= node.scrollHeight - 1) {
+        userScrolledAwayRef.current = false
       }
     }
     scheduleGapCheckAfterScroll()
-  }, [cancelAutoLanding, scheduleGapCheckAfterScroll])
+  }, [cancelAutoLanding, pinMeasuredBottom, scheduleGapCheckAfterScroll])
   const handleScrollerPointerDown = useCallback(() => {
     userPointerOnScrollerRef.current = true
   }, [])
@@ -340,7 +359,10 @@ function TimelineSession({ profileId, profileGeneration, serverIdentity, session
       next.addEventListener('mousedown', handleScrollerPointerDown, { passive: true })
       syncMinimapToVisibleRange()
       const observer = new ResizeObserver(() => {
-        if (!workspaceLayoutAnchor.current) return
+        if (!workspaceLayoutAnchor.current) {
+          pinMeasuredBottom()
+          return
+        }
         scheduleWorkspaceRestoreRef.current()
         if (workspaceLayoutFinishing.current) scheduleWorkspaceFinishRef.current()
       })
@@ -351,9 +373,11 @@ function TimelineSession({ profileId, profileGeneration, serverIdentity, session
         if (workspaceResizeObserver.current !== observer || scroller.current !== next) return
         const content = next.firstElementChild
         if (content instanceof HTMLElement) observer.observe(content)
+        const list = next.querySelector('[data-testid="virtuoso-item-list"]')
+        if (list) observer.observe(list)
       })
     }
-  }, [scheduleGapCheckAfterScroll, syncMinimapToVisibleRange])
+  }, [pinMeasuredBottom, scheduleGapCheckAfterScroll, syncMinimapToVisibleRange])
 
   useEffect(() => () => {
     historySeekLease.current += 1
@@ -476,29 +500,23 @@ function TimelineSession({ profileId, profileGeneration, serverIdentity, session
   const newestLoadedAgentSeq = useMemo(() => sourceEvents.reduce((latest, event) => (
     isAgentVisibleEvent(event) ? Math.max(latest, event.seq) : latest
   ), 0), [sourceEvents])
-  const isSyncing = syncStatus === 'syncing' || syncStatus === 'reconnecting'
   const isSyncingRef = useRef(isSyncing)
   isSyncingRef.current = isSyncing
   const prevSyncStatusRef = useRef(syncStatus)
-  // True once the user explicitly scrolls up or navigates into history during this visit.
-  const userScrolledAwayRef = useRef(false)
   // True while a sync cycle is expected to land on the latest messages once it becomes live
   // (unless the user explicitly scrolls away first).
   const syncLandingActiveRef = useRef(isSyncing)
-  const [initialLocation] = useState<TimelineInitialLocation>(() => (
-    isSyncing
-      ? { index: 'LAST', align: 'end' }
-      : initialTimelineLocation(initialViewState, items.map(item => item.key), unreadAtOpen)
-  ))
+  const [initialLocation] = useState<TimelineInitialLocation>(() =>
+    initialTimelineLocation(initialViewState, items.map(item => item.key), unreadAtOpen))
   const [restoringSavedView, setRestoringSavedView] = useState(() => Boolean(
-    !isSyncing
-    && initialViewState?.atBottom === false
+    initialViewState?.atBottom === false
     && Number.isSafeInteger(initialViewState.topItemSeq)
     && Number(initialViewState.topItemSeq) > 0
     && !items.some(item => item.key === initialViewState.topItemId)
   ))
   const restoringSavedViewRef = useRef(restoringSavedView)
   restoringSavedViewRef.current = restoringSavedView
+  const userScrolledAwayRef = useRef(restoringSavedView || !isLatestTimelineLocation(initialLocation))
   // True while a chat that opened at latest is still settling (see
   // OPEN_SETTLE_QUIET_MS). Cleared by quiet time or by the user scrolling up.
   const openSettlingRef = useRef(!restoringSavedView && isLatestTimelineLocation(initialLocation))
@@ -592,7 +610,6 @@ function TimelineSession({ profileId, profileGeneration, serverIdentity, session
   }, [])
 
   const scrollToLatest = useCallback(() => {
-    programmaticScrollUntilRef.current = Date.now() + 120
     ref.current?.scrollToIndex({ index: 'LAST', align: 'end', behavior: 'auto' })
   }, [])
   const startLatestNavigation = useCallback((deferFrames = 0) => {
@@ -613,7 +630,7 @@ function TimelineSession({ profileId, profileGeneration, serverIdentity, session
     if (latestScrollFrame.current != null) window.cancelAnimationFrame(latestScrollFrame.current)
 
     const navigate = (remaining: number) => {
-      if (lease !== historySeekLease.current) return
+      if (lease !== historySeekLease.current || userScrolledAwayRef.current) return
       if (remaining > 0) {
         latestScrollFrame.current = window.requestAnimationFrame(() => {
           latestScrollFrame.current = null
@@ -626,7 +643,7 @@ function TimelineSession({ profileId, profileGeneration, serverIdentity, session
       // LAST once on the following frame without starting an open-ended loop.
       latestScrollFrame.current = window.requestAnimationFrame(() => {
         latestScrollFrame.current = null
-        if (lease === historySeekLease.current) scrollToLatest()
+        if (lease === historySeekLease.current && !userScrolledAwayRef.current) scrollToLatest()
       })
     }
 
@@ -875,7 +892,10 @@ function TimelineSession({ profileId, profileGeneration, serverIdentity, session
   }, [items])
 
   const settleLatestLayout = useCallback(() => {
-    if (!openSettlingRef.current) return
+    if (!openSettlingRef.current) {
+      pinMeasuredBottom()
+      return
+    }
     const holdingForSync = isSyncingRef.current && syncLandingActiveRef.current && !userScrolledAwayRef.current
     const finishSettling = () => {
       if (openSettleTimer.current != null) window.clearTimeout(openSettleTimer.current)
@@ -885,7 +905,7 @@ function TimelineSession({ profileId, profileGeneration, serverIdentity, session
       scheduleViewSaveRef.current()
     }
     if (
-      historicalWindow
+      historicalWindow || userScrolledAwayRef.current
       || historySeekLease.current !== openSettleLease.current
       || (!holdingForSync && Date.now() - openSettleStartedAt.current > OPEN_SETTLE_MAX_MS)
     ) {
@@ -910,9 +930,11 @@ function TimelineSession({ profileId, profileGeneration, serverIdentity, session
     // While remote sync is still in flight, keep holding the bottom instead of expiring at 600ms
     // and stranding the viewport at the pre-sync tail when synced messages arrive.
     openSettleTimer.current = holdingForSync ? null : window.setTimeout(finishSettling, OPEN_SETTLE_QUIET_MS)
-  }, [historicalWindow, scrollToLatest])
+  }, [historicalWindow, pinMeasuredBottom, scrollToLatest])
 
-  useEffect(() => { settleLatestLayout() }, [items, settleLatestLayout])
+  useEffect(() => {
+    if (openSettlingRef.current) settleLatestLayout()
+  }, [items, settleLatestLayout])
 
   useEffect(() => {
     const prev = prevSyncStatusRef.current
@@ -1217,8 +1239,8 @@ function TimelineSession({ profileId, profileGeneration, serverIdentity, session
     const event = await window.agentsDock.files.findEvent(sessionId, fileId)
     if (!event) return
     const index = projected.current.findIndex(item => item.kind === 'media' && item.files.some(file => file.id === fileId) || item.kind === 'system' && item.event.id === event.id)
-    if (index >= 0) ref.current?.scrollToIndex({ index, align: 'center', behavior: 'smooth' })
-  }, [sessionId])
+    if (index >= 0) scrollToLoadedIndex(index, 'smooth')
+  }, [scrollToLoadedIndex, sessionId])
 
   const loadedLandmarks = useMemo(() => cachedTimelineLandmarks(items), [getLocale(), items])
   const navigatorLandmarks = useMemo(() => {
@@ -1308,8 +1330,8 @@ function TimelineSession({ profileId, profileGeneration, serverIdentity, session
   const header = useCallback(() => historicalWindow
     ? <div className="history-window"><span>{historicalPaging === 'older' ? t('timeline.ui.loadingEarlierMessages') : t('timeline.ui.viewingAnOlderPartOfThisChatScrollEitherDirectionToContinue')}</span><button onClick={returnToLatest}>{t('timeline.ui.returnToLatest')}</button></div>
     : hasOlderMessages || loadingOlder
-      ? <div className="history-loader"><button disabled={loadingOlder} onClick={() => void loadOlder()}>{loadingOlder ? <><LoaderCircle className="spin" size={13} /> {t('timeline.ui.loadingOlderMessages')}</> : olderRemaining ? t('timeline.history.showOlderRemaining', { count: olderRemaining.toLocaleString(getLocale()) }) : t('timeline.history.showOlder')}</button></div>
-      : <div className="history-start">{t('timeline.ui.beginningOfConversation')}</div>, [getLocale(), hasOlderMessages, historicalPaging, historicalWindow, loadOlder, loadingOlder, olderRemaining, returnToLatest])
+      ? <div className="history-loader"><button disabled={loadingOlder} onClick={() => { cancelAutoLanding(); void loadOlder() }}>{loadingOlder ? <><LoaderCircle className="spin" size={13} /> {t('timeline.ui.loadingOlderMessages')}</> : olderRemaining ? t('timeline.history.showOlderRemaining', { count: olderRemaining.toLocaleString(getLocale()) }) : t('timeline.history.showOlder')}</button></div>
+      : <div className="history-start">{t('timeline.ui.beginningOfConversation')}</div>, [getLocale(), cancelAutoLanding, hasOlderMessages, historicalPaging, historicalWindow, loadOlder, loadingOlder, olderRemaining, returnToLatest])
   const showLiveStatus = timelineNeedsLiveStatus(items, liveTurnState, Boolean(historicalWindow))
   const footer = useCallback(() => historicalWindow && historicalPaging === 'newer'
     ? <div className="history-loader"><span><LoaderCircle className="spin" size={13} />  {t('timeline.ui.loadingNewerMessages')}</span></div>
@@ -1370,15 +1392,16 @@ function TimelineSession({ profileId, profileGeneration, serverIdentity, session
         totalListHeightChanged={settleLatestLayout}
         atBottomThreshold={80}
         atBottomStateChange={value => {
-          atBottomRef.current = value
           if (value) {
             distanceFromBottomRef.current = 0
-            if (!openSettlingRef.current) userScrolledAwayRef.current = false
+            if (!openSettlingRef.current && !historicalWindow) userScrolledAwayRef.current = false
           } else if (userPointerOnScrollerRef.current) {
             cancelSavedViewRestore()
             cancelAutoLanding()
           }
-          setAtBottom(value)
+          const following = value || (!historicalWindow && !userScrolledAwayRef.current)
+          atBottomRef.current = following
+          setAtBottom(following)
           syncMinimapToVisibleRange()
           scheduleViewSave()
           if (value && !historicalWindow) {
