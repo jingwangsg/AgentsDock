@@ -43,7 +43,10 @@ assert(source.uri !== androidArtifactVideoSource(videoClient, 'session', 'clip')
 
 const validated = { ...videoClient, serverIdentity: 'one', authHeaders: () => ({ 'X-ZenithDock-Token': 'synthetic' }) }
 const saved = androidArtifactVideoSource(validated, 'session', 'clip')
-assert(saved.uri === androidArtifactVideoSource({ ...validated }, 'session', 'clip').uri, 'a verified server can recover cached ranges after a restart')
+const restarted = androidArtifactVideoSource({ ...validated, validationRevision: 0 }, 'session', 'clip')
+assert(saved.uri === restarted.uri, 'a verified server can recover cached ranges when a restart resets the validation counter')
+validated.validationRevision++
+assert(saved.uri === androidArtifactVideoSource(validated, 'session', 'clip').uri, 'reconnecting to the same verified server should reuse clips')
 assert(!saved.uri.includes('synthetic') && !saved.uri.includes('one'), 'omit credentials and identity from the local fragment')
 assert(saved.uri !== androidArtifactVideoSource({ ...validated, serverIdentity: 'two' }, 'session', 'clip').uri, 'a different server at the same URL must miss')
 assert(saved.uri !== androidArtifactVideoSource({ ...validated, authHeaders: () => ({ 'X-ZenithDock-Token': 'changed' }) }, 'session', 'clip').uri, 'rotated credentials must miss')

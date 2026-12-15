@@ -8,18 +8,23 @@ type VideoClient = Pick<AgentServerClient, 'fileURL' | 'authHeaders' | 'serverId
 const videoScopes = new WeakMap<VideoClient, string>()
 
 export function androidArtifactVideoSource(client: VideoClient, sessionId: string, fileId: string) {
-  // Media3 keys ranges by URI, ignoring auth headers. Only a verified server
-  // can reuse a previous process's ranges; the fragment never goes on the wire.
+  // Media3 keys ranges by URI, ignoring auth headers. The fragment stays local.
   const uri = client.fileURL(sessionId, fileId)
   const headers = client.authHeaders()
-  let scope = client.serverIdentity
-    ? hmacSha256Hex(JSON.stringify(headers), JSON.stringify(['attachment-video', client.serverIdentity, sessionId, fileId]))
-    : videoScopes.get(client)
-  if (!scope) {
-    scope = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`
-    videoScopes.set(client, scope)
+  let scope: string
+  if (client.serverIdentity) {
+    // The validation counter changes on reconnect and resets on restart.
+    // Only the verified identity and credentials can scope a persistent hit.
+    scope = hmacSha256Hex(JSON.stringify(headers), JSON.stringify(['attachment-video', client.serverIdentity, sessionId, fileId]))
+  } else {
+    let clientScope = videoScopes.get(client)
+    if (!clientScope) {
+      clientScope = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`
+      videoScopes.set(client, clientScope)
+    }
+    scope = `${clientScope}-${client.validationRevision}`
   }
-  return { uri: `${uri}#${scope}-${client.validationRevision}`, headers, contentType: 'progressive' as const, useCaching: true }
+  return { uri: `${uri}#${scope}`, headers, contentType: 'progressive' as const, useCaching: true }
 }
 
 export interface ArtifactVideoCacheInfo {
