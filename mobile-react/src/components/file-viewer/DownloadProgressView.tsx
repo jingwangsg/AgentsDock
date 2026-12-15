@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react'
-import { Animated, Easing, Pressable, StyleSheet, View } from 'react-native'
+import { Animated, Easing, Platform, Pressable, StyleSheet, View } from 'react-native'
 import { formatDownloadProgressMetrics, type DownloadProgress } from '../../lib/download-progress'
 import { usePalette } from '../../theme'
 import { Text } from '../AppText'
@@ -24,7 +24,9 @@ export function DownloadProgressView({
 }: DownloadProgressViewProps) {
   const colors = usePalette()
   const activeLabel = progress?.label?.trim() || label
-  const metrics = progress
+  // The Android reader may still be opening a local cache entry, with no network transfer.
+  const awaitingBytes = Platform.OS === 'android' && !progress?.loadedBytes
+  const metrics = progress && !awaitingBytes
     ? formatDownloadProgressMetrics(progress)
     : { fraction: null, percent: null, bytesLabel: '', speedLabel: '', summary: '' }
   const indeterminate = metrics.fraction == null
@@ -49,7 +51,7 @@ export function DownloadProgressView({
   const muted = tone === 'dark' ? '#b7bbc2' : colors.muted
   const accent = colors.blue
   const trackBg = tone === 'dark' ? '#ffffff29' : colors.raised
-  const summaryText = metrics.summary || 'Connecting…'
+  const summaryText = awaitingBytes ? '' : metrics.summary || 'Connecting…'
 
   const indeterminateLeft = typeof pulse.interpolate === 'function'
     ? pulse.interpolate({ inputRange: [0, 1], outputRange: ['-35%', '100%'] })

@@ -661,6 +661,8 @@ export const MobileCodeEditor = forwardRef<MobileCodeEditorController, MobileCod
 
   const source = useMemo(() => ({ html: CODE_EDITOR_HTML, baseUrl: MOBILE_CODE_EDITOR_BASE_URL }), [])
   const compactToolbar = layoutWidth < PAD_TOOLBAR_MIN_WIDTH
+  const previewOnly = readOnly && !showToolbar
+  const loadingLabel = `${phase === 'recovering' ? 'Recovering' : 'Loading'} ${previewOnly ? 'preview' : 'editor'}`
   const handleLayout = (event: LayoutChangeEvent) => setLayoutWidth(event.nativeEvent.layout.width)
 
   if (fallbackContext) {
@@ -730,16 +732,16 @@ export const MobileCodeEditor = forwardRef<MobileCodeEditorController, MobileCod
       {phase === 'loading' || phase === 'recovering' ? <View
         accessible
         accessibilityRole="progressbar"
-        accessibilityLabel={phase === 'recovering' ? 'Recovering editor' : 'Loading editor'}
+        accessibilityLabel={loadingLabel}
         accessibilityLiveRegion="polite"
         accessibilityState={{ busy: true }}
         pointerEvents="auto"
         style={[styles.loadingOverlay, { backgroundColor: colors.background }]}
       >
-        <Text style={[styles.loadingText, { color: colors.muted }]}>{phase === 'recovering' ? 'Recovering editor…' : 'Loading editor…'}</Text>
+        <Text style={[styles.loadingText, { color: colors.muted }]}>{loadingLabel}…</Text>
       </View> : null}
     </View>
-    <EditorStatusBar status={status} />
+    {previewOnly ? null : <EditorStatusBar status={status} />}
   </View>
 })
 

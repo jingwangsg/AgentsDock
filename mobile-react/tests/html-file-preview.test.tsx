@@ -148,6 +148,25 @@ test('other text files keep their views', async () => {
   assert.ok(byTestID('file-viewer-markdown'))
 })
 
+test('large Android text keeps the whole preview selectable without laying it out in one native Text', async t => {
+  const os = Platform.OS
+  Object.assign(Platform, { OS: 'android' })
+  t.after(() => { Object.assign(Platform, { OS: os }) })
+  const content = 'File preview test run'.padEnd(1023).concat('\n').repeat(2047) + '最后一行'
+  await open('large.txt', { content, truncated: true })
+  assert.equal(tree!.root.findAll(node => node.type === 'Text' && node.props.children === content).length, 0)
+  const viewer = byTestID('file-viewer-text')!
+  assert.equal(viewer.props.readOnly, true)
+  assert.equal(viewer.props.showToolbar, false)
+  assert.equal(viewer.props.value, content)
+  assert.ok(shownText().includes('Showing a memory-bounded preview'))
+  assert.equal(byTestID('workspace-file-edit-save'), undefined)
+
+  await act(async () => { tree!.unmount() })
+  await open('small.csv', { content: 'apple,24' })
+  assert.ok(tree!.root.find(node => node.type === 'Text' && node.props.children === 'apple,24').props.selectable)
+})
+
 test('HTML preview displays a download progress bar and transfer speed while loading', async () => {
   resetComponentStore()
   let finish!: (value: LoadedFileText) => void
@@ -204,6 +223,7 @@ test('an Android image joins only its own thumbnail read, not a live workspace U
   await act(async () => { tree!.update(preview(url)) })
   assert.equal(images().length, 0, 'a second native image would download the same bytes twice')
   assert.ok(byTestID('download-progress-view'))
+  assert.doesNotMatch(shownText(), /Connecting…/, 'waiting for a thumbnail does not imply a new connection')
   await act(async () => { pendingImageThumbnails.delete(key); finish() })
   assert.equal(images()[0].props.source.cacheKey, key)
 })

@@ -601,6 +601,13 @@ export function FilePreview({ name, path, contentType, size, layout, previewURL,
       textAlignVertical="top"
       style={[styles.editor, layout === 'pad' && styles.editorPad, { color: colors.text, backgroundColor: colors.background }]}
     />
+    // Android's selectable Text can block first paint for seconds on a cached file.
+    // CodeMirror draws only the visible lines and keeps the full preview selectable.
+    const virtualizeText = Platform.OS === 'android' && text.content.length > 64 * 1024
+    const nativeText = <ScrollView testID="file-viewer-text" style={styles.scroll} contentContainerStyle={[styles.document, layout === 'pad' && styles.documentPad]}>
+      {!virtualizeText && text.truncated ? <TruncationNotice /> : null}
+      <SelectableText selectable uiTextView style={[styles.code, { color: colors.text, backgroundColor: colors.surface }]}>{text.content}</SelectableText>
+    </ScrollView>
     return <View style={styles.documentViewer}>
       {workspaceDocument || htmlToggle ? <View collapsable={false} pointerEvents="auto" style={[styles.editorToolbar, { borderColor: colors.border, backgroundColor: colors.surface }]}>
         <View style={styles.editorStatus}>
@@ -654,10 +661,17 @@ export function FilePreview({ name, path, contentType, size, layout, previewURL,
       </View> : kind === 'markdown' ? <ScrollView testID="file-viewer-markdown" style={styles.scroll} contentContainerStyle={[styles.document, layout === 'pad' && styles.documentPad]}>
         {text.truncated ? <TruncationNotice /> : null}
         <MarkdownContent value={text.content} />
-      </ScrollView> : htmlPage ?? <ScrollView testID="file-viewer-text" style={styles.scroll} contentContainerStyle={[styles.document, layout === 'pad' && styles.documentPad]}>
+      </ScrollView> : htmlPage ?? (virtualizeText ? <>
         {text.truncated ? <TruncationNotice /> : null}
-        <SelectableText selectable uiTextView style={[styles.code, { color: colors.text, backgroundColor: colors.surface }]}>{text.content}</SelectableText>
-      </ScrollView>}
+        <MobileCodeEditor
+          testID="file-viewer-text"
+          path={path ?? name}
+          value={text.content}
+          readOnly
+          showToolbar={false}
+          renderFallback={() => nativeText}
+        />
+      </> : nativeText)}
     </View>
   }
   return <PreviewProblem
