@@ -1,5 +1,12 @@
 # Public development log
 
+## 2026-12-15 — Private macOS 205 installer
+
+- The macOS build now generates the app icon from the tracked images before signing. Build 204 had a working executable but appeared with the generic macOS icon in a clean build.
+- Installer replaces the bundle in Applications through its upgrade action. Removing the preinstall deletion preserves the old app until delivery. The package receipt now includes the build number.
+- Built from `36dc75f8` in a clean checkout. The new icon check failed on 204. On 205 macOS recognized the extracted app as visible and executable and displayed the AgentsDock icon. Its renderer matched 204. The app passed startup, reopen and both error checks against an isolated server. A full private storage download matched the PKG byte for byte.
+- The app is ad hoc signed. The installer is unsigned and unnotarized. Testing did not include an administrator installation on the affected Mac.
+
 ## 2026-12-15 — Private macOS 204 and Android 211 packages
 
 - Built the Apple silicon PKG and Android arm64 APK from `bebc1c20`. Both packages matched their full downloads from private storage byte for byte. No server was deployed or restarted.
