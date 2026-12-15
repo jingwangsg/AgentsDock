@@ -1,5 +1,12 @@
 # Public development log
 
+## 2026-12-16 — Attachment previews, chat history and live scrolling
+
+- macOS and Android prioritize the opened attachment over background thumbnails. The Mac host reuses bounded immutable reads and requests just the visible prefix of large text files. Android shares a short clip between its thumbnail and player, streams larger videos, and starts the offline PDF viewer during the download. Saving the original is independent of preview limits.
+- On a test link with 250 ms per request and a shared 4 MiB/s, opening the same large PNG improved from 4.93 s to 1.58 s in the native Mac app and from 6.63 s to 2.90 s on an Android emulator. Reopening used cached data. The Mac download matched the original byte for byte.
+- A chat opens at the latest message and follows new output and layout changes until the reader scrolls away or navigates to a result. On macOS a 28-part streamed reply previously finished 1,174 px above the bottom. The final gap and the drift while reading older messages were both zero after the fix. This used a deterministic CLI fixture through an isolated Rust server and the offscreen native app.
+- Android requests a bounded conversation page when a collapsed tool trace fills the recent history. A previous visit cannot block or overwrite that page after a rapid switch. Both clients hide old Cursor `interaction_query` markers while retaining real requests and replies. The Rust server no longer records these internal exchanges. Verified a read-only Cursor CLI turn and its reopened history. The client fixes do not require a server upgrade.
+
 ## 2026-12-16 — Faster video previews on macOS
 
 - The Mac app now shares bounded reads of immutable chat attachments between thumbnails and the video player. WebKit can read adjacent MP4 metadata without a server round trip for every few bytes. Downloads are unchanged.
