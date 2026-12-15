@@ -440,12 +440,13 @@ test('paged history stays continuous with the live bottom under one native ancho
   assert.match(timeline, /const handleScrollBeginDrag = useCallback[\s\S]*?event\.nativeEvent\.contentOffset\.y/)
   assert.match(timeline, /onScrollBeginDrag=\{handleScrollBeginDrag\}/)
   assert.match(timeline, /Beginning of chat/)
-  assert.match(timeline, /const scrollToLatest = useCallback\(\(\) => \{[\s\S]*?scrollToEnd\(\{ animated: true \}\)/)
+  assert.match(timeline, /onContentSizeChange=\{followLatest\}/)
+  assert.doesNotMatch(timeline, /scrollToEnd\(\{ animated: true \}\)/)
   const latestCallback = timeline.slice(
     timeline.indexOf('const scrollToLatest = useCallback'),
     timeline.indexOf('const handleLayout = useCallback'),
   )
-  assert.match(latestCallback, /if \(activeHistoryWindow\)[\s\S]*?exitHistory\(\)[\s\S]*?scrollToEnd\(\{ animated: false \}\)/)
+  assert.match(latestCallback, /if \(activeHistoryWindow\?\.detached\)[\s\S]*?exitHistory\(\)[\s\S]*?followLatest\(\)/)
   assert.match(timeline, /shouldShowTimelineLatest\(rows\.length, nearBottom, Boolean\(activeHistoryWindow\?\.detached\)\)/)
   assert.match(timelineHistoryNavigation, /detachedHistory \|\| !nearBottom/)
   assert.match(timeline, /timelineTargetRowIndex\(rows,[\s\S]*?const alignSeekTarget = useCallback[\s\S]*?scrollToIndex\(\{ index, animated: false, viewPosition: 0\.5 \}\)/)
@@ -1082,7 +1083,7 @@ test('Android video preview retains bounded Expo Video playback controls', () =>
   assert.match(videoZoomControls, /testID="artifact-video-zoom-in"[\s\S]*?onChange\('cover'\)/)
   assert.match(videoPlayer, /value\.timeUpdateEventInterval = 0/)
   assert.match(videoPlayer, /value\.staysActiveInBackground = false/)
-  assert.match(videoPlayer, /value\.bufferOptions = \{ preferredForwardBufferDuration: 8, waitsToMinimizeStalling: true \}/)
+  assert.match(videoPlayer, /value\.bufferOptions = \{ preferredForwardBufferDuration: 8, waitsToMinimizeStalling: true, minBufferForPlayback: 0\.5 \}/)
   assert.match(videoPlayer, /player\.timeUpdateEventInterval = customControls && appActive && isPlaying \? 0\.5 : 0/)
   assert.match(videoPlayer, /NativeAppState\.addEventListener\('change'[\s\S]*?if \(!active\) pause\(\)/)
   assert.doesNotMatch(videoPlayer, /useEffect\(\(\) => \(\) => \{[\s\S]*?player\.pause\(\)/)

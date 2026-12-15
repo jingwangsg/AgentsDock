@@ -28,7 +28,7 @@ const keyboardControllerPatch = read('patches/react-native-keyboard-controller@1
 
 test('Android release identity, LAN access, keyboard resize, icon, and notification metadata are explicit', () => {
   assert.equal(config.android.package, 'com.zhengyiluo.agentsdock')
-  assert.equal(config.android.versionCode, 211)
+  assert.equal(config.android.versionCode, 212)
   assert.equal(config.android.usesCleartextTraffic, true)
   assert.equal(config.android.allowBackup, false)
   assert.equal(config.android.softwareKeyboardLayoutMode, 'resize')
@@ -112,7 +112,8 @@ test('file and folder text entry no longer depends on iOS-only Alert.prompt', ()
 
 test('PDFs render in the bundled pdf.js page on both platforms and build metadata has platform-safe fallbacks', () => {
   // Android's WebView has no PDF renderer; iOS shows the same PdfDocumentView page.
-  assert.match(preview, /if \(kind === 'pdf' && localPreview\) return <PdfDocumentView key=\{localPreview\} uri=\{localPreview\} onError=\{setError\} \/>/)
+  assert.match(preview, /kind === 'pdf' && !error && !tooLargeForPdf && \(localPreview \|\| \(Platform\.OS === 'android' && loading\)\)/)
+  assert.match(preview, /<PdfDocumentView [^>]*uri=\{localPreview\} onError=\{setError\}>/)
   assert.doesNotMatch(preview, /testID="file-viewer-pdf"/)
   assert.match(dialogs, /Platform\.OS === 'android' \? appConfig\.expo\.android\.versionCode : appConfig\.expo\.ios\.buildNumber/)
 })

@@ -4,8 +4,10 @@ import { StyleSheet, View } from 'react-native'
 import { ActivityIndicator } from './material/ActivityIndicator'
 import { useVideoPlayer, type VideoThumbnail } from 'expo-video'
 import type { AgentServerClient } from '../api/AgentServerClient'
+import { androidArtifactVideoSource } from '../lib/artifact-video-staging'
 import { usePalette } from '../theme'
 import type { AgentFile } from '../types'
+import { useAndroidVideoPreview } from './file-viewer/useAndroidVideoPreview'
 
 interface VideoThumbnailConnection {
   readonly client: AgentServerClient
@@ -19,18 +21,19 @@ export function VideoThumbnailLoader({ file, connection, onThumbnail, onFailure 
   onFailure: () => void
 }) {
   const colors = usePalette()
-  const source = useMemo(
-    () => ({ uri: connection.client.fileURL(connection.sessionId, file.id), headers: connection.client.authHeaders(), contentType: 'progressive' as const }),
-    [connection, file.id],
+  const remoteSource = useMemo(
+    () => androidArtifactVideoSource(connection.client, connection.sessionId, file.id),
+    [connection, connection.client.validationRevision, file.id],
   )
-  const player = useVideoPlayer(source, value => {
+  const source = useAndroidVideoPreview(remoteSource, file.size)
+  const player = useVideoPlayer(source ?? null, value => {
     value.muted = true
     value.timeUpdateEventInterval = 0
     value.keepScreenOnWhilePlaying = false
     value.staysActiveInBackground = false
     value.showNowPlayingNotification = false
     value.allowsExternalPlayback = false
-    value.bufferOptions = { preferredForwardBufferDuration: 2, waitsToMinimizeStalling: false }
+    value.bufferOptions = { preferredForwardBufferDuration: 2, waitsToMinimizeStalling: false, minBufferForPlayback: 0.5 }
   })
   const { status } = useEvent(player, 'statusChange', { status: player.status })
 

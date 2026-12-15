@@ -26,6 +26,8 @@ export function Timeline({ sessionId, scrollRequest, keyboardVisible, keyboardSe
   const colors = usePalette()
   const liveSnapshot = useAppStore(state => state.snapshots[sessionId])
   const profileGeneration = useAppStore(state => state.profileGeneration)
+  const timelineVisit = useAppStore(state => state.timelineVisit)
+  const visitKey = `${profileGeneration}:${timelineVisit}:${sessionId}`
   const historyWindow = useAppStore(state => state.historyWindow)
   const exitHistory = useAppStore(state => state.exitHistory)
   const matchingHistoryWindow = historyWindow?.profileGeneration === profileGeneration && historyWindow.sessionId === sessionId
@@ -91,7 +93,10 @@ export function Timeline({ sessionId, scrollRequest, keyboardVisible, keyboardSe
     return next
   }, [projectedRows])
   const latestLiveSeq = liveSnapshot?.latestSeq ?? (liveSnapshot ? eventsEndSeq(liveSnapshot.events) : 0)
-  const lastSession = useRef(sessionId)
+  const lastVisit = useRef(visitKey)
+  const lastScrollRequest = useRef(scrollRequest)
+  const triedConversationBackfill = useRef(false)
+  const [conversationRevision, setConversationRevision] = useState(0)
   const lastKeyboardVisible = useRef(keyboardVisible)
   const keyboardBottomAnchor = useRef(false)
   const keyboardAnchorToken = useRef(0)
@@ -103,6 +108,7 @@ export function Timeline({ sessionId, scrollRequest, keyboardVisible, keyboardSe
   const scrollInteractionToken = useRef(0)
   const momentumInteractionToken = useRef<number | null>(null)
   const scrollSettleFrame = useRef<number | null>(null)
+  const followFrame = useRef<number | null>(null)
   const lastObservedLiveSeq = useRef(latestLiveSeq)
   const lastSubagentHydrated = useRef(hasSubagentSnapshot)
   const consumedSeekRevision = useRef<number | null>(null)
@@ -134,9 +140,11 @@ export function Timeline({ sessionId, scrollRequest, keyboardVisible, keyboardSe
     keyboardBottomAnchor.current = !userScrolling.current && nearBottomRef.current
   }, [keyboardVisible])
 
-  useEffect(() => {
-    if (lastSession.current !== sessionId) {
-      lastSession.current = sessionId
+  useLayoutEffect(() => {
+    if (lastVisit.current !== visitKey) {
+      lastVisit.current = visitKey
+      lastScrollRequest.current = scrollRequest
+      triedConversationBackfill.current = false
       nearBottomRef.current = true
       setNearBottom(true)
       topLoadArmed.current = false
@@ -155,90 +163,46 @@ export function Timeline({ sessionId, scrollRequest, keyboardVisible, keyboardSe
       lastObservedLiveSeq.current = latestLiveSeq
       lastSubagentHydrated.current = hasSubagentSnapshot
       consumedSeekRevision.current = null
-      cancelSeekAlignment()
-      cancelTraceExpandScroll()
       setSearchTargetAlignmentLocked(false)
     }
-  }, [cancelSeekAlignment, cancelTraceExpandScroll, hasSubagentSnapshot, latestLiveSeq, sessionId])
-  useEffect(() => cancelSeekAlignment, [cancelSeekAlignment])
-  useEffect(() => cancelTraceExpandScroll, [cancelTraceExpandScroll])
+  }, [hasSubagentSnapshot, latestLiveSeq, scrollRequest, visitKey])
   const hasRows = rows.length > 0
-  useEffect(() => {
-    // Cached or delayed /subagents hydration can add ~42 px strips to visible
-    // historical traces while FlashList holds contentOffset under
-    // autoscrollToBottomThreshold: -1. Re-anchor once when sub-agent metadata
-    // first arrives if the user has not scrolled away from the live edge.
-    if (!hasSubagentSnapshot) {
-      lastSubagentHydrated.current = false
-      return
-    }
-    if (!hasRows) return
-    const wasHydrated = lastSubagentHydrated.current
-    lastSubagentHydrated.current = true
-    if (
-      wasHydrated
-      || activeHistoryWindow?.detached
-      || loadingOlder
-      || olderRequestInFlight.current
-      || !nearBottomRef.current
-      || userScrolling.current
-    ) return
+  const detached = Boolean(activeHistoryWindow?.detached)
+  // Native row measurement, streaming and composer resize can all report the
+  // same growth. Follow once per frame, unless a gesture or seek took over.
+  const followLatest = useCallback(() => {
+    if (detached || !stableRows.current.length || !nearBottomRef.current || userScrolling.current || followFrame.current != null) return
     const interactionToken = scrollInteractionToken.current
-    let secondFrame: number | null = null
-    const firstFrame = requestAnimationFrame(() => {
-      secondFrame = requestAnimationFrame(() => {
-        if (
-          interactionToken === scrollInteractionToken.current
-          && !activeHistoryWindow?.detached
-          && !loadingOlder
-          && !olderRequestInFlight.current
-          && !userScrolling.current
-        ) {
-          nearBottomRef.current = true
-          setNearBottom(true)
-          list.current?.scrollToEnd({ animated: false })
-        }
-      })
-    })
-    return () => {
-      cancelAnimationFrame(firstFrame)
-      if (secondFrame != null) cancelAnimationFrame(secondFrame)
-    }
-  }, [activeHistoryWindow?.detached, hasRows, hasSubagentSnapshot, loadingOlder, sessionId])
-  useEffect(() => {
-    // FlashList preserves the viewport while rows above it resize, which is
-    // essential for older-page loading. At the live edge we want the inverse:
-    // follow new progress/final output, but only while the user is already at
-    // the bottom and has not taken control of the scroll.
-    const previousLiveSeq = lastObservedLiveSeq.current
-    lastObservedLiveSeq.current = latestLiveSeq
-    if (
-      activeHistoryWindow?.detached
-      || loadingOlder
-      || olderRequestInFlight.current
-      || !liveTimelineAdvanced(previousLiveSeq, latestLiveSeq)
-      || !nearBottomRef.current
-      || userScrolling.current
-    ) return
-    const frame = requestAnimationFrame(() => {
-      if (
-        !loadingOlder
-        && !olderRequestInFlight.current
-        && nearBottomRef.current
-        && !userScrolling.current
-      ) {
+    followFrame.current = requestAnimationFrame(() => {
+      followFrame.current = null
+      if (interactionToken === scrollInteractionToken.current && nearBottomRef.current && !userScrolling.current) {
         list.current?.scrollToEnd({ animated: false })
       }
     })
-    return () => cancelAnimationFrame(frame)
-  }, [activeHistoryWindow, latestLiveSeq, loadingOlder])
+  }, [detached])
+  useLayoutEffect(() => () => {
+    cancelSeekAlignment()
+    cancelTraceExpandScroll()
+    if (followFrame.current != null) cancelAnimationFrame(followFrame.current)
+    followFrame.current = null
+  }, [cancelSeekAlignment, cancelTraceExpandScroll, detached, visitKey])
+  useEffect(() => {
+    const hydrated = hasRows && hasSubagentSnapshot && !lastSubagentHydrated.current
+    lastSubagentHydrated.current = hasRows && hasSubagentSnapshot
+    const previousLiveSeq = lastObservedLiveSeq.current
+    lastObservedLiveSeq.current = latestLiveSeq
+    if (hydrated || liveTimelineAdvanced(previousLiveSeq, latestLiveSeq)) followLatest()
+  }, [followLatest, hasRows, hasSubagentSnapshot, latestLiveSeq])
   useEffect(() => {
     if (matchingHistoryWindow && !loadingOlder && !projectedHistoryRows) exitHistory()
   }, [exitHistory, loadingOlder, matchingHistoryWindow, projectedHistoryRows])
   useEffect(() => {
-    if (!scrollRequest || !rows.length) return
-    requestAnimationFrame(() => list.current?.scrollToEnd({ animated: true }))
-  }, [rows.length, scrollRequest])
+    if (lastScrollRequest.current === scrollRequest) return
+    lastScrollRequest.current = scrollRequest
+    nearBottomRef.current = true
+    setNearBottom(true)
+    followLatest()
+  }, [followLatest, scrollRequest])
   useEffect(() => {
     if (activeHistoryWindow?.detached) {
       // The search sheet's keyboard can finish hiding after the detached
@@ -306,13 +270,25 @@ export function Timeline({ sessionId, scrollRequest, keyboardVisible, keyboardSe
     alignSeekTarget(revision, seekTargetIndex)
   }, [activeHistoryWindow?.anchorRevision, activeHistoryWindow?.detached, alignSeekTarget, seekTargetIndex])
 
-  const requestOlder = useCallback(async (force = false) => {
-    if (!canLoadOlder || loadingOlder || olderRequestInFlight.current || (!force && !topLoadArmed.current)) return
+  const requestOlder = useCallback(async (source: 'gesture' | 'header' | 'bootstrap' = 'gesture') => {
+    if (!canLoadOlder || loadingOlder || olderRequestInFlight.current || (source === 'gesture' && !topLoadArmed.current)) return
     topLoadArmed.current = false
+    if (source !== 'bootstrap') {
+      nearBottomRef.current = false
+      setNearBottom(false)
+    }
     olderRequestInFlight.current = true
     const requestToken = ++olderRequestToken.current
+    const interaction = scrollInteractionToken.current
     try {
-      await loadOlder(sessionId)
+      const added = await loadOlder(sessionId)
+      // FlashList can retain the cached trace's one-row layout after a
+      // prepend, even at the correct offset. Start with the full page once;
+      // manual paging and a drag during this read must keep their anchor.
+      if (source === 'bootstrap' && added > 0 && requestToken === olderRequestToken.current
+        && interaction === scrollInteractionToken.current && nearBottomRef.current && !userScrolling.current) {
+        setConversationRevision(requestToken)
+      }
     } catch {
       // A new drag or the explicit header button can retry. Keeping this gate
       // closed prevents a failed request from immediately looping in place.
@@ -320,6 +296,22 @@ export function Timeline({ sessionId, scrollRequest, keyboardVisible, keyboardSe
       if (requestToken === olderRequestToken.current) olderRequestInFlight.current = false
     }
   }, [canLoadOlder, loadOlder, loadingOlder, sessionId])
+
+  useEffect(() => {
+    // A short raw tail can be entirely occupied by one collapsed tool trace.
+    // Let normal chats open in one request; use one bounded conversation page
+    // for sparse tails, leaving retries to the reader on failure.
+    if (detached) triedConversationBackfill.current = false
+    if (
+      !canLoadOlder || matchingHistoryWindow || triedConversationBackfill.current
+      || loading || loadingOlder || olderRequestInFlight.current
+      || syncSessionId !== sessionId || syncStatus !== 'live'
+      || !nearBottomRef.current || userScrolling.current
+      || rows.some(row => row.kind === 'message' && row.role === 'user')
+    ) return
+    triedConversationBackfill.current = true
+    void requestOlder('bootstrap')
+  }, [canLoadOlder, detached, loading, loadingOlder, matchingHistoryWindow, requestOlder, rows, sessionId, syncSessionId, syncStatus, visitKey])
 
   const scrollToLatest = useCallback(() => {
     scrollInteractionToken.current += 1
@@ -334,18 +326,21 @@ export function Timeline({ sessionId, scrollRequest, keyboardVisible, keyboardSe
     pendingAutomaticOlder.current = false
     nearBottomRef.current = true
     setNearBottom(true)
-    if (activeHistoryWindow) {
+    // An attached history window already includes the live edge. Discarding
+    // it here would hide the prompt that the conversation page just restored.
+    if (activeHistoryWindow?.detached) {
       exitHistory()
-      requestAnimationFrame(() => requestAnimationFrame(() => {
-        list.current?.scrollToEnd({ animated: false })
-      }))
       return
     }
-    list.current?.scrollToEnd({ animated: true })
-  }, [activeHistoryWindow, cancelTraceExpandScroll, exitHistory])
+    followLatest()
+  }, [activeHistoryWindow?.detached, cancelTraceExpandScroll, exitHistory, followLatest])
   const handleTraceExpanded = useCallback((rowKey: string, expanded: boolean) => {
     cancelTraceExpandScroll()
     if (!expanded) return
+    if (stableRows.current.at(-1)?.key !== rowKey) {
+      nearBottomRef.current = false
+      setNearBottom(false)
+    }
     const token = traceExpandToken.current
     const interactionToken = scrollInteractionToken.current
     const alignExpandedBottom = () => {
@@ -397,18 +392,8 @@ export function Timeline({ sessionId, scrollRequest, keyboardVisible, keyboardSe
       // competing scroll-to-end that can win after the page is published.
       return
     }
-    if (!nearBottomRef.current) return
-    scrollSettleFrame.current = requestAnimationFrame(() => {
-      scrollSettleFrame.current = null
-      if (
-        interactionToken === scrollInteractionToken.current
-        && nearBottomRef.current
-        && !userScrolling.current
-      ) {
-        list.current?.scrollToEnd({ animated: false })
-      }
-    })
-  }, [requestOlder])
+    followLatest()
+  }, [followLatest, requestOlder])
   const handleScrollBeginDrag = useCallback((event: NativeSyntheticEvent<NativeScrollEvent>) => {
     noteUserScroll()
     // Timeline movement must not blur the composer. It also cancels a
@@ -459,13 +444,15 @@ export function Timeline({ sessionId, scrollRequest, keyboardVisible, keyboardSe
     if (interactionToken != null) finishScrollInteraction(interactionToken)
   }, [finishScrollInteraction])
   const handleScroll = useCallback((event: NativeSyntheticEvent<NativeScrollEvent>) => {
-    // A long drag or a fling keeps the warming of other chats waiting, not only its start and end.
-    if (userScrolling.current) noteUserScroll()
+    // A native offset correction after a resize is not a decision to leave
+    // the latest message. Only a drag or its momentum changes that intent.
+    if (!userScrolling.current) return
+    noteUserScroll()
     const offset = Math.max(0, event.nativeEvent.contentOffset.y)
-    if (userScrolling.current && offset <= TOP_LOAD_TRIGGER && topLoadArmed.current && canLoadOlder && !loadingOlder) {
+    if (offset <= TOP_LOAD_TRIGGER && topLoadArmed.current && canLoadOlder && !loadingOlder) {
       pendingAutomaticOlder.current = true
     }
-    const next = distanceFromBottom(event) < 120
+    const next = distanceFromBottom(event) < 24
     // At a 32 ms throttle a five-second fling can deliver roughly 156 events.
     // Schedule React work only when this boolean boundary actually changes.
     if (nearBottomRef.current !== next) {
@@ -474,13 +461,14 @@ export function Timeline({ sessionId, scrollRequest, keyboardVisible, keyboardSe
     }
   }, [canLoadOlder, loadingOlder])
   const handleLayout = useCallback((event: LayoutChangeEvent) => {
+    followLatest()
     const width = Math.round(event.nativeEvent.layout.width)
     if (!width || Math.abs(width - viewportWidth) < 2) return
     setViewportWidth(width)
     requestAnimationFrame(() => {
       list.current?.recomputeViewableItems()
     })
-  }, [viewportWidth])
+  }, [followLatest, viewportWidth])
   const renderRow = useCallback(
     ({ item }: { item: TimelineRow }) => <TimelineRowView row={item} sessionId={sessionId} onReview={onReview} fontScale={fontScale} layoutWidth={viewportWidth} onTraceExpanded={handleTraceExpanded} />,
     [fontScale, handleTraceExpanded, onReview, sessionId, viewportWidth],
@@ -495,7 +483,7 @@ export function Timeline({ sessionId, scrollRequest, keyboardVisible, keyboardSe
   return (
     <View style={styles.root} onLayout={handleLayout}>
       <FlashList
-        key={activeHistoryWindow?.detached ? `${sessionId}:seek:${activeHistoryWindow.anchorRevision ?? 0}` : sessionId}
+        key={activeHistoryWindow?.detached ? `${visitKey}:seek:${activeHistoryWindow.anchorRevision ?? 0}` : `${visitKey}:live:${conversationRevision}`}
         ref={list}
         data={rows}
         keyExtractor={timelineRowKey}
@@ -519,10 +507,11 @@ export function Timeline({ sessionId, scrollRequest, keyboardVisible, keyboardSe
         }}
         drawDistance={TIMELINE_DRAW_DISTANCE}
         maxItemsInRecyclePool={MAX_RECYCLED_TIMELINE_ITEMS}
+        onContentSizeChange={followLatest}
         onScroll={handleScroll}
         scrollEventThrottle={32}
         ListHeaderComponent={activeHistoryWindow || canLoadOlder
-          ? <Pressable accessibilityRole={canLoadOlder ? 'button' : undefined} accessibilityLabel={canLoadOlder ? 'Load older messages' : 'Beginning of chat'} disabled={!canLoadOlder || loadingOlder || olderRequestInFlight.current} onPress={() => void requestOlder(true)} style={[styles.older, { borderColor: colors.border, backgroundColor: colors.surface }]}>
+          ? <Pressable accessibilityRole={canLoadOlder ? 'button' : undefined} accessibilityLabel={canLoadOlder ? 'Load older messages' : 'Beginning of chat'} disabled={!canLoadOlder || loadingOlder} onPress={() => void requestOlder('header')} style={[styles.older, { borderColor: colors.border, backgroundColor: colors.surface }]}>
             {canLoadOlder
               ? loadingOlder
                 ? <Text style={{ color: colors.muted }}>Loading…</Text>

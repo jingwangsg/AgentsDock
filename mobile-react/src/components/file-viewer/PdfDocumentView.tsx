@@ -1,6 +1,6 @@
 // PDF preview: the offline pdf.js page from scripts/pdf-viewer-entry.ts in a
 // locked-down WebView, on both platforms.
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { StyleSheet, View } from 'react-native'
 import * as FileSystem from 'expo-file-system/legacy'
 import WebView, { type WebViewMessageEvent } from 'react-native-webview'
@@ -16,8 +16,8 @@ const PDF_VIEWER_SOURCE = { html: PDF_VIEWER_HTML, baseUrl: PDF_VIEWER_BASE_URL 
 // A multiple of 3, so every chunk's base64 decodes on its own in the page.
 const CHUNK_BYTES = 3 * 1024 * 1024
 
-/** Renders a PDF already downloaded to `uri`; keyed by the caller per file. */
-export function PdfDocumentView({ uri, onError }: { uri: string; onError: (message: string) => void }) {
+/** Only the completed local file can be streamed to the page, never a remote URL or partial download. */
+export function PdfDocumentView({ uri, onError, children }: { uri: string | null; onError: (message: string) => void; children?: ReactNode }) {
   const colors = usePalette()
   const webViewRef = useRef<WebView>(null)
   const [ready, setReady] = useState(false)
@@ -31,7 +31,7 @@ export function PdfDocumentView({ uri, onError }: { uri: string; onError: (messa
 
   // Stream the file once the page listens: begin, 3 MiB base64 chunks, end.
   useEffect(() => {
-    if (!ready) return
+    if (!ready || !uri) return
     let current = true
     void (async () => {
       const info = await FileSystem.getInfoAsync(uri)
@@ -97,7 +97,7 @@ export function PdfDocumentView({ uri, onError }: { uri: string; onError: (messa
       onRenderProcessGone={processGone}
       onContentProcessDidTerminate={processGone}
     />
-    {!position ? <View style={[styles.overlay, { backgroundColor: colors.background }]}><Loading label="Rendering PDF" /></View> : null}
+    {!position ? <View style={[styles.overlay, { backgroundColor: colors.background }]}>{children ?? <Loading label="Rendering PDF" />}</View> : null}
     {position && position.pages > 1 ? <View pointerEvents="none" style={[styles.pageBadge, { backgroundColor: colors.raised, borderColor: colors.border }]}>
       <Text style={[styles.pageBadgeText, { color: colors.text }]}>{position.page} / {position.pages}</Text>
     </View> : null}

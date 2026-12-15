@@ -1,5 +1,23 @@
+import type { AgentServerClient } from '../api/AgentServerClient'
+
 export const IOS_VIDEO_STAGE_STALL_MS = 30_000
 export const IOS_VIDEO_STAGE_PLAYER_DELAY_MS = 300
+
+type VideoClient = Pick<AgentServerClient, 'fileURL' | 'authHeaders' | 'validationRevision'>
+const videoScopes = new WeakMap<VideoClient, string>()
+
+export function androidArtifactVideoSource(client: VideoClient, sessionId: string, fileId: string) {
+  // Media3 keys cached ranges by URI, ignoring auth headers. A fragment is local
+  // to the player and keeps each validated client distinct even at the same URL.
+  const uri = client.fileURL(sessionId, fileId)
+  const headers = client.authHeaders()
+  let scope = videoScopes.get(client)
+  if (!scope) {
+    scope = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`
+    videoScopes.set(client, scope)
+  }
+  return { uri: `${uri}#${scope}-${client.validationRevision}`, headers, contentType: 'progressive' as const, useCaching: true }
+}
 
 export interface ArtifactVideoCacheInfo {
   readonly exists: boolean

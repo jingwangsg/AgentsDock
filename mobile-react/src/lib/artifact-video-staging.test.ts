@@ -1,4 +1,5 @@
 import {
+  androidArtifactVideoSource,
   artifactVideoStageCacheKey,
   artifactVideoStageProgress,
   completedArtifactVideoDownload,
@@ -23,3 +24,18 @@ assert(artifactVideoStageProgress(10, -1, null) === null, 'unknown length should
 
 assert(artifactVideoStageCacheKey('server\u0000chat\u0000file') === artifactVideoStageCacheKey('server\u0000chat\u0000file'), 'cache key should be stable')
 assert(artifactVideoStageCacheKey('server\u0000chat\u0000file') !== artifactVideoStageCacheKey('other\u0000chat\u0000file'), 'cache key should be server scoped')
+
+const videoClient = {
+  validationRevision: 1,
+  fileURL: (session: string, file: string) => `https://server.invalid/api/sessions/${session}/files/${file}`,
+  authHeaders: () => ({ Authorization: 'Bearer synthetic' }),
+}
+const source = androidArtifactVideoSource(videoClient, 'session', 'clip')
+assert(source.useCaching && source.contentType === 'progressive', 'the player should reuse cached video ranges')
+assert(source.uri.split('#')[0] === videoClient.fileURL('session', 'clip'), 'cache scope must not change the network request')
+assert(source.headers.Authorization === 'Bearer synthetic' && !source.uri.includes('synthetic'), 'auth stays in headers')
+assert(source.uri === androidArtifactVideoSource(videoClient, 'session', 'clip').uri, 'thumbnail and player use the same media key')
+assert(source.uri !== androidArtifactVideoSource(videoClient, 'other', 'clip').uri, 'isolate overlapping file IDs')
+assert(source.uri !== androidArtifactVideoSource({ ...videoClient }, 'session', 'clip').uri, 'do not share a URL cache between clients')
+videoClient.validationRevision++
+assert(source.uri !== androidArtifactVideoSource(videoClient, 'session', 'clip').uri, 'revalidation starts a new cache scope')

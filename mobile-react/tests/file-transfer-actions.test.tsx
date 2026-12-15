@@ -79,6 +79,32 @@ async function mount(variant: Variant) {
     : label(variant.family === 'media' ? 'Download' : 'Download file')
 }
 
+for (const compact of [false, true]) {
+  reset()
+  Platform.OS = 'android'
+  const files = ['a', 'b', 'c'].map(id => ({ ...baseFile, id, filename: `${id}.png`, size: 4_000_000 }))
+  const grid = (viewerActive: boolean) => <FileViewerContext.Provider value={{ ...viewerContext, viewerActive }}>
+    <MediaGrid sessionId="session-a" files={files} compact={compact} />
+  </FileViewerContext.Provider>
+  const tiles = () => renderer.root.findAll(node => node.type === 'Image' && node.props.source?.cacheKey)
+  await act(async () => { renderer = create(grid(false)) })
+  assert.equal(tiles().length, 1, 'only one large original loads for thumbnails at a time')
+  const active = tiles()[0].props.source.cacheKey
+  await act(async () => { renderer.update(grid(true)) })
+  assert.equal(tiles().length, 0, 'unfinished tiles yield to the full-screen viewer')
+  await act(async () => { renderer.update(grid(false)) })
+  assert.equal(tiles().length, 1)
+  assert.equal(tiles()[0].props.source.cacheKey, active)
+  await act(async () => { tiles()[0].props.onLoad() })
+  assert.equal(tiles().length, 2, 'the next tile starts after a successful load')
+  await act(async () => { tiles()[1].props.onError() })
+  assert.equal(tiles().length, 2, 'a failed tile releases its slot')
+  await act(async () => { renderer.update(grid(true)) })
+  assert.deepEqual(tiles().map(tile => tile.props.source.cacheKey), [active], 'ready tiles stay mounted')
+  await close()
+}
+Platform.OS = 'ios'
+
 // Real controls, hooks, notices and adapter are exercised for every entry point.
 // Each delayed picker must appear before the first authenticated request.
 for (const variant of variants) {

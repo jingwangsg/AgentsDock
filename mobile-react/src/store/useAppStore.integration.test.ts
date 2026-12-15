@@ -2482,6 +2482,28 @@ try {
     useAppStore.getState().exitHistory()
     useAppStore.setState({ health: pagingHealth })
 
+    const beforeCursors: number[] = []
+    activeClient.sessionPage = async (_id, options) => {
+      beforeCursors.push(options!.before!)
+      const first = beforeCursors.length === 1
+      return {
+        session: liveSession, queued_turns: [], total: 920, latest_seq: 920,
+        has_more: first, before: first ? 661 : 660,
+        events: first
+          ? Array.from({ length: 240 }, (_, i) => ({
+              id: `marker-${i}`, session_id: 'shared-session', seq: 661 + i, type: 'interaction_query', ts: timestamp,
+            }))
+          : [{ id: 'prior-prompt', session_id: 'shared-session', seq: 660, type: 'turn_started', ts: timestamp, prompt: 'Earlier' }],
+      }
+    }
+    useAppStore.setState({
+      snapshots: { 'shared-session': { ...liveHistorySnapshot, semanticPaging: false, nextBefore: 601 } },
+    })
+    assert.equal(await useAppStore.getState().loadOlder('shared-session'), 1)
+    assert.deepEqual(beforeCursors, [901, 661], 'raw paging must start at the retained tail after eviction and pass hidden marker pages')
+    assert.equal(useAppStore.getState().historyWindow?.snapshot.events[0]?.id, 'prior-prompt')
+    useAppStore.getState().exitHistory()
+
     activeClient.sessionPage = async () => ({
       session: liveSession,
       events: [{

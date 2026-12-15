@@ -506,8 +506,8 @@ test('Timeline re-anchors to bottom on first /subagents hydration unless user sc
   })
 
   try {
-    // 1. Cached open: /subagents hydrates asynchronously after mount -> re-anchors even if a passive
-    // resize onScroll shifts distanceFromBottom >= 120 during the two-frame layout settle.
+    // 1. Cached open: /subagents hydrates asynchronously after mount. A passive
+    // resize must not flash the jump button while the new measurements settle.
     fixture.scrollToEndCalls = []
     fixture.setState({
       selectedSessionId: 'chat-hyd',
@@ -535,14 +535,13 @@ test('Timeline re-anchors to bottom on first /subagents hydration unless user sc
           subagentSnapshotMetaBySession: { 'chat-hyd': { complete: true, truncatedFloorSeq: null } },
         })
       })
-      // Passive native resize onScroll before rAF settle pushes distanceFromBottom past 120.
       await act(async () => {
         fixture.flashListProps.onScroll(scrollEvent(420))
       })
-      assert.ok(buttons(renderer).includes('Scroll to latest message'), 'passive resize flipped nearBottom before settle')
+      assert.ok(!buttons(renderer).includes('Scroll to latest message'), 'a passive resize must not detach the reader')
       await flushFrames()
       assert.deepEqual(fixture.scrollToEndCalls, [{ animated: false }], 'hydration re-anchors to bottom once')
-      assert.ok(!buttons(renderer).includes('Scroll to latest message'), 're-anchor restores nearBottom and hides Scroll to latest message')
+      assert.ok(!buttons(renderer).includes('Scroll to latest message'), 'hydration keeps the reader at the live edge')
     } finally {
       await act(async () => renderer.unmount())
     }

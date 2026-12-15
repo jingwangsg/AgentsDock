@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { afterEach, test } from 'node:test'
-import { Linking } from 'react-native'
+import { Linking, Platform } from 'react-native'
 import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer'
 import { FilePreview, type LoadedFileText } from '../src/components/file-viewer/FilePreview'
 import { resetComponentStore } from './component-mocks/app-store'
@@ -185,6 +185,24 @@ test('HTML preview displays a download progress bar and transfer speed while loa
   await act(async () => { for (let turn = 0; turn < 10; turn += 1) await Promise.resolve() })
   assert.equal(byTestID('download-progress-view'), undefined, 'progress view clears once loaded')
   assert.ok(byTestID('file-viewer-html'), 'HTML renders after download completes')
+})
+
+test('Android starts the offline PDF viewer during the download and keeps that same WebView', async t => {
+  resetComponentStore()
+  const os = Platform.OS
+  Object.assign(Platform, { OS: 'android' })
+  t.after(() => { Object.assign(Platform, { OS: os }) })
+  let finish!: (uri: string) => void
+  await act(async () => {
+    tree = create(<FilePreview name="first.pdf" layout="phone" onDownload={() => {}}
+      loadLocalPreview={() => new Promise<string>(resolve => { finish = resolve })} />)
+  })
+  const page = byTestID('file-viewer-pdf')
+  assert.ok(page, 'viewer startup should overlap the download')
+  assert.ok(byTestID('download-progress-view'))
+  await act(async () => { finish('file:///cache/first.pdf') })
+  assert.equal(byTestID('file-viewer-pdf'), page)
+  assert.equal(byTestID('download-progress-view'), undefined)
 })
 
 test('PDF preview loads unknown-size and x-pdf files into PdfDocumentView and bounds files over 64 MiB', async () => {

@@ -1029,6 +1029,8 @@ interface AppState {
   groupChatHasMore: Record<string, boolean>
   groupChatLoading: boolean
   snapshots: Record<string, Snapshot>
+  /** React can batch A -> B -> A without unmounting A's timeline. */
+  timelineVisit: number
   historyWindow: HistoryWindow | null
   loadingSessionId: string | null
   loadingOlder: Record<string, boolean>
@@ -1299,6 +1301,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   groupChatHasMore: {},
   groupChatLoading: false,
   snapshots: {},
+  timelineVisit: 0,
   historyWindow: null,
   loadingSessionId: null,
   loadingOlder: {},
@@ -2811,11 +2814,11 @@ export const useAppStore = create<AppState>((set, get) => ({
     ) {
       const leavingOtherSurface = !options?.preserveSurface && Boolean(stateBefore.selectedSurfaceId || stateBefore.selectedGroupChatId)
       if (leavingOtherSurface) stopGroupChatStream()
-      if (leavingOtherSurface || stateBefore.historyWindow || stateBefore.error || stateBefore.syncStatus !== 'live' || stateBefore.loadingSessionId) {
+      if (leavingOtherSurface || stateBefore.historyWindow?.detached || stateBefore.error || stateBefore.syncStatus !== 'live' || stateBefore.loadingSessionId) {
         set(state => ({
           selectedSurfaceId: options?.preserveSurface ? state.selectedSurfaceId : null,
           selectedGroupChatId: options?.preserveSurface ? state.selectedGroupChatId : null,
-          historyWindow: null,
+          historyWindow: state.historyWindow?.detached ? null : state.historyWindow,
           error: null,
           syncSessionId: sessionId,
           syncStatus: 'live',
@@ -2856,6 +2859,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         selectedStream = promoted
         set(state => ({
           selectedSessionId: sessionId,
+          timelineVisit: epoch,
+          loadingOlder: {},
           selectedSurfaceId: options?.preserveSurface ? state.selectedSurfaceId : null,
           selectedGroupChatId: options?.preserveSurface ? state.selectedGroupChatId : null,
           historyWindow: null,
@@ -2883,6 +2888,8 @@ export const useAppStore = create<AppState>((set, get) => ({
     const existing = get().snapshots[sessionId]
     set(state => ({
       selectedSessionId: sessionId,
+      timelineVisit: epoch,
+      loadingOlder: {},
       // Opening a chat leaves the terminal, browser tab, or group chat, unless syncing the underlying chat in the background.
       selectedSurfaceId: options?.preserveSurface ? state.selectedSurfaceId : null,
       selectedGroupChatId: options?.preserveSurface ? state.selectedGroupChatId : null,
@@ -3188,13 +3195,13 @@ export const useAppStore = create<AppState>((set, get) => ({
   loadOlder(sessionId = get().selectedSessionId ?? undefined) {
     if (!sessionId) return Promise.resolve(0)
     const scope = captureConnection()
-    const requestKey = `${scope.generation}:${sessionId}`
+    const epoch = selectionEpoch
+    const requestKey = `${scope.generation}:${epoch}:${sessionId}`
     const existingRequest = olderPageInFlight.get(requestKey)
     if (existingRequest) return existingRequest
 
     const liveSnapshot = get().snapshots[sessionId]
     if (!liveSnapshot?.hasMore || !liveSnapshot.events.length || get().selectedSessionId !== sessionId) return Promise.resolve(0)
-    const epoch = selectionEpoch
     const pagingEpoch = historyPagingEpoch
     const existingWindow = get().historyWindow
     const matchingWindow = existingWindow
@@ -3203,8 +3210,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       ? existingWindow
       : null
     if (matchingWindow && !matchingWindow.snapshot.hasMore) return Promise.resolve(0)
+    // A rolling raw tail can evict rows after the initial fetch (including on
+    // disk). Only semantic pages can start before their first representative.
     const initialBefore = matchingWindow?.beforeCursor
-      ?? liveSnapshot.nextBefore
+      ?? (liveSnapshot.semanticPaging ? liveSnapshot.nextBefore : null)
       ?? liveSnapshot.events[0]!.seq
     let semanticPaging = (matchingWindow?.snapshot.semanticPaging ?? liveSnapshot.semanticPaging) === true
     const initialSnapshot: Snapshot = matchingWindow?.snapshot ?? {
@@ -3383,7 +3392,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         return 0
       } finally {
         olderPageInFlight.delete(requestKey)
-        if (connectionIsCurrent(scope)) {
+        if (connectionIsCurrent(scope) && epoch === selectionEpoch) {
           set(state => {
             const loadingOlder = { ...state.loadingOlder }
             delete loadingOlder[sessionId]

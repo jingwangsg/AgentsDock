@@ -20,6 +20,7 @@ const fixture = {
     profileGeneration: 1,
     pins: [],
     snapshots: {},
+    reasoningStreams: {},
     historyWindow: null,
     loadingSessionId: null,
     loadingOlder: {},
@@ -142,6 +143,159 @@ const flush = async (ms = 40) => {
     await new Promise(resolve => setTimeout(resolve, ms))
   })
 }
+
+test('a tool-only tail backfills once on live, without paging normal chats or detached search results', async () => {
+  const requests = []
+  const tail = {
+    session: fixture.state.sessions[0],
+    events: [ev(101, 'run-1', 'tool_finished', { tool_id: '1', tool: { name: 'glob' } })],
+    files: [], hasMore: true, latestSeq: 101,
+  }
+  const loadOlder = fixture.state.loadOlder
+  fixture.setState({
+    syncStatus: 'syncing', snapshots: { chat: tail }, timelineVisit: 1,
+    loadOlder: async id => { requests.push(id); return 0 },
+  })
+  const view = React.createElement(Timeline, {
+    sessionId: 'chat', scrollRequest: 0, keyboardVisible: false, keyboardSettleRequest: 0, bottomInset: 0, onReview() {},
+  })
+  let renderer
+  try {
+    await act(async () => { renderer = TestRenderer.create(view) })
+    assert.deepEqual(requests, [])
+    await act(async () => fixture.setState({ syncStatus: 'live' }))
+    assert.deepEqual(requests, ['chat'])
+    await act(async () => fixture.setState({ loadingOlder: { chat: true } }))
+    await act(async () => fixture.setState({ loadingOlder: {}, snapshots: { chat: { ...tail, latestSeq: 102 } } }))
+    assert.deepEqual(requests, ['chat'], 'no automatic retry loop on empty or failed pages')
+    await act(async () => fixture.setState({ timelineVisit: 3 }))
+    assert.deepEqual(requests, ['chat', 'chat'], 'a batched A-B-A is a fresh visit even without a remount')
+    requests.length = 0
+    await act(async () => renderer.unmount())
+    const normal = { ...tail, events: [ev(1, 'run-1', 'turn_started', { prompt: 'Question' }), ...tail.events] }
+    fixture.setState({ snapshots: { chat: normal } })
+    await act(async () => { renderer = TestRenderer.create(view) })
+    await act(async () => renderer.unmount())
+    fixture.setState({
+      snapshots: { chat: tail },
+      historyWindow: { sessionId: 'chat', profileGeneration: 1, detached: true, snapshot: normal },
+    })
+    await act(async () => { renderer = TestRenderer.create(view) })
+    await act(async () => fixture.flashListProps.onContentSizeChange(360, 1400))
+    await flush()
+    assert.deepEqual(requests, [])
+    assert.deepEqual(fixture.scrollToEndCalls, [])
+    await act(async () => fixture.setState({ historyWindow: null }))
+    assert.deepEqual(requests, ['chat'], 'returning from search must not leave a tool-only live screen')
+  } finally {
+    await act(async () => renderer.unmount())
+    fixture.setState({ historyWindow: null, loadOlder })
+  }
+})
+
+test('a first conversation page lays out the rows above a cached trace even when the native offset is already at the end', async () => {
+  const tail = {
+    session: fixture.state.sessions[0],
+    events: [ev(101, 'run-1', 'tool_finished', { tool_id: '1', tool: { name: 'glob' } })],
+    files: [], hasMore: true, latestSeq: 101,
+  }
+  const page = {
+    sessionId: 'chat', profileGeneration: 1,
+    snapshot: { ...tail, events: [ev(1, 'run-1', 'turn_started', { prompt: 'Question' }), ...tail.events] },
+  }
+  const loadOlder = fixture.state.loadOlder
+  let complete
+  fixture.setState({ snapshots: { chat: tail }, historyWindow: null, loadOlder: () => new Promise(resolve => { complete = resolve }) })
+  fixture.resetScrollTracking()
+  let renderer
+  try {
+    await act(async () => { renderer = TestRenderer.create(React.createElement(Timeline, {
+      sessionId: 'chat', scrollRequest: 0, keyboardVisible: false, keyboardSettleRequest: 0, bottomInset: 0, onReview() {},
+    })) })
+    const sparseList = renderer.root.findByType('FlashList')
+    await act(async () => {
+      fixture.setState({ historyWindow: page })
+      complete(1)
+    })
+    const restoredList = renderer.root.findByType('FlashList')
+    assert.ok(restoredList !== sparseList, 'reset the native one-row layout with the conversation already present')
+    assert.equal(restoredList.props.data[0].role, 'user')
+    await act(async () => fixture.setState({ historyWindow: { ...page } }))
+    assert.ok(renderer.root.findByType('FlashList') === restoredList, 'subsequent prepends must preserve the reading position')
+    await act(async () => fixture.setState({ timelineVisit: 4, historyWindow: null }))
+    const reading = renderer.root.findByType('FlashList')
+    await act(async () => {
+      fixture.flashListProps.onScrollBeginDrag({ nativeEvent: { contentOffset: { y: 0 } } })
+      fixture.setState({ historyWindow: page })
+      complete(1)
+    })
+    assert.ok(renderer.root.findByType('FlashList') === reading, 'a late bootstrap must respect a drag in progress')
+  } finally {
+    await act(async () => renderer.unmount())
+    fixture.setState({ historyWindow: null, loadOlder })
+  }
+})
+
+test('measured rows and viewport follow once per frame, only while reading the live edge', async () => {
+  const events = [ev(1, 'run-1', 'turn_started', { prompt: 'Question' })]
+  const snapshot = { session: fixture.state.sessions[0], events, files: [], hasMore: false, latestSeq: 1 }
+  fixture.setState({ snapshots: { chat: snapshot } })
+  fixture.resetScrollTracking()
+  const view = scrollRequest => React.createElement(Timeline, {
+    sessionId: 'chat', scrollRequest, keyboardVisible: false, keyboardSettleRequest: 0, bottomInset: 0, onReview() {},
+  })
+  const scrollEvent = y => ({ nativeEvent: {
+    contentSize: { height: 2000 }, contentOffset: { y }, layoutMeasurement: { height: 700 },
+  } })
+  let renderer
+  await act(async () => { renderer = TestRenderer.create(view(0)) })
+  try {
+    const resize = height => renderer.root.findByType('View').props.onLayout({ nativeEvent: { layout: { width: 360, height } } })
+    await act(async () => {
+      fixture.flashListProps.onContentSizeChange(360, 1740)
+      fixture.flashListProps.onScroll(scrollEvent(900))
+      fixture.flashListProps.onContentSizeChange(360, 2000)
+      resize(700)
+    })
+    await flush()
+    assert.deepEqual(fixture.scrollToEndCalls, [{ animated: false }])
+    fixture.resetScrollTracking()
+    await act(async () => resize(420))
+    await flush()
+    assert.deepEqual(fixture.scrollToEndCalls, [{ animated: false }], 'keyboard or composer resized without a new event')
+    await act(async () => renderer.update(view(1)))
+    await flush()
+    fixture.resetScrollTracking()
+    await act(async () => {
+      fixture.flashListProps.onContentSizeChange(360, 2040)
+      fixture.flashListProps.onScrollBeginDrag(scrollEvent(1300))
+      fixture.flashListProps.onScroll(scrollEvent(600))
+      fixture.flashListProps.onScrollEndDrag()
+    })
+    await flush()
+    await act(async () => {
+      resize(700)
+      fixture.flashListProps.onContentSizeChange(360, 2200)
+      fixture.setState({ snapshots: { chat: {
+        ...snapshot, events: [...events, ev(2, 'run-1', 'turn_finished', { result_text: 'Answer' })], latestSeq: 2,
+      } } })
+    })
+    await flush()
+    assert.deepEqual(fixture.scrollToEndCalls, [], 'a previous send must not animate the reader back on every new row')
+    await act(async () => {
+      fixture.flashListProps.onScrollBeginDrag(scrollEvent(600))
+      fixture.flashListProps.onScroll(scrollEvent(1300))
+      fixture.flashListProps.onScrollEndDrag()
+    })
+    await flush()
+    fixture.resetScrollTracking()
+    await act(async () => fixture.flashListProps.onContentSizeChange(360, 2450))
+    await flush()
+    assert.deepEqual(fixture.scrollToEndCalls, [{ animated: false }])
+  } finally {
+    await act(async () => renderer.unmount())
+  }
+})
 
 test('expanding a mid-timeline trace aligns its bottom (last item) via scrollToIndex viewPosition 1', async () => {
   const events = [

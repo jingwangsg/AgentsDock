@@ -606,6 +606,31 @@ try {
   assert.equal(rustColdReqs[0]?.query.get('limit'), '60')
   assert.equal(useAppStore.getState().snapshots['chat-rust-cold']?.events.length, 60)
 
+  // A quick A -> B -> A can fit within one React commit. The previous A
+  // request cannot satisfy the new visit or clear its loading indicator.
+  let releaseOlder!: () => void
+  holdSessionPage = { sessionId: 'chat-rust-cold', promise: new Promise(resolve => { releaseOlder = resolve }), release: () => releaseOlder() }
+  const staleOlder = useAppStore.getState().loadOlder('chat-rust-cold')
+  try {
+    await waitFor(() => requests.some(r => r.pathname.endsWith('/chat-rust-cold') && r.query.has('before')), 'older page never started')
+    holdSessionPage = null
+    await useAppStore.getState().selectSession('chat-1')
+    await useAppStore.getState().selectSession('chat-rust-cold')
+    assert.ok(!useAppStore.getState().loadingOlder['chat-rust-cold'])
+    const newOlder = useAppStore.getState().loadOlder('chat-rust-cold')
+    assert.notEqual(newOlder, staleOlder)
+    releaseOlder()
+    assert.equal(await staleOlder, 0)
+    assert.equal(await newOlder, 60)
+    const restored = useAppStore.getState().historyWindow
+    assert.equal(restored?.snapshot.events.length, 120)
+    await useAppStore.getState().selectSession('chat-rust-cold')
+    assert.equal(useAppStore.getState().historyWindow, restored, 'reselecting the active chat must not discard the attached conversation')
+  } finally {
+    holdSessionPage = null
+    releaseOlder()
+  }
+
   // A fork may be admitted before a push or an earlier full list reaches the phone.
   let releaseLists!: () => void
   holdSessionsList = { promise: new Promise(resolve => { releaseLists = resolve }), release: () => releaseLists() }

@@ -48,7 +48,7 @@ export function ArtifactNativeVideoPlayer({ source, layout, registerPause, onDow
     value.staysActiveInBackground = false
     value.showNowPlayingNotification = false
     value.allowsExternalPlayback = false
-    value.bufferOptions = { preferredForwardBufferDuration: 8, waitsToMinimizeStalling: true }
+    value.bufferOptions = { preferredForwardBufferDuration: 8, waitsToMinimizeStalling: true, minBufferForPlayback: 0.5 }
   })
   const statusChange = useEvent(player, 'statusChange', { status: player.status })
   const { status } = statusChange
@@ -61,6 +61,8 @@ export function ArtifactNativeVideoPlayer({ source, layout, registerPause, onDow
   })
   const sourceLoad = useEvent(player, 'sourceLoad', null)
   const [appActive, setAppActive] = useState(NativeAppState.currentState === 'active')
+  const [surfaceReady, setSurfaceReady] = useState(Platform.OS !== 'android')
+  const surfaceFrame = useRef<number | null>(null)
   const [scrubbing, setScrubbing] = useState(false)
   const [loadAttempt, setLoadAttempt] = useState(0)
   const [loadProblem, setLoadProblem] = useState<string | null>(null)
@@ -90,7 +92,11 @@ export function ArtifactNativeVideoPlayer({ source, layout, registerPause, onDow
     onClose()
   }, [onClose, pause])
 
+  useEffect(() => () => {
+    if (surfaceFrame.current != null) cancelAnimationFrame(surfaceFrame.current)
+  }, [])
   useEffect(() => {
+    if (!surfaceReady) return
     let active = true
     setVideoFit('contain')
     setLoadProblem(null)
@@ -100,7 +106,7 @@ export function ArtifactNativeVideoPlayer({ source, layout, registerPause, onDow
       setLoadProblem(detail ? `Video could not be loaded: ${detail}` : 'Video could not be loaded.')
     })
     return () => { active = false }
-  }, [loadAttempt, player, source])
+  }, [loadAttempt, player, source, surfaceReady])
   useEffect(() => {
     if (status === 'readyToPlay') {
       setLoadProblem(null)
@@ -145,6 +151,16 @@ export function ArtifactNativeVideoPlayer({ source, layout, registerPause, onDow
   return <View testID="artifact-video-viewport" style={styles.videoViewport}>
     <VideoView
       player={player}
+      onLayout={({ nativeEvent: { layout } }) => {
+        // TextureView acquires its surface on the first draw, after layout.
+        // Starting a cached clip earlier can lose its only paused frame.
+        if (surfaceReady || !layout.width || !layout.height) return
+        if (surfaceFrame.current != null) cancelAnimationFrame(surfaceFrame.current)
+        surfaceFrame.current = requestAnimationFrame(() => {
+          surfaceFrame.current = null
+          setSurfaceReady(true)
+        })
+      }}
       nativeControls={!customControls && ready}
       // Android's native fullscreen opens a separate Activity with no back-press handling, which can strand the user; the viewer is already full-screen via the RN Modal.
       fullscreenOptions={{ enable: !customControls && Platform.OS !== 'android' }}

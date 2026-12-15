@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { UITextView as SelectableText } from '@bsky.app/react-native-uitextview'
 import { Image } from 'expo-image'
-import { Linking, Pressable, ScrollView, StyleSheet, View } from 'react-native'
+import { Linking, Platform, Pressable, ScrollView, StyleSheet, View } from 'react-native'
 import WebView from 'react-native-webview'
 import { ActivityIndicator } from '../material/ActivityIndicator'
 import { Alert } from '../../lib/alert'
@@ -481,7 +481,13 @@ export function FilePreview({ name, path, contentType, size, layout, previewURL,
   // Per text as well: the scan reads the whole file, up to megabytes, and this component renders again whenever its editing state changes.
   const htmlNamesExternalResources = useMemo(() => kind === 'html' && htmlPageNamesExternalResources(markdownPreview), [kind, markdownPreview])
 
-  if (loading) return <DownloadProgressView label={`Opening ${name}…`} progress={downloadProgress} />
+  const progress = loading ? <DownloadProgressView label={`Opening ${name}…`} progress={downloadProgress} /> : null
+  // Start the offline Android WebView while the native download is in flight.
+  // The parent keys FilePreview per file; only a retry needs a new page here.
+  if (kind === 'pdf' && !error && !tooLargeForPdf && (localPreview || (Platform.OS === 'android' && loading))) {
+    return <PdfDocumentView key={Platform.OS === 'android' ? revision : localPreview} uri={localPreview} onError={setError}>{progress}</PdfDocumentView>
+  }
+  if (progress) return progress
   if (error) return <PreviewProblem title="Could not open file" message={error} onRetry={() => setRevision(value => value + 1)} onDownload={onDownload} />
   if (tooLargeForText) return <PreviewProblem title="Preview is memory bounded" message={`${name} is larger than the ${formatLimit(effectivePreviewLimit)} ${layout === 'pad' ? 'iPad' : 'iPhone'} ${kind === 'html' ? 'HTML' : 'text'} preview limit.`} onDownload={onDownload} />
   if (tooLargeForPdf) return <PreviewProblem title="Preview is memory bounded" message={`${name} is larger than the ${formatLimit(PDF_PREVIEW_MAX_BYTES)} PDF preview limit.`} onDownload={onDownload} />
@@ -498,6 +504,7 @@ export function FilePreview({ name, path, contentType, size, layout, previewURL,
         <Image
           source={{ uri: activePreviewURL, headers, cacheKey: imageCacheKeys?.[activePreviewURL] }}
           contentFit="contain"
+          priority={Platform.OS === 'android' ? 'high' : 'normal'}
           cachePolicy={fallbackPreviewURL && activePreviewURL !== fallbackPreviewURL ? 'none' : 'memory-disk'}
           onLoadStart={() => {
             imageSpeedRef.current.reset(0)
@@ -537,8 +544,6 @@ export function FilePreview({ name, path, contentType, size, layout, previewURL,
       </View> : null}
     </View>
   }
-  // The downloaded file goes to the bundled pdf.js page: Android's WebView has no PDF renderer, and iOS shows the same page.
-  if (kind === 'pdf' && localPreview) return <PdfDocumentView key={localPreview} uri={localPreview} onError={setError} />
   if (textual && text) {
     const htmlToggle = kind === 'html' && !text.truncated ? <EditorAction
       icon={markdownPanes.preview ? Code2 : Eye}

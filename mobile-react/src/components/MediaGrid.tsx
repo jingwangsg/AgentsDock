@@ -1,5 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react'
-import { AppState as NativeAppState, Pressable, StyleSheet, View, type LayoutChangeEvent } from 'react-native'
+import { AppState as NativeAppState, Platform, Pressable, StyleSheet, View, type LayoutChangeEvent } from 'react-native'
 import { Image } from 'expo-image'
 import type { VideoThumbnail } from 'expo-video'
 import { Download, File, Frame, Images, Maximize2, Pin, Play } from 'lucide-react-native'
@@ -41,6 +41,7 @@ const TIMELINE_FILE_LIMIT = 3
 const INSPECTOR_FILE_LIMIT = 6
 const AUTOMATIC_VIDEO_THUMBNAIL_LIMIT = 4
 const videoThumbnailQueue = new SerialWorkQueue()
+const imageThumbnailQueue = new SerialWorkQueue()
 interface AutomaticVideoThumbnailScope {
   owners: Map<string, readonly string[]>
   listeners: Set<() => void>
@@ -341,9 +342,25 @@ function fileRowMeta(file: AgentFile, isCanvas: boolean): string {
 
 function RemoteImagePreview({ file, connection }: { file: AgentFile; connection: MediaConnectionScope }) {
   const colors = usePalette()
-  const [failed, setFailed] = useState(false)
-  if (failed) return <View style={[styles.center, { backgroundColor: colors.raised }]}><Images size={22} color={colors.muted} /></View>
-  return <Image source={attachmentImageSource(connection.client, connection.sessionId, file.id)} contentFit="contain" style={StyleSheet.absoluteFill} transition={120} onError={() => setFailed(true)} />
+  const { viewerActive } = useFileViewer()
+  const android = Platform.OS === 'android'
+  const queued = android && (file.size == null || file.size >= 512 * 1024)
+  const [granted, setGranted] = useState(false)
+  const [result, setResult] = useState<'loaded' | 'failed' | null>(null)
+
+  // Glide uses different in-flight jobs for the tile and full-screen sizes,
+  // even with a shared disk key. Don't keep unfinished originals behind the viewer.
+  useEffect(() => {
+    if (!queued || result) return
+    if (viewerActive) { setGranted(false); return }
+    return imageThumbnailQueue.enqueue(() => setGranted(true))
+  }, [queued, result, viewerActive])
+
+  if (result === 'failed') return <View style={[styles.center, { backgroundColor: colors.raised }]}><Images size={22} color={colors.muted} /></View>
+  if (android && !result && (viewerActive || (queued && !granted))) return null
+  return <Image source={attachmentImageSource(connection.client, connection.sessionId, file.id)} contentFit="contain" style={StyleSheet.absoluteFill}
+    priority={android ? 'low' : 'normal'} transition={android ? 0 : 120}
+    onLoad={() => setResult('loaded')} onError={() => setResult('failed')} />
 }
 
 function VideoThumbnailPreview({ file, connection, enabled }: { file: AgentFile; connection: MediaConnectionScope; enabled: boolean }) {

@@ -8,6 +8,7 @@ import {
 } from 'react-native'
 import type { AgentServerClient } from '../../api/AgentServerClient'
 import {
+  androidArtifactVideoSource,
   artifactVideoStageCacheKey,
   artifactVideoStageProgress,
   completedArtifactVideoDownload,
@@ -21,6 +22,7 @@ import type { MobileFileViewerLayout } from '../../lib/file-viewer'
 import type { AgentFile } from '../../types'
 import { ArtifactIOSSystemVideoPlayer } from './ArtifactIOSSystemVideoPlayer'
 import { ArtifactPlatformVideoPlayer, type ArtifactPlatformVideoSource } from './ArtifactPlatformVideoPlayer'
+import { useAndroidVideoPreview } from './useAndroidVideoPreview'
 import { VideoLoadingStatus, VideoLoadProblem } from './VideoStatusViews'
 
 interface ArtifactVideoConnection {
@@ -45,14 +47,17 @@ export function ArtifactVideoPlayer({ file, layout, connection, registerPause, o
   const [retryCount, setRetryCount] = useState(0)
   const remoteSource = useMemo<ArtifactPlatformVideoSource | null>(() => {
     if (!connection.client.isValidated) return null
+    if (Platform.OS === 'android') return androidArtifactVideoSource(connection.client, connection.sessionId, file.id)
     return {
       uri: connection.client.fileURL(connection.sessionId, file.id),
       headers: connection.client.authHeaders(),
       contentType: 'progressive',
     }
-  }, [connection, file.id, retryCount])
+  }, [connection, connection.client.validationRevision, file.id, retryCount])
 
-  if (!remoteSource) {
+  const source = useAndroidVideoPreview(remoteSource, file.size)
+  if (source === undefined) return <View style={styles.stage}><VideoLoadingStatus /></View>
+  if (!source) {
     return <VideoLoadProblem
       message="Reconnect this server to play this video."
       onRetry={() => setRetryCount(value => value + 1)}
@@ -63,7 +68,7 @@ export function ArtifactVideoPlayer({ file, layout, connection, registerPause, o
 
   if (Platform.OS !== 'ios') {
     return <ArtifactPlatformVideoPlayer
-      source={remoteSource}
+      source={source}
       layout={layout}
       registerPause={registerPause}
       onDownload={onDownload}
@@ -74,7 +79,7 @@ export function ArtifactVideoPlayer({ file, layout, connection, registerPause, o
   return <StagedIOSArtifactVideo
     file={file}
     connection={connection}
-    remoteSource={remoteSource}
+    remoteSource={source}
     registerPause={registerPause}
     onDownload={onDownload}
     onClose={onClose}
