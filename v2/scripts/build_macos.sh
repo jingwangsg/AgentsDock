@@ -77,9 +77,9 @@ cp "$EXEC_PATH" "$APP_BUNDLE/Contents/MacOS/${APP_NAME}"
 strip -x "$APP_BUNDLE/Contents/MacOS/${APP_NAME}" || true
 chmod 755 "$APP_BUNDLE/Contents/MacOS/${APP_NAME}"
 cp -R "$RENDERER_OUT/." "$APP_BUNDLE/Contents/Resources/renderer/"
-if [[ -f "$REPO_ROOT/electron/build/AgentsDock.icns" ]]; then
-  cp "$REPO_ROOT/electron/build/AgentsDock.icns" "$APP_BUNDLE/Contents/Resources/AgentsDock.icns"
-fi
+# The generated icon is ignored by git, so a clean release checkout never has it.
+"$REPO_ROOT/scripts/build_electron_icon.sh"
+cp "$REPO_ROOT/electron/build/AgentsDock.icns" "$APP_BUNDLE/Contents/Resources/AgentsDock.icns"
 
 cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -93,7 +93,7 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
   <key>CFBundleExecutable</key>
   <string>AgentsDock</string>
   <key>CFBundleIconFile</key>
-  <string>AgentsDock</string>
+  <string>AgentsDock.icns</string>
   <key>CFBundleIdentifier</key>
   <string>com.zhengyiluo.AgentsDock</string>
   <key>CFBundleInfoDictionaryVersion</key>
@@ -105,7 +105,7 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
   <key>CFBundleShortVersionString</key>
   <string>2.0.0</string>
   <key>CFBundleVersion</key>
-  <string>204</string>
+  <string>205</string>
   <key>LSMinimumSystemVersion</key>
   <string>14.0</string>
   <key>NSHighResolutionCapable</key>
@@ -144,13 +144,14 @@ codesign --verify --deep --strict "$APP_BUNDLE"
 
 echo "==> [4/4] Packaging ${PKG_PATH}..."
 PKG_ROOT="$SCRATCH/root"
-PKG_SCRIPTS="$SCRATCH/scripts"
 COMPONENT_PLIST="$SCRATCH/component.plist"
-mkdir -m 755 -p "$PKG_ROOT" "$PKG_SCRIPTS"
+mkdir -m 755 -p "$PKG_ROOT"
 ditto "$APP_BUNDLE" "$PKG_ROOT/${APP_NAME}.app"
 chmod -R u+rwX,go+rX,go-w "$PKG_ROOT"
 chmod 755 "$PKG_ROOT/${APP_NAME}.app/Contents/MacOS/${APP_NAME}"
 
+# Installer's upgrade action replaces the complete bundle atomically. Deleting the
+# old app in preinstall would leave it missing if installation failed before delivery.
 cat > "$COMPONENT_PLIST" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -172,23 +173,6 @@ cat > "$COMPONENT_PLIST" <<'PLIST'
 </plist>
 PLIST
 
-# Remove any prior /Applications/AgentsDock.app (e.g. legacy Electron bundle)
-# so stale Frameworks/Resources never mix into the v2 bundle and break codesign.
-cat > "$PKG_SCRIPTS/preinstall" <<'SCRIPT'
-#!/bin/sh
-set -eu
-DEST="${2:-/Applications}"
-TARGET="${DEST%/}/AgentsDock.app"
-case "$TARGET" in
-  /*/AgentsDock.app)
-    if [ -e "$TARGET" ] || [ -L "$TARGET" ]; then
-      rm -rf "$TARGET"
-    fi
-    ;;
-esac
-SCRIPT
-chmod 755 "$PKG_SCRIPTS/preinstall"
-
 INSTALLER_IDENTITY="${AGENTSDOCK_INSTALLER_IDENTITY:-}"
 if [[ -z "$INSTALLER_IDENTITY" ]]; then
   INSTALLER_IDENTITY="$(
@@ -197,13 +181,14 @@ if [[ -z "$INSTALLER_IDENTITY" ]]; then
       || true
   )"
 fi
+APP_VERSION="$(plutil -extract CFBundleShortVersionString raw "$APP_BUNDLE/Contents/Info.plist")"
+APP_BUILD="$(plutil -extract CFBundleVersion raw "$APP_BUNDLE/Contents/Info.plist")"
 PKGBUILD_ARGS=(
   --root "$PKG_ROOT"
   --component-plist "$COMPONENT_PLIST"
-  --scripts "$PKG_SCRIPTS"
   --install-location "/Applications"
   --identifier "com.zhengyiluo.AgentsDock"
-  --version "2.0.0"
+  --version "$APP_VERSION.$APP_BUILD"
 )
 if [[ -n "$INSTALLER_IDENTITY" ]]; then
   echo "==> Signing installer pkg with Developer ID: ${INSTALLER_IDENTITY}"
@@ -216,10 +201,6 @@ if grep -q '<relocate>' "$SCRATCH/expanded/PackageInfo"; then
   echo "ERROR: PackageInfo still enables bundle relocation" >&2
   exit 1
 fi
-[[ -x "$SCRATCH/expanded/Scripts/preinstall" ]] || {
-  echo "ERROR: Missing executable Scripts/preinstall in expanded pkg" >&2
-  exit 1
-}
 python3 - "$SCRATCH/expanded/Bom" <<'PY'
 import subprocess, sys
 bom = subprocess.check_output(["lsbom", sys.argv[1]], text=True).splitlines()
@@ -246,6 +227,7 @@ if not seen_exec:
 PY
 PACKED="$SCRATCH/expanded/Payload/${APP_NAME}.app"
 codesign --verify --strict --deep "$PACKED"
+cmp "$REPO_ROOT/electron/build/AgentsDock.icns" "$PACKED/Contents/Resources/AgentsDock.icns"
 cmp "$APP_BUNDLE/Contents/MacOS/$APP_NAME" "$PACKED/Contents/MacOS/$APP_NAME"
 diff -qr "$RENDERER_OUT" "$PACKED/Contents/Resources/renderer"
 chmod 644 "$SCRATCH/candidate.pkg"

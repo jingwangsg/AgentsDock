@@ -3,10 +3,12 @@
 import json
 import os
 from pathlib import Path
+import plistlib
 import secrets
 import subprocess
 import sys
 import tempfile
+from xml.etree import ElementTree
 
 from head_to_head_server_bench import RUST_SERVER, free_port, seed_legacy_state, wait_health
 
@@ -17,12 +19,21 @@ if __name__ == "__main__":
         root = Path(scratch)
         subprocess.run(["pkgutil", "--expand-full", str(pkg), str(root / "expanded")], check=True)
         expanded = root / "expanded"
-        package_info = (expanded / "PackageInfo").read_text(encoding="utf-8")
-        if "<relocate>" in package_info:
-            raise RuntimeError("PackageInfo must disable bundle relocation (<relocate> found)")
-        preinstall = expanded / "Scripts/preinstall"
-        if not preinstall.is_file() or not os.access(preinstall, os.X_OK):
-            raise RuntimeError(f"Missing executable preinstall script at {preinstall}")
+        app = expanded / "Payload/AgentsDock.app"
+        info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+        icon = (app / "Contents/Resources" / info["CFBundleIconFile"]).with_suffix(".icns")
+        if not icon.is_file():
+            raise RuntimeError(f"Missing declared app icon: {icon.name}")
+        subprocess.run(["iconutil", "-c", "iconset", str(icon), "-o", str(root / "test.iconset")], check=True)
+        package = ElementTree.parse(expanded / "PackageInfo").getroot()
+        if package.get("install-location") != "/Applications" or package.get("relocatable") != "false" or package.findall("relocate/bundle"):
+            raise RuntimeError("Package must install in /Applications without relocation")
+        if package.find("scripts/preinstall") is not None or (expanded / "Scripts/preinstall").exists():
+            raise RuntimeError("Preinstall must not remove the incumbent app before delivery")
+        if package.find("upgrade-bundle/bundle[@id='com.zhengyiluo.AgentsDock']") is None:
+            raise RuntimeError("Installer must replace the app as a complete bundle")
+        if package.get("version") != f"{info['CFBundleShortVersionString']}.{info['CFBundleVersion']}":
+            raise RuntimeError("Installer receipt must identify the app build")
         bom_lines = subprocess.check_output(["lsbom", str(expanded / "Bom")], text=True).splitlines()
         seen_exec = False
         for line in bom_lines:
@@ -44,7 +55,6 @@ if __name__ == "__main__":
                     raise RuntimeError(f"Non-executable app binary mode {mode_str} in BOM")
         if not seen_exec:
             raise RuntimeError("Missing ./AgentsDock.app/Contents/MacOS/AgentsDock in BOM")
-        app = expanded / "Payload/AgentsDock.app"
         subprocess.run(["codesign", "--verify", "--deep", "--strict", str(app)], check=True)
         binary = app / "Contents/MacOS/AgentsDock"
         seed_legacy_state(root / "sample", 2, 4)
