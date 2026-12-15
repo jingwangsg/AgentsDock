@@ -387,13 +387,11 @@ impl CursorStreamNormalizer {
                 out.push(ev);
             }
             "interaction_query" => {
-                let sub = obj.get("subtype").and_then(|x| x.as_str()).filter(|s| matches!(*s, "request" | "response"))
+                // Cursor handles these exchanges internally. Only cursor_interaction_requested
+                // and cursor_interaction_resolved describe actual user interactions.
+                obj.get("subtype").and_then(|x| x.as_str()).filter(|s| matches!(*s, "request" | "response"))
                     .ok_or_else(|| CursorParseError("unrecognized interaction_query subtype".into()))?;
-                let _ = psid.ok_or_else(|| CursorParseError("interaction_query missing session_id".into()))?;
-                let mut ev = base("interaction_query");
-                ev.phase = Some(sub.into());
-                if let Some(qt) = obj.get("query_type").and_then(|x| x.as_str()) { ev.extra.insert("query_type".into(), json!(qt)); }
-                out.push(ev);
+                psid.ok_or_else(|| CursorParseError("interaction_query missing session_id".into()))?;
             }
             "thinking" => match obj.get("subtype").and_then(|x| x.as_str()).unwrap_or("") {
                 "delta" => {
@@ -1171,6 +1169,26 @@ async fn delete_cursor_goal(State(st): State<CursorRouterState>, headers: Header
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cursor_headless_interactions_do_not_create_transcript_events() {
+        let mut stream = CursorStreamNormalizer::default();
+        for phase in ["request", "response"] {
+            let line = json!({
+                "type": "interaction_query", "subtype": phase, "session_id": "s",
+                "query_type": "permission", "query": {"prompt": "internal"}, "response": {"answer": "internal"}
+            });
+            assert!(stream.normalize_line("s", "r", &line.to_string()).unwrap().is_empty());
+        }
+        for invalid in [
+            r#"{"type":"interaction_query","subtype":"request"}"#,
+            r#"{"type":"interaction_query","subtype":"unknown","session_id":"s"}"#,
+        ] {
+            assert!(stream.normalize_line("s", "r", invalid).is_err());
+        }
+        let reply = r#"{"type":"assistant","session_id":"s","message":{"content":[{"type":"text","text":"Interaction Query"}]}}"#;
+        assert_eq!(stream.normalize_line("s", "r", reply).unwrap()[0].text.as_deref(), Some("Interaction Query"));
+    }
 
     #[test]
     fn astra_tool_events_keep_one_id_and_do_not_request_approval() {

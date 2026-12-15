@@ -23,6 +23,7 @@ const eventCharacterCosts = new WeakMap<Event, number>()
 
 const historicalTraceTypes = new Set([
   'raw_event',
+  'interaction_query',
   'reasoning_summary',
   'reasoning_text',
   'tool_started',

@@ -57,6 +57,7 @@ describe('timeline semantic units', () => {
 
   it('does not merge provider interaction audits across runs', () => {
     const units = timelineSemanticUnits([
+      event(0, 'interaction_query', { backend: 'cursor', run_id: 'run-a', phase: 'request' }),
       event(1, 'cursor_interaction_requested', { run_id: 'run-a', interaction_id: 'request-a' }),
       event(2, 'cursor_interaction_resolved', { run_id: 'run-a', interaction_id: 'request-a' }),
       event(3, 'cursor_interaction_requested', { run_id: 'run-b', interaction_id: 'request-b' }),
@@ -67,6 +68,7 @@ describe('timeline semantic units', () => {
       'provider-interaction-audit:cursor:run-a',
       'provider-interaction-audit:cursor:run-b'
     ])
+    expect(units[0].events.map(value => value.type)).toEqual(['cursor_interaction_requested', 'cursor_interaction_resolved'])
   })
 
   it('counts a cross-chat lifecycle as one semantic item', () => {

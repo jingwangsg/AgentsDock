@@ -14,6 +14,21 @@ const context = (seq: number, patch: Partial<Event> = {}): Event => event(seq, '
   provider_runtime_context: 'goal', metadata_only: true, ...patch
 })
 
+it('omits Cursor headless query pairs from partial history and live traces but preserves actual questions', () => {
+  const run = { backend: 'cursor' as const, run_id: 'cursor-run' }
+  const markers = [
+    event(2, 'interaction_query', { ...run, phase: 'request' }),
+    event(3, 'interaction_query', { ...run, phase: 'response' })
+  ]
+  const question = event(4, 'cursor_interaction_requested', { ...run, interaction_id: 'question' })
+  const answer = event(5, 'assistant_text', { ...run, text: 'Interaction Query' })
+  const clipped = renderTimelineItems(projectTimeline([...markers, question, answer], []))
+  expect(clipped.filter(row => row.kind === 'system').map(row => row.event)).toEqual([question])
+  expect(clipped.filter(row => row.kind === 'message').map(messageItemText)).toEqual(['Interaction Query'])
+  const start = event(1, 'turn_started', { ...run, prompt: 'Start' })
+  expect(projectTimeline([start, ...markers], [])).toEqual(projectTimeline([start], []))
+})
+
 describe('goal-runtime timeline projection', () => {
   it('keeps Claude and Cursor goal refresh events out of the visible conversation', () => {
     const rows = renderTimelineItems(projectTimeline([

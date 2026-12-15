@@ -247,6 +247,23 @@ assert(
   'run-scoped provider packets must attach to the correct recycled occurrence segment',
 )
 
+{
+  const run = { run_id: 'cursor-run', backend: 'cursor' as const }
+  const markers = [
+    event(2, 'interaction_query', { ...run, phase: 'request' }),
+    event(3, 'interaction_query', { ...run, phase: 'response' }),
+  ]
+  const question = event(4, 'cursor_interaction_requested', { ...run, interaction_id: 'question' })
+  const clipped = projectTimeline([...markers, question], [], 'cursor')
+  assert(clipped.length === 1 && clipped[0].kind === 'system' && clipped[0].event === question,
+    'only a real Cursor interaction is a system row in partial history')
+  const start = event(1, 'turn_started', { ...run, prompt: 'Start' })
+  const work = event(5, 'reasoning_summary', { ...run, text: 'Interaction Query' })
+  const live = projectTimeline([start, ...markers, work], [], 'cursor')
+  assert(live.some(row => row.kind === 'trace' && row.events.length === 1 && row.events[0] === work),
+    'Cursor headless query markers are not work, even when the live trace is open')
+}
+
 const providerInteractionAudit = projectTimeline([
   event(40, 'claude_interaction_requested', {
     run_id: 'permission-run',

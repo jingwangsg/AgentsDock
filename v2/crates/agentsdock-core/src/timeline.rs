@@ -104,6 +104,7 @@ pub fn is_internal_hidden_event(ev: &Event) -> bool {
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
         || ev.event_type == "_event_sequence_checkpoint"
+        || ev.event_type == "interaction_query"
     {
         return true;
     }
@@ -2388,6 +2389,10 @@ mod tests {
     #[test]
     fn hides_all_internal_events() {
         let cases = vec![
+            Event {
+                event_type: "interaction_query".into(),
+                ..Default::default()
+            },
             Event {
                 event_type: "user_message".into(),
                 metadata_only: true,

@@ -196,6 +196,7 @@ const hiddenTypes = new Set([
   'codex_thread_status', 'codex_goal_updated', 'codex_goal_cleared', 'codex_token_usage',
   'emergency_alert_acknowledged',
   'claude_background_task_reconciliation_consumed',
+  'interaction_query',
   'turn_checkpoint',
   'reasoning_done',
 ])
