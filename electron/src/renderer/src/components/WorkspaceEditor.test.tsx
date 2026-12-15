@@ -2396,6 +2396,27 @@ describe('WorkspaceEditor', () => {
     expect(window.agentsDock.workspace.read).not.toHaveBeenCalledWith('chat-a', 'docs/design.pdf')
   })
 
+  it('gives WebKit a fresh live media URL only when the workspace file is closed and reopened', async () => {
+    vi.stubGlobal('__agentsDockNativeResolve', vi.fn())
+    renderEditor()
+    const open = () => act(() => {
+      window.dispatchEvent(new CustomEvent('agentsdock:open-workspace-path', {
+        detail: { sessionId: 'chat-a', path: 'diagram.png' }
+      }))
+    })
+    open()
+    const image = await screen.findByRole('img', { name: 'diagram.png' })
+    const first = image.getAttribute('src')
+    fireEvent.load(image)
+    open()
+    expect(screen.getByRole('img', { name: 'diagram.png' }).getAttribute('src')).toBe(first)
+    await userEvent.setup().click(screen.getByRole('button', { name: 'Close diagram.png' }))
+    open()
+    const second = (await screen.findByRole('img', { name: 'diagram.png' })).getAttribute('src')
+    expect(second).not.toBe(first)
+    expect(second?.split('?')[0]).toBe('agentsdock-media://workspace/profile-a/1/chat-a/diagram.png')
+  })
+
   it('prefers a live workspace image through the main-process availability probe', async () => {
     const file: AgentFile = {
       id: 'live-image-artifact',
@@ -2426,6 +2447,7 @@ describe('WorkspaceEditor', () => {
   })
 
   it('falls back to an attached media snapshot when its workspace preview path is stale', async () => {
+    vi.stubGlobal('__agentsDockNativeResolve', vi.fn())
     const file: AgentFile = {
       id: 'stale-image-artifact',
       filename: 'diagram.png',

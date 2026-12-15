@@ -140,6 +140,7 @@ interface OpenWorkspaceFile extends WorkspaceFile {
   lines: number
   error: string | null
   previewSize?: number
+  previewId?: string
   truncated?: boolean
 }
 
@@ -4950,6 +4951,9 @@ function openWorkspacePreviewFile(
     revision: entry?.revision ?? '',
     size: entry?.size ?? 0,
     mtime_ns: entry?.mtime_ns ?? 0,
+    // WKWebView reuses decoded custom-scheme images even with no-store.
+    // Keep one URL per live tab; Electron's media protocol disallows queries.
+    previewId: '__agentsDockNativeResolve' in window ? crypto.randomUUID() : undefined,
     writable: false,
     origin: 'workspace',
     viewerKind,
@@ -5459,20 +5463,10 @@ function workspaceMediaSource(
         )
         : null
     }
-    if (file.origin === 'external') {
-      return window.agentsDock.workspace.absoluteMediaURL(
-        scope.profileId,
-        scope.profileGeneration,
-        sessionId,
-        file.path
-      )
-    }
-    return window.agentsDock.workspace.mediaURL(
-      scope.profileId,
-      scope.profileGeneration,
-      sessionId,
-      file.path
-    )
+    const source = file.origin === 'external'
+      ? window.agentsDock.workspace.absoluteMediaURL(scope.profileId, scope.profileGeneration, sessionId, file.path)
+      : window.agentsDock.workspace.mediaURL(scope.profileId, scope.profileGeneration, sessionId, file.path)
+    return file.previewId ? `${source}?open=${file.previewId}` : source
   } catch {
     return null
   }
