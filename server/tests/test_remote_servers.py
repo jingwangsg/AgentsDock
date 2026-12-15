@@ -2274,7 +2274,7 @@ time.sleep(30)
         with self.assertRaisesRegex(OSError, "aws-cluster is an AWS cluster; use aws@aws-cluster"):
             asyncio.run(rs.ssh_route("oci@aws-cluster"))
 
-    def test_cluster_alias_preserves_the_verified_host_key_and_keeps_both_hops_isolated(self) -> None:
+    def test_cluster_alias_preserves_the_verified_host_key_and_isolates_the_interactive_master(self) -> None:
         # A cluster carrier ends on 127.0.0.1. ssh must check the named host, never a shared loopback key.
         config = self.tmp_path / "cluster"
         config.write_text("Host cluster\n  HostName 127.0.0.1\n  User root\n"
@@ -2289,13 +2289,19 @@ time.sleep(30)
             with mock.patch.object(rs, "resolved_ssh_options", resolve):
                 route = await rs.ssh_route("oci@cluster")
                 content = await rs.ssh_alias_content("lab", "oci@cluster", route)
+                other = await rs.ssh_alias_content("lab2", "oci@cluster", route)
+                moved = await rs.ssh_alias_content("lab", "oci@replacement", route)
             alias = self.tmp_path / "lab"
             alias.write_text(content)
             opts = await read("lab", alias)
             assert opts["hostkeyalias"] == ["head-1"]
             assert opts["stricthostkeychecking"][0] in ("true", "yes")
             assert opts["userknownhostsfile"] == ["/tmp/known-hosts"]
-            assert opts.get("controlpath", ["none"]) == ["none"]
+            assert opts["controlmaster"][0] in ("no", "false")
+            assert opts["controlpath"][0] != "none"
+            for name, block in [("lab2", other), ("lab", moved)]:
+                alias.write_text(block)
+                assert (await read(name, alias))["controlpath"] != opts["controlpath"]
             assert opts["serveraliveinterval"] == ["10"]
             assert "ssh -S none -o ControlMaster=no -o ControlPath=none" in opts["proxycommand"][0]
 
@@ -2306,7 +2312,8 @@ time.sleep(30)
         osmo = str(self.tmp_path / "bin" / "osmo")
         route = asyncio.run(rs.ssh_route("osmo@wf-running"))
         # Everything comes from the route, except the hub's own connect limit.
-        assert asyncio.run(rs.ssh_alias_content("dev_pod", "osmo@wf-running", route)) == (
+        pod = asyncio.run(rs.ssh_alias_content("dev_pod", "osmo@wf-running", route))
+        assert pod.split("  ControlMaster")[0] == (
             f"{rs.SSH_ALIAS_MARKER} for the remote server dev_pod (osmo@wf-running). Rewritten when the hub reconnects to it; removed with it.\n"
             "Host dev_pod\n  HostName wf-running\n  User root\n"
             f"  ProxyCommand {shlex.quote(osmo)} workflow exec wf-running master --raw --raw-port 22\n"
@@ -2326,7 +2333,7 @@ time.sleep(30)
         sky_route = rs.SSHRoute(["-o", "ConnectTimeout=30"], "aws-cluster", {})
         content = asyncio.run(rs.ssh_alias_content("aws_dev", "aws@aws-cluster", sky_route))
         helper = f"{shlex.quote(sys.executable)} {shlex.quote(str(Path(rs.__file__).resolve()))} proxy-command aws@aws-cluster"
-        assert content.splitlines()[1:] == [
+        assert content.split("  ControlMaster")[0].splitlines()[1:] == [
             "Host aws_dev", "  HostName 10.0.0.7", "  User ubuntu", "  Port 22", "  IdentityFile ~/.sky/key", "  StrictHostKeyChecking no",
             # Sky's command runs inside the helper, which sets up the hub's route environment; ssh still expands %h and %p.
             f"  ProxyCommand {helper} {shlex.quote(sky_command)}",
@@ -2336,6 +2343,7 @@ time.sleep(30)
         config.write_text(content)
         parsed = subprocess.run(["ssh", "-F", str(config), "-G", "aws_dev"], capture_output=True, text=True, check=True).stdout
         assert f"proxycommand {helper} {shlex.quote(sky_command)}" in parsed.splitlines()
+        assert all("  ControlPath " in block and "  ControlPersist no" in block for block in (pod, content))
         # ssh -G prints a value without its quotes; a block ssh could not read back, which would stop every ssh, is refused.
         resolved["identityfile"] = ["/keys/My Keys/id"]
         with self.assertRaisesRegex(OSError, "ssh -G failed for aws_dev"):
@@ -2361,11 +2369,92 @@ time.sleep(30)
             rs.remove_ssh_alias(name)
         assert sorted(path.name for path in aliases.iterdir()) == ["desktop"]
 
-    def test_main_tunnel_keeps_the_remote_ssh_alias_through_a_rename_and_its_removal(self) -> None:
+    def test_file_transfers_do_not_share_the_interactive_alias_socket(self) -> None:
+        self.fake_osmo()
+        route = asyncio.run(rs.ssh_route("osmo@wf-running"))
+        config = self.tmp_path / "alias"
+        config.write_text(asyncio.run(rs.ssh_alias_content("lab", "osmo@wf-running", route)))
+
+        def socket_for(*args):
+            out = subprocess.check_output(["ssh", "-G", "-F", str(config), *args], stderr=subprocess.DEVNULL, text=True)
+            return next((line for line in out.splitlines() if line.startswith("controlpath ")), "controlpath none")
+
+        shell = socket_for("lab")
+        assert shell != "controlpath none"
+        assert socket_for("lab", "uptime") == shell == socket_for("-N", "lab")
+        probe = subprocess.run(["ssh", "-G", "-F", "-", "lab"], input="Match command sftp\n", capture_output=True, text=True)
+        if probe.returncode == 0:
+            assert socket_for("-s", "lab", "sftp") == "controlpath none"
+            assert socket_for("lab", "scp -t out") == "controlpath none"
+            assert socket_for("lab", "rsync --server -a . out") == "controlpath none"
+            assert socket_for("lab", "echo rsync") == shell
+        assert socket_for("unrelated") == "controlpath none"
+
+        # A client without Match command support must still be able to parse every included host.
+        real = rs.resolved_ssh_options
+
+        async def legacy(host, path):
+            if "Match originalhost" in path.read_text():
+                raise OSError("unsupported criterion")
+            return await real(host, path)
+
+        with mock.patch.object(rs, "resolved_ssh_options", legacy):
+            config.write_text(asyncio.run(rs.ssh_alias_content("lab", "osmo@wf-running", route)))
+        assert "Match originalhost" not in config.read_text()
+        assert socket_for("lab") == shell
+
+    def test_earlier_user_control_path_does_not_start_an_unused_alias_master(self) -> None:
+        config = self.tmp_path / "config"
+        aliases = self.tmp_path / "aliases"
+        self.enterContext(mock.patch.object(rs, "SSH_CONFIG", config))
+        self.enterContext(mock.patch.object(rs, "SSH_ALIAS_DIR", aliases))
+        config.write_text(f"Host lab\n  ControlPath /tmp/user-%C\nHost *\nInclude {aliases}/*\n")
+        content = "Host lab\n  ControlPath /tmp/managed-%C\n  ProxyCommand false\n"
+        rs.write_ssh_alias("lab", content)
+        asyncio.run(asyncio.wait_for(rs.maintain_alias_master("lab", content), 3))
+
+    def test_wedged_alias_login_without_a_control_socket_is_retried(self) -> None:
         script = self.tmp_path / "ssh"
+        trace = self.tmp_path / "trace"
         script.write_text(f"""#!{sys.executable}
 import sys, time
-if "-N" in sys.argv:
+if "-G" in sys.argv:
+    sys.exit(0)
+with open({str(trace)!r}, 'a') as log:
+    print('probe' if '-O' in sys.argv else 'start', file=log)
+if '-O' in sys.argv:
+    sys.exit(255)
+time.sleep(30)
+""")
+        script.chmod(0o700)
+        self.enterContext(mock.patch.object(rs, "ssh_binary", return_value=str(script)))
+        self.enterContext(mock.patch.object(rs, "SSH_ALIAS_DIR", self.tmp_path))
+        self.enterContext(mock.patch.object(rs, "TUNNEL_START_TIMEOUT", 0.5))
+        self.enterContext(mock.patch.object(rs, "MIN_BACKOFF", 0.05))
+        (self.tmp_path / "lab").write_text("Host lab\n")
+
+        async def main():
+            task = asyncio.create_task(rs.maintain_alias_master("lab", "Host lab\n"))
+            try:
+                await asyncio.wait_for(until(lambda: trace.exists() and trace.read_text().count("start") >= 2,
+                                             "alias login retry"), 5)
+                assert trace.read_text().splitlines()[:3] == ["start", "probe", "start"]
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+        asyncio.run(main())
+
+    def test_main_tunnel_keeps_the_remote_ssh_alias_through_a_rename_and_its_removal(self) -> None:
+        script = self.tmp_path / "ssh"
+        launches = self.tmp_path / "masters"
+        script.write_text(f"""#!{sys.executable}
+import json, os, sys, time
+if "ControlMaster=auto" in sys.argv:
+    with open({str(launches)!r}, "a") as out:
+        print(json.dumps([os.getpid(), sys.argv[1:]]), file=out)
+    time.sleep(30)
+elif "-N" in sys.argv:
 {textwrap.indent(SSH_LISTENER, '    ')}
     time.sleep(30)
 """)
@@ -2375,6 +2464,7 @@ if "-N" in sys.argv:
         self.enterContext(mock.patch.object(rs, "ssh_binary", return_value=str(script)))
         self.enterContext(mock.patch.object(rs, "SSH_ALIAS_DIR", aliases))
         self.enterContext(mock.patch.object(rs, "SSH_CONFIG", self.tmp_path / "ssh_config"))
+        self.enterContext(mock.patch.object(rs, "MIN_BACKOFF", 0.05))
         manager = rs.RemoteServerManager(self.tmp_path / "state", source_dir=self.tmp_path, ssh_aliases=True)
         rs.save_registry(manager.path, [
             make_server(id="aaaaaaaaaaaa", name="lab", ssh_host="osmo@wf-running", local_port=free_port()),
@@ -2403,6 +2493,9 @@ if "-N" in sys.argv:
             self.fail(f"aliases are {sorted(path.name for path in aliases.iterdir()) if aliases.exists() else None}, not {expected}")
 
         async def main() -> None:
+            def masters():
+                return [json.loads(line) for line in launches.read_text().splitlines()] if launches.exists() else []
+
             await manager.start()
             try:
                 await files(["lab", "mine"])
@@ -2417,8 +2510,20 @@ if "-N" in sys.argv:
                 assert (aliases / "lab").read_text().splitlines()[1:4] == ["Host lab", "  HostName wf-running", "  User root"]
                 assert (aliases / "mine").read_text() == foreign and sorted(path.name for path in aliases.iterdir()) == ["lab", "mine"]
                 tunnel = manager.tunnels["aaaaaaaaaaaa"]
+                assert "  ControlPath " in (aliases / "lab").read_text()
+                await until(masters, "interactive master")
+                [(pid, args)] = masters()
+                assert args[-1] == "lab" and "ControlPersist=no" in args and "ClearAllForwardings=yes" in args
+                assert "-C" in args
+                assert "-L" not in args and "-R" not in args
+                await manager._keep_ssh_alias("aaaaaaaaaaaa", tunnel._route)
+                os.kill(pid, 15)
+                await until(lambda: len(masters()) == 2, "reconnected interactive master")
+                assert masters()[1][0] != pid
                 manager.update("aaaaaaaaaaaa", rs.RemoteServerUpdate(name="lab2"))
                 await files(["lab2", "mine"])
+                await until(lambda: len(masters()) == 3, "renamed interactive master")
+                assert masters()[-1][1][-1] == "lab2"
                 assert manager.tunnels["aaaaaaaaaaaa"] is tunnel  # renamed from the live tunnel's route, not by reconnecting
                 manager.update("aaaaaaaaaaaa", rs.RemoteServerUpdate(hidden=True))
                 await files(["lab2", "mine"])  # a hidden remote keeps its alias
@@ -2428,6 +2533,41 @@ if "-N" in sys.argv:
                 rs.write_ssh_alias("newhost", f"{rs.SSH_ALIAS_MARKER} for the remote server newhost (osmo@wf).\nHost newhost\n")
                 await manager.add(rs.RemoteServerCreate(ssh_host="me@newhost", install_dir="~/.agentsdock-server", remote_port=7850, token=REMOTE_TOKEN))
                 assert not (aliases / "newhost").exists()
+            finally:
+                await manager.stop()
+
+        asyncio.run(main())
+
+    def test_deploy_warms_a_new_alias_and_reassigns_it_only_to_an_unambiguous_target(self) -> None:
+        calls = self.fake_host(existing_port=None)
+        self.fake_osmo()
+        aliases = self.tmp_path / "aliases"
+        self.enterContext(mock.patch.object(rs, "SSH_ALIAS_DIR", aliases))
+        self.enterContext(mock.patch.object(rs, "SSH_CONFIG", self.tmp_path / "ssh_config"))
+        manager = rs.RemoteServerManager(self.tmp_path / "state", source_dir=self.tmp_path, ssh_aliases=True)
+        alias = aliases / "lab"
+
+        async def main():
+            await manager.start()
+            try:
+                job = manager.start_deploy(rs.RemoteDeployRequest(
+                    name="lab", ssh_host="osmo@wf-running", install_dir="/mnt/shared/u/.agentsdock-server",
+                ))
+                await job.task
+                assert job.error is None, job.log
+                await until(lambda: "ControlMaster=auto" in calls.read_text(), "master after deployment")
+                original = alias.read_text()
+                assert "osmo@wf-running" in original
+                other = await manager.add(rs.RemoteServerCreate(
+                    name="lab", ssh_host="osmo@wf-other", install_dir="~/other", remote_port=7850, token=REMOTE_TOKEN,
+                ))
+                assert not alias.exists()
+                await manager.remove(job.server.id)
+                await until(alias.exists, "sole remaining owner")
+                assert "osmo@wf-other" in alias.read_text()
+                assert alias.read_text().rsplit("ControlPath ", 1)[1] != original.rsplit("ControlPath ", 1)[1]
+                await manager.remove(other.id)
+                assert not alias.exists()
             finally:
                 await manager.stop()
 

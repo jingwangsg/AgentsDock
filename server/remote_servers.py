@@ -32,6 +32,7 @@ import sys
 import tarfile
 import tempfile
 import time
+from collections import Counter
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -1264,11 +1265,8 @@ async def ssh_alias_content(name: str, ssh_host: str, route: SSHRoute) -> str:
                 lines.append(f"  {key} {value}")
     else:  # oci@ or aws@ (_keep_ssh_alias writes no alias for a plain host): Sky's entry, as ssh -G resolves it
         resolved = await resolved_ssh_options(route.destination)
-        if ssh_host.startswith("oci@"):
-            # Distinct cluster heads can all resolve to the same user@127.0.0.1:22.
-            lines += ["  ControlMaster no", "  ControlPath none"]
-            if resolved.get("serveraliveinterval", ["0"]) == ["0"]:
-                lines += ["  ServerAliveInterval 10", "  ServerAliveCountMax 3"]
+        if ssh_host.startswith("oci@") and resolved.get("serveraliveinterval", ["0"]) == ["0"]:
+            lines += ["  ServerAliveInterval 10", "  ServerAliveCountMax 3"]
         for key, option in SSH_ALIAS_OPTIONS:
             for value in resolved.get(key, []):
                 # ssh -G prints StrictHostKeyChecking as true/false; the config file wants yes/no.
@@ -1286,13 +1284,28 @@ async def ssh_alias_content(name: str, ssh_host: str, route: SSHRoute) -> str:
                     value = " ".join(shlex.quote(part).replace("%", "%%") for part in helper) + f" {shlex.quote(value)}"
                 lines.append(f"  {option} {value}")
     content = "\n".join(lines) + "\n"
+    # %C alone collides when two Sky routes both end at root@127.0.0.1:22.
+    # Include the alias and its route, but keep the socket short even for a 64-character name.
+    route_key = hashlib.sha256(content.encode()).hexdigest()[:16]
+    control = SSH_CONFIG.parent / f"ad-{route_key}-%C"
+    content += "  ControlMaster no\n  ControlPersist no\n"
+    # File transfers would queue keystrokes behind buffered data on the same TCP stream.
+    bulk = (f'Match originalhost {name} command "sftp,sftp-server,*/sftp-server,scp *,*/scp *,rsync *,*/rsync *"\n'
+            f'  ControlPath none\nMatch originalhost {name}\n')
+    socket_line = f'  ControlPath "{control}"\n'
     # The Include comes first in ~/.ssh/config, so a block ssh cannot read would stop every ssh on this machine.
     # ssh -G prints values without their quotes, such as a key path with a space.
     with tempfile.TemporaryDirectory(prefix="agentsdock-alias-") as directory:
         check = Path(directory, name)
-        check.write_text(content, "utf-8")
-        await resolved_ssh_options(name, check)
-    return content
+        check.write_text(content + bulk + socket_line, "utf-8")
+        try:
+            await resolved_ssh_options(name, check)
+        except OSError:
+            # Older OpenSSH versions reject Match command even for unrelated hosts.
+            bulk = ""
+            check.write_text(content + socket_line, "utf-8")
+            await resolved_ssh_options(name, check)
+    return content + bulk + socket_line
 
 
 def write_ssh_alias(name: str, content: str) -> None:
@@ -1508,6 +1521,55 @@ async def ssh_process_group(proc: asyncio.subprocess.Process) -> AsyncIterator[N
         watcher.cancel()
         kill_process_group(proc)
         tell_group_killer(f"-{proc.pid}")
+
+
+async def maintain_alias_master(name: str, content: str) -> None:
+    """Keep terminal sessions off the Hub's forwarding and provider-auth connections."""
+    path = SSH_ALIAS_DIR / name
+    delay = MIN_BACKOFF
+    while True:
+        started = time.monotonic()
+        try:
+            if not path.exists():
+                write_ssh_alias(name, content)
+            elif path.read_text("utf-8") != content:
+                return
+            # An earlier user Host block can select a different master. A second one
+            # would consume bandwidth without ever serving a terminal.
+            managed, effective = await asyncio.gather(
+                resolved_ssh_options(name, path), resolved_ssh_options(name, SSH_CONFIG),
+            )
+            if effective.get("controlpath") != managed.get("controlpath"):
+                return
+            # Only this child may create the master. Interactive ssh can still log in
+            # directly during a reconnect. -F prevents unrelated user forwards from running.
+            proc = await asyncio.create_subprocess_exec(
+                ssh_binary(), "-F", str(path), "-N", "-T", "-C", "-o", "ControlMaster=auto", "-o", "ControlPersist=no",
+                "-o", "ClearAllForwardings=yes", "-o", "BatchMode=yes", "-o", f"ConnectTimeout={SLOW_PROXY_CONNECT_TIMEOUT}",
+                "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=3", name,
+                stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+                start_new_session=True, env=ssh_env(),
+            )
+            async with ssh_process_group(proc):
+                try:
+                    await asyncio.wait_for(proc.wait(), TUNNEL_START_TIMEOUT)
+                except asyncio.TimeoutError:
+                    # ConnectTimeout does not cover a stalled authentication. Check the
+                    # local socket once, then rely on SSH keepalives for the live connection.
+                    await cli_output([ssh_binary(), "-F", str(path), "-O", "check", name], ssh_env(), 5)
+                    await proc.wait()
+                finally:
+                    # Let OpenSSH unlink its own socket before reaping any stranded proxy children.
+                    if proc.returncode is None:
+                        with suppress(ProcessLookupError, asyncio.TimeoutError):
+                            proc.terminate()
+                            await asyncio.wait_for(proc.wait(), 3)
+        except (OSError, asyncio.TimeoutError) as exc:
+            logger.warning("interactive ssh for %s unavailable: %s", name, exc)
+        if time.monotonic() - started >= TUNNEL_START_TIMEOUT:
+            delay = MIN_BACKOFF
+        await asyncio.sleep(delay)
+        delay = next_backoff(delay)
 
 
 class Tunnel:
@@ -2333,6 +2395,7 @@ class RemoteServerManager:
         self._bootstrapping: list[str] = []
         # Keep an ssh alias per oci@, aws@ or osmo@ remote in SSH_ALIAS_DIR (see _keep_ssh_alias).
         self.ssh_aliases = ssh_aliases
+        self._alias_masters: dict[str, tuple[str, asyncio.Task[None]]] = {}
         self.servers: dict[str, RemoteServer] = {}
         self.tunnels: dict[str, Tunnel] = {}
         self.bulk_tunnels: dict[str, Tunnel] = {}
@@ -2487,6 +2550,11 @@ class RemoteServerManager:
     async def stop(self) -> None:
         # Read by an update-all this cancels: its record stays as it is for the next process (see _update_all).
         self._stopping = True
+        masters = [task for _, task in self._alias_masters.values()]
+        self._alias_masters.clear()
+        for master in masters:
+            master.cancel()
+        await asyncio.gather(*masters, return_exceptions=True)
         await self._stop_delegated_hub_tasks()
         if self._hub_restart is not None:
             self._hub_restart.cancel()
@@ -2584,35 +2652,48 @@ class RemoteServerManager:
         logger.info("ssh tunnel starting for %s (%s, local %d -> remote %d)", surface.label, server.ssh_host, surface.server.local_port, server.remote_port)
         surface.start()
 
+    def _ssh_alias_owners(self) -> dict[str, RemoteServer]:
+        # Host patterns are case insensitive. Never shadow a host the Hub itself dials.
+        reserved = {entry.ssh_host.split("@")[-1].lower() for entry in [*self.servers.values(), *self.forwards.values()]}
+        counts = Counter(server.name.lower() for server in self.servers.values())
+        return {
+            server.name: server for server in self.servers.values()
+            if server.transport == "ssh" and server.ssh_host.startswith(("oci@", "aws@", "osmo@"))
+            and SSH_ALIAS_RE.fullmatch(server.name) and counts[server.name.lower()] == 1 and server.name.lower() not in reserved
+        }
+
+    def _drop_ssh_alias(self, name: str) -> None:
+        if previous := self._alias_masters.pop(name, None):
+            previous[1].cancel()
+        remove_ssh_alias(name)
+
     async def _keep_ssh_alias(self, remote_id: str, route: SSHRoute) -> None:
         """Point `ssh <name>` at the route the remote's main tunnel resolved; a failure leaves the tunnel alone."""
         server = self.servers.get(remote_id)
-        if server is None:
+        if server is None or self._stopping:
             return
-        # Only a host notation gets an alias, since ssh cannot dial one itself; a plain host is the user's own ssh
-        # entry, which `ssh` and Zed use as it is. A Host block named like a host the hub dials would take over the
-        # hub's own connections to it (its `ssh -G` and tunnels read the alias first). The file is removed, not just
-        # left alone: an earlier hub wrote one for plain hosts too.
-        dialed = {entry.ssh_host.split("@")[-1] for entry in [*self.servers.values(), *self.forwards.values()]}
-        if not server.ssh_host.startswith(("oci@", "aws@", "osmo@")) or server.name in dialed:
-            remove_ssh_alias(server.name)
+        if self._ssh_alias_owners().get(server.name) is not server:
+            self._drop_ssh_alias(server.name)
             return
-        # Two remotes of one name would take turns in one file.
-        if not SSH_ALIAS_RE.fullmatch(server.name) or sum(other.name == server.name for other in self.servers.values()) > 1:
-            logger.info("no ssh alias for remote %s: the name is not a host alias, or another remote has it too", server.name)
-            return
-        with suppress(OSError):
-            first_line = (SSH_ALIAS_DIR / server.name).read_text("utf-8").partition("\n")[0]
-            # Another server's file of this name stays. The desktop app's first line names its server's SSH host
-            # (electron/src/main/ssh-hosts.ts); the hub replaces such a file for the same remote.
-            if not first_line.startswith(SSH_ALIAS_MARKER) and f"(SSH host {server.ssh_host})" not in first_line:
-                logger.info("no ssh alias for remote %s: %s belongs to another server", server.name, SSH_ALIAS_DIR / server.name)
-                return
         try:
             content = await ssh_alias_content(server.name, server.ssh_host, route)
-            # Renamed or removed meanwhile: the newer entry writes its own.
-            if self.servers.get(remote_id) is server:
-                write_ssh_alias(server.name, content)
+            # A move, rename or second registration may have invalidated this resolution.
+            if self._stopping or self._ssh_alias_owners().get(server.name) is not server:
+                return
+            with suppress(FileNotFoundError):
+                first_line = (SSH_ALIAS_DIR / server.name).read_text("utf-8").partition("\n")[0]
+                # Only a desktop stub for this same server can give way to the Hub's file.
+                if not first_line.startswith(SSH_ALIAS_MARKER) and f"(SSH host {server.ssh_host})" not in first_line:
+                    logger.info("no ssh alias for remote %s: the file belongs to another server", server.name)
+                    return
+            write_ssh_alias(server.name, content)
+            previous = self._alias_masters.get(server.name)
+            if previous and previous[0] == content and not previous[1].done():
+                return
+            if previous:
+                previous[1].cancel()
+            task = asyncio.create_task(maintain_alias_master(server.name, content), name=f"ssh-alias:{server.name}")
+            self._alias_masters[server.name] = (content, task)
         except Exception as exc:  # noqa: BLE001 - the tunnel awaits this; an alias must never stop it
             logger.warning("ssh alias for %s not written: %s", server.name, exc)
 
@@ -2700,6 +2781,18 @@ class RemoteServerManager:
 
     def _save(self) -> None:
         save_registry(self.path, list(self.servers.values()))
+        if not self.ssh_aliases or not self.manage_tunnels:
+            return
+        # A rename or conflict resolution need not restart a healthy main tunnel.
+        owners = self._ssh_alias_owners()
+        for server in self.servers.values():
+            if server.name not in owners:
+                self._drop_ssh_alias(server.name)
+            elif server.name not in self._alias_masters and (tunnel := self.tunnels.get(server.id)):
+                if tunnel.server.ssh_host == server.ssh_host and tunnel._route is not None:
+                    task = asyncio.create_task(self._keep_ssh_alias(server.id, tunnel._route))
+                    self._background_tasks.add(task)
+                    task.add_done_callback(self._background_tasks.discard)
 
     async def _revive_unless_bootstrapping(self, server: RemoteServer) -> None:
         # A request during a redeploy finds no server and asks for a revive; its start.sh beside the bootstrap's
@@ -2711,7 +2804,7 @@ class RemoteServerManager:
     def _unshadow(self, ssh_host: str) -> None:
         """Remove the hub's alias named like a host the hub is about to dial (see _keep_ssh_alias)."""
         if self.ssh_aliases:
-            remove_ssh_alias(ssh_host.split("@")[-1])
+            self._drop_ssh_alias(ssh_host.split("@")[-1])
 
     async def add(self, request: RemoteServerCreate) -> RemoteServer:
         if request.transport == "loopback":
@@ -2814,7 +2907,7 @@ class RemoteServerManager:
                 await tunnel.stop()
         self._save()
         if self.ssh_aliases and all(other.name != server.name for other in self.servers.values()):
-            remove_ssh_alias(server.name)
+            self._drop_ssh_alias(server.name)
 
     def reorder(self, ids: list[str]) -> None:
         """The listed servers take this order. A client lists what it has synced so far: servers it does not
@@ -2859,19 +2952,14 @@ class RemoteServerManager:
         # changes, and its task reads the entry only after this synchronous method returns.
         job = self.start_deploy(None, redeploy_id=remote_id) if moved else None
         self.servers[remote_id] = server
+        if self.ssh_aliases and ("name" in changes or "ssh_host" in changes):
+            self._drop_ssh_alias(previous_name)
         self._save()
-        if "name" in changes and self.ssh_aliases and all(other.name != previous_name for other in self.servers.values()):
-            remove_ssh_alias(previous_name)
         if moved:
             self._ensure_tunnel(server)
         elif remote_id in self.tunnels:
             # A rename keeps the live forward; restarting it would drop every connection through it.
             self.tunnels[remote_id].server = server
-            # So the alias takes the new name from the route that forward resolved.
-            if "name" in changes and self.ssh_aliases and (route := self.tunnels[remote_id]._route) is not None:
-                task = asyncio.create_task(self._keep_ssh_alias(remote_id, route))
-                self._background_tasks.add(task)
-                task.add_done_callback(self._background_tasks.discard)
         return server, job
 
     async def probe_health(self, server: RemoteServer) -> dict[str, Any] | None:

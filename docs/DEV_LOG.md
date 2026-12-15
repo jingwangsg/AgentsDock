@@ -1,5 +1,10 @@
 # Public development log
 
+## 2026-12-15 — Persistent SSH aliases for managed deployments
+
+- The local SSH worker keeps a compressed connection for each eligible alias and reconnects it independently of the Hub tunnels. Supported OpenSSH clients send file transfers over separate connections. Renaming, removing and resolving name conflicts update the aliases automatically.
+- Tested the management API with OpenSSH against an isolated loopback SSH endpoint, including connection loss, rename, worker restart and removal. With a shared 256 kbps downstream limit and 80 ms simulated round trip, the slowest of five key echoes during a 96 KiB simulated rsync transfer fell from 3.26 s to 0.09 s. This measures the test link only. No running service was updated.
+
 ## 2026-12-15 — Private macOS 205 installer
 
 - The macOS build now generates the app icon from the tracked images before signing. Build 204 had a working executable but appeared with the generic macOS icon in a clean build.
