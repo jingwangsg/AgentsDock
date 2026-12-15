@@ -3228,10 +3228,10 @@ def translate_workspace_os_error(exc: OSError, path: str, *, directory: bool = F
     return workspace_http_error(500, "workspace_io_error", f"Could not access workspace path: {path or '.'}")
 
 
-def open_workspace_directory_fd(root: Path, relative_path: str = "") -> int:
+def open_workspace_directory_fd(root: Path, relative_path: str = "", *, dir_fd: int | None = None) -> int:
     flags = workspace_open_flags(directory=True)
     try:
-        current = os.open(root, flags)
+        current = os.open(root, flags, dir_fd=dir_fd)
     except OSError as exc:
         raise translate_workspace_os_error(exc, str(root), directory=True) from exc
     try:
@@ -3582,16 +3582,51 @@ def absolute_file_target(session_id: str, absolute_path: str) -> tuple[dict[str,
     return sess, root, relative, normalized
 
 
+def open_workspace_read_fd(root: Path, relative: str, *, absolute_path: str | None = None) -> tuple[int, str, bool]:
+    """Return the open file, its displayed name and whether it is a read-only snapshot link."""
+    repo, _, snapshot = relative.rpartition("/snapshots/")
+    revision, _, filename = snapshot.partition("/")
+    digest = r"(?:[0-9a-f]{40}|[0-9a-f]{64})"
+    with ExitStack() as directories:
+        repo_fd = None
+        if (
+            absolute_path is not None and filename
+            and re.fullmatch(r"(?:models|datasets|spaces)--.+", repo.rsplit("/", 1)[-1])
+            and re.fullmatch(digest, revision)
+        ):
+            # Pin the same Hugging Face repository for both walks. Never open a path from readlink.
+            repo_fd = open_workspace_directory_fd(root, repo)
+            directories.callback(os.close, repo_fd)
+            parent, name = snapshot.rsplit("/", 1)
+            parent_fd = open_workspace_directory_fd(Path("snapshots"), parent, dir_fd=repo_fd)
+        else:
+            parent_fd, name = open_workspace_parent_fd(root, relative)
+        directories.callback(os.close, parent_fd)
+        try:
+            try:
+                return os.open(name, workspace_open_flags(), dir_fd=parent_fd), name, False
+            except OSError as exc:
+                if repo_fd is None or exc.errno != errno.ELOOP:
+                    raise
+                link = os.readlink(name, dir_fd=parent_fd)
+                blob = link.rsplit("/", 1)[-1]
+                if not re.fullmatch(digest, blob) or link not in (
+                    "../" * (2 + filename.count("/")) + f"blobs/{blob}",
+                    f"/{repo}/blobs/{blob}",
+                ):
+                    raise
+                blobs_fd = os.open("blobs", workspace_open_flags(directory=True), dir_fd=repo_fd)
+                directories.callback(os.close, blobs_fd)
+                return os.open(blob, workspace_open_flags(), dir_fd=blobs_fd), name, True
+        except OSError as exc:
+            raise translate_workspace_os_error(exc, absolute_path or relative) from exc
+
+
 def read_absolute_file_sync(session_id: str, absolute_path: str) -> dict[str, Any]:
     """Read one explicitly named absolute UTF-8 file without enumerating its parent."""
     sess, root, relative, normalized = absolute_file_target(session_id, absolute_path)
-    parent_fd, name = open_workspace_parent_fd(root, relative)
-    file_fd = -1
+    file_fd, name, snapshot_link = open_workspace_read_fd(root, relative, absolute_path=normalized)
     try:
-        try:
-            file_fd = os.open(name, workspace_open_flags(), dir_fd=parent_fd)
-        except OSError as exc:
-            raise translate_workspace_os_error(exc, normalized) from exc
         item_stat = os.fstat(file_fd)
         # Clients cannot stat a server path themselves; a chat link to a
         # folder outside the workspace needs a message that says so.
@@ -3620,6 +3655,7 @@ def read_absolute_file_sync(session_id: str, absolute_path: str) -> dict[str, An
             "mtime_ns": int(item_stat.st_mtime_ns),
             "writable": (
                 WORKSPACE_MUTATIONS_AVAILABLE
+                and not snapshot_link
                 and not bool(sess.get("archived"))
                 and bool(item_stat.st_mode & 0o222)
                 and item_stat.st_nlink == 1
@@ -3627,9 +3663,7 @@ def read_absolute_file_sync(session_id: str, absolute_path: str) -> dict[str, An
             "scope": "absolute",
         }
     finally:
-        if file_fd >= 0:
-            os.close(file_fd)
-        os.close(parent_fd)
+        os.close(file_fd)
 
 
 def workspace_preview_media_type(relative_path: str) -> str:
@@ -3650,23 +3684,19 @@ def open_workspace_preview_sync(session_id: str, relative_path: str) -> dict[str
     """Securely open one preview resource and transfer ownership of its file descriptor."""
     _, root = session_workspace_root(session_id)
     normalized = normalize_workspace_path(relative_path)
-    return open_preview_resource(root, normalized, normalized)
+    return open_preview_resource(root, normalized)
 
 
 def open_absolute_preview_sync(session_id: str, absolute_path: str) -> dict[str, Any]:
     """Preview one explicitly named absolute file, such as a chat link outside the workspace."""
     _, root, relative, normalized = absolute_file_target(session_id, absolute_path)
-    return open_preview_resource(root, relative, normalized)
+    return open_preview_resource(root, relative, absolute_path=normalized)
 
 
-def open_preview_resource(root: Path, relative: str, displayed: str) -> dict[str, Any]:
-    parent_fd, name = open_workspace_parent_fd(root, relative)
-    file_fd = -1
+def open_preview_resource(root: Path, relative: str, *, absolute_path: str | None = None) -> dict[str, Any]:
+    displayed = absolute_path or relative
+    file_fd, name, _ = open_workspace_read_fd(root, relative, absolute_path=absolute_path)
     try:
-        try:
-            file_fd = os.open(name, workspace_open_flags(), dir_fd=parent_fd)
-        except OSError as exc:
-            raise translate_workspace_os_error(exc, displayed) from exc
         item_stat = os.fstat(file_fd)
         if not stat.S_ISREG(item_stat.st_mode):
             raise workspace_http_error(
@@ -3699,30 +3729,25 @@ def open_preview_resource(root: Path, relative: str, displayed: str) -> dict[str
     finally:
         if file_fd >= 0:
             os.close(file_fd)
-        os.close(parent_fd)
 
 
 def open_workspace_download_sync(session_id: str, relative_path: str) -> dict[str, Any]:
     """Securely open one workspace file for an explicit user download."""
     _, root = session_workspace_root(session_id)
     normalized = normalize_workspace_path(relative_path)
-    return open_download_resource(root, normalized, normalized)
+    return open_download_resource(root, normalized)
 
 
 def open_absolute_download_sync(session_id: str, absolute_path: str) -> dict[str, Any]:
     """Download one explicitly named absolute file, such as a chat link outside the workspace."""
     _, root, relative, normalized = absolute_file_target(session_id, absolute_path)
-    return open_download_resource(root, relative, normalized)
+    return open_download_resource(root, relative, absolute_path=normalized)
 
 
-def open_download_resource(root: Path, relative: str, displayed: str) -> dict[str, Any]:
-    parent_fd, name = open_workspace_parent_fd(root, relative)
-    file_fd = -1
+def open_download_resource(root: Path, relative: str, *, absolute_path: str | None = None) -> dict[str, Any]:
+    displayed = absolute_path or relative
+    file_fd, name, _ = open_workspace_read_fd(root, relative, absolute_path=absolute_path)
     try:
-        try:
-            file_fd = os.open(name, workspace_open_flags(), dir_fd=parent_fd)
-        except OSError as exc:
-            raise translate_workspace_os_error(exc, displayed) from exc
         item_stat = os.fstat(file_fd)
         if not stat.S_ISREG(item_stat.st_mode):
             raise workspace_http_error(
@@ -3744,7 +3769,6 @@ def open_download_resource(root: Path, relative: str, displayed: str) -> dict[st
     finally:
         if file_fd >= 0:
             os.close(file_fd)
-        os.close(parent_fd)
 
 
 def workspace_preview_range_error(size: int) -> HTTPException:

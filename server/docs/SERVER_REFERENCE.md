@@ -1489,6 +1489,14 @@ walk, text limit, preview media types and preview size limit as the workspace
 routes. `absolute_file_transfers` in the workspace info and in the
 `workspace_files` capability says the preview and download routes exist.
 
+Absolute reads, previews and downloads also recognize Hugging Face cache
+snapshots in `models--…`, `datasets--…` and `spaces--…` repositories. A file
+under `snapshots/<revision>/` may link directly to `blobs/<digest>` in the
+same repository. The server opens the blob separately without following
+links and keeps the snapshot path and filename. Text opens read-only.
+Directory links, chained links and links to other repositories are rejected.
+Workspace-relative requests and all writes retain their no-symlink rules.
+
 Workspace-files capability v2 adds an opaque `revision` to every explorer and
 search entry. Rename accepts `{path, new_name, expected_revision}`, is limited
 to the same parent directory, and uses the host's atomic no-replace primitive,

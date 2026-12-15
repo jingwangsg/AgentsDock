@@ -203,6 +203,68 @@ fn open_nofollow(path: &Path, display: &str) -> Result<File, ApiError> {
     opts.open(path).map_err(|e| map_io(e, display, false))
 }
 
+#[cfg(unix)]
+fn snapshot_digest(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+#[cfg(unix)]
+fn hugging_face_snapshot(path: &Path) -> Option<(&str, &str, &str)> {
+    let (repo, snapshot) = path.to_str()?.rsplit_once("/snapshots/")?;
+    let (kind, id) = repo.rsplit('/').next()?.split_once("--")?;
+    let (parent, name) = snapshot.rsplit_once('/')?;
+    if !matches!(kind, "models" | "datasets" | "spaces") || id.is_empty() || !snapshot_digest(parent.split('/').next()?) {
+        return None;
+    }
+    Some((repo, parent, name))
+}
+
+fn open_for_read(path: &Path, display: &str, absolute: bool) -> Result<(File, bool), ApiError> {
+    if !absolute {
+        return Ok((open_nofollow(path, display)?, false));
+    }
+    #[cfg(unix)]
+    if let Some((repo, parent, name)) = hugging_face_snapshot(path) {
+        use rustix::fs::{openat, readlinkat, Mode, OFlags};
+        use rustix::io::Errno;
+
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+        let blocked = || map_io(Errno::LOOP.into(), display, false);
+        let directory = |dir: &File, part: &str| {
+            openat(dir, part, flags | OFlags::DIRECTORY, Mode::empty()).map(File::from).map_err(|e| {
+                // Linux reports ENOTDIR for directory symlinks with O_NOFOLLOW.
+                if e == Errno::NOTDIR { blocked() } else { map_io(e.into(), display, true) }
+            })
+        };
+        // Both walks start at the same pinned repository, never at a path supplied by a symlink.
+        let mut cache = File::open("/").map_err(|e| map_io(e, display, true))?;
+        for part in repo.split('/').skip(1) {
+            cache = directory(&cache, part)?;
+        }
+        let mut dir = directory(&cache, "snapshots")?;
+        for part in parent.split('/') {
+            dir = directory(&dir, part)?;
+        }
+        match openat(&dir, name, flags, Mode::empty()) {
+            Ok(fd) => return Ok((fd.into(), false)),
+            Err(Errno::LOOP) => {}
+            Err(e) => return Err(map_io(e.into(), display, false)),
+        }
+        let link = readlinkat(&dir, name, Vec::new()).map_err(|_| blocked())?;
+        let link = link.to_str().map_err(|_| blocked())?;
+        let blob = link.rsplit('/').next().unwrap_or_default();
+        let up = "../".repeat(1 + parent.split('/').count());
+        if !snapshot_digest(blob) || (link != format!("{up}blobs/{blob}") && link != format!("{repo}/blobs/{blob}")) {
+            return Err(blocked());
+        }
+        let blobs = directory(&cache, "blobs")?;
+        let fd = openat(&blobs, blob, flags, Mode::empty()).map_err(|e| map_io(e.into(), display, false))?;
+        return Ok((fd.into(), true));
+    }
+    walk_abs_no_symlinks(path)?;
+    Ok((open_nofollow(path, display)?, false))
+}
+
 fn mtime_ns(m: &Metadata) -> i64 {
     #[cfg(unix)] { m.mtime().saturating_mul(1_000_000_000).saturating_add(m.mtime_nsec()) }
     #[cfg(not(unix))] { 0 }
@@ -403,7 +465,6 @@ async fn read_file_inner(store: Arc<ServerStore>, id: String, path: String, abs:
     let (archived, root_str, target, disp) = if abs {
         let s = store.get_session(&id).ok().flatten().ok_or_else(|| ApiError::coded(StatusCode::NOT_FOUND, "session_not_found", "Chat not found."))?;
         let (t, d) = normalize_abs(&path)?;
-        walk_abs_no_symlinks(&t)?;
         (s.archived, "/".to_string(), t, d)
     } else {
         let (a, root) = session_ws_root(&store, &id, false)?;
@@ -411,7 +472,8 @@ async fn read_file_inner(store: Arc<ServerStore>, id: String, path: String, abs:
         let t = walk_no_symlinks(&root, &rel, true)?;
         (a, root.to_string_lossy().to_string(), t, rel)
     };
-    let (content, rev, size, m) = read_text(open_nofollow(&target, &disp)?, &disp, if abs { "absolute" } else { "workspace" })?;
+    let (file, snapshot_link) = open_for_read(&target, &disp, abs)?;
+    let (content, rev, size, m) = read_text(file, &disp, if abs { "absolute" } else { "workspace" })?;
     let name = target.file_name().and_then(|s| s.to_str()).unwrap_or(&disp);
     #[cfg(unix)]
     let single_link = !abs || m.nlink() == 1;
@@ -419,7 +481,7 @@ async fn read_file_inner(store: Arc<ServerStore>, id: String, path: String, abs:
     let single_link = true;
     let mut out = serde_json::json!({
         "root": root_str, "path": disp, "name": name, "content": content, "revision": rev,
-        "size": size, "mtime_ns": mtime_ns(&m), "writable": !archived && is_writable(&m) && single_link,
+        "size": size, "mtime_ns": mtime_ns(&m), "writable": !archived && !snapshot_link && is_writable(&m) && single_link,
     });
     if abs { out["scope"] = serde_json::json!("absolute"); }
     Ok(Json(out))
@@ -450,15 +512,13 @@ async fn write_file_inner(store: Arc<ServerStore>, id: String, body: WriteBody, 
 async fn stream_inner(store: Arc<ServerStore>, method: Method, headers: HeaderMap, id: String, q: PathQ, abs: bool, dl: bool) -> Result<Response, ApiError> {
     let (target, disp) = if abs {
         let _ = store.get_session(&id).ok().flatten().ok_or_else(|| ApiError::coded(StatusCode::NOT_FOUND, "session_not_found", "Chat not found."))?;
-        let (t, d) = normalize_abs(&q.path)?;
-        walk_abs_no_symlinks(&t)?;
-        (t, d)
+        normalize_abs(&q.path)?
     } else {
         let (_, root) = session_ws_root(&store, &id, false)?;
         let rel = normalize_rel(&q.path, false)?;
         (walk_no_symlinks(&root, &rel, true)?, rel)
     };
-    let f = open_nofollow(&target, &disp)?;
+    let (f, _) = open_for_read(&target, &disp, abs)?;
     let m = f.metadata().map_err(|e| map_io(e, &disp, false))?;
     if !m.is_file() { return Err(ApiError::coded(StatusCode::BAD_REQUEST, "workspace_not_regular_file", "Not a regular file.")); }
     if dl {
@@ -705,6 +765,76 @@ async fn complete_working_directory(_auth: PlainHttpAuth, Query(q): Query<Comple
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hugging_face_snapshot_is_read_only_and_bound_to_its_own_blobs() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let repo = root.join("models--demo--example");
+        let snap = repo.join("snapshots").join("a".repeat(40));
+        fs::create_dir_all(snap.join("docs")).unwrap();
+        fs::create_dir(repo.join("blobs")).unwrap();
+        let source = repo.join("blobs").join("b".repeat(40));
+        fs::write(&source, b"model = True\n").unwrap();
+        let model = snap.join("model.py");
+        symlink(format!("../../blobs/{}", "b".repeat(40)), &model).unwrap();
+        let image = snap.join("docs/diagram.png");
+        fs::write(repo.join("blobs").join("c".repeat(64)), b"\x89PNG\r\n\x1a\n").unwrap();
+        symlink(format!("../../../blobs/{}", "c".repeat(64)), &image).unwrap();
+
+        let store = Arc::new(ServerStore::open(root.join("db.sqlite3").to_str().unwrap(), "test".into(), "test-token".into()).unwrap());
+        let session = store.create_session(None, "Snapshot".into(), agentsdock_proto::Backend::Cursor, None, Some(snap.to_string_lossy().into()), None, None).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/api/sessions/{}/workspace", listener.local_addr().unwrap(), session.id);
+        tokio::spawn(async move { let _ = axum::serve(listener, router(store)).await; });
+        let client = reqwest::Client::new();
+        let get = |route: &str, path: &Path| client.get(format!("{base}/{route}"))
+            .header("X-AgentsDock-Token", "test-token").query(&[("path", path)]);
+        let response = get("absolute-file", &model).send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        let opened = response.json::<serde_json::Value>().await.unwrap();
+        assert_eq!(opened["path"], model.to_str().unwrap());
+        assert_eq!(opened["name"], "model.py");
+        assert_eq!(opened["content"], "model = True\n");
+        assert_eq!(opened["revision"], content_rev(b"model = True\n"));
+        assert_eq!(opened["writable"], false);
+        let write = client.put(format!("{base}/absolute-file")).header("X-AgentsDock-Token", "test-token")
+            .json(&serde_json::json!({"path": model, "content": "change", "expected_revision": opened["revision"]}))
+            .send().await.unwrap();
+        assert_eq!(write.status(), 403);
+        assert!(model.is_symlink());
+        assert_eq!(fs::read(&source).unwrap(), b"model = True\n");
+        assert_eq!(get("file", Path::new("model.py")).send().await.unwrap().status(), 403);
+        let preview = get("absolute-preview", &image).header("Range", "bytes=1-3").send().await.unwrap();
+        assert_eq!(preview.status(), 206);
+        assert_eq!(preview.headers()["content-type"], "image/png");
+        assert_eq!(preview.bytes().await.unwrap().as_ref(), b"PNG");
+        let download = get("absolute-download", &model).send().await.unwrap();
+        assert!(download.headers()["content-disposition"].to_str().unwrap().contains("model.py"));
+        assert_eq!(download.bytes().await.unwrap().as_ref(), b"model = True\n");
+
+        let other = root.join("models--other/blobs").join("d".repeat(40));
+        fs::create_dir_all(other.parent().unwrap()).unwrap();
+        fs::write(&other, "other").unwrap();
+        symlink(&other, repo.join("blobs").join("d".repeat(40))).unwrap();
+        for (name, target) in [
+            ("cross.py", other.clone()),
+            ("indirect.py", PathBuf::from("../../blobs").join("d".repeat(40))),
+            ("extra.py", PathBuf::from("../../blobs/../blobs").join("b".repeat(40))),
+            ("nonhash.py", PathBuf::from("../../blobs/notes")),
+        ] {
+            symlink(target, snap.join(name)).unwrap();
+            assert_eq!(get("absolute-file", &snap.join(name)).send().await.unwrap().status(), 403, "{name}");
+        }
+        symlink(format!("../../blobs/{}", "e".repeat(40)), snap.join("missing.py")).unwrap();
+        assert_eq!(get("absolute-file", &snap.join("missing.py")).send().await.unwrap().status(), 404);
+        fs::rename(repo.join("blobs"), repo.join("old-blobs")).unwrap();
+        symlink(other.parent().unwrap(), repo.join("blobs")).unwrap();
+        assert_eq!(get("absolute-file", &snap.join("indirect.py")).send().await.unwrap().status(), 403);
+    }
 
     #[tokio::test]
     async fn workspace_crud_conflict_permission_symlink_range_and_completion() {

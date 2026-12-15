@@ -762,6 +762,82 @@ class WorkspaceFilesTests(unittest.TestCase):
         self.assertEqual(mutation.exception.detail["code"], "invalid_workspace_path")
         self.assertEqual(unchanged, "# outside\n")
 
+    def test_hugging_face_snapshot_links_are_read_only_on_absolute_routes(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            repo = Path(temporary).resolve() / "models--demo--example"
+            snapshot = repo / "snapshots" / ("a" * 40)
+            (snapshot / "docs").mkdir(parents=True)
+            (repo / "blobs").mkdir()
+            source = repo / "blobs" / ("b" * 40)
+            source.write_bytes(b"model = True\n")
+            model = snapshot / "model.py"
+            model.symlink_to(f"../../blobs/{source.name}")
+            image = repo / "blobs" / ("c" * 64)
+            image.write_bytes(b"\x89PNG\r\n\x1a\n")
+            diagram = snapshot / "docs" / "diagram.png"
+            diagram.symlink_to(f"../../../blobs/{image.name}")
+
+            with patch.object(agent_server.STORE, "sessions", {"session-1": self.session(snapshot)}):
+                opened = agent_server.read_absolute_file_sync("session-1", str(model))
+                self.assertEqual(opened["path"], str(model))
+                self.assertEqual(opened["name"], "model.py")
+                self.assertEqual(opened["content"], "model = True\n")
+                self.assertEqual(opened["revision"], agent_server.workspace_revision(source.read_bytes()))
+                self.assertFalse(opened["writable"])
+                with self.assertRaises(HTTPException) as write:
+                    agent_server.write_absolute_file_sync("session-1", str(model), "change", opened["revision"])
+                self.assertEqual(write.exception.detail["code"], "workspace_symlink_blocked")
+                self.assertEqual(source.read_bytes(), b"model = True\n")
+                self.assertTrue(model.is_symlink())
+                with self.assertRaises(HTTPException) as relative:
+                    agent_server.read_workspace_file_sync("session-1", "model.py")
+                self.assertEqual(relative.exception.detail["code"], "workspace_symlink_blocked")
+                preview = asyncio.run(agent_server.get_session_absolute_preview(
+                    self.request(range="bytes=1-3"), "session-1", str(diagram),
+                ))
+                self.assertEqual(preview.status_code, 206)
+                self.assertEqual(preview.headers["content-type"], "image/png")
+                self.assertEqual(self.response_body(preview), b"PNG")
+                download = asyncio.run(agent_server.get_session_absolute_download(
+                    self.request(), "session-1", str(model),
+                ))
+                self.assertIn("model.py", download.headers["content-disposition"])
+                self.assertEqual(self.response_body(download), source.read_bytes())
+
+    def test_hugging_face_snapshot_requires_a_direct_blob_in_the_same_repo(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            repo = root / "models--example"
+            snapshot = repo / "snapshots" / ("a" * 40)
+            snapshot.mkdir(parents=True)
+            (repo / "blobs").mkdir()
+            other = root / "models--other" / "blobs" / ("b" * 40)
+            other.parent.mkdir(parents=True)
+            other.write_bytes(b"other")
+            (repo / "blobs" / other.name).symlink_to(other)
+            (repo / "blobs" / "notes").write_text("notes")
+            with patch.object(agent_server.STORE, "sessions", {"session-1": self.session(root)}):
+                for name, target in (
+                    ("cross.py", other),
+                    ("indirect.py", f"../../blobs/{other.name}"),
+                    ("nonhash.py", "../../blobs/notes"),
+                    ("extra.py", f"../../blobs/../blobs/{other.name}"),
+                ):
+                    (snapshot / name).symlink_to(target)
+                    with self.subTest(name=name), self.assertRaises(HTTPException) as rejected:
+                        agent_server.read_absolute_file_sync("session-1", str(snapshot / name))
+                    self.assertEqual(rejected.exception.detail["code"], "workspace_symlink_blocked")
+                missing = snapshot / "missing.py"
+                missing.symlink_to(f"../../blobs/{'c' * 64}")
+                with self.assertRaises(HTTPException) as absent:
+                    agent_server.read_absolute_file_sync("session-1", str(missing))
+                self.assertEqual(absent.exception.status_code, 404)
+                (repo / "blobs").rename(repo / "old-blobs")
+                (repo / "blobs").symlink_to(other.parent, target_is_directory=True)
+                with self.assertRaises(HTTPException) as directory:
+                    agent_server.read_absolute_file_sync("session-1", str(snapshot / "indirect.py"))
+                self.assertIn(directory.exception.status_code, (400, 403))
+
     def test_explicit_absolute_read_names_a_folder_apart_from_other_non_files(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             base = Path(temporary).resolve()
