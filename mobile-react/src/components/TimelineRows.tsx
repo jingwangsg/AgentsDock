@@ -158,11 +158,33 @@ function MessageRowView({ row, sessionId, fontScale }: { row: Extract<TimelineRo
     () => row.role === 'user' ? inlineRoutePresentation(row.events) : null,
     [row.events, row.role],
   )
-  const fold = useMemo(() => foldMarkdownSource(full, MESSAGE_PREVIEW_CHARACTER_LIMIT), [full])
+  const fold = useMemo(() => {
+    // Independent progress reports share a bubble. A prefix alone can hide
+    // every update after a reconnect. Delta chunks are one Markdown document.
+    let recent = ''
+    if (full.length > MESSAGE_PREVIEW_CHARACTER_LIMIT && row.role === 'assistant'
+      && row.events.length > 1 && !row.events.some(part => part.delta)) {
+      for (let i = row.events.length - 1; i >= 0; i--) {
+        const text = messageText(row.events[i]!).trim()
+        if (!text) continue
+        if (recent && text.length + 2 + recent.length > MESSAGE_PREVIEW_CHARACTER_LIMIT) break
+        recent = recent ? `${text}\n\n${recent}` : text
+      }
+    }
+    const hideEarlier = recent.length > 0 && recent.length < full.length
+    const preview = hideEarlier
+      ? foldMarkdownSource(recent, MESSAGE_PREVIEW_CHARACTER_LIMIT)
+      : foldMarkdownSource(full, MESSAGE_PREVIEW_CHARACTER_LIMIT)
+    return {
+      folded: hideEarlier || preview.folded,
+      cutIndex: preview.cutIndex,
+      visible: `${hideEarlier ? '…\n\n' : ''}${preview.visible.trimEnd()}${preview.folded ? '\n\n…' : ''}`,
+    }
+  }, [full, row])
   const [expanded, setExpanded] = useRecyclingState(false, [row.key])
   const [feedback, setFeedback] = useRecyclingState<'Copied' | 'Pinned' | 'Unpinned' | 'Copy failed' | 'Pin failed' | null>(null, [row.key])
   const folded = fold.folded && !expanded
-  const visible = folded ? `${fold.visible.trimEnd()}\n\n…` : full
+  const visible = folded ? fold.visible : full
   const visibleInlineRoutes = useMemo(
     () => inlineRoutes
       ? timelineInlineReferencesForText(visible, inlineRoutes.references, sessionId)

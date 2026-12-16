@@ -345,6 +345,40 @@ test('Android keeps a paragraph in place while its reply grows, then shows the l
   }
 })
 
+test('folding a long reply keeps the most recent complete updates and the final result visible', async () => {
+  const start = ev(1, 'run-1', 'turn_started', { prompt: 'Question' })
+  const old = 'Old progress. '.repeat(250).trim()
+  const reports = [old, 'Previous check', 'Latest check $x^2$']
+  const events = [start, ...reports.map((text, i) => ev(i + 2, 'run-1', 'assistant_text', { text }))]
+  const snapshot = { session: fixture.state.sessions[0], files: [], hasMore: false, events, latestSeq: 4 }
+  fixture.setState({ snapshots: { chat: snapshot }, historyWindow: null })
+  fixture.platform = 'android'
+  let renderer
+  const answer = () => hosts(renderer, node => node.type === 'MarkdownContent' && node.props.value !== 'Question')[0].props.value
+  const press = label => act(async () => hosts(renderer, node => node.props.accessibilityLabel === label)[0].props.onPress())
+  try {
+    await act(async () => { renderer = TestRenderer.create(React.createElement(Timeline, {
+      sessionId: 'chat', scrollRequest: 0, keyboardVisible: false, keyboardSettleRequest: 0, bottomInset: 0, onReview() {},
+    })) })
+    assert.ok(answer().endsWith('Previous check\n\nLatest check $x^2$'))
+    assert.ok(answer().length <= 3_203)
+    await press('Show full message')
+    assert.equal(answer(), reports.join('\n\n'))
+    await press('Collapse message')
+    await act(async () => fixture.setState({ snapshots: { chat: {
+      ...snapshot, events: [...events, ev(5, 'run-1', 'turn_finished', { result_text: 'All done' })], latestSeq: 5,
+    } } }))
+    assert.ok(answer().endsWith('Latest check $x^2$\n\nAll done'))
+    await act(async () => fixture.setState({ snapshots: { chat: {
+      ...snapshot, events: [...events, ev(5, 'run-1', 'assistant_text', { text: `New analysis ${'x'.repeat(3180)} $${'y'.repeat(50)}$` })], latestSeq: 5,
+    } } }))
+    assert.ok(answer().includes('New analysis') && !answer().includes('$'), 'a large newest update folds before a formula')
+  } finally {
+    await act(async () => renderer.unmount())
+    fixture.platform = 'ios'
+  }
+})
+
 test('measured rows and viewport follow once per frame, only while reading the live edge', async () => {
   const events = [ev(1, 'run-1', 'turn_started', { prompt: 'Question' })]
   const snapshot = { session: fixture.state.sessions[0], events, files: [], hasMore: false, latestSeq: 1 }
