@@ -1,5 +1,12 @@
 # Public development log
 
+## 2026-12-16 — Full replies by default on Mac (209) and Android (215)
+
+- Both clients show Agent replies in full by default. A 7,905-character reply previously hid its last 1,605 characters on Mac and 4,705 on Android. Tool details still open separately. Android also lets readers collapse and reopen the reply.
+- Tested the packaged Mac app offscreen and upgraded an Android 35 emulator from 214 without losing its draft. Through an isolated Rust 2.0.0-beta.1 Hub and Server, both showed the first and last sections of the saved reply, a 101-line multipart reply and a scripted live reply. Scrolling up held the text in place as the reply grew. Jumping to the end, switching chats and restarting preserved the ending in both themes.
+- Mac also hid eight empty reconnect notices without hiding errors. A real read-only Cursor turn completed and reopened. With updated test services, Canvas H2 comments showed collapsible activity for scripted Ask and Edit requests. Full replies work with older services; live Canvas activity requires updating the Hub or Server handling comments.
+- Built macOS 2.0.0 (209) and Android 0.1.1 (215) from `1f1224c0`. Type checks, focused regressions and production builds passed, including one timed Python test rerun in isolation. Both private arm64 downloads matched the tested packages byte for byte and by SHA-256. Android retained the 214 signer. The Mac app is ad hoc signed; the PKG is unsigned and unnotarized. No administrator installation, physical Android test or service deployment.
+
 ## 2026-12-16 — Cursor reconnect notices in Mac chat (source only)
 
 - Mac hides empty `Connection` and `Retry` events from history and live activity, even on older servers. Existing history stays intact. The Rust server still counts reconnects as activity but no longer saves these notices as messages.
