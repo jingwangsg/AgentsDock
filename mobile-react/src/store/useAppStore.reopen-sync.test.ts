@@ -625,10 +625,12 @@ try {
   assert.equal(currentChat().events.at(-1)?.text, 'follow-up')
 
   // An ordinary HTTP refresh can overtake a pending batch on the same stream.
-  currentSocket().emitMessage({ ...eventOf('chat-3', target + 2, 'stale'), type: 'tool_started' })
+  const liveSocket = currentSocket()
+  liveSocket.emitMessage({ ...eventOf('chat-3', target + 2, 'stale'), type: 'tool_started' })
   sessionsById.set('chat-3', sessionOf('chat-3', target + 3))
   await useAppStore.getState().syncSelectedSession('server-ahead')
-  currentSocket().emitMessage(eventOf('chat-3', target + 4))
+  assert.equal(currentSocket(), liveSocket, 'a small delta must not reconnect the live stream')
+  liveSocket.emitMessage(eventOf('chat-3', target + 4))
   assert.equal(currentChat().events.find(event => event.seq === target + 2)?.text, `msg ${target + 2}`)
   assert.equal(currentChat().latestSeq, target + 4)
 
@@ -654,6 +656,22 @@ try {
   await waitFor(() => currentChat().latestSeq === chunkedTarget, 'chunked replay never reached the latest page')
   stopWatching()
   assert.deepEqual(paints, [chunkedTarget], 'packet gaps must not expose intermediate tool counts')
+
+  // A parked socket can still be open but thousands of packets behind.
+  // A successful HTTP jump must also unblock the very next live message.
+  await waitFor(() => currentSocket().readyState === ControlledWebSocket.OPEN, 'chunked stream did not reopen')
+  const parked = currentSocket()
+  await useAppStore.getState().selectSession('chat-4')
+  assert.equal(parked.closed, false)
+  const promotedTarget = chunkedTarget + 4023
+  sessionsById.set('chat-3', sessionOf('chat-3', promotedTarget, { running: true }))
+  await useAppStore.getState().selectSession('chat-3')
+  assert.equal(currentChat().latestSeq, promotedTarget)
+  assert.ok(parked.closed, 'promoted stream still has to drain 2,000 old tool calls')
+  assert.equal(new URL(currentSocket().url).searchParams.get('after'), String(promotedTarget))
+  await waitFor(() => currentSocket().readyState === ControlledWebSocket.OPEN, 'fast-forwarded stream did not open')
+  currentSocket().emitMessage(eventOf('chat-3', promotedTarget + 1, 'immediate follow-up'))
+  assert.equal(currentChat().events.at(-1)?.text, 'immediate follow-up')
 
   // ── Scenario 8: Fresh Rust server (`rust_native_v2`) skips wasted semantic probe on first cold open ──
   advertiseRustNative = true

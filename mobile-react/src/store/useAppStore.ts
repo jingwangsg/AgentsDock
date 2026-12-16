@@ -3065,7 +3065,6 @@ export const useAppStore = create<AppState>((set, get) => ({
         const currentLatestSeq = Math.max(currentSession?.latest_event_seq ?? 0, current?.latestSeq ?? 0)
         const pageReportsRunning = page.session.running === true
           && (page.session.latest_event_seq ?? 0) >= currentLatestSeq
-        const skippedTurnEnd = replaying && classifyPushedSessionSummary(page.session, { latest_event_seq: currentLatestSeq }).active === false
         const now = Date.now()
         const bufferedDuringReconcile = selectedStream?.sessionId === sessionId
           ? selectedStream.bufferedDuringReconcile.splice(0)
@@ -3082,8 +3081,13 @@ export const useAppStore = create<AppState>((set, get) => ({
           const newerBuffered = bufferedDuringReconcile.filter(ev => eventEndSeq(ev) > pageThrough)
           if (newerBuffered.length) next = ingestSnapshot(next, { events: newerBuffered })
         }
+        // An open socket promoted from another chat may still be replaying.
+        // Ignoring its duplicates won't let the next live message pass them.
+        const fastForward = replaying !== null || (selectedStream?.sessionId === sessionId
+          && pageThrough - selectedStream.latestSeq > PARALLEL_STREAM_MAX_KNOWN_LAG)
+        const skippedTurnEnd = fastForward && classifyPushedSessionSummary(page.session, { latest_event_seq: currentLatestSeq }).active === false
         const needsStreamRestart = hasSelectedStream(sessionId) && (
-          replaying !== null
+          fastForward
           || historyDiverged
           || (page.latest_seq ?? after) < after
           || (fetchedFullTail && bufferedDuringReconcile.length > 0)
