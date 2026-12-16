@@ -110,6 +110,7 @@ import { isNativeSteerSupersession, projectPresentableHistory } from '../lib/tim
 import { timelineTargetIsRepresented } from '../lib/timeline-history-navigation'
 import {
   IN_MEMORY_SNAPSHOT_LIMIT,
+  LIVE_TIMELINE_EVENT_LIMIT,
   boundHistoricalTimelineEvents,
   boundLiveTimelineEvents,
   historicalTimelineEvents,
@@ -175,6 +176,10 @@ const SUBAGENT_PREFETCH_PENDING = Symbol('subagent-prefetch-pending')
 // for racing a cached timeline WebSocket against HTTP. Larger gaps wait for one-shot HTTP
 // delta/tail reconciliation so historical tool calls never visibly tick upward one by one.
 const PARALLEL_STREAM_MAX_KNOWN_LAG = 8
+// A socket can replay hundreds of trace packets without a replay-end marker.
+// A quiet interval ends the batch; continuous output must still make progress.
+const TRACE_QUIET_MS = 100
+const TRACE_MAX_WAIT_MS = 1_000
 const SEMANTIC_OLDER_LIMIT = 96
 const LEGACY_OLDER_LIMIT = 240
 const OLDER_TARGET_EVENTS = 96
@@ -220,7 +225,7 @@ let refreshTimer: ReturnType<typeof setInterval> | null = null
 let periodicRefreshInFlight = false
 let inactiveProbeInFlight = false
 let appStateSubscription: { remove(): void } | null = null
-let syncInFlight: { sessionId: string; epoch: number; promise: Promise<void> } | null = null
+let syncInFlight: { sessionId: string; epoch: number; replaying: TimelineStreamEntry | null; promise: Promise<void> } | null = null
 let syncRecovery: { key: string; attempt: number; timer: ReturnType<typeof setTimeout> | null } | null = null
 let refreshSessionsInFlight: { scope: ConnectionScope; promise: Promise<void> } | null = null
 let reconnectSessionsInFlight: Promise<unknown> | null = null
@@ -417,16 +422,16 @@ const TIMELINE_INTERNAL_EVENT_TYPES = new Set([
   'job_deleted',
   'claude_subagents_stopped',
 ])
+const BATCHABLE_TRACE_TYPES = new Set(['reasoning_summary', 'tool_started', 'tool_finished', 'codex_thread_status'])
+// These calls drive the child activity strip and its poll, even before a subagent_state arrives.
+const SUBAGENT_TOOLS = new Set(['agent', 'task', 'spawn_agent', 'invoke_agent', 'invoke_subagent'])
 const SESSION_METADATA_PASSIVE_EVENT_TYPES = new Set([
   ...TIMELINE_INTERNAL_EVENT_TYPES,
+  ...BATCHABLE_TRACE_TYPES,
   // Retained in the snapshot so the projector can carry its checkpoint commit
   // onto the turn, but never a transcript row or session activity.
   'turn_checkpoint',
   'raw_event',
-  'reasoning_summary',
-  'tool_started',
-  'tool_finished',
-  'codex_thread_status',
 ])
 
 class SendInFlightServerMutationError extends Error {
@@ -796,7 +801,7 @@ function routeActiveConnection(): Promise<void> {
 }
 
 export type ChatSyncStatus = 'idle' | 'cached' | 'syncing' | 'live' | 'reconnecting' | 'offline' | 'error'
-type SyncReason = 'selection' | 'manual' | 'foreground' | 'server-ahead' | 'recovery'
+type SyncReason = 'selection' | 'manual' | 'foreground' | 'server-ahead' | 'recovery' | 'backlog'
 
 export interface HistoryWindow {
   profileGeneration: number
@@ -865,6 +870,13 @@ async function timelineSeekPage(
     page = await scope.client.sessionPage(sessionId, { ...options, visible: true })
   }
   return page
+}
+
+function timelineDeltaLimit(health: Health | null): number {
+  // Rust caps pages at 1,000 and keeps large tool results out of skeletons.
+  // Use the full delta window there without enlarging cold opens or legacy payloads.
+  const caps = health?.capabilities
+  return caps?.rust_native_v2?.available && caps.skeleton_events_v1?.available ? 1_000 : TAIL_LIMIT
 }
 
 function supportsSemanticTimelinePaging(health: Health | null, targetClient: AgentServerClient): boolean {
@@ -2945,6 +2957,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
     if (syncInFlight?.sessionId === sessionId && syncInFlight.epoch === epoch) return syncInFlight.promise
 
+    const replaying = reason === 'backlog' ? selectedStream : null
     const promise = (async () => {
       if (NativeAppState.currentState !== 'active') return
       const sessionRead = sessionMutations.captureRead()
@@ -2953,8 +2966,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       const after = snapshotLatestSeq(existingAtStart)
       // Trusted cached snapshots can reconcile through the server's fast
       // append-only delta path. Full tails are reserved for cold/manual loads
-      // or gaps already known from session summaries to exceed a delta page.
-      const fullTail = reason === 'manual' || snapshotNeedsFullTail(get(), sessionId, existingAtStart)
+      // or gaps detected by session summaries or sustained socket replay.
+      const fullTail = reason === 'manual' || !!replaying || snapshotNeedsFullTail(get(), sessionId, existingAtStart)
       const shouldRefreshSubagents = reason === 'selection' || reason === 'manual' || reason === 'foreground'
       const supportsSemanticPaging = supportsSemanticTimelinePaging(get().health, scope.client)
       const streamIsLive = get().liveConnected && hasSelectedStream(sessionId)
@@ -2988,7 +3001,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           : null
         let page: TimelinePage
         if (fullTail) ({ page, semanticPaging: fullTailSemanticPaging } = await fetchTimelineTail(scope, sessionId, supportsSemanticPaging))
-        else page = await scope.client.sessionPage(sessionId, { after, limit: TAIL_LIMIT, tail: false, visible: true })
+        else page = await scope.client.sessionPage(sessionId, { after, limit: timelineDeltaLimit(get().health), tail: false, visible: true })
         if (NativeAppState.currentState !== 'active') return
         let fetchedFullTail = fullTail
         const historyDiverged = timelineHistoryDiverged(get().snapshots[sessionId], page)
@@ -3015,6 +3028,9 @@ export const useAppStore = create<AppState>((set, get) => ({
           }
         }
         if (NativeAppState.currentState !== 'active' || !connectionIsCurrent(scope) || epoch !== selectionEpoch || get().selectedSessionId !== sessionId) return
+        // The socket keeps running during this read. If it won the race, keep
+        // its full trace instead of replacing it with a shorter, older tail.
+        if (replaying && (selectedStream !== replaying || replaying.latestSeq >= (page.latest_seq ?? 0))) return
 
         const current = get().snapshots[sessionId]
         const currentSession = get().sessions.find(value => value.id === sessionId)
@@ -3024,6 +3040,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         const currentLatestSeq = Math.max(currentSession?.latest_event_seq ?? 0, current?.latestSeq ?? 0)
         const pageReportsRunning = page.session.running === true
           && (page.session.latest_event_seq ?? 0) >= currentLatestSeq
+        const skippedTurnEnd = replaying && classifyPushedSessionSummary(page.session, { latest_event_seq: currentLatestSeq }).active === false
         const now = Date.now()
         const bufferedDuringReconcile = selectedStream?.sessionId === sessionId
           ? selectedStream.bufferedDuringReconcile.splice(0)
@@ -3041,7 +3058,8 @@ export const useAppStore = create<AppState>((set, get) => ({
           if (newerBuffered.length) next = ingestSnapshot(next, { events: newerBuffered })
         }
         const needsStreamRestart = hasSelectedStream(sessionId) && (
-          historyDiverged
+          replaying !== null
+          || historyDiverged
           || (page.latest_seq ?? after) < after
           || (fetchedFullTail && bufferedDuringReconcile.length > 0)
         )
@@ -3066,9 +3084,14 @@ export const useAppStore = create<AppState>((set, get) => ({
             && prevMeta.complete === nextMeta.complete
             && prevMeta.truncatedFloorSeq === nextMeta.truncatedFloorSeq,
           )
-          const activeSessionIds = pageReportsRunning && !state.activeSessionIds.has(sessionId)
-            ? new Set([...state.activeSessionIds, sessionId])
-            : state.activeSessionIds
+          let activeSessionIds = state.activeSessionIds
+          if (pageReportsRunning && !activeSessionIds.has(sessionId)) {
+            activeSessionIds = new Set([...activeSessionIds, sessionId])
+          } else if (skippedTurnEnd && activeSessionIds.has(sessionId)) {
+            activeSessionIds = new Set(activeSessionIds)
+            activeSessionIds.delete(sessionId)
+            activeSessionRevision += 1
+          }
           return {
             snapshots: snapshotMapWith(state.snapshots, sessionId, next),
             ...(activeSessionIds === state.activeSessionIds ? {} : { activeSessionIds }),
@@ -3151,6 +3174,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       } catch (error) {
         if (NativeAppState.currentState !== 'active') return
         if (isStaleConnectionError(error, scope) || epoch !== selectionEpoch || get().selectedSessionId !== sessionId) return
+        if (replaying && (selectedStream !== replaying || syncFailureIsTransient(error))) return
         const bufferedOnError = selectedStream?.sessionId === sessionId
           ? selectedStream.bufferedDuringReconcile.splice(0)
           : []
@@ -3194,15 +3218,10 @@ export const useAppStore = create<AppState>((set, get) => ({
         })
         if (transient) scheduleSyncRecovery(scope, sessionId, epoch, get, set)
       } finally {
-        if (selectedStream?.sessionId === sessionId) {
-          selectedStream.reconciling = false
-          selectedStream.reconcileAppliedCount = 0
-          selectedStream.bufferedDuringReconcile.length = 0
-        }
         releaseSyncPriority()
       }
     })()
-    const inFlight = { sessionId, epoch, promise }
+    const inFlight = { sessionId, epoch, replaying, promise }
     syncInFlight = inFlight
     try { await promise }
     finally { if (syncInFlight === inFlight) syncInFlight = null }
@@ -4175,7 +4194,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       })
       if (activeHealed) activeSessionRevision += 1
       if (consumeComposer) void saveCurrentWorkspace(get)
-      if (response.event && response.event.seq > locallyObservedSeq) applyLiveEvent(scope, response.event, set, get)
+      if (response.event && response.event.seq > locallyObservedSeq) applyLiveEvent(scope, sanitizeTimelineEvent(response.event), set, get)
       const responseQueued = Boolean(response.queued || response.queued_id || response.event?.type === 'turn_queued')
       options?.onAccepted?.({ queued: responseQueued })
       if (steer && responseQueued) {
@@ -7097,9 +7116,14 @@ function installAppLifecycle(
   })
 }
 
-function applyLiveEvent(scope: ConnectionScope, event: Event, set: (value: Partial<AppState> | ((state: AppState) => Partial<AppState>)) => void, get: () => AppState): void {
+function applyLiveEvent(
+  scope: ConnectionScope,
+  event: Event,
+  set: (value: Partial<AppState> | ((state: AppState) => Partial<AppState>)) => void,
+  get: () => AppState,
+  precedingTrace: Event[] = [],
+): void {
   if (!connectionIsCurrent(scope)) return
-  event = sanitizeTimelineEvent(event)
   const sessionId = event.session_id
   // The turn ran, so a send whose response was lost is confirmed; the same text sent again is a new message.
   if (event.type === 'turn_started') unconfirmedTurnRequests.delete(`${scope.profileId}:${sessionId}`)
@@ -7166,7 +7190,7 @@ function applyLiveEvent(scope: ConnectionScope, event: Event, set: (value: Parti
       lastTimelineSyncAt: Date.now(),
     } : {}
     if (!snapshot) return { activeSessionIds: active, sessions, profiles, ...selectedSync }
-    const next = ingestSnapshot(snapshot, { events: [event] })
+    const next = ingestSnapshot(snapshot, { events: [...precedingTrace, event] })
     const queuedRunStatus = queuedRunStatusForEvent(state.queuedRunStatus, sessionId, next.queuedTurns, event)
     // Queue, job and subagent bookkeeping update their own projections; an event that left the
     // snapshot untouched keeps its reference stable so long chats do not re-render.
@@ -7716,7 +7740,7 @@ function snapshotNeedsFullTail(state: AppState, sessionId: string, existing: Sna
   )
   const knownOverflow = Boolean(
     knownSession?.latest_event_seq != null
-    && knownSession.latest_event_seq - after > TAIL_LIMIT,
+    && knownSession.latest_event_seq - after > timelineDeltaLimit(state.health),
   )
   return knownRewind || knownOverflow
 }
@@ -7727,6 +7751,8 @@ function clearStreamIdleTimer(entry: TimelineStreamEntry): void {
 }
 
 function closeStreamEntry(entry: TimelineStreamEntry): void {
+  // A read racing a discarded socket cannot satisfy the next foreground wake.
+  if (syncInFlight?.replaying === entry) syncInFlight = null
   clearStreamIdleTimer(entry)
   entry.stop()
 }
@@ -7768,6 +7794,7 @@ function parkSelectedStream(): void {
   void flushPendingLiveSnapshotSave()
   if (!entry) return
   const keepWarm = entry.connected
+    && !entry.reconciling
     && NativeAppState.currentState === 'active'
     && useAppStore.getState().connected
     && connectionIsCurrent(entry.scope)
@@ -7848,23 +7875,58 @@ function startSelectedStream(
   const noticeCanvasComments = () => set(state => ({
     canvasCommentNotices: { ...state.canvasCommentNotices, [sessionId]: (state.canvasCommentNotices[sessionId] ?? 0) + 1 },
   }))
+  let pendingTrace: Event[] = []
+  let traceTimer: ReturnType<typeof setTimeout> | null = null
+  let traceStartedAt = 0
+  let lastTraceAt = 0
+  let requestedTail = false
+  const flushTrace = (following?: Event) => {
+    if (traceTimer) clearTimeout(traceTimer)
+    traceTimer = null
+    requestedTail = false
+    const through = entry.reconciledThrough
+    const trace = through === null ? pendingTrace : pendingTrace.filter(ev => eventEndSeq(ev) > through)
+    pendingTrace = []
+    const last = following ?? trace.pop()
+    if (last && isLiveEntry()) applyLiveEvent(scope, last, set, get, trace)
+  }
+  const settleTrace = () => {
+    traceTimer = null
+    const now = Date.now()
+    const remaining = Math.min(lastTraceAt + TRACE_QUIET_MS, traceStartedAt + TRACE_MAX_WAIT_MS) - now
+    if (remaining <= 0) flushTrace()
+    else traceTimer = setTimeout(settleTrace, remaining)
+  }
   const stop = scope.client.stream(sessionId, after, {
     onEvent: event => {
       if (!isLiveEntry() || event.session_id !== sessionId) return
       entry.latestSeq = Math.max(entry.latestSeq, eventEndSeq(event))
       if (event.type === 'raw_event') return
       if (entry.reconciledThrough !== null && eventEndSeq(event) <= entry.reconciledThrough) return
-      if (entry.reconciling) {
-        // If knownSession.latest_event_seq was stale and the socket begins replaying a large
-        // catchup backlog before HTTP resolves, buffer past the small live budget instead of
-        // committing hundreds of per-event renders one by one.
-        if (entry.reconcileAppliedCount >= PARALLEL_STREAM_MAX_KNOWN_LAG) {
-          entry.bufferedDuringReconcile.push(event)
-          return
-        }
-        entry.reconcileAppliedCount += 1
+      event = sanitizeTimelineEvent(event)
+      if (entry.reconciling && entry.reconcileAppliedCount >= PARALLEL_STREAM_MAX_KNOWN_LAG) {
+        entry.bufferedDuringReconcile.push(event)
+        return
       }
-      applyLiveEvent(scope, event, set, get)
+      // Only passive trace rows can be deferred. A message, queue change,
+      // rewind or turn end publishes the preceding trace in the same commit.
+      if (!BATCHABLE_TRACE_TYPES.has(event.type) || SUBAGENT_TOOLS.has(event.tool?.name?.toLowerCase() ?? '')) {
+        if (entry.reconciling) entry.reconcileAppliedCount += 1
+        return flushTrace(event)
+      }
+      pendingTrace.push(event)
+      lastTraceAt = Date.now()
+      if (!traceTimer) {
+        traceStartedAt = lastTraceAt
+        traceTimer = setTimeout(settleTrace, TRACE_QUIET_MS)
+      }
+      const overflow = pendingTrace.length >= LIVE_TIMELINE_EVENT_LIMIT * 2
+      if (overflow) pendingTrace = boundLiveTimelineEvents(pendingTrace)
+      const sustained = pendingTrace.length > PARALLEL_STREAM_MAX_KNOWN_LAG && lastTraceAt - traceStartedAt >= TRACE_MAX_WAIT_MS / 2
+      if ((overflow || sustained) && !requestedTail && isSelectedEntry()) {
+        requestedTail = true
+        void get().syncSelectedSession('backlog')
+      }
     },
     onReasoningStream: stream => {
       if (!isLiveEntry() || stream.session_id !== sessionId) return
@@ -7879,6 +7941,8 @@ function startSelectedStream(
     },
     onState: (connected, detail) => {
       if (!isLiveEntry()) return
+      // The transport retries after the last received sequence, not the last paint.
+      if (!connected && pendingTrace.length) flushTrace()
       entry.connected = connected
       if (isParkedEntry()) {
         if (connected) return
@@ -7997,7 +8061,10 @@ function startSelectedStream(
   })
   // If synchronous callbacks closed or superseded this entry before `stream()` returned, stop it immediately.
   if (selectedStream === entry || warmTimelineStreams.get(sessionId) === entry) {
-    entry.stop = stop
+    entry.stop = () => {
+      if (traceTimer) clearTimeout(traceTimer)
+      stop()
+    }
   } else {
     stop()
   }

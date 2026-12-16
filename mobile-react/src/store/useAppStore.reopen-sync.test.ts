@@ -5,6 +5,7 @@ import * as SecureStore from 'expo-secure-store'
 import * as Notifications from 'expo-notifications'
 import { AppState as NativeAppState } from 'react-native'
 import { SNAPSHOT_CACHE_VERSION } from '../lib/history'
+import { summarizeTraceCounts } from '../lib/trace-detail'
 import type { Event, Session, Snapshot, StoredProfileSettings, Surface } from '../types'
 
 // Covers every reopen-sync path:
@@ -146,7 +147,7 @@ const server = createServer((req: IncomingMessage, res: ServerResponse) => {
       capabilities: {
         websocket_auth_v1: { available: true },
         ...(advertiseSummaryEvents ? { session_summary_events_v1: { available: true } } : {}),
-        ...(advertiseRustNative ? { rust_native_v2: { available: true, version: 1 } } : {}),
+        ...(advertiseRustNative ? { rust_native_v2: { available: true, version: 1 }, skeleton_events_v1: { available: true } } : {}),
       },
     })
   }
@@ -561,6 +562,70 @@ try {
     'buffered WS events newer than HTTP page (seq 61..62) are folded into the single HTTP reconcile commit',
   )
 
+  // A transport retry is independent of selection. A stalled socket can also
+  // deliver a whole backlog without ever reporting a disconnect.
+  let cursor = 62
+  const currentChat = () => useAppStore.getState().snapshots['chat-3']!
+  const currentSocket = () => timelineSocketsFor('chat-3').at(-1)!
+  for (const run_id of ['retry', 'stalled']) {
+    if (run_id === 'retry') {
+      burstSocket.emitDrop()
+      await waitFor(() => currentSocket() !== burstSocket && currentSocket().readyState === ControlledWebSocket.OPEN, 'timeline did not retry')
+      assert.equal(new URL(currentSocket().url).searchParams.get('after'), String(cursor))
+    }
+    const socket = currentSocket()
+    const published: number[] = []
+    const unwatch = useAppStore.subscribe((state, previous) => {
+      if (state.snapshots['chat-3']?.events !== previous.snapshots['chat-3']?.events) published.push(currentChat().latestSeq!)
+    })
+    for (let i = 0; i < 425; i++) {
+      if (i % 95 === 0) socket.emitMessage({ ...eventOf('chat-3', ++cursor), type: 'reasoning_summary', run_id })
+      for (const type of ['tool_started', 'tool_finished']) {
+        socket.emitMessage({ ...eventOf('chat-3', ++cursor), type, tool_id: `call-${i}`, run_id })
+      }
+    }
+    if (run_id === 'retry') socket.emitMessage(eventOf('chat-3', ++cursor, 'latest progress'))
+    await waitFor(() => currentChat().latestSeq === cursor, `${run_id}: the last event was never published`)
+    unwatch()
+    assert.equal(published.length, 1, `${run_id}: one burst must not render ${published.length} intermediate timelines`)
+    const trace = currentChat().events.filter(event => event.run_id === run_id)
+    const counts = summarizeTraceCounts(trace, trace)
+    assert.equal(counts.toolCount, 425, 'the bounded window must account for earlier tool pairs')
+    assert.equal(counts.summaryCount, 5)
+    assert.equal(currentChat().events.at(-1)?.text, run_id === 'retry' ? 'latest progress' : `msg ${cursor}`)
+    socket.emitMessage(eventOf('chat-3', ++cursor, 'new live reply'))
+    assert.equal(currentChat().events.at(-1)?.text, 'new live reply')
+    sessionsById.set('chat-3', sessionOf('chat-3', cursor))
+  }
+
+  // The rest of a much larger backlog is still on the wire. Get the
+  // authoritative latest page without waiting to receive the missing packets.
+  const slowSocket = currentSocket()
+  const target = cursor + 8000
+  useAppStore.setState({ activeSessionIds: new Set(['chat-3']) })
+  sessionsById.set('chat-3', sessionOf('chat-3', target, { running: false, latest_event_type: 'turn_finished' }))
+  const beforeBacklog = requests.length
+  for (let i = 0; i < 1500; i++) {
+    slowSocket.emitMessage({ ...eventOf('chat-3', ++cursor), type: 'tool_finished', run_id: 'far-behind' })
+  }
+  await waitFor(() => currentChat().latestSeq === target && currentSocket().readyState === ControlledWebSocket.OPEN, 'stalled stream never jumped to latest')
+  const catchUpReads = requests.slice(beforeBacklog).filter(r => r.pathname === '/api/sessions/chat-3')
+  assert.equal(catchUpReads.length, 1, 'fast-forward needs one bounded read, not every intervening page')
+  assert.equal(catchUpReads[0]?.query.get('tail'), 'true')
+  assert.equal(slowSocket.closed, true)
+  assert.equal(new URL(currentSocket().url).searchParams.get('after'), String(target))
+  assert.ok(!useAppStore.getState().activeSessionIds.has('chat-3'), 'a turn that ended during replay must not keep showing Working')
+  currentSocket().emitMessage(eventOf('chat-3', target + 1, 'follow-up'))
+  assert.equal(currentChat().events.at(-1)?.text, 'follow-up')
+
+  // An ordinary HTTP refresh can overtake a pending batch on the same stream.
+  currentSocket().emitMessage({ ...eventOf('chat-3', target + 2, 'stale'), type: 'tool_started' })
+  sessionsById.set('chat-3', sessionOf('chat-3', target + 3))
+  await useAppStore.getState().syncSelectedSession('server-ahead')
+  currentSocket().emitMessage(eventOf('chat-3', target + 4))
+  assert.equal(currentChat().events.find(event => event.seq === target + 2)?.text, `msg ${target + 2}`)
+  assert.equal(currentChat().latestSeq, target + 4)
+
   // ── Scenario 8: Fresh Rust server (`rust_native_v2`) skips wasted semantic probe on first cold open ──
   advertiseRustNative = true
   sessionsById.set('chat-rust-cold', sessionOf('chat-rust-cold', 120))
@@ -630,6 +695,18 @@ try {
     holdSessionPage = null
     releaseOlder()
   }
+
+  // A stale list cannot predict a long foreground gap. The existing Rust
+  // skeleton endpoint can deliver all 425 pairs + progress in one response.
+  appState.__emitAppState('background')
+  sessionsById.set('chat-rust-cold', sessionOf('chat-rust-cold', 976))
+  const beforeWake = requests.length
+  appState.__emitAppState('active')
+  await waitFor(() => useAppStore.getState().snapshots['chat-rust-cold']?.latestSeq === 976 && useAppStore.getState().syncStatus === 'live', 'Rust wake did not reach latest')
+  const wakeReads = requests.slice(beforeWake).filter(r => r.pathname === '/api/sessions/chat-rust-cold')
+  assert.equal(wakeReads.length, 1, 'foreground recovery must not fetch a partial page then discard it')
+  assert.equal(wakeReads[0]?.query.get('after'), '120')
+  assert.equal(wakeReads[0]?.query.get('skeleton'), 'true')
 
   // A fork may be admitted before a push or an earlier full list reaches the phone.
   let releaseLists!: () => void

@@ -295,6 +295,7 @@ try {
     ts: timestamp,
     text: 'Inspection complete',
   })
+  await waitFor(() => useAppStore.getState().snapshots[session.id]?.latestSeq === 7, 'a quiet trace must publish without a following message')
   assert.strictEqual(useAppStore.getState().sessions, sessionsBeforeTrace, 'passive trace packets must preserve session-list identity')
   assert.strictEqual(useAppStore.getState().profiles, profilesBeforeTrace, 'passive trace packets must preserve profile-list identity')
   assert.deepEqual(
