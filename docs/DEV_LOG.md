@@ -1,5 +1,11 @@
 # Public development log
 
+## 2026-12-17 — Drag to reorder servers on Android (217)
+
+- The Servers modal now handles drag gestures in its own Android window. Drag the six-dot grip beside a remote to change its position. The Hub stays first and a hidden remote stays hidden.
+- Reproduced on 216 in an Android 35 emulator. Upgraded in place to 0.1.1 (217) from `de0c34ac` and tested upward and downward drags, long presses and a hidden row after scrolling. An isolated Rust 2.0.0-beta.1 Hub saved the new order. The list retained it after closing the modal and restarting the app.
+- Type checking, the release build, 22 server-profile component tests and 20 other checks passed. Two existing source checks for removal and redeployment also failed on the 216 baseline. The private arm64 download matched the package byte for byte. No physical device was tested. No server update is needed.
+
 ## 2026-12-17 — Handover archiving and private Canvas builds for Mac 210 and Android 216
 
 - After a verified handover, an authorized archive request can wait for the original turn to finish. The initial response reports a pending request and the chat stays active. The server checks the grant, queued work and unread mail again before archiving. A stopped or failed turn, revoked grant or restart cancels the pending request. Earlier 409 responses require a fresh request.
