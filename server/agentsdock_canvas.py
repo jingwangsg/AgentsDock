@@ -123,6 +123,7 @@ def capability(state_dir: Path) -> dict[str, Any]:
         "runtime_version": runtime_version(),
         # Clients gate the comment threads and the source editor on these.
         "comments": True,
+        "comment_options": True,
         "source_edit": True,
         "message": reason or "Agents can author .canvas.tsx reports; clients render them beside the chat.",
     }
@@ -373,12 +374,17 @@ def comment_message(value: Any) -> tuple[str, str, int]:
     if not isinstance(value, dict):
         raise ValueError("body must be an object")
     mode = value.get("mode")
-    text = value.get("body")
+    text = value.get("body", "")
+    file_ids = value.get("file_ids", [])
     revision = value.get("revision")
     if mode not in COMMENT_MODES:
         raise ValueError("mode must be 'ask' or 'edit'")
-    if not (isinstance(text, str) and text.strip()):
-        raise ValueError("body must be non-empty text")
+    if {"files", "file_paths", "attachments", "path"}.intersection(value):
+        raise ValueError("Attach chat uploads using file_ids only.")
+    if not isinstance(file_ids, list):
+        raise ValueError("file_ids must be a list of uploaded file IDs")
+    if not isinstance(text, str) or not (text.strip() or file_ids):
+        raise ValueError("a comment needs text or attached files")
     if len(text) > MAX_COMMENT_CHARS:
         raise ValueError(f"a comment is limited to {MAX_COMMENT_CHARS} characters")
     if not isinstance(revision, int) or isinstance(revision, bool):
@@ -434,8 +440,7 @@ def comment_prompt(path: Path, revision: int, anchor: dict[str, Any], mode: str,
 def edit_request_path(prompt: str) -> str | None:
     """The canvas file that an edit request's prompt names; None for a question and for any other text.
 
-    The side chat store hands a comment to its side chat as text only (submit → _answer → handle.ask), so
-    the prompt is what tells a side chat the comment's mode. The first line alone is read: the lines after
+    The server-built prompt tells a side chat the comment's mode. The first line alone is read: the lines after
     it hold the element's HTML as the client sent it, and that can quote either instruction.
     """
     first_line = re.match(COMMENT_PROMPT_FIRST_LINE, prompt)
@@ -636,13 +641,15 @@ def register_canvas_routes(
     start_turn: Callable[[str, str, str, list[str]], Awaitable[dict[str, Any]]],
     side_chats: Any = None,
     side_chat_available: Callable[[str, str], bool] = lambda session_id, prompt: False,
+    comment_runtime: Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
 ) -> None:
     """``start_turn(session_id, prompt, display_prompt, client_capabilities)`` admits a
     comment's turn exactly like a composer message and returns its run_id or queued_id.
 
     ``side_chats`` is the ``side_questions.SyncedSideChats`` holding one side chat per comment
     thread; ``side_chat_available(session_id, prompt)`` tells whether the chat's provider can
-    answer this prompt in one."""
+    answer this prompt in one. ``comment_runtime`` validates an option-bearing message
+    against the chat's picker and returns the runtime for just that answer."""
     from fastapi import Body, Header, HTTPException
     from fastapi.responses import JSONResponse, Response
 
@@ -675,8 +682,23 @@ def register_canvas_routes(
             mode, text, revision = comment_message(body)
         except ValueError as exc:
             raise bad_request(exc) from None
+        file_ids = body.get("file_ids", [])
+        # A missing key inherits the chat's setting; an explicit null selects the server default.
+        overrides = {}
+        for key in ("model", "effort"):
+            if key not in body:
+                continue
+            value = body[key]
+            if value is not None and (not isinstance(value, str) or len(value) > 256 or not value.isprintable()
+                                      or value.lstrip().startswith("-")):
+                raise HTTPException(status_code=400, detail=f"Invalid comment {key}")
+            overrides[key] = (value or "").strip() or None
+        has_options = bool(overrides) or "file_ids" in body
+        if has_options and body.get("side_chat") is not True:
+            raise HTTPException(status_code=400, detail="Comment options require side_chat: true.")
         capabilities = [value for value in body.get("client_capabilities") or [] if isinstance(value, str)][:16]
-        prompt, display_prompt = comment_prompt(path, revision, anchor, mode, text, follow_up=bool(earlier_messages))
+        prompt, display_prompt = comment_prompt(path, revision, anchor, mode, text or "See the attached files.",
+                                                follow_up=bool(earlier_messages))
         message = {
             "id": f"msg_{uuid.uuid4().hex[:12]}",
             "mode": mode,
@@ -687,14 +709,27 @@ def register_canvas_routes(
         # `side_chat`: the client refreshes on `canvas_comments_updated`; one that does not would show the
         # reply, and an edit of the canvas, only after the chat's next turn.
         if body.get("side_chat") is True and side_chat_available(session_id, prompt):
+            runtime = await comment_runtime(session_id, overrides) if comment_runtime and (overrides or file_ids) else overrides
             chat = await side_chats.snapshot(thread_id, session_id)
             try:
-                await side_chats.submit(thread_id, session_id, message["id"], prompt, chat["side_chat_id"], chat["last_request_id"])
+                admitted = await side_chats.submit(thread_id, session_id, message["id"], prompt, chat["side_chat_id"],
+                                                    chat["last_request_id"], file_ids=file_ids, runtime=runtime)
             except SideQuestionError as exc:
                 # 409: the thread's side chat is answering, stopping, or changed since the snapshot.
                 detail = "This thread is still answering. Ask again when its reply is done." if exc.status_code == 409 else str(exc)
                 raise HTTPException(status_code=exc.status_code, detail=detail) from None
-            return {**message, "turn": None, "side_chat": True, "reply": {"status": "running"}}
+            if "file_ids" in body:
+                exchange = admitted["exchanges"][-1]
+                message["file_ids"] = exchange.get("file_ids", [])
+                # The upload registry also holds private paths. Only keep display fields beside the Canvas.
+                message["files"] = [
+                    {key: file[key] for key in ("id", "filename", "size", "content_type", "created_at") if key in file}
+                    for file in exchange.get("files", [])
+                ]
+            return {**message, **overrides, "turn": None, "side_chat": True, "reply": {"status": "running"}}
+        if has_options:
+            # A regular turn would change the parent chat's saved runtime.
+            raise HTTPException(status_code=409, detail="This comment needs a native side chat to use a model or files.")
         # The chat saw none of the thread's side chat exchanges, except those an earlier turn of the thread was told.
         unseen: list[tuple[str, str]] = []
         for item in earlier_messages:

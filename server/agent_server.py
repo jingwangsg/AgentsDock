@@ -64068,6 +64068,14 @@ def opencode_executable_candidates() -> tuple[str, ...]:
     )))
 
 
+def opencode_probe(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+    # Cold OpenCode startup can exceed 10s. Share the refresh deadline across
+    # checks and discovery, leaving turn admission on its normal timeout.
+    if RUNTIME_CATALOG_DEADLINE.get() is None:
+        return runtime_command(cmd)
+    return runtime_command(cmd, timeout_seconds=RUNTIME_CATALOG_BUDGET_SECONDS)
+
+
 @records_cli_compatibility
 def opencode_cli_compatibility(executable: str) -> tuple[bool, tuple[str, ...], str]:
     """Require the exact headless contract used by the OpenCode runner.
@@ -64076,7 +64084,7 @@ def opencode_cli_compatibility(executable: str) -> tuple[bool, tuple[str, ...], 
     cwd/config resolution, even though current 1.18.29 also honors cwd.
     """
 
-    result = runtime_command([executable, "run", "--help"])
+    result = opencode_probe([executable, "run", "--help"])
     # `opencode run --help` writes to stderr, not stdout, so probing only one
     # stream reports a compatible binary as missing every flag.
     output = f"{result.stdout}\n{result.stderr}"
@@ -64099,7 +64107,7 @@ def opencode_cli_compatibility(executable: str) -> tuple[bool, tuple[str, ...], 
     # Permission precedence, session-fork isolation, event projection, and
     # native file ingestion were security-tested against this exact build.
     # Fail closed on upgrades until their behavior is explicitly revalidated.
-    version_result = runtime_command([executable, "--version"])
+    version_result = opencode_probe([executable, "--version"])
     version = f"{version_result.stdout}\n{version_result.stderr}".strip()
     if version_result.returncode != 0:
         return False, (), "OpenCode CLI version probe failed"
@@ -64872,33 +64880,9 @@ def probe_runtime(backend: str) -> dict[str, Any]:
                 authenticated=False,
                 executable=OPENCODE_BIN,
             )
-        try:
-            version_result = runtime_command([resolved, "--version"])
-        except subprocess.TimeoutExpired as exc:
-            raise RuntimeProbeUnanswered(cli_no_answer(resolved, exc)) from None
-        except (OSError, subprocess.SubprocessError) as exc:
-            logger.warning(
-                "opencode version probe failed: %s", type(exc).__name__
-            )
-            return runtime_diagnostic_payload(
-                backend,
-                "error",
-                installed=True,
-                authenticated=None,
-                executable=resolved,
-            )
-        version = safe_runtime_version(
-            version_result.stdout or version_result.stderr
-        )
-        if version_result.returncode != 0:
-            return runtime_diagnostic_payload(
-                backend,
-                "error",
-                installed=True,
-                authenticated=None,
-                version=version,
-                executable=resolved,
-            )
+        # Resolution already verified this exact version. A second CLI startup
+        # can consume the time reserved for listing the account's models.
+        version = OPENCODE_SUPPORTED_CLI_VERSION
         # A compatible OpenCode install is ready even with zero credentials:
         # its free models were verified to run with no auth.json on disk. The
         # credential count is reported, never used to withhold the backend.
@@ -66039,8 +66023,8 @@ def parse_claude_help_catalog() -> dict[str, Any]:
 def discover_opencode_catalog(*, executable: str | None = None) -> dict[str, Any]:
     """Discover models from the OpenCode CLI.
 
-    `opencode models` prints one `provider/model` id per line and returns in
-    well under a second. The list is account-shaped: with no credentials only
+    `opencode models` prints one `provider/model` id per line.
+    The list is account-shaped: with no credentials only
     the `opencode/*` models (mostly free ones) appear, and configuring a
     provider adds its models. Nothing is marked locked, because unlike Cursor
     the listed models were the runnable ones in every capture.
@@ -66053,8 +66037,9 @@ def discover_opencode_catalog(*, executable: str | None = None) -> dict[str, Any
         if executable is None:
             raise RuntimeError("no compatible OpenCode executable is available")
         model_source = f"{Path(executable).name} models"
-        output = run_catalog_command([executable, "models"])
-        parsed = parse_opencode_models_list(output)
+        result = opencode_probe([executable, "models"])
+        result.check_returncode()
+        parsed = parse_opencode_models_list(result.stdout)
     except Exception as exc:
         logger.warning(
             "opencode model discovery failed error_type=%s",
@@ -94547,9 +94532,12 @@ async def create_native_side_chat(session_id: str, *, persisted_state=None, pers
             self.carrier.check(current)
             return current
 
-        async def ask(self, question, *, history, edit=False, on_step=None, file_ids=()):
+        async def ask(self, question, *, history, edit=False, on_step=None, file_ids=(), runtime=None):
             self.current()
             if file_ids:
+                if comment:
+                    # An edit may have waited for another edit since the upload was admitted.
+                    canvas_comment_validate_files(session_id, file_ids)
                 question = build_user_provider_prompt(
                     session_id,
                     question or "See the attached files.",
@@ -94572,6 +94560,8 @@ async def create_native_side_chat(session_id: str, *, persisted_state=None, pers
             ask_kwargs = {"history": history, "edit": edit, "on_step": on_step}
             if file_ids:
                 ask_kwargs["file_ids"] = file_ids
+            if runtime:
+                ask_kwargs["runtime"] = runtime
             result = await self.carrier.ask(question, **ask_kwargs)
             if not edit:
                 # Not after an edit request: the file is changed by now, so its reply is delivered whatever became
@@ -94585,13 +94575,33 @@ async def create_native_side_chat(session_id: str, *, persisted_state=None, pers
     return NativeSideChat()
 
 
-def side_chat_validate_files(session_id: str, file_ids: list[str]) -> list[str]:
+def side_chat_validate_files(session_id: str, file_ids: list[str] | tuple[str, ...]) -> list[str]:
     if len(file_ids) > side_questions.MAX_ATTACHMENT_FILES:
         raise side_questions.SideQuestionError(400, f"At most {side_questions.MAX_ATTACHMENT_FILES} files may be attached")
     try:
         return validate_session_file_ids(session_id, file_ids)
     except HTTPException as exc:
         raise side_questions.SideQuestionError(exc.status_code, str(exc.detail)) from None
+
+
+def canvas_comment_validate_files(session_id: str, file_ids: list[str] | tuple[str, ...]) -> list[str]:
+    validated = side_chat_validate_files(session_id, file_ids)
+    for file_id in validated:
+        record = read_file_meta_record(file_id) or {}
+        source = fork_file_source_path(file_id, record)
+        # The prompt uses the registry's spelling, not the fallback file found by fork_file_source_path.
+        if source is not None and record.get("id") == file_id:
+            with suppress(OSError, ValueError):
+                if Path(str(record.get("path") or "")).resolve(strict=True) == source:
+                    continue
+        raise side_questions.SideQuestionError(404, "file not found in session")
+    if (STORE.sessions.get(session_id) or {}).get("backend") == BACKEND_OPENCODE:
+        # Native --file eagerly reads the uploads. Apply the same size limits as a turn before storing the comment.
+        try:
+            opencode_attachment_paths(session_id, validated)
+        except HTTPException as exc:
+            raise side_questions.SideQuestionError(exc.status_code, str(exc.detail)) from None
+    return validated
 
 
 def side_chat_public_files(session_id: str, file_ids: list[str]) -> list[dict[str, Any]]:
@@ -94761,14 +94771,14 @@ class CodexSideChat(side_questions.SideChatCarrier):
             raise side_questions.SideQuestionError(410, "This chat's Codex endpoint changed; clear Side chat")
         CODEX_PROVIDER_STORE.require_thread(self.binding["parent_id"], selected)
 
-    def lacks(self, history, *, edit=False, file_ids=()):
+    def lacks(self, history, *, edit=False, file_ids=(), runtime=None):
         # A fork made for one message, as for a Canvas comment, starts from the chat alone. A durable carrier
         # never asks for the exchanges, as before this interface: its fork holds them, except the fork of a
         # side chat that was carried over from another installation, which answers without them.
         return bool(history) and self.codex is None and not self.durable
 
-    async def ask(self, question, *, history, edit=False, on_step=None, file_ids=()):
-        current = self.current()
+    async def ask(self, question, *, history, edit=False, on_step=None, file_ids=(), runtime=None):
+        current = {**self.current(), **(runtime or {})}
         if self.codex is None:
             async def side_server_request(request_id, method, params):
                 def is_current():
@@ -94830,9 +94840,8 @@ class CodexSideChat(side_questions.SideChatCarrier):
 
 class ClaudeSideChat(side_questions.SideChatCarrier):
     """Claude: the native side question (/btw) on the chat's own SDK connection, which has no tools. An edit
-    request or an attachment-bearing side question, which /btw cannot inspect, runs in an in-memory fork of the
-    session via the print CLI (CopiedSessionSideChat). /btw is request-scoped: nothing is held, and the chat's
-    SDK client is never closed from here.
+    request, attachments or a per-message runtime require an in-memory CLI fork (CopiedSessionSideChat):
+    /btw cannot read files or change model without changing the chat's own connection.
     """
 
     @staticmethod
@@ -94854,19 +94863,15 @@ class ClaudeSideChat(side_questions.SideChatCarrier):
     def uses_side_instruction(self, *, edit=False, file_ids=()):
         return bool(file_ids) and not edit
 
-    def lacks(self, history, *, edit=False, file_ids=()):
+    def lacks(self, history, *, edit=False, file_ids=(), runtime=None):
         # /btw replays the exchanges it is given; a forked print CLI run does not.
-        return bool(history) and (edit or bool(file_ids))
+        return bool(history) and bool(edit or file_ids or runtime)
 
-    async def ask(self, question, *, history, edit=False, on_step=None, file_ids=()):
-        if edit:
-            return await CopiedSessionSideChat(self.session_id).ask(question, history=history, edit=True, on_step=on_step)
-        if file_ids:
-            if not claude_supports_no_session_persistence():
-                raise side_questions.SideQuestionError(503, "Update Claude CLI to attach files in Side chat")
-            return await CopiedSessionSideChat(self.session_id).ask(
-                question, history=history, edit=False, on_step=on_step, file_ids=file_ids,
-            )
+    async def ask(self, question, *, history, edit=False, **options):
+        if edit or options.get("file_ids") or options.get("runtime"):
+            if not edit and not claude_supports_no_session_persistence():
+                raise side_questions.SideQuestionError(503, "Update Claude CLI to use this side chat option")
+            return await CopiedSessionSideChat(self.session_id).ask(question, history=history, edit=edit, **options)
         from claude_sdk_client import (ClaudeSDKGenerationChanged, ClaudeSDKConfigurationConflict,
             ClaudeSDKRunActive, ClaudeSDKSupervisorError)
         current = self.current()
@@ -94903,9 +94908,12 @@ class CopiedSessionSideChat(side_questions.SideChatCarrier):
 
     side_aware = False
 
-    async def ask(self, question: str, *, history, edit: bool = False, on_step=None, file_ids=()) -> dict[str, Any]:
-        session = dict(STORE.sessions[self.session_id])
+    async def ask(self, question: str, *, history, edit: bool = False, on_step=None, file_ids=(), runtime=None) -> dict[str, Any]:
+        session = {**STORE.sessions[self.session_id], **(runtime or {})}
         backend = str(session.get("backend") or DEFAULT_BACKEND).lower()
+        # An edit may have waited behind another edit while the parent lost full access.
+        if backend == BACKEND_CLAUDE and edit and effective_claude_permission_mode(session) != "bypassPermissions":
+            raise side_questions.SideQuestionError(409, "Claude requires full access for a Canvas side edit")
         requested_cwd = str(session.get("cwd") or DEFAULT_CWD)
         cwd = existing_cwd(requested_cwd)
         copy_id = str(uuid.uuid4())
@@ -94947,8 +94955,7 @@ class CopiedSessionSideChat(side_questions.SideChatCarrier):
                         # added here because build_claude_cmd leaves its own parameter for it out when a provider id is set.
                         cmd = [*base_cmd, "--fork-session", "--session-id", copy_id, "--no-session-persistence"]
                     else:
-                        # Read-only attachment side question: isolate env and restrict built-in tools strictly to Read
-                        # so images and files can be inspected regardless of the main chat's permission mode.
+                        # A model-only question keeps /btw's lack of tools. Only attachments need Read.
                         base_env = runner_env()
                         env = isolated_process.isolated_environment(base_env)
                         if base_env.get("CLAUDE_CODE_OAUTH_TOKEN"):
@@ -94957,7 +94964,8 @@ class CopiedSessionSideChat(side_questions.SideChatCarrier):
                             env["CLAUDE_CODE_OAUTH_TOKEN"] = base_env["CLAUDE_CODE_OAUTH_TOKEN"]
                         cmd = [arg for arg in base_cmd if arg != "--dangerously-skip-permissions"]
                         cmd.extend([
-                            "--tools", "Read", "--allowedTools", "Read", "--permission-mode", "dontAsk",
+                            *(["--tools", "Read", "--allowedTools", "Read"] if file_ids else ["--tools", ""]),
+                            "--permission-mode", "dontAsk",
                             "--fork-session", "--session-id", copy_id, "--no-session-persistence",
                         ])
                     # Nothing is copied: the CLI forks the session itself. --session-id is passed only to know the name of
@@ -95422,8 +95430,8 @@ class AntigravitySideChat(side_questions.SideChatCarrier):
             raise side_questions.SideQuestionError(
                 409, "This chat has no Antigravity conversation yet: it ran on Gemini CLI. Send a message in the chat first.")
 
-    async def ask(self, question, *, history, edit=False, on_step=None, file_ids=()):
-        session = dict(STORE.sessions[self.session_id])
+    async def ask(self, question, *, history, edit=False, on_step=None, file_ids=(), runtime=None):
+        session = {**STORE.sessions[self.session_id], **(runtime or {})}
         requested_cwd = str(session.get("cwd") or DEFAULT_CWD)
         cwd = existing_cwd(requested_cwd)
         copy_id = str(uuid.uuid4())
@@ -95437,8 +95445,8 @@ class AntigravitySideChat(side_questions.SideChatCarrier):
                 # another path of it, such as /tmp on macOS, the CLI takes the workspace's files for files outside it,
                 # so that an edit that would not ask asks (measured with agy 1.5.19).
                 cwd = str(Path(cwd).resolve())
-                runtime = await ensure_runtime_available(BACKEND_GEMINI, session=session)
-                executable = runtime["_executable"]
+                diagnostic = await ensure_runtime_available(BACKEND_GEMINI, session=session)
+                executable = diagnostic["_executable"]
                 access = await open_gemini_turn_access(resources)
                 # As for Cursor: a question can run commands, so it gets none of the chat's own coordinates. An edit
                 # request keeps them: it needs the Canvas directory.
@@ -95480,7 +95488,7 @@ class AntigravitySideChat(side_questions.SideChatCarrier):
                         await on_step(step)
 
                 side_gemini_dir = side_rel_app_data = None
-                if runtime.get("_gemini_isolated_app_data"):
+                if diagnostic.get("_gemini_isolated_app_data"):
                     side_rel_app_data = f"antigravity-cli/.agentsdock-runs/side-{copy_id}"
                     side_app_dir = await asyncio.to_thread(
                         gemini_history.prepare_isolated_app_data, Path.home(), side_rel_app_data, resume_id=copy_id,
@@ -95507,12 +95515,12 @@ class AntigravitySideChat(side_questions.SideChatCarrier):
                         await connection.start()
                         side_model = (
                             gemini_agent_client.model_family(session.get("model"))
-                            or gemini_default_family(runtime["_gemini_families"])
+                            or gemini_default_family(diagnostic["_gemini_families"])
                         )
                         side_dirs = await asyncio.to_thread(gemini_additional_directories, self.session_id)
                         await connection.open(
                             copy_id, cwd=cwd, model=side_model,
-                            effort=session.get("effort") or gemini_default_effort(runtime["_gemini_families"], side_model),
+                            effort=session.get("effort") or gemini_default_effort(diagnostic["_gemini_families"], side_model),
                             permission=permission,
                             directories=side_dirs)
                         if (((session.get("gemini_goal") or {}).get("status") == "active" or session.get("gemini_goal_cancel_pending"))
@@ -95584,10 +95592,224 @@ def remove_leftover_gemini_copies() -> None:
         copies.forget_copy(BACKEND_GEMINI, copy_id)
 
 
-# The one place that maps a chat's backend to what answers its side conversations. A backend without an entry
-# (OpenCode) has no side chat, and its Canvas comments start a turn.
+class OpenCodeSideChat(side_questions.SideChatCarrier):
+    """One native fork per Canvas comment. Only the thread's earlier exchanges are replayed by the caller."""
+
+    composer = False
+
+    @staticmethod
+    def provider_id(session):
+        # A wrong --dir can hang a resume. A comment must never take the main runner's fresh-session fallback.
+        try:
+            cwd = validated_opencode_cwd(session.get("cwd"))
+        except HTTPException:
+            return ""
+        if session.get("opencode_session_id"):
+            if not session.get("opencode_session_cwd"):
+                return ""
+            parent = resolve_opencode_resume_provider(session, cwd)[0]
+        else:
+            active = ACTIVE.get(session.get("id")) or {}
+            parent = active_chat_provider_session_id(session, BACKEND_OPENCODE) if active.get("cwd") == cwd else None
+        return provider_session_identifier(parent) or ""
+
+    @classmethod
+    def available(cls, session, question, *, edit):
+        # False permits a plain comment to start a main turn. It must not dispatch a Plan edit there
+        # or reset a native binding whose workspace no longer matches.
+        if edit and effective_opencode_permission_mode(session) == "plan":
+            raise HTTPException(409, "OpenCode Plan mode cannot edit a Canvas.")
+        parent = cls.provider_id(session)
+        if not parent and session.get("opencode_session_id") and session.get("opencode_session_cwd"):
+            raise HTTPException(409, "The OpenCode conversation is unavailable in this working directory.")
+        return bool(parent)
+
+    async def ask(self, question, *, history, edit=False, on_step=None, file_ids=(), runtime=None):
+        from opencode_agent_client import (
+            build_opencode_cmd, build_opencode_env_overrides, new_opencode_enforced_agent_name,
+            normalize_opencode_stream_event,
+        )
+
+        parent_id = self.binding["parent_id"]
+
+        def belongs_to_chat(native_id):
+            return (native_id == parent_id
+                    or any(s.get("opencode_session_id") == native_id for s in STORE.sessions.values())
+                    or any(a.get("backend") == BACKEND_OPENCODE and a.get("provider_session_id") == native_id
+                           for turns in (ACTIVE, CURRENT_TURNS) for a in turns.values()))
+
+        # OpenCode creates its child before emitting a session ID. Even a cancellation
+        # during startup must not leave a comment in the user's native session list.
+        scratch = tempfile.TemporaryDirectory(prefix="agentsdock-opencode-comment-")
+        proc = child_id = answer = None
+        try:
+            executable = (await ensure_runtime_available(BACKEND_OPENCODE))["_executable"]
+            cwd = validated_opencode_cwd(self.current().get("cwd"))
+            directory = Path(scratch.name).resolve()
+            database = directory / "opencode.db"
+            snapshot = directory / "parent.json"
+            base_env = isolated_process.isolated_environment(runner_env())
+            env = {**base_env, "OPENCODE_DB": str(database)}
+            exported, reported = await asyncio.gather(
+                isolated_process.run_isolated_command(
+                    [executable, "export", parent_id], prompt="", cwd=cwd, env=base_env,
+                    timeout=OPENCODE_STARTUP_TIMEOUT_SECONDS, stdout_limit=MAX_LOCAL_TRANSCRIPT_BYTES),
+                isolated_process.run_isolated_command(
+                    [executable, "db", "path"], prompt="", cwd=cwd, env=env, timeout=OPENCODE_STARTUP_TIMEOUT_SECONDS),
+                return_exceptions=True,
+            )
+            if not isinstance(reported, str) or Path(reported.strip()) != database or not isinstance(exported, str):
+                raise side_questions.SideQuestionError(503, "OpenCode could not isolate this Canvas comment.")
+
+            def save_snapshot():
+                info = json.loads(exported)["info"]
+                source = Path(info["directory"])
+                if info["id"] != parent_id or not source.is_absolute() or source.resolve() != Path(cwd).resolve():
+                    raise side_questions.SideQuestionError(409, "The original OpenCode conversation is unavailable.")
+                snapshot.write_text(exported, encoding="utf-8")
+
+            await finish_despite_caller_cancellation(asyncio.to_thread(save_snapshot))
+            del exported
+            await isolated_process.run_isolated_command(
+                [executable, "import", str(snapshot)], prompt="", cwd=cwd, env=env, timeout=OPENCODE_STARTUP_TIMEOUT_SECONDS)
+            snapshot.unlink()
+
+            # The Canvas lock and export can both outlast a change to the parent or its permissions.
+            session = self.current()
+            if validated_opencode_cwd(session.get("cwd")) != cwd:
+                raise side_questions.SideQuestionError(409, "The original OpenCode workspace changed.")
+            permission = effective_opencode_permission_mode(session) if edit else "plan"
+            if edit and permission == "plan":
+                raise side_questions.SideQuestionError(409, "OpenCode Plan mode cannot edit a Canvas.")
+            agent = new_opencode_enforced_agent_name() if permission != "default" else None
+            canvas = agentsdock_canvas.session_dir(STATE_DIR, self.session_id)
+            if canvas.is_symlink() or canvas.parent.is_symlink() or not canvas.is_dir():
+                raise side_questions.SideQuestionError(409, "The Canvas directory is unavailable.")
+            env.update(build_opencode_env_overrides(
+                permission, existing_config=base_env.get("OPENCODE_CONFIG_CONTENT"), enforced_agent_name=agent,
+                canvas_directory=str(canvas.resolve())))
+            private = {value for key, value in env.items()
+                       if len(value) >= 8 and key.endswith(("_TOKEN", "_API_KEY", "_SECRET", "_PASSWORD"))}
+            with suppress(json.JSONDecodeError):
+                config = json.loads(env.get("OPENCODE_CONFIG_CONTENT", "{}"))
+                for provider in config.get("provider", {}).values():
+                    key = provider.get("options", {}).get("apiKey")
+                    if isinstance(key, str) and len(key) >= 8:
+                        private.add(key)
+
+            def redact(text):
+                for value in private:
+                    text = text.replace(value, "[redacted]")
+                return text
+
+            if edit:
+                env["AGENTSDOCK_CANVAS_DIR"] = str(canvas.resolve())
+            cmd = build_opencode_cmd(
+                {**session, **(runtime or {}), "opencode_session_id": parent_id}, "", opencode_bin=executable,
+                workdir=cwd, fork=True, enforced_agent_name=agent,
+                attachment_paths=opencode_attachment_paths(self.session_id, file_ids),
+            )[:-1]  # The prompt travels over stdin, as in run_opencode.
+            spawn = asyncio.create_task(asyncio.create_subprocess_exec(
+                sys.executable, str(CURSOR_PROCESS_GUARD), "--parent-pid", str(os.getpid()), "--", *cmd, "--thinking",
+                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+                cwd=cwd, env=env, limit=PROCESS_STREAM_LIMIT, start_new_session=True))
+            try:
+                proc = await asyncio.shield(spawn)
+            except asyncio.CancelledError:
+                proc = await join_task_despite_caller_cancellation(spawn)
+                raise
+
+            parts, paragraphs = [], []
+            tool_status = {}
+            size = events = text_chars = 0
+            async with asyncio.timeout(min(CANVAS_COMMENT_SIDE_CHAT_SECONDS, OPENCODE_TURN_TIMEOUT_SECONDS)):
+                await write_opencode_process_stdin(proc, question)
+                timeout = OPENCODE_STARTUP_TIMEOUT_SECONDS
+                while raw := await asyncio.wait_for(proc.stdout.readline(), timeout):
+                    size += len(raw)
+                    events += 1
+                    if size > OPENCODE_MAX_STREAM_BYTES or events > OPENCODE_MAX_STREAM_EVENTS:
+                        raise ValueError("OpenCode stream limit exceeded")
+                    event = normalize_opencode_stream_event(raw.decode("utf-8"), include_step_start=True)
+                    if not event:
+                        continue
+                    native_id = event["session_id"]
+                    if child_id is None:
+                        if not native_id or belongs_to_chat(native_id):
+                            raise ValueError("OpenCode did not report a distinct fork")
+                        child_id = native_id
+                    elif native_id != child_id:
+                        raise ValueError("OpenCode changed sessionID during the fork")
+                    kind = event["kind"]
+                    if answer is not None or kind == "turn_error":
+                        raise ValueError("OpenCode fork failed")
+                    timeout = OPENCODE_IDLE_TIMEOUT_SECONDS
+                    if kind == "assistant_text":
+                        text_chars += len(event["text"])
+                        if text_chars > OPENCODE_ACCUMULATED_TEXT_MAX_CHARS:
+                            raise ValueError("OpenCode answer limit exceeded")
+                        parts.append(event["text"])
+                        continue
+                    # A response can start before a tool call. Stream that paragraph as progress
+                    # and retain it in the answer even when older steps expire.
+                    paragraph = redact("".join(parts).strip())
+                    parts.clear()
+                    if paragraph:
+                        paragraphs.append(paragraph)
+                    if kind == "step_finished" and event["reason"] != "tool-calls":
+                        if event["reason"] != "stop" or not paragraph:
+                            raise ValueError("OpenCode fork did not finish normally")
+                        answer = "\n\n".join(paragraphs)
+                        timeout = OPENCODE_POST_TERMINAL_EXIT_SECONDS
+                        continue
+
+                    if paragraph and on_step:
+                        await on_step({"id": f"text-{events}", "kind": "message", "status": "completed",
+                                       "title": paragraph[:1000]})
+                    if kind == "reasoning_delta" and on_step and (text := event["text"].strip()):
+                        await on_step({"id": f"thinking-{events}", "kind": "message", "status": "completed",
+                                       "title": redact(text)[:1000]})
+                    elif kind.startswith("tool_"):
+                        call = event["call_id"]
+                        tool_status[call] = {"tool_started": "running", "tool_finished": "completed"}.get(kind, "failed")
+                        if len(tool_status) > OPENCODE_MAX_TOOL_CALLS:
+                            raise ValueError("OpenCode tool-call limit exceeded")
+                        if on_step:
+                            tool, args = event["tool"], event["args"]
+                            detail = next((args[k] for k in ("command", "filePath", "path", "pattern", "query", "url")
+                                           if isinstance(args.get(k), str) and args[k]), "")
+                            step = {"id": redact(call), "title": redact(f"{tool}: {detail}" if detail else tool)[:1000],
+                                    "kind": {"bash": "command", "write": "file_change", "edit": "file_change",
+                                             "patch": "file_change", "apply_patch": "file_change",
+                                             "websearch": "web_search", "webfetch": "web_search"}.get(tool, "tool"),
+                                    "status": tool_status[call]}
+                            if output := event.get("result") or event.get("reason"):
+                                step["output"] = redact(str(output))[-2000:]
+                            await on_step(step)
+                if not answer or "running" in tool_status.values():
+                    raise ValueError("OpenCode fork exited without a complete answer")
+                if await asyncio.wait_for(proc.wait(), OPENCODE_POST_TERMINAL_EXIT_SECONDS) != 0:
+                    raise RuntimeError("OpenCode fork exited unsuccessfully")
+        except side_questions.SideQuestionError:
+            raise
+        except Exception as exc:
+            # Native errors can echo prompts and configuration.
+            logger.warning("OpenCode Canvas fork failed error_type=%s", type(exc).__name__)
+            raise side_questions.SideQuestionError(503, "OpenCode did not answer in a fork of this chat.") from None
+        finally:
+            try:
+                if proc is not None:
+                    await finish_despite_caller_cancellation(
+                        terminate_process_tree(proc, grace=OPENCODE_GUARD_TEARDOWN_GRACE_SECONDS))
+            finally:
+                scratch.cleanup()
+        return {"answer": answer, "context_note": "The chat's OpenCode session from when the message was sent."}
+
+
+# The composer's Side chat requires composer=True; a Canvas comment can use any registered carrier.
 SIDE_CHAT_CARRIERS: dict[str, type[side_questions.SideChatCarrier]] = {
     BACKEND_CODEX: CodexSideChat, BACKEND_CLAUDE: ClaudeSideChat, BACKEND_CURSOR: CursorSideChat, BACKEND_GEMINI: AntigravitySideChat,
+    BACKEND_OPENCODE: OpenCodeSideChat,
 }
 
 # By the canvas file's path. An entry lasts while an edit request of the file runs or waits.
@@ -95606,10 +95828,10 @@ async def create_canvas_comment_side_chat(session_id: str, **_persistence):
     native = await create_native_side_chat(session_id, comment=True)
 
     class CommentSideChat:
-        async def ask(self, question, *, history, on_step=None):
+        async def ask(self, question, *, history, on_step=None, **options):
             # Read before the earlier exchanges are put in front: they hold the thread's earlier prompts.
             edited_file = agentsdock_canvas.edit_request_path(question)
-            if native.carrier.lacks(history, edit=edited_file is not None):
+            if native.carrier.lacks(history, edit=edited_file is not None, **options):
                 question, history = agentsdock_canvas.with_earlier_exchanges(
                     question, ((item["question"], item["response"]) for item in history)), []
             # load-bearing: two Gemini copies that changed one canvas file at the same time both reported their
@@ -95619,7 +95841,7 @@ async def create_canvas_comment_side_chat(session_id: str, **_persistence):
             async with CANVAS_EDIT_LOCKS.setdefault(edited_file, asyncio.Lock()) if edited_file else nullcontext():
                 # An approval that nobody answers would keep the run, and the file's lock, without end.
                 async with asyncio.timeout(CANVAS_COMMENT_SIDE_CHAT_SECONDS) if native.carrier.approvals else nullcontext():
-                    return await native.ask(question, history=history, edit=edited_file is not None, on_step=on_step)
+                    return await native.ask(question, history=history, edit=edited_file is not None, on_step=on_step, **options)
 
         async def close(self):
             await native.close()
@@ -95642,6 +95864,7 @@ SIDE_QUESTIONS = side_questions.SideQuestions(native_factory=create_native_side_
     validate_files=side_chat_validate_files,
     resolve_files=side_chat_public_files,
     comment_storage_path=STATE_DIR / "canvas_comment_side_chats.sqlite3", comment_factory=create_canvas_comment_side_chat,
+    comment_validate_files=canvas_comment_validate_files,
     # Invalidation only, as for a client's side chat: the open Canvas reads its threads again.
     comment_notify=lambda session_id, event: HUB.broadcast(
         session_id, {"type": "canvas_comments_updated", "session_id": session_id}))
@@ -113293,7 +113516,7 @@ async def start_canvas_comment_turn(session_id: str, prompt: str, display_prompt
 
 
 def canvas_comment_side_chat_available(session_id: str, prompt: str) -> bool:
-    """Whether a side conversation of the chat can answer a Canvas comment; otherwise the comment starts a turn.
+    """Whether a side conversation can answer a Canvas comment; only plain comments can fall back to a turn.
 
     The chat's carrier decides (SideChatCarrier.available). Each of its conditions is one the side chat would
     fail on after the comment was accepted, such as a chat without a provider conversation to copy.
@@ -113303,11 +113526,52 @@ def canvas_comment_side_chat_available(session_id: str, prompt: str) -> bool:
     return carrier_type is not None and carrier_type.available(session, prompt, edit=agentsdock_canvas.edit_request_path(prompt) is not None)
 
 
+async def canvas_comment_runtime(session_id: str, overrides: dict[str, Any]) -> dict[str, Any]:
+    """Validate an option-bearing comment before admission, without saving a new chat selection."""
+    session = STORE.sessions[session_id]
+    backend = str(session.get("backend") or DEFAULT_BACKEND).lower()
+    if backend == BACKEND_CLAUDE and not claude_supports_no_session_persistence():
+        raise HTTPException(409, "Update Claude CLI to use a model or files in Canvas comments.")
+    if not overrides:
+        return {}
+    # The picker sends the effort compatible with a changed model. Without it the new model
+    # gets its default, not an unrelated setting from the parent.
+    if "model" in overrides and overrides["model"] != session.get("model") and "effort" not in overrides:
+        overrides = {**overrides, "effort": None}
+    preview = preview_session_runtime_update(session, overrides)
+    if overrides.get("effort") and not preview["effort"]:
+        raise HTTPException(400, "This model does not support the selected effort.")
+    if preview["codex_provider"] == "custom":
+        # The endpoint's picker accepts manual IDs. The normal preview checks its binding and capabilities.
+        if not preview["model"]:
+            raise HTTPException(409, "Choose a model for this custom endpoint.")
+    elif any(overrides.values()):
+        carrier = SIDE_CHAT_CARRIERS[backend]
+        parent_id = carrier.provider_id(session)
+        catalog = (await runtime_catalog())["backends"][backend]
+        # Discovery can outlast a rewind. A fork must not start on the replacement conversation.
+        current = STORE.sessions.get(session_id)
+        if (not current or str(current.get("backend") or DEFAULT_BACKEND).lower() != backend
+                or carrier.provider_id(current) != parent_id):
+            raise HTTPException(409, "The parent conversation changed. Retry the comment.")
+        if overrides.get("model") and not any(
+            row["value"] == preview["model"] and not row.get("locked") for row in catalog["models"]
+        ):
+            raise HTTPException(400, "Choose an available model for this chat.")
+        if overrides.get("effort"):
+            model = preview["model"] or catalog.get("default_model")
+            efforts = catalog.get("model_efforts", {}).get(model, catalog.get("efforts", []))
+            if not any(row["value"] == preview["effort"] and not row.get("locked") for row in efforts):
+                raise HTTPException(400, "This model does not support the selected effort.")
+    return {"model": preview["model"], "effort": preview["effort"]}
+
+
 agentsdock_canvas.register_canvas_routes(
     app, state_dir=STATE_DIR, session_exists=lambda session_id: session_id in STORE.sessions,
     # iter_session_events is defined further down this module.
     session_events=lambda session_id: iter_session_events(session_id), start_turn=start_canvas_comment_turn,
     side_chats=SIDE_QUESTIONS.comment_chats, side_chat_available=canvas_comment_side_chat_available,
+    comment_runtime=canvas_comment_runtime,
 )
 # Hub for SSH-only remote servers: registry, tunnels, deploy, and the /api/remote/{id} proxy.
 # Only the hub on the default state directory keeps the remotes' ssh aliases: another instance, such as an

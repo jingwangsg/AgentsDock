@@ -9,6 +9,9 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use uuid::Uuid;
 
+mod canvas;
+pub(crate) use canvas::run_canvas_comment;
+
 pub const OPENCODE_PERMISSION_MODES: &[&str] = &["default", "full_access", "plan"];
 pub const OPENCODE_MUTATING_TOOLS: &[&str] = &["bash", "write", "edit", "patch"];
 pub const OPENCODE_DELEGATION_TOOL: &str = "task";
@@ -254,6 +257,12 @@ pub struct OpenCodeParsedLine {
 
 /// Strict OpenCode `--format json` event normalizer.
 pub fn normalize_opencode_stream_event(session_id: &str, run_id: &str, raw_line: &str) -> Result<Option<OpenCodeParsedLine>, OpenCodeParseError> {
+    // Canvas must validate the fork ID even on step_start, which isn't a main-chat event.
+    Ok(normalize_opencode_stream_record(session_id, run_id, raw_line)?
+        .filter(|record| record.event.is_some() || record.step_finish_reason.is_some()))
+}
+
+fn normalize_opencode_stream_record(session_id: &str, run_id: &str, raw_line: &str) -> Result<Option<OpenCodeParsedLine>, OpenCodeParseError> {
     let trimmed = raw_line.trim();
     if trimmed.is_empty() { return Ok(None); }
     let v: Value = serde_json::from_str(trimmed).map_err(|_| OpenCodeParseError("OpenCode stream line is not valid JSON".into()))?;
@@ -288,7 +297,7 @@ pub fn normalize_opencode_stream_event(session_id: &str, run_id: &str, raw_line:
         if actual != exp { return Err(OpenCodeParseError("OpenCode event type disagrees with part.type".into())); }
     }
     match etype {
-        "step_start" => Ok(None),
+        "step_start" => Ok(Some(OpenCodeParsedLine { provider_session_id: psid, event: None, step_finish_reason: None, step_usage: None })),
         "text" => {
             let text = part.get("text").and_then(|x| x.as_str()).ok_or_else(|| OpenCodeParseError("OpenCode text must be a string".into()))?;
             let mut ev = base("assistant_text");

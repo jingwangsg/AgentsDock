@@ -18,6 +18,9 @@ use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+// OpenCode can take over 10s to start. Both prerequisite probes run concurrently
+// and must finish within the clients' 30s request deadline.
+const OPENCODE_CATALOG_TIMEOUT: Duration = Duration::from_secs(25);
 const CATALOG_CACHE_TTL: Duration = Duration::from_secs(300);
 const CATALOG_DEGRADED_CACHE_TTL: Duration = Duration::from_secs(5);
 const CATALOG_TRANSIENT_RECHECK_TTL: Duration = Duration::from_secs(60);
@@ -274,7 +277,7 @@ async fn read_probe_pipe(pipe: impl AsyncRead + Unpin) -> std::io::Result<Vec<u8
     Ok(bytes)
 }
 
-fn capture_probe(mut cmd: Command, input: Option<&[u8]>, timeout: Duration) -> Option<String> {
+pub(crate) fn capture_probe(mut cmd: Command, input: Option<&[u8]>, timeout: Duration) -> Option<String> {
     cmd.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     for (k, _) in std::env::vars() {
@@ -883,10 +886,8 @@ fn recent_codex_models(home: &Path) -> Option<String> {
     fs::read_to_string(path).ok()
 }
 
-fn discover_backend_blocking(backend: &str, checked_at: &str) -> Value {
-    let bin = resolve_catalog_binary(backend);
-    let installed = bin.is_some();
-    let bin_ref = bin.as_deref();
+fn discover_backend_blocking(backend: &str, checked_at: &str, bin_ref: Option<&str>) -> Value {
+    let installed = bin_ref.is_some();
     let hub_install = crate::hub_provider_auth::hub_provider_install();
     // Public catalog intentionally omits `executable` path.
     match backend {
@@ -1069,8 +1070,12 @@ fn discover_backend_blocking(backend: &str, checked_at: &str) -> Value {
         _ => {
             let (version, help_raw, models_raw) = std::thread::scope(|s| {
                 let h_ver = s.spawn(|| probe_version(bin_ref));
-                let h_help = s.spawn(|| bin_ref.and_then(|p| run_bounded_probe(p, &["run", "--help"], PROBE_TIMEOUT)));
-                let h_mod = s.spawn(|| bin_ref.and_then(|p| run_bounded_probe(p, &["models"], PROBE_TIMEOUT)));
+                let h_help = s.spawn(|| {
+                    bin_ref.and_then(|p| run_bounded_probe(p, &["run", "--help"], OPENCODE_CATALOG_TIMEOUT))
+                });
+                let h_mod = s.spawn(|| {
+                    bin_ref.and_then(|p| run_bounded_probe(p, &["models"], OPENCODE_CATALOG_TIMEOUT))
+                });
                 (
                     h_ver.join().ok().flatten(),
                     h_help.join().ok().flatten(),
@@ -1111,7 +1116,10 @@ async fn compute_and_store_catalog() -> (Value, axum::body::Bytes) {
                 .iter()
                 .map(|&name| {
                     let ts = checked_non_gemini.as_str();
-                    s.spawn(move || (name, discover_backend_blocking(name, ts)))
+                    s.spawn(move || {
+                        let bin = resolve_catalog_binary(name);
+                        (name, discover_backend_blocking(name, ts, bin.as_deref()))
+                    })
                 })
                 .collect();
             handles
@@ -1253,7 +1261,11 @@ fn catalog_is_degraded(payload: &Value) -> bool {
         .get("backends")
         .and_then(|v| v.as_object())
         .is_some_and(|backends| {
-            backends.values().any(|entry| {
+            backends.iter().any(|(name, entry)| {
+                if name == "opencode" && entry["available"] == true
+                    && entry["models"].as_array().is_none_or(Vec::is_empty) {
+                    return true;
+                }
                 let Some(diag) = entry.get("diagnostic").and_then(|d| d.as_object()) else {
                     return false;
                 };
@@ -1481,9 +1493,40 @@ printf 'gemini-4-neon-high\tGemini 4 Neon (High)\n'
         assert!(runtime_error_state("codex").last_error.is_none());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn slow_opencode_help_and_models_complete_within_the_catalog_budget() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cli = dir.path().join("opencode");
+        fs::write(&cli, r#"#!/bin/sh
+case "$*" in
+    --version) echo 1.18.29 ;;
+    'run --help') sleep 6; echo 'opencode run' >&2 ;;
+    models) sleep 6; printf 'qa/review\nqa/write\n' ;;
+    *) exit 1 ;;
+esac
+"#).unwrap();
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+        let entry = discover_backend_blocking("opencode", "2026-01-01T00:00:00Z", cli.to_str());
+        assert_eq!(entry["available"], true);
+        assert_eq!(entry["default_model"], "qa/review");
+        assert_eq!(entry["models"][1]["value"], "qa/write");
+    }
+
+    #[test]
+    fn unavailable_opencode_model_list_does_not_use_the_healthy_cache_ttl() {
+        let empty = json!({"backends":{"opencode":{
+            "available":true, "models":[], "diagnostic":{"installed":true,"status":"ready"}
+        }}});
+        assert_eq!(catalog_cache_ttl(&empty), CATALOG_DEGRADED_CACHE_TTL);
+    }
+
     #[test]
     fn public_catalog_omits_executable_path_and_never_uses_gemini_bin() {
-        let diag = discover_backend_blocking("claude", "2026-01-01T00:00:00Z");
+        let bin = resolve_catalog_binary("claude");
+        let diag = discover_backend_blocking("claude", "2026-01-01T00:00:00Z", bin.as_deref());
         assert!(diag.get("executable").is_none() && diag["diagnostic"].get("_executable").is_none());
         let dir = tempfile::tempdir().unwrap();
         let fake_gemini = dir.path().join("fake-gemini");

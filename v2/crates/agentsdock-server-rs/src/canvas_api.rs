@@ -3,7 +3,7 @@
 //! editing, 4 MiB UI state, comment threads with native side-chat activity, turn-rewind snapshotting,
 //! and bundled runtime asset serving.
 
-use crate::side_chat::{carrier_descriptor_for_session, upsert_step, SideChatDispatch, SideChatService, SideChatTarget, SIDE_CHAT_TIMEOUT_SECS};
+use crate::side_chat::{carrier_descriptor_for_session, upsert_step, CarrierDescriptor, SideChatDispatch, SideChatService, SideChatTarget, MAX_ATTACHMENT_FILES, SIDE_CHAT_TIMEOUT_SECS};
 use crate::store::ServerStore;
 use crate::surfaces_folders::{check_auth, default_state_dir, json_error, load_all_events_asc, sanitize_segment};
 use axum::{
@@ -96,7 +96,11 @@ fn read_runtime_asset(runtime_dir: Option<&Path>, name: &str) -> Option<Vec<u8>>
 pub struct CanvasSummary { pub name: String, pub path: String, pub revision: u64, pub size: u64, pub updated_at: String }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct CanvasCapability { pub available: bool, pub version: u32, pub runtime_version: Option<String>, pub comments: bool, pub source_edit: bool, pub message: String }
+pub struct CanvasCapability {
+    pub available: bool, pub version: u32, pub runtime_version: Option<String>, pub comments: bool,
+    #[serde(default)] pub comment_options: bool,
+    pub source_edit: bool, pub message: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CanvasRecord {
@@ -124,6 +128,8 @@ pub struct CanvasService {
     side_chats: Arc<SideChatService>,
     comment_locks: Mutex<HashMap<PathBuf, Arc<AsyncMutex<CommentRuns>>>>,
     broadcast_tx: broadcast::Sender<Value>, side_chat_hook: Mutex<Option<SideChatCommentHook>>,
+    #[cfg(test)]
+    test_catalog: Option<Value>,
 }
 
 impl CanvasService {
@@ -133,7 +139,18 @@ impl CanvasService {
     }
     fn with_side_chats(side_chats: Arc<SideChatService>, state_dir: PathBuf, runtime_dir: Option<PathBuf>) -> Self {
         let (broadcast_tx, _) = broadcast::channel(256);
-        Self { store: side_chats.store.clone(), side_chats, state_dir, runtime_dir, comment_locks: Mutex::new(HashMap::new()), broadcast_tx, side_chat_hook: Mutex::new(None) }
+        Self {
+            store: side_chats.store.clone(), side_chats, state_dir, runtime_dir, comment_locks: Mutex::new(HashMap::new()), broadcast_tx, side_chat_hook: Mutex::new(None),
+            #[cfg(test)]
+            test_catalog: None,
+        }
+    }
+    async fn comment_catalog(&self) -> Result<Value, Response> {
+        #[cfg(test)]
+        if let Some(catalog) = &self.test_catalog { return Ok(catalog.clone()); }
+        // Use the picker's cache, including its usable entries while another provider refreshes.
+        let bytes = crate::runtime_catalog::get_runtime_catalog_bytes(false, false).await;
+        serde_json::from_slice(&bytes).map_err(|_| json_error(StatusCode::SERVICE_UNAVAILABLE, "The model catalog is unavailable."))
     }
     pub fn from_store(store: Arc<ServerStore>) -> Self { let d = default_state_dir(&store); Self::new(store, d, discover_runtime_dir()) }
     pub fn subscribe(&self) -> broadcast::Receiver<Value> { self.broadcast_tx.subscribe() }
@@ -174,7 +191,7 @@ pub fn discover_runtime_dir() -> Option<PathBuf> {
     c.into_iter().find(|p| p.is_dir())
 }
 
-fn valid_session_id(s: &str) -> bool {
+fn valid_id(s: &str) -> bool {
     !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
@@ -191,7 +208,7 @@ fn valid_tag(s: &str) -> bool {
 }
 
 pub fn canvas_dir_for_session(state_dir: &Path, session_id: &str) -> anyhow::Result<PathBuf> {
-    if !valid_session_id(session_id) { anyhow::bail!("invalid session id"); }
+    if !valid_id(session_id) { anyhow::bail!("invalid session id"); }
     Ok(state_dir.join("canvases").join(session_id))
 }
 
@@ -509,6 +526,7 @@ pub fn capability(runtime_dir: Option<&Path>) -> CanvasCapability {
         version: 1,
         runtime_version: ver,
         comments: true,
+        comment_options: true,
         source_edit: true,
         message: "Agents can author .canvas.tsx reports; clients render them beside the chat.".to_string(),
     };
@@ -1065,11 +1083,93 @@ fn parse_anchor(val: Option<&Value>) -> Result<Value, String> {
 
 fn parse_comment_msg(body: &Value) -> Result<(String, String, u64), String> {
     let mode = body.get("mode").and_then(Value::as_str).filter(|m| matches!(*m, "ask" | "edit")).ok_or("mode must be 'ask' or 'edit'")?;
-    let raw = body.get("body").and_then(Value::as_str).ok_or("body must be non-empty text")?;
-    if raw.trim().is_empty() { return Err("body must be non-empty text".into()); }
+    let raw = body.get("body").map_or(Some(""), Value::as_str).ok_or("body must be text")?;
+    if raw.trim().is_empty() && body["file_ids"].as_array().is_none_or(Vec::is_empty) {
+        return Err("Write a comment or attach files.".into());
+    }
     if raw.chars().count() > MAX_COMMENT_CHARS { return Err(format!("a comment is limited to {MAX_COMMENT_CHARS} characters")); }
     let rev = body.get("revision").and_then(Value::as_u64).ok_or("revision must be the canvas revision the comment was written against")?;
     Ok((mode.to_string(), raw.trim().to_string(), rev))
+}
+
+async fn comment_side_chat(
+    svc: &CanvasService, id: &str, body: &Value, message: &mut Value, has_options: bool,
+) -> Result<(CarrierDescriptor, Vec<String>), Response> {
+    use agentsdock_proto::Backend;
+
+    let session = svc.store.get_session(id).map_err(|e| json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| json_error(StatusCode::NOT_FOUND, "session not found"))?;
+    let mut carrier = carrier_descriptor_for_session(&session, false, None, None, None);
+    let mut file_ids = Vec::new();
+    if body["mode"] == "edit" {
+        crate::side_chat::check_canvas_edit(&session).map_err(|(status, msg)| json_error(status, msg))?;
+    }
+    let custom = crate::codex_provider::CustomProvider::for_session(svc.store.state_dir(), &session)
+        .map_err(|e| json_error(StatusCode::CONFLICT, e.to_string()))?;
+    if !has_options && custom.is_none() && session.backend != Backend::Gemini {
+        return Ok((carrier, file_ids));
+    }
+
+    if let Some(raw) = body.get("file_ids") {
+        let ids = raw.as_array().filter(|ids| ids.len() <= MAX_ATTACHMENT_FILES)
+            .ok_or_else(|| json_error(StatusCode::BAD_REQUEST, format!("file_ids must contain at most {MAX_ATTACHMENT_FILES} uploads.")))?;
+        let mut files = Vec::new();
+        let mut seen = HashSet::new();
+        for value in ids {
+            let fid = value.as_str().filter(|s| valid_id(s)).ok_or_else(|| json_error(StatusCode::BAD_REQUEST, "Invalid file ID."))?;
+            if !seen.insert(fid) { continue; }
+            let f = crate::side_chat::canvas_attachment(&svc.store, id, fid).map_err(|(status, msg)| json_error(status, msg))?;
+            file_ids.push(f.id.clone());
+            files.push(json!({"id":f.id, "filename":f.name, "content_type":f.mime_type, "size":f.size, "created_at":f.created_at}));
+        }
+        message["file_ids"] = json!(file_ids);
+        message["files"] = Value::Array(files);
+    }
+
+    // Inherit only omitted keys. A null or blank selection clears the request's setting.
+    for (key, selected) in [("model", &mut carrier.model), ("effort", &mut carrier.effort)] {
+        let Some(raw) = body.get(key) else { continue; };
+        *selected = match raw {
+            Value::Null => None,
+            Value::String(s) if s.len() <= 256 && !s.chars().any(char::is_control) && !s.trim_start().starts_with('-') => {
+                let value = s.trim();
+                (!value.is_empty()).then(|| value.to_owned())
+            }
+            _ => return Err(json_error(StatusCode::BAD_REQUEST, format!("Invalid {key} selection."))),
+        };
+        message[key] = json!(selected);
+    }
+    if carrier.model != session.model && body.get("effort").is_none() { carrier.effort = None; }
+    if let Some(provider) = custom {
+        // Custom endpoints accept manual IDs. Never resolve a reset or effort against the signed-in account.
+        let model = provider.selection(carrier.model.as_deref(), carrier.effort.as_deref())
+            .map_err(|e| json_error(StatusCode::BAD_REQUEST, e.to_string()))?;
+        carrier.model = Some(model.id);
+    } else if message["model"].is_string() || message["effort"].is_string()
+        || (session.backend == Backend::Gemini && (carrier.model.is_none() || carrier.effort.is_none()))
+    {
+        let catalog = svc.comment_catalog().await?;
+        let backend = &catalog["backends"][session.backend.as_str()];
+        let selectable = |rows: &Value, value: &str| rows.as_array().is_some_and(|rows|
+            rows.iter().any(|row| row["value"] == value && row["locked"] != true));
+        if message["model"].as_str().is_some_and(|m| !selectable(&backend["models"], m)) {
+            return Err(json_error(StatusCode::BAD_REQUEST, "Choose an available model for this chat."));
+        }
+        let model = carrier.model.as_deref().or_else(|| backend["default_model"].as_str());
+        let levels = model.and_then(|m| backend["model_efforts"].get(m)).unwrap_or(&backend["efforts"]);
+        if message["effort"].as_str().is_some_and(|effort| !selectable(levels, effort)) {
+            return Err(json_error(StatusCode::BAD_REQUEST, "Unsupported effort for this model."));
+        }
+        if session.backend == Backend::Gemini {
+            // The Hub may expose only a subset of families and thinking levels.
+            carrier.model = model.map(str::to_owned);
+            let default = crate::gemini_acp::DEFAULT_GEMINI_EFFORT;
+            if carrier.effort.is_none() && selectable(levels, default) {
+                carrier.effort = Some(default.into());
+            }
+        }
+    }
+    Ok((carrier, file_ids))
 }
 
 fn resolve_turn_replies(threads: &mut [Value], store: &ServerStore, session_id: &str) -> bool {
@@ -1265,6 +1365,22 @@ async fn reply_comment_handler(State(svc): State<Arc<CanvasService>>, AxumPath((
 
 async fn post_comment(svc: Arc<CanvasService>, id: String, path: PathBuf, cid: Option<String>, body: Value) -> Response {
     let (mode, text, rev) = match parse_comment_msg(&body) { Ok(m) => m, Err(e) => return json_error(StatusCode::BAD_REQUEST, e) };
+    if ["files", "file_paths", "attachments", "path"].iter().any(|key| body.get(key).is_some()) {
+        return json_error(StatusCode::BAD_REQUEST, "Attach chat uploads using file_ids only.");
+    }
+    let hook = svc.side_chat_hook.lock().clone();
+    let has_options = ["model", "effort", "file_ids"].iter().any(|key| body.get(key).is_some());
+    if has_options && (body["side_chat"] != true || hook.is_some()) {
+        return json_error(StatusCode::BAD_REQUEST, "Comment options require a native side chat.");
+    }
+    let mut message = json!({"mode":mode, "body":text, "revision":rev, "turn":null, "reply":{"status":"running"}});
+    // Catalog discovery must not block progress or cancellation on this Canvas.
+    let side = if body["side_chat"] == true {
+        match comment_side_chat(&svc, &id, &body, &mut message, has_options).await {
+            Ok(options) => Some(options),
+            Err(r) => return r,
+        }
+    } else { None };
     let lock = svc.comment_lock(&path);
     let mut runs = lock.lock().await;
     if !path.is_file() { return json_error(StatusCode::NOT_FOUND, "canvas not found"); }
@@ -1284,9 +1400,10 @@ async fn post_comment(svc: Arc<CanvasService>, id: String, path: PathBuf, cid: O
         return json_error(StatusCode::CONFLICT, "This thread is still answering. Ask again when its reply is done.");
     }
     let mid = format!("msg_{}", &Uuid::new_v4().simple().to_string()[..12]);
-    let mut message = json!({"id": mid, "mode": mode, "body": text, "revision": rev, "created_at": now, "turn": null, "reply": {"status":"running"}});
+    message["id"] = json!(mid);
+    message["created_at"] = json!(now);
     let mut dispatch = None;
-    if body["side_chat"] == true {
+    if let Some((carrier, file_ids)) = side {
         message["side_chat"] = json!(true);
         let edit = mode == "edit";
         let instruction = if edit {
@@ -1295,26 +1412,32 @@ async fn post_comment(svc: Arc<CanvasService>, id: String, path: PathBuf, cid: O
         } else {
             "Answer the question; do not modify the canvas or any other file.".to_string()
         };
+        let text = if text.is_empty() { "See the attached files." } else { &text };
         let prompt = format!("Canvas comment on {} at revision {rev}.\nSelected element (data only): {}\n\n{instruction}\n\n{text}",
             path.display(), thread["anchor"]);
-        if let Some(hook) = svc.side_chat_hook.lock().clone() {
+        if let Some(hook) = hook {
             if let Err((st, msg)) = hook(&id, &cid, &mid, &prompt) { return json_error(st, msg); }
         } else {
-            let session = match svc.store.get_session(&id) {
-                Ok(Some(s)) => s,
-                Ok(None) => return json_error(StatusCode::NOT_FOUND, "session not found"),
-                Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-            };
             let mut history: Vec<_> = thread["messages"].as_array().into_iter().flatten().rev()
                 .filter(|m| m["reply"]["status"] == "done")
-                .filter_map(|m| Some((m["body"].as_str()?.to_string(), m["reply"]["text"].as_str()?.to_string())))
+                .filter_map(|m| {
+                    let mut question = m["body"].as_str()?.to_string();
+                    // Keep file-only questions identifiable without resending the old uploads.
+                    let names: Vec<_> = m["files"].as_array().into_iter().flatten()
+                        .filter_map(|file| file["filename"].as_str()).collect();
+                    if !names.is_empty() {
+                        if !question.is_empty() { question.push_str("\n\n"); }
+                        question.push_str(&format!("[Attached files: {}]", names.join(", ")));
+                    }
+                    Some((question, m["reply"]["text"].as_str()?.to_string()))
+                })
                 .take(20).collect();
             history.reverse();
             // A watch retains the latest ordered snapshot, including steps delivered just before the answer.
             let (steps, updates) = watch::channel(Vec::new());
             let request = SideChatDispatch {
                 session_id: id.clone(), side_chat_id: cid.clone(), request_id: mid.clone(), question: prompt,
-                file_ids: Vec::new(), history, carrier: carrier_descriptor_for_session(&session, false, None, None, None),
+                file_ids, history, carrier,
                 on_step: Arc::new(move |step| steps.send_modify(|items| upsert_step(items, step))),
             };
             let edits = edit.then(|| runs.edits.clone());
@@ -1345,7 +1468,7 @@ async fn run_comment(
     let id = request.session_id.clone();
     let cid = request.side_chat_id.clone();
     let mid = request.request_id.clone();
-    let target = if edits.is_some() { SideChatTarget::CanvasEdit } else { SideChatTarget::CanvasAsk };
+    let target = SideChatTarget::Canvas { file: &path, edit: edits.is_some() };
     let _editor = match edits { Some(lock) => Some(lock.lock_owned().await), None => None };
     let execution = tokio::time::timeout(Duration::from_secs(SIDE_CHAT_TIMEOUT_SECS), svc.side_chats.dispatch_execution(target, request));
     tokio::pin!(execution);
@@ -1468,8 +1591,17 @@ mod tests {
         let db = dir.path().join("test.sqlite3");
         let store = Arc::new(ServerStore::open(db.to_str().unwrap(), "test".into(), String::new()).unwrap());
         let sess = store.create_session(None, "s1".into(), Backend::Codex, None, Some(dir.path().to_string_lossy().into()), None, None).unwrap();
-        let svc = Arc::new(CanvasService::new(store, dir.path().to_path_buf(), discover_runtime_dir()));
-        (svc, dir, sess.id)
+        let mut svc = CanvasService::new(store, dir.path().to_path_buf(), discover_runtime_dir());
+        svc.test_catalog = Some(json!({"backends":{
+            "codex":{"models":[{"value":"other-model"}, {"value":"locked-model", "locked":true}],
+                "model_efforts":{"other-model":[{"value":"high"}]}},
+            "opencode":{"models":[{"value":"local/review"}]},
+            "gemini":{"default_model":"gemini-4-argon","default_effort":"xhigh",
+                "models":[{"value":"gemini-4-argon"},{"value":"review"}],
+                "model_efforts":{"gemini-4-argon":[{"value":"xhigh"}],"review":[{"value":"high"}]}},
+            "claude":{"models":[{"value":"opus[1m]"}], "efforts":[{"value":"high"}]}
+        }}));
+        (Arc::new(svc), dir, sess.id)
     }
 
     async fn spawn(app: Router) -> String {
@@ -1519,6 +1651,8 @@ mod tests {
         let base = spawn(build_router_with_services(store.clone(), &services)).await;
         let url = format!("{base}/api/sessions/{sid}/canvases/report/comments");
         let client = reqwest::Client::new();
+        let health: Value = client.get(format!("{base}/api/health")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(health["capabilities"]["canvas_v1"]["comment_options"], true);
         let before = load_all_events_asc(&store, &sid).unwrap().len();
         let mut updates = store.subscribe_session(&sid);
         let body = json!({"anchor":{"tag":"h2","text":"Results"}, "side_chat":true, "mode":"edit", "body":"Check the table", "revision":4});
@@ -1568,6 +1702,191 @@ mod tests {
         let old: Value = client.get(&url).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
         assert_eq!(old["threads"][0]["messages"][0]["reply"]["status"], "stopped");
         assert_eq!(read_comments_sync(&path)[0]["messages"][0]["reply"]["status"], "stopped");
+        assert!(dispatched.try_recv().is_err());
+    }
+
+    async fn upload(base: &str, sid: &str, filename: &str) -> Value {
+        let data = format!("--canvas\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: text/plain\r\n\r\nsample\r\n--canvas--\r\n");
+        let response: Value = reqwest::Client::new().post(format!("{base}/api/sessions/{sid}/files"))
+            .header("content-type", "multipart/form-data; boundary=canvas").body(data)
+            .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        response["file"].clone()
+    }
+
+    #[tokio::test]
+    async fn canvas_comment_options_are_per_message_and_persist_with_the_reply() {
+        let (svc, dir, sid) = test_env();
+        let path = provision_session_canvas_dir(dir.path(), &sid).unwrap().join("report.canvas.tsx");
+        fs::write(&path, "export default function Report() { return <h2>Results</h2> }").unwrap();
+        svc.store.patch_session(&sid, &json!({"model":"parent-model", "effort":"medium"})).unwrap();
+        let (send, mut dispatched) = tokio::sync::mpsc::unbounded_channel();
+        svc.side_chats.set_executor(Arc::new(move |req| {
+            send.send(req).unwrap();
+            Box::pin(async { Ok(crate::side_chat::SideChatAnswer { answer: "Done".into(), context_note: String::new(), provider_turn_id: None }) })
+        }));
+        let base = spawn(router_with_state(svc.clone()).merge(crate::files_api::router(svc.store.clone()))
+            .merge(crate::side_chat::router_with_state(svc.side_chats.clone()))).await;
+        let client = reqwest::Client::new();
+        let url = format!("{base}/api/sessions/{sid}/canvases/report/comments");
+        let first = upload(&base, &sid, "table.txt").await;
+        let second = upload(&base, &sid, "notes.txt").await;
+        let parent = svc.store.get_session(&sid).unwrap().unwrap();
+        let mut updates = svc.subscribe();
+        let mut post = url.clone();
+        let mut previous = Vec::new();
+        for (index, (body, model, effort, file)) in [
+            (json!({"anchor":{"tag":"h2"}, "mode":"ask", "body":"Why?", "side_chat":true, "revision":1,
+                "model":"other-model", "effort":"high", "file_ids":[first["id"], first["id"]]}), Some("other-model"), Some("high"), Some(&first)),
+            (json!({"mode":"edit", "body":"", "side_chat":true, "revision":1, "model":null, "effort":null,
+                "file_ids":[second["id"]]}), None, None, Some(&second)),
+            (json!({"mode":"ask", "body":"Again", "side_chat":true, "revision":1}), Some("parent-model"), Some("medium"), None),
+            (json!({"mode":"edit", "body":"Recheck", "side_chat":true, "revision":1, "model":"other-model"}), Some("other-model"), None, None),
+            (json!({"mode":"ask", "body":"Default", "side_chat":true, "revision":1, "model":"", "effort":null}), None, None, None),
+        ].into_iter().enumerate() {
+            let ack: Value = client.post(&post).json(&body).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+            let thread = &ack["thread"];
+            let id = thread["id"].as_str().unwrap();
+            let msg = &thread["messages"][index];
+            let req = tokio::time::timeout(Duration::from_secs(2), dispatched.recv()).await.unwrap().unwrap();
+            assert_eq!(req.side_chat_id, id);
+            assert_eq!(req.carrier.backend, "codex");
+            assert_eq!(req.carrier.model.as_deref(), model);
+            assert_eq!(req.carrier.effort.as_deref(), effort);
+            assert!(!req.carrier.allow_commands);
+            assert_eq!(req.history, previous);
+            assert_eq!(msg["body"], body["body"]);
+            assert_eq!(msg.get("model"), body.get("model").map(|_| json!(model)).as_ref());
+            assert_eq!(msg.get("effort"), body.get("effort"));
+            if let Some(file) = file {
+                assert_eq!(req.file_ids, [file["id"].as_str().unwrap()]);
+                assert_eq!(msg["file_ids"], json!(req.file_ids));
+                assert_eq!(msg["files"], json!([{"id":file["id"], "filename":file["filename"],
+                    "content_type":"text/plain", "size":6, "created_at":file["created_at"]}]));
+            } else {
+                assert!(req.file_ids.is_empty() && msg.get("file_ids").is_none() && msg.get("files").is_none());
+            }
+            let saved = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    updates.recv().await.unwrap();
+                    let listed: Value = client.get(&url).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+                    let messages = &listed["threads"][0]["messages"];
+                    if messages[index]["reply"]["status"] == "done" { break messages.clone(); }
+                }
+            }).await.unwrap();
+            let mut expected = thread["messages"].clone();
+            expected[index]["reply"] = saved[index]["reply"].clone();
+            assert_eq!(saved, expected);
+            assert_eq!(read_comments_sync(&path)[0]["messages"], saved);
+            let question = match index {
+                0 => "Why?\n\n[Attached files: table.txt]",
+                1 => "[Attached files: notes.txt]",
+                _ => body["body"].as_str().unwrap(),
+            };
+            previous.push((question.to_string(), "Done".to_string()));
+            post = format!("{url}/{id}/{}", if index == 0 { "reply" } else { "messages" });
+        }
+        assert_eq!(svc.store.get_session(&sid).unwrap().unwrap(), parent);
+        let side: Value = client.get(format!("{base}/api/sessions/{sid}/side-chat")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(side["exchanges"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn canvas_comment_options_use_the_parent_backend_and_its_server_defaults() {
+        let (svc, dir, _) = test_env();
+        let (send, mut dispatched) = tokio::sync::mpsc::unbounded_channel();
+        svc.side_chats.set_executor(Arc::new(move |req| {
+            send.send(req).unwrap();
+            Box::pin(std::future::pending())
+        }));
+        let base = spawn(router_with_state(svc.clone()).merge(crate::files_api::router(svc.store.clone()))).await;
+        let client = reqwest::Client::new();
+        for (backend, mode, model, effort, expected_model, expected_effort) in [
+            (Backend::Claude, "edit", Some("opus[1m]"), Some("high"), Some("opus[1m]"), Some("high")),
+            (Backend::Cursor, "edit", None, None, None, None),
+            (Backend::Gemini, "ask", None, None, Some("gemini-4-argon"), Some("xhigh")),
+            (Backend::Gemini, "edit", Some("review"), None, Some("review"), None),
+            (Backend::Gemini, "edit", Some("review"), Some("high"), Some("review"), Some("high")),
+            (Backend::OpenCode, "ask", Some("local/review"), None, Some("local/review"), None),
+            (Backend::OpenCode, "edit", None, None, None, None),
+        ] {
+            let parent = svc.store.create_session(None, "Parent".into(), backend, None, None,
+                Some("parent-model".into()), Some("medium".into())).unwrap();
+            let path = provision_session_canvas_dir(dir.path(), &parent.id).unwrap().join("report.canvas.tsx");
+            fs::write(path, "export default function Report() { return <h2/> }").unwrap();
+            let url = format!("{base}/api/sessions/{}/canvases/report/comments", parent.id);
+            let file = upload(&base, &parent.id, "sample.txt").await;
+            let parent = svc.store.get_session(&parent.id).unwrap().unwrap();
+            let body = json!({"anchor":{"tag":"h2"}, "mode":mode, "side_chat":true, "body":"Check", "revision":1,
+                "model":model, "effort":effort, "file_ids":[file["id"]]});
+            let ack: Value = client.post(&url).json(&body).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+            let req = tokio::time::timeout(Duration::from_secs(2), dispatched.recv()).await.unwrap().unwrap();
+            assert_eq!(req.carrier.backend, backend.as_str());
+            assert_eq!(json!(req.file_ids), body["file_ids"]);
+            assert_eq!(req.carrier.model.as_deref(), expected_model);
+            assert_eq!(req.carrier.effort.as_deref(), expected_effort);
+            assert_eq!(ack["thread"]["messages"][0].get("model"), body.get("model"));
+            assert_eq!(ack["thread"]["messages"][0].get("effort"), body.get("effort"));
+            client.delete(format!("{url}/{}", req.side_chat_id)).send().await.unwrap().error_for_status().unwrap();
+            assert_eq!(svc.store.get_session(&parent.id).unwrap().unwrap(), parent);
+        }
+    }
+
+    #[tokio::test]
+    async fn canvas_rejects_edits_without_parent_write_permission_before_saving() {
+        let (svc, dir, _) = test_env();
+        let base = spawn(router_with_state(svc.clone())).await;
+        for (backend, patch) in [
+            (Backend::Gemini, json!({"gemini_permission_mode":"default"})),
+            (Backend::Gemini, json!({"gemini_permission_mode":"plan"})),
+            (Backend::OpenCode, json!({"opencode_permission_mode":"plan"})),
+            (Backend::Gemini, json!({"permission_mode":"default"})),
+            (Backend::OpenCode, json!({"permission_mode":"plan"})),
+            (Backend::Codex, json!({"permission_mode":"read-only"})),
+        ] {
+            let parent = svc.store.create_session(None, "Parent".into(), backend, None, None, None, None).unwrap();
+            svc.store.patch_session(&parent.id, &patch).unwrap();
+            let path = provision_session_canvas_dir(dir.path(), &parent.id).unwrap().join("report.canvas.tsx");
+            fs::write(&path, "export default function Report() { return <h2/> }").unwrap();
+            let url = format!("{base}/api/sessions/{}/canvases/report/comments", parent.id);
+            let body = json!({"anchor":{"tag":"h2"}, "mode":"edit", "side_chat":true, "body":"Change", "revision":1});
+            assert_eq!(reqwest::Client::new().post(&url).json(&body).send().await.unwrap().status(), StatusCode::CONFLICT);
+            assert!(read_comments_sync(&path).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn canvas_comment_options_reject_invalid_input_before_persistence_or_dispatch() {
+        let (svc, dir, sid) = test_env();
+        let path = provision_session_canvas_dir(dir.path(), &sid).unwrap().join("report.canvas.tsx");
+        fs::write(&path, "export default function Report() { return <h2/> }").unwrap();
+        let other = svc.store.create_session(None, "Other".into(), Backend::Codex, None, None, None, None).unwrap();
+        let (send, mut dispatched) = tokio::sync::mpsc::unbounded_channel();
+        svc.side_chats.set_executor(Arc::new(move |_| {
+            send.send(()).unwrap();
+            Box::pin(async { unreachable!("invalid comments must not be dispatched") })
+        }));
+        let base = spawn(router_with_state(svc.clone()).merge(crate::files_api::router(svc.store.clone()))).await;
+        let client = reqwest::Client::new();
+        let url = format!("{base}/api/sessions/{sid}/canvases/report/comments");
+        let uploaded = upload(&base, &sid, "valid.txt").await;
+        let foreign = upload(&base, &other.id, "foreign.txt").await;
+        let missing = upload(&base, &sid, "gone.txt").await;
+        fs::remove_file(missing["path"].as_str().unwrap()).unwrap();
+        for opts in [
+            json!({"file_ids":[uploaded["id"], foreign["id"]]}), json!({"file_ids":[missing["id"]]}),
+            json!({"file_ids":["file_unknown"]}), json!({"file_ids":["../invalid"]}), json!({"file_ids":[1]}),
+            json!({"file_ids":null}), json!({"file_ids":vec![&uploaded["id"];21]}),
+            json!({"files":[{"path":uploaded["path"]}]}), json!({"body":" ", "file_ids":[]}),
+            json!({"model":false}), json!({"model":"--invalid"}), json!({"model":"invalid\nmodel"}),
+            json!({"model":"opus[1m]"}), json!({"model":"locked-model"}), json!({"effort":123}),
+            json!({"model":"other-model", "effort":"unsupported"}),
+            json!({"side_chat":false, "model":null}), json!({"side_chat":false, "file_ids":[uploaded["id"]]}),
+        ] {
+            let mut body = json!({"anchor":{"tag":"h2"}, "mode":"ask", "body":"Why?", "side_chat":true, "revision":1});
+            body.as_object_mut().unwrap().extend(opts.as_object().unwrap().clone());
+            assert_eq!(client.post(&url).json(&body).send().await.unwrap().status(), StatusCode::BAD_REQUEST, "{opts}");
+        }
+        assert!(read_comments_sync(&path).is_empty());
         assert!(dispatched.try_recv().is_err());
     }
 

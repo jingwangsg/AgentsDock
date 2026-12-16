@@ -168,8 +168,8 @@ Instance level:
 
 | Member | Default | Meaning |
 | --- | --- | --- |
-| `ask(question, history=..., edit=False, on_step=None)` | none | Answers one message and returns `{"answer", "context_note"}`. `context_note` is one line about the context the answer came from; the desktop shows it under the side chat's description. |
-| `lacks(history, edit=False)` | True when `history` is not empty | Whether the provider would answer the next message without these earlier exchanges. |
+| `ask(question, history=..., edit=False, on_step=None, file_ids=(), runtime=None)` | none | Answers one message and returns `{"answer", "context_note"}`. `context_note` is one line about the context the answer came from; the desktop shows it under the side chat's description. |
+| `lacks(history, edit=False, file_ids=(), runtime=None)` | True when `history` is not empty | Whether the provider would answer the next message without these earlier exchanges. |
 | `check(session)` | passes | Raises `SideQuestionError` when the carrier cannot go on for the chat as it is now. |
 | `close()` | does nothing | Ends the carrier: releases what it holds in the server. |
 
@@ -337,7 +337,7 @@ show, so a backend must not leave the list for a condition that passes.
 
 `available(...)` is read only by a Canvas comment, before the comment is
 accepted, and is about one chat and one message. When the answer is no, the
-comment starts a turn in the chat.
+comment starts a turn in the chat only if it has no per-message options.
 
 Claude's conditions that hold for the whole server, the Agent SDK transport
 among them, are in `available` and not in `usable`. The capability has always
@@ -352,14 +352,14 @@ raises.
 
 | | Codex | Claude | Cursor | Antigravity (Gemini chats) |
 | --- | --- | --- | --- | --- |
-| Answers with | a fork of the thread: saved for a stored side conversation, ephemeral otherwise | `/btw`; an edit request in a fork made by the print CLI | one CLI run on a copy of the session | one `agy acp` run on a copy of the conversation |
+| Answers with | a fork of the thread: saved for a stored side conversation, ephemeral otherwise | `/btw`; a print CLI fork for edits, attachments or a Canvas runtime override | one CLI run on a copy of the session | one `agy acp` run on a copy of the conversation |
 | `composer` | yes | yes | yes | yes |
 | `side_aware` | yes | yes | no | no |
 | Keeps the conversation | yes, the fork | no, replays `history` | no | no |
 | Steps | yes | no | yes, from `stream-json` (thinking, tool calls, interim messages) | yes, from ACP's tool calls |
 | `approvals` | yes | no | no | no |
 | Edit request | the chat's sandbox and approval policy | full-access chats only | the chat's permission mode | chats that edit without asking only (Full access, Accept edits) |
-| Environment of a question's process | without the chat's coordinates | none: `/btw` runs on the chat's connection | without the chat's coordinates | without the chat's coordinates |
+| Environment of a question's process | without the chat's coordinates | `/btw` runs on the chat's connection; a CLI fork runs without the chat's coordinates | without the chat's coordinates | without the chat's coordinates |
 | Environment of an edit request's process | without the chat's coordinates | the chat's | the chat's | the chat's |
 
 What keeps an Antigravity question from changing files is the CLI's Default
@@ -488,47 +488,97 @@ What runs at the same time:
 
 Per provider:
 
-- Codex: an ephemeral native fork for both kinds of comment, with the chat's
-  approval policy and sandbox. An approval that the chat's settings require
+- Codex: an ephemeral native fork for both kinds of comment. A custom chat
+  keeps the endpoint and credential revision it was created with, even after
+  changing or removing the default endpoint. Model discovery for that chat
+  uses `session_id`. A missing revision is an error, not a switch to the
+  ordinary account. Rust runs questions read-only. Edits use the chat's
+  approval policy and sandbox. On Python an approval that the chat's settings require
   appears among the chat's pending approvals and is answered there. The
   comment waits for it up to an hour; while an edit request waits, the Canvas's
   later edit requests wait behind it.
-- Claude: a question is a native side question, which has no tools. An edit
-  request runs in a side chat when the chat has full access, which is the
-  default. The Claude CLI then forks the session for one run with full access,
-  keeps the fork in memory and writes no transcript of it; the chat's process
-  and transcript are only read. In any other permission mode, or with a CLI
-  that cannot keep the fork in memory, the edit request starts a turn in the
-  chat.
+- Claude: a plain question uses `/btw`, which has no tools. A question with a
+  model or effort override needs a one-run CLI fork because `/btw` uses the
+  parent connection's settings. The fork has no tools unless the question
+  attaches files, in which case only `Read` is enabled. An edit request uses
+  a CLI fork only when the chat has full access. Both kinds of fork require
+  `--no-session-persistence`; they leave the parent transcript unchanged.
 - Cursor: a copy of the native session that the CLI resumes and that is
   deleted once its answer returns. A question's copy has no write tools. An
   edit request's copy has the chat's permissions. In a mode that needs
   approval, nobody can approve in the copy: the edit is not applied, and the
   reply says so if the CLI says so.
-- Antigravity (Gemini chats): a copy of the conversation that `agy acp`
-  resumes and that is deleted (`agy conversations clean`) once its answer
-  returns. A question reads and runs commands but edits no file, as described
-  under "The carriers today". An edit request runs in a side chat only when
-  the chat edits without asking (Full access, the default, or Accept edits);
-  in the Default and Plan modes an edit asks, which a side run can only
-  decline, so the edit request starts a turn in the chat.
+- Antigravity (Gemini chats): `agy acp` resumes a temporary conversation
+  copy. Questions can read and run commands as described under "The carriers
+  today". Edits require Full access or Accept edits. Accept edits still
+  declines requests that require separate approval. The copy uses the chat's
+  upload directory and the selected model's supported thinking levels.
+- OpenCode (Canvas only): export the native parent, verify its ID and working
+  directory, and import it into a private temporary database. Run `--fork`
+  there with the message's model, variant and `--file` attachments. The CLI
+  must support `OPENCODE_DB` and report the requested database via `db path`.
+  The temporary database is removed even if cancellation precedes the first
+  stream event. Ask allows read tools and grants access to the chat's Canvas
+  directory outside the workspace. Plan cannot edit. Full access includes the
+  Canvas directory; OpenCode settings preserves the operator's native policy.
 
-The side chat store hands a comment to its side chat as text only, so the
-comment's mode is read from the first line of its prompt. The server builds
-that line; the lines after it hold the element's HTML as the client sent it.
+Python reads the edit target from the server-built first line before adding
+history and attachments. Rust passes the mode and resolved Canvas file to the
+carrier separately. Neither takes a file path from the selected element's HTML.
 
 The server announces each change of a thread with a `canvas_comments_updated`
-packet on the chat's stream, including the end of an answer. The desktop
-coalesces notices and reads the threads again. It shows the latest action
-while the reply runs; the full list and tool outputs expand independently.
-When an edit ends it checks the Canvas revision and reloads a changed file.
-The mobile app reads the threads only.
+packet on the chat's stream, including the end of an answer. Desktop and
+mobile coalesce notices and read the threads again. Both show the latest
+action while the reply runs; the full list and tool outputs expand
+independently. When an edit ends they check the Canvas revision and reload
+a changed file.
 
-A comment starts a turn in the chat when the client does not send
-`side_chat`, the chat has no native conversation yet, the backend is
-OpenCode, Claude cannot take the comment as a side question (print transport,
-or a comment above the side question limit), or, for an edit request, the
-Claude conditions above are not met.
+On Python a plain comment can start a turn in the chat when the client does
+not send `side_chat`, the chat has no native conversation yet, Claude cannot
+take the comment as a side question, or Claude or Antigravity cannot edit
+without approval. A Plan-mode OpenCode edit is rejected.
+
+### Per-message options for Ask and Edit
+
+`GET /api/health` advertises `capabilities.canvas_v1.comment_options: true`.
+Both clients use the main composer's model list for the current backend,
+including its locked choices. New comments and follow-ups each start with
+the chat's selection and no attachments. Against an older server, clients
+still send text but do not offer options that the server would ignore.
+
+With `side_chat: true`, both `POST /api/sessions/{session}/canvases/{name}/comments`
+and `POST /api/sessions/{session}/canvases/{name}/comments/{thread}/messages`
+accept these optional fields:
+
+- `model: string | null` selects an unlocked model from the parent backend's
+  normal picker. A custom Codex endpoint keeps its binding and normal manual
+  model ID rules. Omit the key to inherit the parent selection; `null` or an
+  empty string selects the server default, even if the parent has an explicit model.
+- `effort: string | null` selects a supported level. When changing models,
+  send the main picker's `runtimeEffortAfterModelChange` result. An omitted
+  effort inherits the parent's setting only if the model selection is unchanged.
+  Otherwise it defaults, as does an explicit `null` or empty string.
+- `file_ids: string[]` names up to 20 existing uploads from this session,
+  before deduplication. First occurrence wins. `body` may be empty or omitted
+  with at least one attachment. Send IDs only, never paths or file records.
+
+The create, reply and list responses preserve the supplied selections on each
+message (empty selections become `null`). A supplied `file_ids` is saved in
+deduplicated order with `files`, a snapshot of `id`, `filename`, `size`,
+`content_type` and `created_at` only. The carrier receives the resolved
+runtime for this message and the validated attachment IDs. File delivery
+uses the side-chat mechanism below; later exchanges include the earlier
+filenames, not the files themselves. The uploads belong to the session, but
+are not attached to a parent turn, another thread or the next message.
+
+Invalid selections, malformed IDs, client-provided file records or paths,
+and options without `side_chat: true` return 400. Missing and foreign uploads
+return 404 in Python and 400 in Rust. An option-bearing comment never falls
+back to a main turn. Python returns 409 before admission when the native
+conversation, mode or permissions do not support the request. Rust rejects
+read-only edits before storing a message and checks the binding, edit
+permission and uploads again after waiting for the Canvas lock. A failure
+after admission appears in the stored reply.
 
 ## Attachments, rewind, and attaching side messages to main chat
 

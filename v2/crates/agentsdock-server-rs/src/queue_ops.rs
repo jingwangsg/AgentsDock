@@ -1118,7 +1118,7 @@ impl QueueCoordinator {
             let hook_opt = self.steer_hook.lock().clone();
             let codex_turn = if sess.backend == Backend::Codex && item.purpose.is_none()
                 && item.skill_selection.is_none() && !item.prompt.trim_start().starts_with('/') {
-                crate::codex_app_server::active_codex_manager().and_then(|manager| {
+                crate::codex_app_server::active_codex_manager_for(&self.store, &sess).and_then(|manager| {
                     let thread = sess.provider_session_id.as_deref()?;
                     let (owner, run, turn) = manager.active_bound_turn(&self.store, thread)?;
                     if owner != session_id { return None; }

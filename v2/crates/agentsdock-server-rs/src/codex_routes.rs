@@ -3,6 +3,7 @@
 //! FastAPI JSON `{"detail": ...}` on errors (`D-02`).
 
 use crate::codex_app_server::{active_codex_manager, CodexAppServerSupervisor, PendingInteractionRegistry};
+use crate::codex_provider::{self, valid_model, validate_provider_url, CustomProvider};
 use crate::gemini_history::build_fork_memory;
 use crate::store::ServerStore;
 use agentsdock_proto::{Backend, Event, GoalState, Session};
@@ -13,7 +14,6 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -21,24 +21,30 @@ use std::time::Duration;
 use uuid::Uuid;
 
 const CODEX_SETTINGS_REL: &str = "admin/codex-settings.json";
-const CODEX_PROVIDER_REL: &str = "admin/codex-provider/config.json";
 const CODEX_GOAL_STATUSES: &[&str] = &["active", "paused", "blocked", "usageLimited", "budgetLimited", "complete"];
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct CodexAdminSettings { #[serde(default)] goals_enabled: bool, #[serde(default)] max_concurrent_threads_per_session: Option<u32>, #[serde(default)] updated_at: Option<String> }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct StoredCustomProvider { credential_id: String, base_url: String, model: Option<String>, api_key: String, #[serde(default)] discovered_models: Vec<serde_json::Value>, #[serde(default)] compatibility: HashMap<String, String>, updated_at: String }
-
 #[derive(Clone)]
-struct CodexRouteState { store: Arc<ServerStore>, state_dir: PathBuf, supervisor: Option<Arc<CodexAppServerSupervisor>>, use_global_supervisor: bool, interactions: Arc<PendingInteractionRegistry>, http_client: reqwest::Client }
+struct CodexRouteState {
+    store: Arc<ServerStore>, state_dir: PathBuf, supervisor: Option<Arc<CodexAppServerSupervisor>>,
+    use_global_supervisor: bool, interactions: Arc<PendingInteractionRegistry>, http_client: reqwest::Client,
+    provider_updates: Arc<parking_lot::Mutex<()>>,
+}
 
 impl CodexRouteState {
     fn supervisor(&self) -> Option<Arc<CodexAppServerSupervisor>> {
         self.supervisor.clone().or_else(|| self.use_global_supervisor.then(active_codex_manager).flatten())
     }
+    fn session_supervisor(&self, session: &Session) -> Option<Arc<CodexAppServerSupervisor>> {
+        if session.codex_provider.as_deref() == Some("custom") {
+            return crate::codex_app_server::active_codex_manager_for(&self.store, session);
+        }
+        self.supervisor()
+    }
     fn settings_path(&self) -> PathBuf { self.state_dir.join(CODEX_SETTINGS_REL) }
-    fn provider_path(&self) -> PathBuf { self.state_dir.join(CODEX_PROVIDER_REL) }
+    fn provider_path(&self) -> PathBuf { self.state_dir.join(codex_provider::DIR).join("config.json") }
 
     fn read_settings(&self) -> CodexAdminSettings {
         std::fs::read_to_string(self.settings_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
@@ -50,20 +56,31 @@ impl CodexRouteState {
         write_private_atomic(&p, serde_json::to_string_pretty(s).map_err(|e| e.to_string())?.as_bytes()).map_err(|e| e.to_string())
     }
 
-    fn read_provider(&self) -> Option<StoredCustomProvider> {
-        std::fs::read_to_string(self.provider_path()).ok().and_then(|s| serde_json::from_str(&s).ok())
+    fn read_provider(&self, id: Option<&str>) -> Option<CustomProvider> {
+        match id {
+            Some(id) => CustomProvider::for_session(&self.state_dir, &self.store.get_session(id).ok()??).ok()?,
+            None => CustomProvider::current(&self.state_dir),
+        }
     }
 
-    fn write_provider(&self, p: &StoredCustomProvider) -> Result<(), String> {
-        let path = self.provider_path();
-        if let Some(parent) = path.parent() { std::fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
-        write_private_atomic(&path, serde_json::to_string_pretty(p).map_err(|e| e.to_string())?.as_bytes()).map_err(|e| e.to_string())
+    fn update_provider_models(&self, session_id: Option<&str>, revision: &str, update: impl FnOnce(&mut CustomProvider))
+        -> Result<serde_json::Value, Response>
+    {
+        // Discovery and compatibility probes overlap. Merge their results into the latest revision
+        // after the network call, without resurrecting a reset endpoint or overwriting a new one.
+        let _guard = self.provider_updates.lock();
+        let mut provider = self.read_provider(session_id).filter(|p| p.credential_id == revision)
+            .ok_or_else(|| json_err(StatusCode::CONFLICT, "The saved endpoint changed. Refresh before checking this model."))?;
+        update(&mut provider);
+        let catalog = provider.catalog();
+        provider.save_revision(&self.state_dir)
+            .and_then(|_| self.store.refresh_codex_catalog(revision, &catalog))
+            .map_err(|_| json_err(StatusCode::SERVICE_UNAVAILABLE, "Could not save the model catalog."))?;
+        Ok(catalog)
     }
-
-    fn delete_provider(&self) { let _ = std::fs::remove_file(self.provider_path()); }
 
     fn public_provider_status(&self) -> serde_json::Value {
-        match self.read_provider() {
+        match self.read_provider(None) {
             Some(p) => serde_json::json!({
                 "available": true, "configured": true, "wire_api": "responses",
                 "credential_id": p.credential_id, "base_url": p.base_url,
@@ -79,7 +96,7 @@ impl CodexRouteState {
     }
 }
 
-fn write_private_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_file_name(format!(".{}.tmp", Uuid::new_v4().simple()));
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
@@ -193,7 +210,7 @@ pub(crate) async fn set_native_goal(
 
 fn build_runtime_snapshot(st: &CodexRouteState, sess: &Session) -> serde_json::Value {
     let settings = st.read_settings();
-    let mgr = st.supervisor();
+    let mgr = st.session_supervisor(sess);
     let thread_id = sess.provider_session_id.clone().unwrap_or_default();
     let loaded = !thread_id.is_empty() && mgr.as_ref().map(|m| m.is_thread_loaded(&thread_id)).unwrap_or(false);
     let mut pending = st.interactions.list_for_session(&sess.id);
@@ -243,7 +260,7 @@ async fn post_load(State(st): State<CodexRouteState>, headers: HeaderMap, AxumPa
     if let Err(r) = check_session_auth(&st.store, &headers) { return r; }
     let sess = match require_codex_session(&st.store, &id) { Ok(s) => s, Err(r) => return r };
     if sess.running { return json_err(StatusCode::CONFLICT, "wait for the active Codex turn to finish"); }
-    if let (Some(tid), Some(mgr)) = (sess.provider_session_id.as_deref().filter(|s| !s.is_empty()), st.supervisor()) {
+    if let (Some(tid), Some(mgr)) = (sess.provider_session_id.as_deref().filter(|s| !s.is_empty()), st.session_supervisor(&sess)) {
         mgr.attach_store(st.store.clone());
         mgr.set_interactive(true);
         let policy = crate::codex_app_server::resolve_codex_policy(&sess, crate::codex_app_server::CODEX_DEFAULT_SANDBOX_MODE);
@@ -265,7 +282,7 @@ async fn post_compact(State(st): State<CodexRouteState>, headers: HeaderMap, Axu
     if let Err(r) = check_session_auth(&st.store, &headers) { return r; }
     let sess = match require_codex_session(&st.store, &id) { Ok(s) => s, Err(r) => return r };
     let Some(tid) = sess.provider_session_id.as_deref().filter(|s| !s.is_empty()) else { return json_err(StatusCode::CONFLICT, "Codex thread has not been started yet"); };
-    if let Some(mgr) = st.supervisor() { if let Err(e) = mgr.compact_thread(tid).await { return json_err(StatusCode::BAD_GATEWAY, e.to_string()); } }
+    if let Some(mgr) = st.session_supervisor(&sess) { if let Err(e) = mgr.compact_thread(tid).await { return json_err(StatusCode::BAD_GATEWAY, e.to_string()); } }
     let op_id = format!("codexop_{}", &Uuid::new_v4().simple().to_string()[..16]);
     let mut ev = Event { event_type: "codex_compaction_started".into(), run_id: Some(op_id.clone()), backend: Some(Backend::Codex), message: Some("Codex started compacting this thread's context.".into()), ..Default::default() };
     ev.extra.insert("operation_id".into(), serde_json::json!(op_id));
@@ -283,7 +300,7 @@ async fn post_rollback(State(st): State<CodexRouteState>, headers: HeaderMap, Ax
     let sess = match require_codex_session(&st.store, &id) { Ok(s) => s, Err(r) => return r };
     if !req.confirmed { return json_err(StatusCode::BAD_REQUEST, "thread/rollback permanently removes provider context and requires explicit confirmed=true"); }
     let Some(tid) = sess.provider_session_id.as_deref().filter(|s| !s.is_empty()) else { return json_err(StatusCode::CONFLICT, "Codex thread has not been started yet"); };
-    let thread = if let Some(mgr) = st.supervisor() {
+    let thread = if let Some(mgr) = st.session_supervisor(&sess) {
         match mgr.rollback_thread(tid, req.num_turns).await { Ok(v) => v, Err(e) => return json_err(StatusCode::BAD_GATEWAY, e.to_string()) }
     } else { serde_json::json!({ "id": tid }) };
     let mut ev = Event { event_type: "codex_rollback".into(), backend: Some(Backend::Codex), message: Some(format!("Codex provider context rolled back {} turn(s).", req.num_turns)), ..Default::default() };
@@ -307,7 +324,7 @@ async fn post_rotate(State(st): State<CodexRouteState>, headers: HeaderMap, Axum
         snap["rotated_thread_id"] = serde_json::Value::Null;
         return (StatusCode::OK, Json(snap)).into_response();
     };
-    if let Some(mgr) = st.supervisor() { let _ = mgr.unsubscribe_thread(&old_tid).await; }
+    if let Some(mgr) = st.session_supervisor(&sess) { let _ = mgr.unsubscribe_thread(&old_tid).await; }
     let summary = if req.summary { st.store.load_events_page(&id, 0, None, 1000).ok().map(|e| build_fork_memory(&sess, &e, req.reason.as_deref(), None)).unwrap_or_default() } else { String::new() };
     let mut ev = Event { event_type: "codex_thread_rotated".into(), backend: Some(Backend::Codex), message: Some(if summary.is_empty() { "Rotated Codex thread." } else { "Rotated Codex thread with handoff summary." }.into()), ..Default::default() };
     ev.extra.insert("rotated_thread_id".into(), serde_json::json!(old_tid));
@@ -327,7 +344,7 @@ async fn post_review(State(st): State<CodexRouteState>, headers: HeaderMap, Axum
     let sess = match require_codex_session(&st.store, &id) { Ok(s) => s, Err(r) => return r };
     if req.delivery != "inline" { return json_err(StatusCode::NOT_IMPLEMENTED, "Detached review requires a mapped child chat; use inline review for now"); }
     let Some(tid) = sess.provider_session_id.as_deref().filter(|s| !s.is_empty()) else { return json_err(StatusCode::CONFLICT, "Codex thread has not been started yet"); };
-    let turn_id = if let Some(mgr) = st.supervisor() {
+    let turn_id = if let Some(mgr) = st.session_supervisor(&sess) {
         match mgr.request("thread/review/start", serde_json::json!({ "threadId": tid, "target": req.target, "delivery": req.delivery })).await {
             Ok(v) => v.pointer("/turn/id").and_then(|x| x.as_str()).map(ToString::to_string),
             Err(e) => return json_err(StatusCode::BAD_GATEWAY, e.to_string()),
@@ -348,7 +365,7 @@ async fn post_shell(State(st): State<CodexRouteState>, headers: HeaderMap, AxumP
     let sess = match require_codex_session(&st.store, &id) { Ok(s) => s, Err(r) => return r };
     if !req.confirmed { return json_err(StatusCode::BAD_REQUEST, "thread/shellCommand is unsandboxed and requires explicit confirmed=true"); }
     let Some(tid) = sess.provider_session_id.as_deref().filter(|s| !s.is_empty()) else { return json_err(StatusCode::CONFLICT, "Codex thread has not been started yet"); };
-    if let Some(mgr) = st.supervisor() {
+    if let Some(mgr) = st.session_supervisor(&sess) {
         if let Err(e) = mgr.request("thread/shellCommand", serde_json::json!({ "threadId": tid, "command": req.command })).await { return json_err(StatusCode::BAD_GATEWAY, e.to_string()); }
     }
     let op_id = format!("codexop_{}", &Uuid::new_v4().simple().to_string()[..16]);
@@ -363,7 +380,7 @@ async fn post_kill_writers(State(st): State<CodexRouteState>, headers: HeaderMap
     if let Err(r) = check_session_auth(&st.store, &headers) { return r; }
     let sess = match require_codex_session(&st.store, &id) { Ok(s) => s, Err(r) => return r };
     let tid = sess.provider_session_id.clone().filter(|s| !s.is_empty());
-    let released = match (&tid, st.supervisor()) {
+    let released = match (&tid, st.session_supervisor(&sess)) {
         (Some(t), Some(mgr)) if mgr.is_thread_loaded(t) => mgr.unsubscribe_thread(t).await.is_ok(),
         _ => false,
     };
@@ -373,7 +390,7 @@ async fn post_kill_writers(State(st): State<CodexRouteState>, headers: HeaderMap
 async fn get_bg_terminals(State(st): State<CodexRouteState>, headers: HeaderMap, AxumPath(id): AxumPath<String>) -> Response {
     if let Err(r) = check_session_auth(&st.store, &headers) { return r; }
     let sess = match require_codex_session(&st.store, &id) { Ok(s) => s, Err(r) => return r };
-    if let (Some(tid), Some(mgr)) = (sess.provider_session_id.as_deref().filter(|s| !s.is_empty()), st.supervisor()) {
+    if let (Some(tid), Some(mgr)) = (sess.provider_session_id.as_deref().filter(|s| !s.is_empty()), st.session_supervisor(&sess)) {
         return match mgr.request("thread/backgroundTerminals/list", serde_json::json!({ "threadId": tid })).await {
             Ok(v) => (StatusCode::OK, Json(serde_json::json!({ "supported": true, "terminals": v.get("terminals").cloned().unwrap_or_else(|| serde_json::json!([])) }))).into_response(),
             Err(e) if e.code == -32600 || e.code == -32601 => (StatusCode::OK, Json(serde_json::json!({ "supported": false, "terminals": [] }))).into_response(),
@@ -393,7 +410,7 @@ async fn post_bg_terminate(State(st): State<CodexRouteState>, headers: HeaderMap
     let sess = match require_codex_session(&st.store, &id) { Ok(s) => s, Err(r) => return r };
     if !req.confirmed { return json_err(StatusCode::BAD_REQUEST, "thread/backgroundTerminals/terminate stops a running process and requires explicit confirmed=true"); }
     let tid = sess.provider_session_id.as_deref().unwrap_or("");
-    let terminated = match st.supervisor() {
+    let terminated = match st.session_supervisor(&sess) {
         Some(mgr) => mgr.request("thread/backgroundTerminals/terminate", serde_json::json!({ "threadId": tid, "processId": req.process_id })).await.map(|v| v.get("terminated").and_then(|x| x.as_bool()).unwrap_or(true)).unwrap_or(false),
         None => false,
     };
@@ -404,7 +421,7 @@ async fn post_bg_clean(State(st): State<CodexRouteState>, headers: HeaderMap, Ax
     if let Err(r) = check_session_auth(&st.store, &headers) { return r; }
     let sess = match require_codex_session(&st.store, &id) { Ok(s) => s, Err(r) => return r };
     if !req.confirmed { return json_err(StatusCode::BAD_REQUEST, "thread/backgroundTerminals/clean stops every running background terminal and requires explicit confirmed=true"); }
-    if let (Some(tid), Some(mgr)) = (sess.provider_session_id.as_deref().filter(|s| !s.is_empty()), st.supervisor()) {
+    if let (Some(tid), Some(mgr)) = (sess.provider_session_id.as_deref().filter(|s| !s.is_empty()), st.session_supervisor(&sess)) {
         if let Err(e) = mgr.request("thread/backgroundTerminals/clean", serde_json::json!({ "threadId": tid })).await { return json_err(StatusCode::BAD_GATEWAY, e.to_string()); }
     }
     (StatusCode::OK, Json(serde_json::json!({ "cleaned": true }))).into_response()
@@ -420,7 +437,7 @@ async fn delete_bg_all(State(st): State<CodexRouteState>, headers: HeaderMap, Ax
 async fn get_permission_profiles(State(st): State<CodexRouteState>, headers: HeaderMap, AxumPath(id): AxumPath<String>) -> Response {
     if let Err(r) = check_session_auth(&st.store, &headers) { return r; }
     let sess = match require_codex_session(&st.store, &id) { Ok(s) => s, Err(r) => return r };
-    if let Some(mgr) = st.supervisor() {
+    if let Some(mgr) = st.session_supervisor(&sess) {
         if let Ok(v) = mgr.request("permissionProfiles/list", serde_json::json!({ "cwd": sess.cwd.unwrap_or_else(|| "/tmp".into()) })).await {
             return (StatusCode::OK, Json(serde_json::json!({ "profiles": v.get("profiles").cloned().unwrap_or_else(|| serde_json::json!([])) }))).into_response();
         }
@@ -489,9 +506,9 @@ async fn mutate_goal(st: CodexRouteState, id: String, req: Option<CodexGoalReq>)
     if native_tid.is_some() && native_tid != tid.as_deref() {
         return Err(conflict("The Codex thread changed. Reopen this chat before editing the goal."));
     }
-    let manager = || match st.supervisor() {
+    let manager = || match st.session_supervisor(&sess) {
         Some(mgr) => Ok(mgr),
-        None if st.use_global_supervisor => crate::providers::codex_manager(&sess).map_err(failure),
+        None if st.use_global_supervisor => crate::providers::codex_manager(&st.store, &sess).map_err(failure),
         None => Err(conflict("No Codex app-server available.")),
     };
     let Some(req) = req else {
@@ -566,13 +583,14 @@ struct InteractionResolveReq { response: serde_json::Value }
 
 async fn post_resolve_interaction(State(st): State<CodexRouteState>, headers: HeaderMap, AxumPath((id, iid)): AxumPath<(String, String)>, Json(req): Json<InteractionResolveReq>) -> Response {
     if let Err(r) = check_session_auth(&st.store, &headers) { return r; }
-    if let Err(r) = require_codex_session(&st.store, &id) { return r; }
+    let sess = match require_codex_session(&st.store, &id) { Ok(s) => s, Err(r) => return r };
+    let manager = st.session_supervisor(&sess);
     let resolved = st.interactions.resolve(&id, &iid, &req.response)
-        .or_else(|_| match st.supervisor() { Some(m) => m.interactions.resolve(&id, &iid, &req.response), None => Err(anyhow::anyhow!("interaction not found")) });
+        .or_else(|_| match &manager { Some(m) => m.interactions.resolve(&id, &iid, &req.response), None => Err(anyhow::anyhow!("interaction not found")) });
     match resolved {
         Ok(interaction) => {
             let remaining = st.interactions.pending_count_for_session(&id)
-                + st.supervisor().map(|m| m.interactions.pending_count_for_session(&id)).unwrap_or(0);
+                + manager.map(|m| m.interactions.pending_count_for_session(&id)).unwrap_or(0);
             let _ = st.store.set_codex_pending_interactions(&id, remaining);
             let mut ev = Event { event_type: "codex_interaction_resolved".into(), backend: Some(Backend::Codex), ..Default::default() };
             ev.extra.insert("interaction_id".into(), serde_json::json!(interaction.interaction_id));
@@ -658,14 +676,6 @@ async fn post_admin_auth_api_key(State(st): State<CodexRouteState>, headers: Hea
 #[derive(Deserialize)]
 struct ProviderPutReq { base_url: String, api_key: String, #[serde(default)] model: Option<String> }
 
-fn validate_provider_url(raw: &str) -> Result<String, &'static str> {
-    let u = raw.trim().trim_end_matches('/');
-    if !(u.starts_with("http://") || u.starts_with("https://")) || u.len() > 2048 || u.chars().any(char::is_whitespace) {
-        return Err("Provide a valid http:// or https:// base_url.");
-    }
-    Ok(u.to_string())
-}
-
 async fn get_admin_provider(State(st): State<CodexRouteState>, headers: HeaderMap) -> Response {
     if let Err(r) = require_native_admin(&st.store, &headers) { return r; }
     (StatusCode::OK, [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))], Json(st.public_provider_status())).into_response()
@@ -678,52 +688,70 @@ async fn put_admin_provider(State(st): State<CodexRouteState>, headers: HeaderMa
     if key.is_empty() || key.len() > 4096 || key.bytes().any(|b| !(0x21..=0x7e).contains(&b)) {
         return json_err(StatusCode::BAD_REQUEST, "API key must contain 1 to 4096 printable characters without whitespace.");
     }
-    let cred_id = hex::encode(Sha256::digest(format!("{base_url}\0{key}").as_bytes()))[..32].to_string();
-    let saved = StoredCustomProvider {
-        credential_id: cred_id, base_url, model: req.model.map(|m| m.trim().to_string()).filter(|m| !m.is_empty()),
-        api_key: key.to_string(), discovered_models: Vec::new(), compatibility: HashMap::new(), updated_at: Utc::now().to_rfc3339(),
+    let model = req.model.map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
+    if model.as_deref().is_some_and(|m| !valid_model(m)) { return json_err(StatusCode::BAD_REQUEST, "Invalid model ID."); }
+    let saved = CustomProvider {
+        credential_id: Uuid::new_v4().simple().to_string(), base_url, model,
+        api_key: key.to_string(), updated_at: Utc::now().to_rfc3339(), ..Default::default()
     };
-    if let Err(e) = st.write_provider(&saved) { return json_err(StatusCode::SERVICE_UNAVAILABLE, e); }
+    let pointer = serde_json::json!({"credential_id":saved.credential_id});
+    if saved.save_revision(&st.state_dir).is_err() || write_private_atomic(&st.provider_path(), pointer.to_string().as_bytes()).is_err() {
+        return json_err(StatusCode::SERVICE_UNAVAILABLE, "Could not save the custom endpoint.");
+    }
     (StatusCode::OK, [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))], Json(st.public_provider_status())).into_response()
 }
 
 async fn delete_admin_provider(State(st): State<CodexRouteState>, headers: HeaderMap) -> Response {
     if let Err(r) = require_native_admin(&st.store, &headers) { return r; }
-    st.delete_provider();
+    if let Err(e) = std::fs::remove_file(st.provider_path()) {
+        if e.kind() != std::io::ErrorKind::NotFound { return json_err(StatusCode::SERVICE_UNAVAILABLE, "Could not reset the custom endpoint."); }
+    }
     (StatusCode::OK, [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))], Json(st.public_provider_status())).into_response()
 }
 
-fn default_codex_efforts() -> serde_json::Value {
-    serde_json::json!([
-        { "value": "low", "label": "Low" },
-        { "value": "medium", "label": "Medium" },
-        { "value": "high", "label": "High" },
-    ])
+async fn fetch_endpoint_models(client: &reqwest::Client, base_url: &str, api_key: &str) -> Result<Vec<serde_json::Value>, serde_json::Value> {
+    let failure = |status: &str| serde_json::json!({ "ok": false, "status": status, "models": [], "efforts": [],
+        "model_efforts": {}, "default_model": null, "default_effort": null });
+    match client.get(format!("{}/models", base_url.trim_end_matches('/'))).header(header::AUTHORIZATION, format!("Bearer {api_key}")).timeout(Duration::from_secs(10)).send().await {
+        Ok(r) if r.status().is_success() => {
+            #[derive(Deserialize)]
+            struct ModelList { data: Vec<serde_json::Value> }
+            r.json::<ModelList>().await.map(|list| list.data).map_err(|_| failure("failed"))
+        }
+        Ok(r) => {
+            let mut error = failure(if matches!(r.status().as_u16(), 401 | 403) { "authentication_failed" } else { "failed" });
+            error["http_status"] = serde_json::json!(r.status().as_u16());
+            Err(error)
+        }
+        Err(_) => Err(failure("connection_failed")),
+    }
 }
 
 async fn discover_endpoint_models(client: &reqwest::Client, base_url: &str, api_key: &str) -> serde_json::Value {
-    let efforts = default_codex_efforts();
-    match client.get(format!("{}/models", base_url.trim_end_matches('/'))).header(header::AUTHORIZATION, format!("Bearer {api_key}")).timeout(Duration::from_secs(10)).send().await {
-        Ok(r) if r.status().is_success() => {
-            let models: Vec<serde_json::Value> = r.json::<serde_json::Value>().await.ok()
-                .and_then(|v| v.get("data").and_then(|d| d.as_array()).cloned()).unwrap_or_default().into_iter()
-                .filter_map(|row| row.get("id").and_then(|x| x.as_str()).map(|id| serde_json::json!({ "value": id, "label": id, "id": id }))).collect();
-            let default_model = models.first().and_then(|m| m.get("value")).and_then(|v| v.as_str()).map(ToString::to_string);
-            serde_json::json!({ "ok": true, "models": models, "efforts": efforts, "model_efforts": {}, "default_model": default_model, "default_effort": null })
-        }
-        Ok(r) => serde_json::json!({ "ok": false, "http_status": r.status().as_u16(), "status": if matches!(r.status().as_u16(), 401 | 403) { "authentication_failed" } else { "failed" }, "models": [], "efforts": efforts, "model_efforts": {}, "default_model": null, "default_effort": null }),
-        Err(_) => serde_json::json!({ "ok": false, "status": "connection_failed", "models": [], "efforts": efforts, "model_efforts": {}, "default_model": null, "default_effort": null }),
-    }
+    let rows = match fetch_endpoint_models(client, base_url, api_key).await {
+        Ok(rows) => rows,
+        Err(error) => return error,
+    };
+    let mut draft = CustomProvider::default();
+    codex_provider::set_discovered_models(&mut draft, &rows);
+    let mut result = draft.catalog();
+    result.as_object_mut().unwrap().retain(|key, _| matches!(key.as_str(),
+        "models" | "model_capabilities" | "model_efforts" | "default_model" | "efforts" | "default_effort"));
+    result["ok"] = serde_json::json!(true);
+    result
 }
 
-async fn get_admin_provider_models(State(st): State<CodexRouteState>, headers: HeaderMap, _q: Query<HashMap<String, String>>) -> Response {
+async fn get_admin_provider_models(State(st): State<CodexRouteState>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
     if let Err(r) = require_native_admin(&st.store, &headers) { return r; }
-    let Some(mut saved) = st.read_provider() else { return json_err(StatusCode::CONFLICT, "Save a custom endpoint before refreshing its models."); };
-    let res = discover_endpoint_models(&st.http_client, &saved.base_url, &saved.api_key).await;
-    if res.get("ok") == Some(&serde_json::json!(true)) {
-        saved.discovered_models = res.get("models").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-        let _ = st.write_provider(&saved);
-    }
+    let session_id = q.get("session_id").map(String::as_str);
+    let Some(saved) = st.read_provider(session_id) else { return json_err(StatusCode::CONFLICT, "Save a custom endpoint before refreshing its models."); };
+    let res = match fetch_endpoint_models(&st.http_client, &saved.base_url, &saved.api_key).await {
+        Ok(rows) => match st.update_provider_models(session_id, &saved.credential_id, |p| codex_provider::set_discovered_models(p, &rows)) {
+            Ok(mut catalog) => { catalog["ok"] = serde_json::json!(true); catalog }
+            Err(r) => return r,
+        },
+        Err(error) => error,
+    };
     (StatusCode::OK, [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))], Json(res)).into_response()
 }
 
@@ -734,19 +762,22 @@ async fn post_admin_provider_models(State(st): State<CodexRouteState>, headers: 
 }
 
 #[derive(Deserialize)]
-struct ProviderTestReq { #[serde(default)] base_url: Option<String>, #[serde(default)] api_key: Option<String>, #[serde(default)] model: Option<String>, #[serde(default)] credential_id: Option<String> }
+struct ProviderTestReq { base_url: Option<String>, api_key: Option<String>, model: Option<String>, credential_id: Option<String>, session_id: Option<String> }
 
 async fn post_admin_provider_test(State(st): State<CodexRouteState>, headers: HeaderMap, Json(req): Json<ProviderTestReq>) -> Response {
     if let Err(r) = require_native_admin(&st.store, &headers) { return r; }
+    let mut selection = None;
     let (base_url, api_key, model) = match (req.base_url, req.api_key) {
         (Some(u), Some(k)) => match validate_provider_url(&u) { Ok(bu) => (bu, k.trim().to_string(), req.model), Err(m) => return json_err(StatusCode::BAD_REQUEST, m) },
-        _ => {
-            let Some(saved) = st.read_provider() else { return json_err(StatusCode::CONFLICT, "Save a custom endpoint before checking a model."); };
+        (None, None) => {
+            let Some(saved) = st.read_provider(req.session_id.as_deref()) else { return json_err(StatusCode::CONFLICT, "Save a custom endpoint before checking a model."); };
             if req.credential_id.as_deref().map(|cid| cid != saved.credential_id).unwrap_or(false) {
                 return json_err(StatusCode::CONFLICT, "The saved endpoint changed. Refresh before checking this model.");
             }
+            selection = Some(saved.credential_id);
             (saved.base_url, saved.api_key, req.model.or(saved.model))
         }
+        _ => return json_err(StatusCode::BAD_REQUEST, "Provide the endpoint and a fresh provider API key."),
     };
     let Some(model_id) = model.filter(|m| !m.trim().is_empty()) else {
         let mut discovered = discover_endpoint_models(&st.http_client, &base_url, &api_key).await;
@@ -756,6 +787,7 @@ async fn post_admin_provider_test(State(st): State<CodexRouteState>, headers: He
         }
         return (StatusCode::OK, [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))], Json(discovered)).into_response();
     };
+    if !valid_model(&model_id) { return json_err(StatusCode::BAD_REQUEST, "Invalid model ID."); }
     let resp = st.http_client.post(format!("{}/responses", base_url.trim_end_matches('/')))
         .header(header::AUTHORIZATION, format!("Bearer {api_key}")).timeout(Duration::from_secs(15))
         .json(&serde_json::json!({ "model": model_id, "input": "ping", "max_output_tokens": 16 })).send().await;
@@ -767,8 +799,10 @@ async fn post_admin_provider_test(State(st): State<CodexRouteState>, headers: He
         Ok(_) => (false, "failed", "unverified"),
         Err(_) => (false, "connection_failed", "unverified"),
     };
-    if let Some(mut saved) = st.read_provider() {
-        if saved.base_url == base_url { saved.compatibility.insert(model_id.clone(), compat.to_string()); let _ = st.write_provider(&saved); }
+    if let Some(revision) = selection {
+        if let Err(r) = st.update_provider_models(req.session_id.as_deref(), &revision, |p| {
+            p.compatibility.insert(model_id.clone(), compat.to_string());
+        }) { return r; }
     }
     (StatusCode::OK, [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))], Json(serde_json::json!({ "ok": ok, "status": status_str, "model": model_id, "compatibility": compat }))).into_response()
 }
@@ -835,6 +869,7 @@ async fn post_provider_tools_mcp(State(st): State<CodexRouteState>, headers: Hea
             // provider and the exact native turn bound to this live run can use its helper lease.
             let native = if mcp_header_ok && run_id.is_empty() && proof.is_empty() {
                 st.supervisor().and_then(|m| m.active_goal_turn(&st.store, tid))
+                    .or_else(|| crate::codex_app_server::custom_goal_turn(&st.store, tid))
                     .filter(|(_, _, current)| current == turn_id)
                     .map(|(sid, run, _)| {
                         let proof = crate::provider_mcp::codex_provider_mcp_run_proof(&sid, tid, &run);
@@ -877,6 +912,7 @@ pub fn router_with_config(store: Arc<ServerStore>, state_dir: PathBuf, superviso
 fn build_router_inner(store: Arc<ServerStore>, state_dir: PathBuf, supervisor: Option<Arc<CodexAppServerSupervisor>>, use_global_supervisor: bool) -> Router {
     let state = CodexRouteState {
         store, state_dir, supervisor, use_global_supervisor,
+        provider_updates: Arc::default(),
         interactions: Arc::new(PendingInteractionRegistry::default()),
         http_client: reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap_or_default(),
     };

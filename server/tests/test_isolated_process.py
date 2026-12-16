@@ -87,6 +87,18 @@ class RunIsolatedCommandTests(unittest.IsolatedAsyncioTestCase):
                 await proc_mod.run_isolated_command(["fake"], prompt="q", cwd="/synthetic", env={})
         self.assertEqual(caught.exception.status_code, 502)
 
+    async def test_native_export_limit_applies_only_to_stdout(self):
+        outputs = [fake_process([b"12345678", b""], [b""]),
+                   fake_process([b"12345678", b""], [b"1234567", b""]),
+                   fake_process([b"123456789", b""], [b""])]
+        with patch.object(proc_mod.asyncio, "create_subprocess_exec", AsyncMock(side_effect=outputs)), \
+                patch.object(proc_mod, "MAX_OUTPUT_BYTES", 6):
+            options = dict(prompt="", cwd="/synthetic", env={}, stdout_limit=8)
+            self.assertEqual(await proc_mod.run_isolated_command(["export"], **options), "12345678")
+            for stream in ("stderr", "stdout"):
+                with self.subTest(stream=stream), self.assertRaises(SideQuestionError):
+                    await proc_mod.run_isolated_command(["export"], **options)
+
     async def test_cancellation_during_spawn_joins_and_kills_only_owned_process(self):
         started, release = asyncio.Event(), asyncio.Event()
         proc = fake_process([b''], [b''])

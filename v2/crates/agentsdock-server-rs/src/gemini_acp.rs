@@ -3338,8 +3338,12 @@ fn collect_additional_directories(
 ) -> Vec<String> {
     let mut dirs = Vec::new();
     if let Ok(safe_sid) = sanitize_path_segment(session_id) {
-        for sub in ["canvases", "files"] {
-            let dir = state_dir.join(sub).join(&safe_sid);
+        // Rust uploads live under sessions; an imported chat can still have the legacy file tree.
+        for dir in [
+            state_dir.join("canvases").join(&safe_sid),
+            state_dir.join("sessions").join(&safe_sid).join("files"),
+            state_dir.join("files").join(&safe_sid),
+        ] {
             if dir.is_dir() {
                 if let Ok(canon) = std::fs::canonicalize(&dir) {
                     let s = canon.to_string_lossy().to_string();
@@ -4965,21 +4969,44 @@ pub struct GeminiSideChatOutput {
     pub context_note: String,
 }
 
-/// Run a read-only Antigravity Side Chat question against a temporary copy of the chat's
+#[derive(Debug, Clone, Copy)]
+pub enum GeminiSideMode {
+    Ask { allow_execute: bool },
+    CanvasEdit,
+}
+
+/// Run an Antigravity question or Canvas edit against a temporary copy of the chat's
 /// native conversation DB (`~/.gemini/antigravity-cli/conversations/<copy_id>.db`), matching
 /// `server/agent_server.py::AntigravitySideChat`.
 pub async fn run_gemini_side_chat(
     session: &Session,
     state_dir: &Path,
     prompt: &str,
-    model_override: Option<&str>,
-    effort_override: Option<&str>,
-    allow_execute: bool,
+    model: Option<&str>,
+    effort: Option<&str>,
+    mode: GeminiSideMode,
     on_step: Arc<dyn Fn(serde_json::Value) + Send + Sync>,
     record_copy: Arc<dyn Fn(&str, &str) + Send + Sync>,
     forget_copy: Arc<dyn Fn(&str) + Send + Sync>,
     overrides: Option<GeminiRunOverrides>,
 ) -> Result<GeminiSideChatOutput, (StatusCode, String)> {
+    let (acp_mode, full_access) = match mode {
+        GeminiSideMode::Ask { .. } => ("default", false),
+        GeminiSideMode::CanvasEdit => match resolve_permission_mode(session) {
+            "full_access" => ("default", true),
+            "accept_edits" => ("accept-edits", false),
+            _ => return Err((
+                StatusCode::CONFLICT,
+                "Antigravity Canvas edits require Full access or Accept edits.".into(),
+            )),
+        },
+    };
+    let on_permission = |params: &serde_json::Value| match mode {
+        GeminiSideMode::Ask { allow_execute } => build_allow_commands_permission_reply(params, allow_execute),
+        GeminiSideMode::CanvasEdit if full_access => build_allow_all_permission_reply(params),
+        // In accept-edits, agy performs permitted edits itself. Anything it still asks about needs approval.
+        GeminiSideMode::CanvasEdit => build_decline_permission_reply(params),
+    };
     let ov = overrides.unwrap_or_default();
     let home = ov.home_dir.or_else(home_dir).ok_or_else(|| {
         (
@@ -5165,6 +5192,9 @@ pub async fn run_gemini_side_chat(
         None => supports_isolated_app_data_async(executable.clone()).await,
     };
     let mut args = vec!["acp".to_string(), "--disable-telemetry".to_string()];
+    if full_access {
+        args.push("--dangerously-skip-permissions".to_string());
+    }
     if isolate {
         let rel = format!("antigravity-cli/.agentsdock-runs/side-{copy_id}");
         match prepare_isolated_app_data(&home, &rel, Some(&copy_id)) {
@@ -5200,6 +5230,11 @@ pub async fn run_gemini_side_chat(
             cmd.env_remove(&k);
         }
     }
+    if matches!(mode, GeminiSideMode::CanvasEdit) {
+        if let Ok(dir) = crate::canvas_api::canvas_dir_for_session(state_dir, &session.id) {
+            cmd.env("AGENTSDOCK_CANVAS_DIR", dir);
+        }
+    }
     cmd.env("GEMINI_API_KEY", &gateway.token)
         .env("GOOGLE_GEMINI_BASE_URL", format!("http://127.0.0.1:{}", gateway.port))
         .env("NO_PROXY", "127.0.0.1,localhost")
@@ -5224,13 +5259,8 @@ pub async fn run_gemini_side_chat(
     let mut lines = BufReader::with_capacity(64 * 1024, child_out).lines();
     let mut next_rpc_id = 0u64;
 
-    let active_model = normalize_model_family(model_override.or(session.model.as_deref()));
-    let active_effort = effort_override
-        .or(session.effort.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_GEMINI_EFFORT)
-        .to_string();
+    // The carrier has resolved inheritance. An unset level may mean the chosen family has none.
+    let active_model = normalize_model_family(model);
     let additional_dirs = collect_additional_directories(state_dir, Some(&home), &session.id, &ov.additional_directories);
     let mut secrets = vec![gateway.token.clone()];
     secrets.extend(ov.extra_secrets);
@@ -5251,7 +5281,7 @@ pub async fn run_gemini_side_chat(
         params: serde_json::Value,
         timeout: Duration,
         expected_sid: Option<&str>,
-        allow_execute: bool,
+        on_permission: impl Fn(&serde_json::Value) -> serde_json::Value,
         collect_steps: bool,
         projector: &mut AcpTurnProjector,
         reported_parts: &mut usize,
@@ -5314,7 +5344,7 @@ pub async fn run_gemini_side_chat(
                 let in_method = val.get("method").and_then(|v| v.as_str()).unwrap_or("");
                 let in_params = val.get("params").cloned().unwrap_or_else(|| serde_json::json!({}));
                 let reply = if in_method == "session/request_permission" {
-                    build_allow_commands_permission_reply(&in_params, allow_execute)
+                    on_permission(&in_params)
                 } else {
                     serde_json::json!({
                         "error": { "code": -32601, "message": "Method not found" }
@@ -5446,7 +5476,7 @@ pub async fn run_gemini_side_chat(
             }),
             Duration::from_secs(60),
             None,
-            allow_execute,
+            on_permission,
             false,
             &mut projector,
             &mut reported_parts,
@@ -5462,7 +5492,7 @@ pub async fn run_gemini_side_chat(
             serde_json::json!({ "methodId": "gemini-api-key" }),
             Duration::from_secs(60),
             None,
-            allow_execute,
+            on_permission,
             false,
             &mut projector,
             &mut reported_parts,
@@ -5483,7 +5513,7 @@ pub async fn run_gemini_side_chat(
             }),
             Duration::from_secs(60),
             Some(copy_id.as_str()),
-            allow_execute,
+            on_permission,
             false,
             &mut projector,
             &mut reported_parts,
@@ -5503,7 +5533,7 @@ pub async fn run_gemini_side_chat(
             }),
             Duration::from_secs(30),
             Some(copy_id.as_str()),
-            allow_execute,
+            on_permission,
             false,
             &mut projector,
             &mut reported_parts,
@@ -5511,7 +5541,7 @@ pub async fn run_gemini_side_chat(
         )
         .await?;
 
-        if !active_effort.is_empty() {
+        if let Some(active_effort) = effort.map(str::trim).filter(|s| !s.is_empty()) {
             side_rpc(
                 &mut child_in,
                 &mut lines,
@@ -5524,7 +5554,7 @@ pub async fn run_gemini_side_chat(
                 }),
                 Duration::from_secs(30),
                 Some(copy_id.as_str()),
-                allow_execute,
+                on_permission,
                 false,
                 &mut projector,
                 &mut reported_parts,
@@ -5540,11 +5570,11 @@ pub async fn run_gemini_side_chat(
             "session/set_mode",
             serde_json::json!({
                 "sessionId": copy_id,
-                "modeId": "default",
+                "modeId": acp_mode,
             }),
             Duration::from_secs(30),
             Some(copy_id.as_str()),
-            allow_execute,
+            on_permission,
             false,
             &mut projector,
             &mut reported_parts,
@@ -5584,7 +5614,7 @@ pub async fn run_gemini_side_chat(
                 }),
                 Duration::from_secs(120),
                 Some(copy_id.as_str()),
-                allow_execute,
+                on_permission,
                 false,
                 &mut clear_proj,
                 &mut clear_reported,
@@ -5608,7 +5638,7 @@ pub async fn run_gemini_side_chat(
             }),
             Duration::from_secs(timeout_secs),
             Some(copy_id.as_str()),
-            allow_execute,
+            on_permission,
             true,
             &mut projector,
             &mut reported_parts,
@@ -6990,16 +7020,8 @@ while True:
         assert_eq!(evs6[0].extra["subagent_tool_id"], "call_d");
     }
 
-    #[tokio::test]
-    async fn gemini_side_chat_uses_long_default_timeout_and_returns_504_on_prompt_timeout() {
-        assert_eq!(crate::side_chat::SIDE_CHAT_TIMEOUT_SECS, 3600);
-        let dir = tempfile::tempdir().unwrap();
-        let fake_home = dir.path().join("home");
-        let work_dir = dir.path().join("work");
-        let state_dir = dir.path().join("state");
-        std::fs::create_dir_all(&work_dir).unwrap();
-        std::fs::create_dir_all(&state_dir).unwrap();
-
+    fn gemini_side_chat_parent(fake_home: &Path, work_dir: &Path) -> Session {
+        std::fs::create_dir_all(work_dir).unwrap();
         let parent_id = "12345678-1234-4123-8123-123456789abc";
         let conv_dir = fake_home.join(".gemini/antigravity-cli/conversations");
         std::fs::create_dir_all(&conv_dir).unwrap();
@@ -7019,6 +7041,136 @@ while True:
             .unwrap();
         }
 
+        let mut sess = Session {
+            id: "sess_side".into(),
+            backend: Backend::Gemini,
+            cwd: Some(work_dir.to_string_lossy().to_string()),
+            ..Default::default()
+        };
+        sess.extra
+            .insert("gemini_session_id".into(), serde_json::json!(parent_id));
+        sess
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gemini_side_chat_applies_canvas_permissions_only_to_the_copy() {
+        use GeminiSideMode::{Ask, CanvasEdit};
+        use serde_json::json;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let home = root.join("home");
+        let work = root.join("work");
+        let state = root.join("state");
+        let mut sess = gemini_side_chat_parent(&home, &work);
+        sess.effort = Some("xhigh".into());
+        let parent = sess.extra["gemini_session_id"].as_str().unwrap().to_owned();
+        let parent_db = gemini_history::conversation_path(&home, &parent).unwrap();
+        let original = std::fs::read(&parent_db).unwrap();
+        let canvas = state.join("canvases").join(&sess.id);
+        let files = state.join("sessions").join(&sess.id).join("files");
+        std::fs::create_dir_all(&canvas).unwrap();
+        std::fs::create_dir_all(&files).unwrap();
+        let fake_agy = root.join("fake_agy.py");
+        let script = r#"#!/usr/bin/env python3
+import json, os, sys
+def send(**fields):
+    print(json.dumps({"jsonrpc": "2.0", **fields}), flush=True)
+
+report = {"skip": "--dangerously-skip-permissions" in sys.argv, "canvas": os.getenv("AGENTSDOCK_CANVAS_DIR")}
+for line in sys.stdin:
+    req = json.loads(line)
+    method, p = req["method"], req["params"]
+    if method == "session/resume":
+        report.update(p)
+    elif method == "session/set_config_option":
+        assert p["sessionId"] == report["sessionId"]
+        report[p["configId"]] = p["value"]
+    elif method == "session/set_mode":
+        assert p["sessionId"] == report["sessionId"]
+        report["mode"] = p["modeId"]
+    elif method == "session/prompt":
+        sid = p["sessionId"]
+        assert sid == report["sessionId"]
+        options = [{"kind": k, "optionId": k} for k in ("reject_once", "allow_once", "allow_always")]
+        report["choices"] = []
+        for tool in ("read", "execute", "edit", "other"):
+            send(id=tool, method="session/request_permission",
+                 params={"sessionId": sid, "toolCall": {"kind": tool}, "options": options})
+            report["choices"].append(json.loads(sys.stdin.readline())["result"]["outcome"]["optionId"])
+        send(method="session/update", params={"sessionId": sid, "update": {
+            "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": json.dumps(report)}}})
+    else:
+        assert method in ("initialize", "authenticate")
+    send(id=req["id"], result={})
+"#;
+        std::fs::write(&fake_agy, script).unwrap();
+        std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let deny = "reject_once";
+        let once = "allow_once";
+        for (permission, mode, expected) in [
+            ("accept_edits", CanvasEdit, Some(("accept-edits", false, [deny; 4]))),
+            ("full_access", CanvasEdit, Some(("default", true, ["allow_always"; 4]))),
+            ("full_access", Ask { allow_execute: true }, Some(("default", false, [once, once, deny, deny]))),
+            ("full_access", Ask { allow_execute: false }, Some(("default", false, [once, deny, deny, deny]))),
+            ("default", CanvasEdit, None),
+            ("plan", CanvasEdit, None),
+        ] {
+            sess.extra.insert("gemini_permission_mode".into(), json!(permission));
+            let level = (permission != "accept_edits").then_some("low");
+            let result = run_gemini_side_chat(
+                &sess,
+                &state,
+                "Canvas comment",
+                Some("gemini-4-argon"),
+                level,
+                mode,
+                Arc::new(|_| {}),
+                Arc::new(move |_, _| assert!(expected.is_some(), "copied in {permission}")),
+                Arc::new(|_| {}),
+                Some(GeminiRunOverrides {
+                    program: Some(fake_agy.to_string_lossy().into_owned()),
+                    hub_key: Some("nvapi-test".into()),
+                    upstream_base: Some("http://127.0.0.1:9".into()),
+                    isolate_app_data: Some(true),
+                    home_dir: Some(home.clone()),
+                    turn_timeout_secs: Some(5),
+                    ..Default::default()
+                }),
+            )
+            .await;
+            let Some((acp_mode, skip, choices)) = expected else {
+                assert_eq!(result.unwrap_err().0, StatusCode::CONFLICT);
+                continue;
+            };
+            let report: serde_json::Value = serde_json::from_str(&result.unwrap().answer).unwrap();
+            assert_eq!(report["mode"], acp_mode, "{permission} {mode:?}");
+            assert_eq!(report["skip"], skip);
+            assert_eq!(report["choices"], json!(choices));
+            assert_eq!(report["model"], "gemini-4-argon");
+            assert_eq!(report["thought_level"], json!(level));
+            assert_eq!(report["cwd"], json!(work));
+            let dirs = report["additionalDirectories"].as_array().unwrap();
+            assert!(dirs.contains(&json!(canvas)) && dirs.contains(&json!(files)));
+            assert_eq!(report["canvas"], json!(matches!(mode, CanvasEdit).then_some(&canvas)));
+            let copy = report["sessionId"].as_str().unwrap();
+            assert_ne!(copy, parent);
+            assert!(!gemini_history::conversation_path(&home, copy).unwrap().exists());
+            assert_eq!(std::fs::read(&parent_db).unwrap(), original);
+        }
+    }
+
+    #[tokio::test]
+    async fn gemini_side_chat_uses_long_default_timeout_and_returns_504_on_prompt_timeout() {
+        assert_eq!(crate::side_chat::SIDE_CHAT_TIMEOUT_SECS, 3600);
+        let dir = tempfile::tempdir().unwrap();
+        let fake_home = dir.path().join("home");
+        let state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let sess = gemini_side_chat_parent(&fake_home, &dir.path().join("work"));
         let fake_agy = dir.path().join("fake_agy_side.py");
         let script = r#"#!/usr/bin/env python3
 import json, os, sys, time
@@ -7084,16 +7236,6 @@ for raw in sys.stdin:
             std::fs::set_permissions(&fake_agy, perms).unwrap();
         }
 
-        let mut sess = Session {
-            id: "sess_side_timeout".into(),
-            title: "Side Timeout Test".into(),
-            backend: Backend::Gemini,
-            cwd: Some(work_dir.to_string_lossy().to_string()),
-            ..Default::default()
-        };
-        sess.extra
-            .insert("gemini_session_id".into(), serde_json::json!(parent_id));
-
         let steps = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
         let steps_cb = Arc::clone(&steps);
         let on_step: Arc<dyn Fn(serde_json::Value) + Send + Sync> = Arc::new(move |s| {
@@ -7109,7 +7251,7 @@ for raw in sys.stdin:
             "Explain baseline",
             None,
             None,
-            true,
+            GeminiSideMode::Ask { allow_execute: true },
             Arc::clone(&on_step),
             Arc::clone(&noop_rec),
             Arc::clone(&noop_fgt),
@@ -7149,7 +7291,7 @@ for raw in sys.stdin:
             "Hang please",
             None,
             None,
-            true,
+            GeminiSideMode::Ask { allow_execute: true },
             on_step,
             noop_rec,
             noop_fgt,

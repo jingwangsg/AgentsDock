@@ -7,7 +7,7 @@ use crate::claude_runner::{
     ClaudeCommandOptions, ClaudeInterruptionTracker, ClaudeStreamNormalizer,
 };
 use crate::codex_app_server::{
-    active_codex_manager, build_exec_rollover_prompt, detect_exec_rollover_recovery,
+    active_codex_manager_for, build_exec_rollover_prompt, detect_exec_rollover_recovery,
     set_active_codex_manager, CodexAppServerSupervisor, CodexEventProjector, ThreadStartOptions,
 };
 use crate::cursor_runner::{
@@ -597,17 +597,20 @@ fn resolved_cwd(sess: &Session) -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/tmp"))
 }
 
-pub(crate) fn resolve_permission_mode(sess: &Session) -> &'static str {
-    let provider_key = match sess.backend {
+pub(crate) fn permission_mode_key(backend: Backend) -> &'static str {
+    match backend {
         Backend::Claude => "claude_permission_mode",
         Backend::Codex => "codex_sandbox_mode",
         Backend::Cursor => "cursor_permission_mode",
         Backend::Gemini => "gemini_permission_mode",
         Backend::OpenCode => "opencode_permission_mode",
-    };
+    }
+}
+
+pub(crate) fn resolve_permission_mode(sess: &Session) -> &'static str {
     let raw = sess
         .extra
-        .get(provider_key)
+        .get(permission_mode_key(sess.backend))
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -643,6 +646,8 @@ fn build_provider_command_with_cwd(
     cwd: PathBuf,
     cursor_single_turn: bool,
 ) -> anyhow::Result<ProviderCommandSpec> {
+    anyhow::ensure!(sess.codex_provider.as_deref() != Some("custom"),
+        "Custom endpoints require the native Codex app-server.");
     let program = match program_override {
         Some(p) if !p.is_empty() => p.to_string(),
         _ => resolve_provider_binary(sess.backend).ok_or_else(|| {
@@ -1357,12 +1362,15 @@ fn turn_has_internal_purpose(store: &ServerStore, session_id: &str, run_id: &str
     })
 }
 
-pub(crate) fn codex_manager(sess: &Session) -> anyhow::Result<Arc<CodexAppServerSupervisor>> {
-    if let Some(manager) = active_codex_manager() {
+pub(crate) fn codex_manager(store: &ServerStore, sess: &Session) -> anyhow::Result<Arc<CodexAppServerSupervisor>> {
+    if let Some(manager) = active_codex_manager_for(store, sess) {
         return Ok(manager);
     }
     let bin = resolve_provider_binary(Backend::Codex)
         .ok_or_else(|| anyhow::anyhow!("Codex CLI not installed"))?;
+    if let Some(provider) = crate::codex_provider::CustomProvider::for_session(store.state_dir(), sess)? {
+        return Ok(crate::codex_app_server::custom_manager(store.state_dir(), bin, resolved_cwd(sess), provider));
+    }
     let manager = CodexAppServerSupervisor::new(bin, Vec::new(), resolved_cwd(sess), 16);
     set_active_codex_manager(manager.clone());
     Ok(manager)
@@ -1406,9 +1414,11 @@ async fn run_codex_app_server_turn(
     cancel_rx: &mut oneshot::Receiver<()>,
     goal_start: &mut Option<CodexGoalStart>,
 ) -> anyhow::Result<()> {
+    let custom = crate::codex_provider::CustomProvider::for_session(store.state_dir(), sess)?
+        .map(|p| p.selection(sess.model.as_deref(), sess.effort.as_deref())).transpose()?;
     let manager = match goal_start.as_ref() {
         Some(goal) => goal.manager.clone(),
-        None => codex_manager(sess)?,
+        None => codex_manager(store, sess)?,
     };
     manager.attach_store(store.clone());
     manager.set_interactive(true);
@@ -1420,7 +1430,8 @@ async fn run_codex_app_server_turn(
         _ => "danger-full-access",
     };
     let codex_policy = crate::codex_app_server::resolve_codex_policy(sess, fallback_sandbox);
-    let model_override = sess.model.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string);
+    let model_override = custom.as_ref().map(|m| m.id.clone())
+        .or_else(|| sess.model.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string));
     let effort_override = sess.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string);
     let mut codex_cfg_map = if !agent_cli_env.is_empty() {
         crate::provider_mcp::codex_provider_mcp_config(&store.http_origin())
@@ -1434,6 +1445,9 @@ async fn run_codex_app_server_turn(
     );
     if goal_start.is_some() {
         codex_cfg_map.insert("features.goals".into(), serde_json::json!(true));
+    }
+    if let Some(model) = &custom {
+        codex_cfg_map.insert("model_reasoning_summary".into(), serde_json::json!(model.summary));
     }
     let mcp_cfg = Some(serde_json::Value::Object(codex_cfg_map));
     let mcp_ref = (!agent_cli_env.is_empty()).then(|| {
@@ -1494,7 +1508,7 @@ async fn run_codex_app_server_turn(
                 tid
             }
             // Never move a saved objective to an unrelated, context-free thread.
-            Err(err) if goal_start.is_some() => return Err(err),
+            Err(err) if goal_start.is_some() || custom.is_some() => return Err(err),
             Err(_) => {
                 manager
                     .start_thread(ThreadStartOptions {
@@ -1541,7 +1555,7 @@ async fn run_codex_app_server_turn(
             .await;
     }
     manager.bind_thread_session(&thread_id, &sess.id);
-    if goal_start.is_some() {
+    if goal_start.is_some() || custom.is_some() {
         if let Some(previous) = existing_resume_id(sess) {
             anyhow::ensure!(thread_id == previous, "Codex resumed a different thread");
         }
@@ -1572,6 +1586,7 @@ async fn run_codex_app_server_turn(
     if let Some(ref e) = effort_override {
         turn_overrides_map.insert("effort".into(), serde_json::json!(e));
     }
+    if let Some(model) = &custom { model.apply_turn(&mut turn_overrides_map); }
     let _codex_mcp_guard = if !agent_cli_env.is_empty() {
         let (proof, guard) =
             crate::provider_mcp::register_codex_mcp_run(&sess.id, &thread_id, run_id, agent_cli_env);
@@ -1816,10 +1831,12 @@ async fn run_codex_app_server_turn(
             ..Default::default()
         }, 4096);
     } else {
-        if had_error {
-            record_runtime_failure("codex", "Codex app-server turn failed", false, None);
-        } else {
-            record_runtime_success("codex");
+        if custom.is_none() {
+            if had_error {
+                record_runtime_failure("codex", "Codex app-server turn failed", false, None);
+            } else {
+                record_runtime_success("codex");
+            }
         }
         let acc_text = final_text_parts.join("\n\n");
         let reply_for_title = (!had_error && !acc_text.is_empty()).then(|| acc_text.clone());
@@ -1833,7 +1850,8 @@ async fn run_codex_app_server_turn(
             extra: turn_extra,
             ..Default::default()
         }, 4096);
-        if !had_error {
+        // The separate title generator uses the ordinary account. Keep the local prompt title here.
+        if !had_error && custom.is_none() {
             let is_internal = turn_has_internal_purpose(store, &sess.id, run_id);
             crate::session_titles::schedule_post_turn_titling(
                 store.clone(),
@@ -2214,13 +2232,15 @@ fn spawn_provider_turn_inner(
                     store.finish_active_run(&session_id, &run_id);
                     return;
                 }
-                Err(err) if native_goal || crate::hub_provider_auth::hub_provider_install().is_some() => {
+                Err(err) if native_goal || sess.codex_provider.as_deref() == Some("custom") || crate::hub_provider_auth::hub_provider_install().is_some() => {
                     if let Some(start) = goal_start {
                         let _ = start.ack.send(Err(err.to_string()));
                     }
-                    // codex exec cannot resume a native goal or accept external chatgptAuthTokens.
+                    // codex exec cannot preserve the chosen endpoint, native goals or a Hub login.
                     let msg = err.to_string();
-                    record_runtime_failure("codex", &msg, false, None);
+                    if sess.codex_provider.as_deref() != Some("custom") {
+                        record_runtime_failure("codex", &msg, false, None);
+                    }
                     let _ = store.append_event(
                         &session_id,
                         Event {

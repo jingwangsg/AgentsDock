@@ -39,6 +39,24 @@ class RuntimeDiagnosticTests(unittest.TestCase):
         # discover_cursor_catalog records what the list said; later tests in this process must not inherit it.
         self.enterContext(patch.object(agent_server, "CURSOR_DEFAULT_MODEL_OFFERED", agent_server.CURSOR_DEFAULT_MODEL_OFFERED))
 
+    def test_slow_opencode_probes_share_the_catalog_deadline(self):
+        def run(cmd, **kwargs):
+            if cmd[1:] in (["run", "--help"], ["models"]) and kwargs["timeout"] < 10:
+                raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+            return completed(cmd, stdout={
+                "run --help": "opencode run " + " ".join(agent_server.OPENCODE_REQUIRED_CLI_FLAGS),
+                "--version": agent_server.OPENCODE_SUPPORTED_CLI_VERSION,
+                "auth list": "0 credentials",
+                "models": "qa/review\nqa/write\n",
+            }[" ".join(cmd[1:])])
+
+        with patch.object(agent_server, "VALID_BACKENDS", {"opencode"}), patch.object(
+            agent_server, "OPENCODE_BIN", "/bin/sh",
+        ), patch.object(agent_server.subprocess, "run", side_effect=run), patch.dict(agent_server.CLI_VERIFIED_FILES):
+            catalog = agent_server.discover_runtime_catalog(force_runtime_probe=True)["backends"]["opencode"]
+        self.assertTrue(catalog["available"])
+        self.assertEqual([m["value"] for m in catalog["models"] if m["value"]], ["qa/review", "qa/write"])
+
     def test_codex_login_hint_expires_cached_denial_without_claiming_authentication(self):
         agent_server.record_runtime_failure("codex", "Not logged in")
         agent_server.expire_codex_login_diagnostic()

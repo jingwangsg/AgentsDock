@@ -3,6 +3,7 @@
 //! binary & login hot process handoff (`RETIRED_MANAGERS`), and `codex_history_repair` /
 //! `exec` rollover recovery helpers (`D-02`, `A-10`).
 
+use crate::codex_provider::{CustomProvider, ENV_KEY, PROVIDER_ID};
 use agentsdock_proto::{Backend, Event};
 use anyhow::{anyhow, bail, Result};
 use chrono::Utc;
@@ -79,6 +80,7 @@ pub const CODEX_INTERACTION_METHODS: &[&str] = &[
     "mcpServer/elicitation/request", "applyPatchApproval", "execCommandApproval",
 ];
 const SCRUBBED_ENV_KEYS: &[&str] = &[
+    ENV_KEY,
     "AGENTSDOCK_TOKEN", "AGENTSDOCK_AGENT_TOKEN", "AGENTSDOCK_PUBLISH_TOKEN",
     "AGENTSDOCK_GEMINI_INFERENCE_KEY", "AGENTSDOCK_PROVIDER_AUTHORITY_FILE",
     "ZENITHDOCK_TOKEN", "ZENITHDOCK_AGENT_TOKEN", "ZENITHBOT_TOKEN", "ZENITHBOT_AGENT_TOKEN",
@@ -427,7 +429,13 @@ impl std::error::Error for CodexRpcError {}
 struct SupervisorInner { stdin_tx: Option<mpsc::UnboundedSender<String>>, child: Option<Child>, generation: u64, next_id: u64, pending: HashMap<u64, oneshot::Sender<std::result::Result<serde_json::Value, CodexRpcError>>>, loaded_threads: VecDeque<String>, thread_sessions: HashMap<String, String>, active_turns: HashMap<String, ActiveTurnHandle>, stderr_tail: VecDeque<String>, binary_identity: Option<CodexBinaryIdentity>, login_revision: Option<LoginRevision>, external_identity: Option<String>, external_account: Option<String> }
 
 /// Persistent multiplexed `codex app-server` JSON-RPC 2.0 supervisor.
-pub struct CodexAppServerSupervisor { codex_bin: String, extra_args: Vec<String>, cwd: PathBuf, max_loaded_threads: usize, hub_auth_install: Option<PathBuf>, interactive_mode: AtomicBool, request_timeout: Duration, notification_seq: AtomicU64, notif_tx: broadcast::Sender<CodexNotification>, pub interactions: Arc<PendingInteractionRegistry>, store: Mutex<Option<Arc<crate::store::ServerStore>>>, inner: Arc<Mutex<SupervisorInner>>, start_lock: tokio::sync::Mutex<()> }
+pub struct CodexAppServerSupervisor {
+    codex_bin: String, extra_args: Vec<String>, cwd: PathBuf, max_loaded_threads: usize,
+    hub_auth_install: Option<PathBuf>, custom: Option<(CustomProvider, PathBuf)>,
+    interactive_mode: AtomicBool, request_timeout: Duration, notification_seq: AtomicU64,
+    notif_tx: broadcast::Sender<CodexNotification>, pub interactions: Arc<PendingInteractionRegistry>,
+    store: Mutex<Option<Arc<crate::store::ServerStore>>>, inner: Arc<Mutex<SupervisorInner>>, start_lock: tokio::sync::Mutex<()>,
+}
 
 impl CodexAppServerSupervisor {
     pub fn new(codex_bin: String, extra_args: Vec<String>, cwd: PathBuf, max_loaded_threads: usize) -> Arc<Self> {
@@ -435,9 +443,19 @@ impl CodexAppServerSupervisor {
     }
 
     pub fn new_with_hub_auth(codex_bin: String, extra_args: Vec<String>, cwd: PathBuf, max_loaded_threads: usize, hub_auth_install: Option<PathBuf>) -> Arc<Self> {
+        Self::configured(codex_bin, extra_args, cwd, max_loaded_threads, hub_auth_install, None)
+    }
+
+    pub(crate) fn new_custom(codex_bin: String, cwd: PathBuf, max_threads: usize, state: &Path, provider: CustomProvider) -> Arc<Self> {
+        let catalog = state.join(crate::codex_provider::DIR).join("native-models.json");
+        Self::configured(codex_bin, Vec::new(), cwd, max_threads, None, Some((provider, catalog)))
+    }
+
+    fn configured(codex_bin: String, extra_args: Vec<String>, cwd: PathBuf, max_loaded_threads: usize,
+        hub_auth_install: Option<PathBuf>, custom: Option<(CustomProvider, PathBuf)>) -> Arc<Self> {
         let (notif_tx, _) = broadcast::channel(1024);
         Arc::new(Self {
-            codex_bin, extra_args, cwd, max_loaded_threads: max_loaded_threads.max(1), hub_auth_install,
+            codex_bin, extra_args, cwd, max_loaded_threads: max_loaded_threads.max(1), hub_auth_install, custom,
             interactive_mode: AtomicBool::new(false), request_timeout: Duration::from_secs(30),
             notification_seq: AtomicU64::new(0), notif_tx,
             interactions: Arc::new(PendingInteractionRegistry::default()),
@@ -539,13 +557,17 @@ impl CodexAppServerSupervisor {
         for k in SCRUBBED_ENV_KEYS { cmd.env_remove(k); }
         for (k, _) in std::env::vars() {
             if k.starts_with("ZENITHDOCK_") || k.starts_with("ZENITHBOT_")
-                || (self.hub_auth_install.is_some()
+                || (self.custom.is_some() && matches!(k.to_ascii_uppercase().as_str(), "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY" | "NO_PROXY"))
+                || ((self.hub_auth_install.is_some() || self.custom.is_some())
                     && crate::hub_provider_auth::CODEX_HUB_SCRUB_ENV_KEYS
                         .iter()
                         .any(|scrub| k.eq_ignore_ascii_case(scrub)))
             {
                 cmd.env_remove(k);
             }
+        }
+        if let Some((provider, path)) = &self.custom {
+            provider.configure(&mut cmd, &self.codex_bin, path).await?;
         }
         let mut child = cmd.spawn().map_err(|e| anyhow!("Failed to spawn codex app-server: {e}"))?;
         let mut child_in = child.stdin.take().ok_or_else(|| anyhow!("missing codex stdin"))?;
@@ -556,7 +578,7 @@ impl CodexAppServerSupervisor {
             let mut g = self.inner.lock();
             g.generation += 1; g.stdin_tx = Some(tx); g.child = Some(child);
             g.binary_identity = codex_binary_identity(Some(&self.codex_bin));
-            g.login_revision = native_login_revision(None);
+            if self.custom.is_none() { g.login_revision = native_login_revision(None); }
             g.generation
         };
         tokio::spawn(async move { while let Some(line) = rx.recv().await { if child_in.write_all(line.as_bytes()).await.is_err() || child_in.flush().await.is_err() { break; } } });
@@ -780,8 +802,23 @@ impl CodexAppServerSupervisor {
         }
     }
 
-    pub async fn request(self: &Arc<Self>, method: &str, params: serde_json::Value) -> std::result::Result<serde_json::Value, CodexRpcError> {
+    pub async fn request(self: &Arc<Self>, method: &str, mut params: serde_json::Value) -> std::result::Result<serde_json::Value, CodexRpcError> {
         if !self.ready() { self.start().await.map_err(|e| CodexRpcError { code: -32000, message: e.to_string(), safe_to_retry: true })?; }
+        if let Some((provider, _)) = &self.custom {
+            if matches!(method, "thread/start" | "thread/resume" | "thread/fork") {
+                // Project layers can change the shell policy per cwd. Keep their exclusions, too.
+                let config = self.request_raw("config/read", serde_json::json!({
+                    "includeLayers":false, "cwd":params.get("cwd").cloned().unwrap_or_else(|| serde_json::json!(self.cwd))
+                }), self.request_timeout).await?;
+                provider.apply_thread(&config["config"], &mut params)
+                    .map_err(|e| CodexRpcError { code: -32000, message:e.to_string(), safe_to_retry:false })?;
+                let reply = self.request_raw(method, params, self.request_timeout).await?;
+                if reply.get("modelProvider").or_else(|| reply.pointer("/thread/modelProvider")).and_then(|v| v.as_str()) != Some(PROVIDER_ID) {
+                    return Err(CodexRpcError { code:-32000, message:"Codex did not confirm the custom provider.".into(), safe_to_retry:false });
+                }
+                return Ok(reply);
+            }
+        }
         self.request_raw(method, params, self.request_timeout).await
     }
 
@@ -994,11 +1031,34 @@ impl CodexAppServerSupervisor {
 // ---------------------------------------------------------------------------
 
 #[derive(Default)]
-struct ManagerPoolState { active: Option<Arc<CodexAppServerSupervisor>>, retired: Vec<Arc<CodexAppServerSupervisor>>, last_binary_identity: Option<CodexBinaryIdentity>, last_binary_checked_at: Option<Instant>, last_login_revision: Option<LoginRevision> }
+struct ManagerPoolState {
+    active: Option<Arc<CodexAppServerSupervisor>>,
+    // Credential selection is process-wide in Codex. Sharing across revisions would redirect resumed threads.
+    custom: HashMap<(PathBuf, String), Arc<CodexAppServerSupervisor>>,
+    retired: Vec<Arc<CodexAppServerSupervisor>>, last_binary_identity: Option<CodexBinaryIdentity>,
+    last_binary_checked_at: Option<Instant>, last_login_revision: Option<LoginRevision>,
+}
 fn manager_pool() -> &'static Mutex<ManagerPoolState> { static POOL: OnceLock<Mutex<ManagerPoolState>> = OnceLock::new(); POOL.get_or_init(|| Mutex::new(ManagerPoolState::default())) }
 pub fn set_active_codex_manager(manager: Arc<CodexAppServerSupervisor>) { manager_pool().lock().active = Some(manager); }
 pub fn active_codex_manager() -> Option<Arc<CodexAppServerSupervisor>> { manager_pool().lock().active.clone() }
 pub fn retired_codex_manager_count() -> usize { manager_pool().lock().retired.len() }
+
+pub(crate) fn active_codex_manager_for(store: &crate::store::ServerStore, session: &agentsdock_proto::Session) -> Option<Arc<CodexAppServerSupervisor>> {
+    if session.codex_provider.as_deref() != Some("custom") { return active_codex_manager(); }
+    let revision = session.extra.get("codex_provider_revision")?.as_str()?;
+    manager_pool().lock().custom.get(&(store.state_dir().to_owned(), revision.to_owned())).cloned()
+}
+
+pub(crate) fn custom_manager(state: &Path, bin: String, cwd: PathBuf, provider: CustomProvider) -> Arc<CodexAppServerSupervisor> {
+    manager_pool().lock().custom.entry((state.to_owned(), provider.credential_id.clone()))
+        .or_insert_with(|| CodexAppServerSupervisor::new_custom(bin, cwd, 16, state, provider)).clone()
+}
+
+pub(crate) fn custom_goal_turn(store: &crate::store::ServerStore, tid: &str) -> Option<(String, String, String)> {
+    let managers: Vec<_> = manager_pool().lock().custom.iter()
+        .filter(|((path, _), _)| path == store.state_dir()).map(|(_, manager)| manager.clone()).collect();
+    managers.iter().find_map(|m| m.active_goal_turn(store, tid))
+}
 
 pub async fn refresh_codex_app_server_binary(force: bool) -> bool {
     if !{ let g = manager_pool().lock(); force || g.last_binary_checked_at.map(|t| t.elapsed() >= Duration::from_secs(30)).unwrap_or(true) } { return false; }

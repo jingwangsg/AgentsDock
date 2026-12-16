@@ -65,6 +65,10 @@ pub enum SideChatStrategy { NativeCodexFork, NativeClaudeBtw, CopiedSessionAsk, 
 pub struct CarrierDescriptor {
     pub backend: String, pub strategy: SideChatStrategy, pub composer: bool, pub side_aware: bool,
     pub approvals: bool, pub allow_commands: bool, pub model: Option<String>, pub effort: Option<String>, pub service_tier: Option<String>,
+    #[serde(skip)]
+    parent_id: Option<String>,
+    #[serde(skip)]
+    codex_provider_revision: Option<String>,
 }
 
 #[derive(Clone)]
@@ -78,8 +82,27 @@ pub struct SideChatDispatch {
 #[derive(Clone, Copy)]
 pub(crate) enum SideChatTarget<'a> {
     Composer(&'a str),
-    CanvasAsk,
-    CanvasEdit,
+    Canvas { file: &'a Path, edit: bool },
+}
+
+pub(crate) fn check_canvas_edit(session: &Session) -> Result<(), (StatusCode, String)> {
+    let mode = crate::providers::resolve_permission_mode(session);
+    if mode == "plan" {
+        return Err((StatusCode::CONFLICT, "This conversation is read-only.".into()));
+    }
+    if session.backend == Backend::Gemini && !matches!(mode, "full_access" | "accept_edits") {
+        return Err((StatusCode::CONFLICT, "Antigravity Canvas edits require Full access or Accept edits.".into()));
+    }
+    Ok(())
+}
+
+pub(crate) fn canvas_attachment(
+    store: &ServerStore, session: &str, id: &str,
+) -> Result<agentsdock_proto::AgentFile, (StatusCode, String)> {
+    store.get_file_by_id(id)
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Could not read file metadata.".into()))?
+        .filter(|file| file.session_id == session && file.id == id && file.path.as_deref().is_some_and(|p| Path::new(p).is_file()))
+        .ok_or_else(|| (StatusCode::BAD_REQUEST, "Attachment is not available in this chat.".into()))
 }
 
 pub(crate) fn upsert_step(steps: &mut Vec<Value>, step: Value) {
@@ -142,7 +165,9 @@ pub fn carrier_descriptor_for_session(session: &Session, allow_commands: bool, m
         Backend::Gemini => ("gemini", SideChatStrategy::AntigravityAcpCopy, true, false, false),
         Backend::OpenCode => ("opencode", SideChatStrategy::CopiedSessionFallback, false, false, false),
     };
-    CarrierDescriptor { backend: backend.into(), strategy, composer, side_aware, approvals, allow_commands, model, effort, service_tier }
+    let parent_id = provider_session_id_for(session, session.backend.session_id_extra_key());
+    let codex_provider_revision = session.extra.get("codex_provider_revision").and_then(Value::as_str).map(str::to_owned);
+    CarrierDescriptor { backend: backend.into(), strategy, composer, side_aware, approvals, allow_commands, model, effort, service_tier, parent_id, codex_provider_revision }
 }
 
 fn valid_id(s: &str) -> bool { !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') }
@@ -481,17 +506,36 @@ impl SideChatService {
             .get_session(&req.session_id)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
             .ok_or_else(|| (StatusCode::NOT_FOUND, "Chat not found".into()))?;
+        let canvas = matches!(target, SideChatTarget::Canvas { .. });
+        // A rewind can replace the native parent while an edit is waiting for the Canvas lock.
+        if canvas && (session.backend.as_str() != req.carrier.backend
+            || provider_session_id_for(&session, session.backend.session_id_extra_key()) != req.carrier.parent_id
+            || session.extra.get("codex_provider_revision").and_then(Value::as_str) != req.carrier.codex_provider_revision.as_deref()) {
+            return Err((StatusCode::CONFLICT, "The original conversation changed before the comment could run.".into()));
+        }
         let base_q = if req.question.trim().is_empty() && !req.file_ids.is_empty() {
             "See the attached files.".to_string()
         } else {
             req.question.clone()
         };
-        let question_with_files =
-            inject_attached_files_into_prompt(&self.store, &req.session_id, &base_q, &req.file_ids);
-        let edit = matches!(target, SideChatTarget::CanvasEdit);
-        if edit && crate::providers::resolve_permission_mode(&session) == "plan" {
-            return Err((StatusCode::CONFLICT, "This conversation is read-only.".into()));
-        }
+        let edit = matches!(target, SideChatTarget::Canvas { edit: true, .. });
+        if edit { check_canvas_edit(&session)?; }
+        let mut paths = Vec::new();
+        let question_with_files = if canvas && !req.file_ids.is_empty() {
+            // A serialized editor may have waited behind another request since admission.
+            for id in &req.file_ids {
+                let file = canvas_attachment(&self.store, &req.session_id, id)?;
+                if let Some(path) = file.path { paths.push(path); }
+            }
+            // Canvas HTML can contain the queue's "[Attached files]" deduplication marker.
+            let suffix = inject_attached_files_into_prompt(&self.store, &req.session_id, "", &req.file_ids);
+            if suffix.is_empty() {
+                return Err((StatusCode::CONFLICT, "The comment attachments are no longer available.".into()));
+            }
+            base_q + &suffix
+        } else {
+            inject_attached_files_into_prompt(&self.store, &req.session_id, &base_q, &req.file_ids)
+        };
         // A composer's Codex fork resumes itself. Canvas always forks the current parent and
         // receives only this thread's earlier answers, like the copied-session carriers.
         let prompt = if session.backend == Backend::Codex && matches!(target, SideChatTarget::Composer(_)) {
@@ -501,8 +545,8 @@ impl SideChatService {
         };
 
         match session.backend {
-            Backend::Gemini if edit => Err((StatusCode::CONFLICT, "Antigravity side chats are read-only.".into())),
             Backend::Gemini => {
+                use crate::gemini_acp::GeminiSideMode;
                 let state_dir = default_state_dir(&self.store);
                 let svc_rec = Arc::clone(self);
                 let record_cb: Arc<dyn Fn(&str, &str) + Send + Sync> = Arc::new(move |cid, cwd| {
@@ -512,13 +556,15 @@ impl SideChatService {
                 let forget_cb: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |cid| {
                     svc_fgt.forget_copy("gemini", cid);
                 });
+                let effort = req.carrier.effort.as_deref()
+                    .or_else(|| (!canvas).then_some(crate::gemini_acp::DEFAULT_GEMINI_EFFORT));
                 let out = crate::gemini_acp::run_gemini_side_chat(
                     &session,
                     &state_dir,
                     &prompt,
                     req.carrier.model.as_deref(),
-                    req.carrier.effort.as_deref(),
-                    true,
+                    effort,
+                    if edit { GeminiSideMode::CanvasEdit } else { GeminiSideMode::Ask { allow_execute: true } },
                     req.on_step,
                     record_cb,
                     forget_cb,
@@ -534,10 +580,14 @@ impl SideChatService {
             Backend::Codex => self.execute_codex_side_chat(target, &session, req, &prompt).await,
             Backend::Claude => self.execute_claude_side_chat(&session, req, &prompt, edit).await,
             Backend::Cursor => self.execute_cursor_side_chat(&session, req, &prompt, edit).await,
-            Backend::OpenCode => Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                "This backend does not support side questions".into(),
-            )),
+            Backend::OpenCode => match target {
+                SideChatTarget::Canvas { file, .. } => {
+                    crate::opencode_runner::run_canvas_comment(&session, &req, file, &prompt, edit, paths).await
+                }
+                SideChatTarget::Composer(_) => Err((
+                    StatusCode::SERVICE_UNAVAILABLE, "This backend does not support side questions".into(),
+                )),
+            },
         }
     }
 
@@ -563,13 +613,21 @@ impl SideChatService {
         };
         let saved_fork_tid = saved_state
             .as_ref()
+            .filter(|v| v["parent_id"] == parent_tid && v["codex_provider_revision"].as_str() == req.carrier.codex_provider_revision.as_deref())
             .and_then(|v| v.pointer("/codex/thread_id"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
 
-        let sup = CodexAppServerSupervisor::new(codex_bin, vec!["app-server".into()], cwd.clone(), 2);
+        let provider = crate::codex_provider::CustomProvider::for_session(self.store.state_dir(), session)
+            .map_err(|e| (StatusCode::CONFLICT, e.to_string()))?;
+        let custom = provider.as_ref().map(|p| p.selection(req.carrier.model.as_deref(), req.carrier.effort.as_deref()))
+            .transpose().map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        let sup = match provider {
+            Some(p) => CodexAppServerSupervisor::new_custom(codex_bin, cwd, 2, self.store.state_dir(), p),
+            None => CodexAppServerSupervisor::new(codex_bin, vec!["app-server".into()], cwd, 2),
+        };
         struct CodexSideGuard(Arc<CodexAppServerSupervisor>);
         impl Drop for CodexSideGuard {
             fn drop(&mut self) {
@@ -585,7 +643,7 @@ impl SideChatService {
             (StatusCode::SERVICE_UNAVAILABLE, format!("Failed to start Codex side chat: {e}"))
         })?;
 
-        let side_cfg = json!({
+        let mut side_cfg = json!({
             "features.multi_agent": false,
             "features.multi_agent_v2": false,
             "agents.enabled": false,
@@ -593,17 +651,20 @@ impl SideChatService {
             "mcp_servers._agentsdock_internal_provider_9f3a2c71.required": false,
             "mcp_servers._agentsdock_internal_provider_9f3a2c71.url": "http://127.0.0.1:0",
         });
+        if let Some(model) = &custom { side_cfg["model_reasoning_summary"] = json!(model.summary); }
 
         let mut fork_overrides = json!({
             "cwd": cwd_str,
             "ephemeral": !matches!(target, SideChatTarget::Composer(_)),
+            // Required for paginated ephemeral forks. Omits history from the RPC reply, not the fork.
+            "excludeTurns": true,
             "developerInstructions": CODEX_SIDE_INSTRUCTIONS,
             "config": side_cfg,
         });
-        if matches!(target, SideChatTarget::CanvasAsk) {
+        if matches!(target, SideChatTarget::Canvas { edit: false, .. }) {
             fork_overrides["sandbox"] = json!("read-only");
             fork_overrides["approvalPolicy"] = json!("never");
-        } else if matches!(target, SideChatTarget::CanvasEdit) {
+        } else if matches!(target, SideChatTarget::Canvas { edit: true, .. }) {
             let fallback = match crate::providers::resolve_permission_mode(session) {
                 "full_access" => "danger-full-access",
                 _ => "workspace-write",
@@ -616,7 +677,9 @@ impl SideChatService {
                 fork_overrides["permissionProfile"] = json!(profile);
             }
         }
-        if let Some(ref st) = req.carrier.service_tier {
+        if let Some(model) = &custom {
+            fork_overrides["model"] = json!(model.id);
+        } else if let Some(ref st) = req.carrier.service_tier {
             fork_overrides["serviceTier"] = json!(st);
         }
 
@@ -636,6 +699,9 @@ impl SideChatService {
             })?
         };
 
+        if fork_tid == parent_tid || fork_tid.trim().is_empty() {
+            return Err((StatusCode::CONFLICT, "Codex did not return a separate thread.".into()));
+        }
         if let SideChatTarget::Composer(owner) = target {
             self.save_provider_state(
                 owner,
@@ -644,6 +710,7 @@ impl SideChatService {
                 json!({
                     "backend": "codex",
                     "parent_id": parent_tid,
+                    "codex_provider_revision": req.carrier.codex_provider_revision,
                     "codex": { "thread_id": fork_tid },
                 }),
             ).await;
@@ -670,7 +737,9 @@ impl SideChatService {
         if let Some(ref e) = req.carrier.effort {
             turn_overrides["effort"] = json!(e);
         }
-        if let Some(ref st) = req.carrier.service_tier {
+        if let Some(model) = &custom {
+            model.apply_turn(turn_overrides.as_object_mut().unwrap());
+        } else if let Some(ref st) = req.carrier.service_tier {
             turn_overrides["serviceTier"] = json!(st);
         }
 
@@ -2055,6 +2124,28 @@ mod tests {
             assert!(desc.allow_commands);
             assert_eq!(desc.service_tier.as_deref(), Some("fast"));
         }
+    }
+
+    #[tokio::test]
+    async fn canvas_edit_cannot_follow_a_replacement_parent_after_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("store.sqlite3");
+        let store = Arc::new(ServerStore::open(db.to_str().unwrap(), "test".into(), "tok".into()).unwrap());
+        let parent = store.create_session(None, "parent".into(), Backend::OpenCode, None, None, None, None).unwrap();
+        store.record_provider_session_id(&parent.id, Backend::OpenCode, "ses_first").unwrap();
+        let parent = store.get_session(&parent.id).unwrap().unwrap();
+        let svc = Arc::new(SideChatService::from_store(store.clone()).unwrap());
+        let req = SideChatDispatch {
+            session_id: parent.id.clone(), side_chat_id: "thread".into(), request_id: "edit".into(),
+            question: "edit".into(), history: Vec::new(), file_ids: Vec::new(),
+            carrier: carrier_descriptor_for_session(&parent, false, None, None, None),
+            on_step: Arc::new(|_| panic!("must not dispatch")),
+        };
+        store.record_provider_session_id(&parent.id, Backend::OpenCode, "ses_second").unwrap();
+        let target = SideChatTarget::Canvas { file: Path::new("report.canvas.tsx"), edit: true };
+        let (status, reason) = svc.dispatch_execution(target, req).await.unwrap_err();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(reason.contains("conversation changed"));
     }
 
     #[tokio::test]

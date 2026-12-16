@@ -375,6 +375,8 @@ async fn runtime_catalog_route(
     if let Err(resp) = check_http_auth(&store, &headers, None) {
         return resp;
     }
+    // The CLI catalog is cached process-wide; endpoint settings belong to this store.
+    let custom = crate::codex_provider::CustomProvider::current(store.state_dir()).map(|p| p.catalog());
     if std::env::var("AGENTSDOCK_MOCK_PROVIDER").ok().as_deref() == Some("1") {
         let checked_at = chrono::Utc::now().to_rfc3339();
         let diags = crate::providers::runtime_diagnostics_snapshot();
@@ -398,6 +400,7 @@ async fn runtime_catalog_route(
                 }),
             );
         }
+        if let Some(custom) = custom { backends["codex"]["custom_provider"] = custom; }
         return Json(serde_json::json!({
             "generated_at": checked_at,
             "backends": backends,
@@ -405,6 +408,12 @@ async fn runtime_catalog_route(
         .into_response();
     }
     let bytes = crate::runtime_catalog::get_runtime_catalog_bytes(q.refresh, q.handoff).await;
+    if let Some(custom) = custom {
+        if let Ok(mut catalog) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+            catalog["backends"]["codex"]["custom_provider"] = custom;
+            return Json(catalog).into_response();
+        }
+    }
     (
         StatusCode::OK,
         [(
@@ -678,6 +687,10 @@ async fn create_session(
             return ApiError::detail(status, msg).into_response();
         }
     }
+    if body.extra.get("codex_provider").is_some_and(|p| p == "custom")
+        && (body.provider_session_id.is_some() || body.extra.contains_key("codex_thread_id")) {
+        return ApiError::detail(StatusCode::CONFLICT, "A custom endpoint requires a new native thread.").into_response();
+    }
     let store_bg = store.clone();
     let created = match tokio::task::spawn_blocking(move || -> Result<agentsdock_proto::Session, Response> {
         let resolved_cwd = match body.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -693,7 +706,7 @@ async fn create_session(
             }
             None => Some(store_bg.default_cwd().to_string_lossy().into_owned()),
         };
-        match store_bg.create_session(
+        match store_bg.create_session_with_provider(
             body.id,
             body.title,
             body.backend,
@@ -701,6 +714,7 @@ async fn create_session(
             resolved_cwd,
             body.model,
             body.effort,
+            body.extra.get("codex_provider"),
         ) {
             Ok(mut s) => {
                 let mut patch = serde_json::Map::new();
@@ -1185,6 +1199,11 @@ async fn patch_session(
         let Ok(Some(existing)) = store_bg.get_session(&sid_bg) else {
             return Err(ApiError::not_found().into_response());
         };
+        let custom = existing.codex_provider.as_deref() == Some("custom") || body["codex_provider"] == "custom";
+        if custom && ["provider_session_id", "codex_thread_id", "codex_provider_revision", "codex_provider_catalog"]
+            .iter().any(|k| body.get(k).is_some()) {
+            return Err(ApiError::detail(StatusCode::CONFLICT, "A custom endpoint's native thread is managed by the server.").into_response());
+        }
         if let Some(req_backend) = body.get("backend") {
             if let Ok(b) = serde_json::from_value::<Backend>(req_backend.clone()) {
                 if b != existing.backend && (existing.running || existing.backend_locked) {
@@ -1214,6 +1233,8 @@ async fn patch_session(
                 }
                 Ok((s, archiving))
             }
+            Err(e) if custom => Err(ApiError::detail(StatusCode::CONFLICT, e.to_string()).into_response()),
+            Err(e) if body.get("codex_provider").is_some() => Err(ApiError::detail(StatusCode::BAD_REQUEST, e.to_string()).into_response()),
             Err(e) => Err(ApiError::detail(StatusCode::NOT_FOUND, e.to_string()).into_response()),
         }
     })
@@ -1914,19 +1935,7 @@ async fn execute_session_rewind_inner(
                         .filter(|s| !s.is_empty())
                         .map(ToString::to_string)
                 });
-                let mgr_opt = match crate::codex_app_server::active_codex_manager() {
-                    Some(m) => Some(m),
-                    None => crate::providers::resolve_provider_binary(Backend::Codex).map(|bin| {
-                        let cwd = sess
-                            .cwd
-                            .as_deref()
-                            .map(std::path::PathBuf::from)
-                            .unwrap_or_else(|| store.default_cwd());
-                        let created = crate::codex_app_server::CodexAppServerSupervisor::new(bin, Vec::new(), cwd, 16);
-                        crate::codex_app_server::set_active_codex_manager(created.clone());
-                        created
-                    }),
-                };
+                let mgr_opt = crate::providers::codex_manager(&store, &sess).ok();
                 if let Some(mgr) = mgr_opt {
                     let codex_outcome: anyhow::Result<(Option<String>, crate::store::ProviderRewindUpdate)> = async {
                         mgr.attach_store(store.clone());
@@ -2505,7 +2514,7 @@ async fn get_session_interactions(
     };
     let mut pending = store.provider_interactions.list_for_session(&session_id);
     if sess.backend == Backend::Codex {
-        if let Some(mgr) = crate::codex_app_server::active_codex_manager() {
+        if let Some(mgr) = crate::codex_app_server::active_codex_manager_for(&store, &sess) {
             pending.extend(mgr.interactions.list_for_session(&session_id));
         }
     }
@@ -2554,7 +2563,7 @@ async fn post_resolve_session_interaction(
         Err(_) => {}
     }
     if sess.backend == Backend::Codex {
-        if let Some(mgr) = crate::codex_app_server::active_codex_manager() {
+        if let Some(mgr) = crate::codex_app_server::active_codex_manager_for(&store, &sess) {
             match mgr.interactions.resolve(&session_id, &interaction_id, &body.response) {
                 Ok(interaction) => {
                     let remaining = mgr.interactions.pending_count_for_session(&session_id);

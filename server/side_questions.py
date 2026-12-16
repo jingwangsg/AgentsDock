@@ -125,7 +125,7 @@ class SideChatCarrier:
         """Whether the composer's read-only side-chat instruction must be prepended for this call."""
         return not self.side_aware
 
-    def lacks(self, history, *, edit=False, file_ids=()) -> bool:
+    def lacks(self, history, *, edit=False, file_ids=(), runtime=None) -> bool:
         """Whether the provider would answer the next message without these earlier exchanges.
 
         Where it would, the caller writes them into the question and passes no history. A carrier whose provider
@@ -133,7 +133,7 @@ class SideChatCarrier:
         """
         return bool(history)
 
-    async def ask(self, question, *, history, edit=False, on_step=None, file_ids=()) -> dict:
+    async def ask(self, question, *, history, edit=False, on_step=None, file_ids=(), runtime=None) -> dict:
         """Answer one message: ``{"answer": str, "context_note": str}``.
 
         ``context_note`` is one line about the context the answer was given from; the desktop shows it under the
@@ -141,7 +141,8 @@ class SideChatCarrier:
         most twenty exchanges. A question (``edit`` False) reads the workspace and runs commands that change
         nothing; it never changes the chat's provider conversation, and changes no file on its own account. An
         edit request changes files with the chat's own permissions. ``on_step``, when given, takes the run's
-        tool calls and interim messages as ``{"id", "kind", "title", "status", "output"?}``.
+        tool calls and interim messages as ``{"id", "kind", "title", "status", "output"?}``. ``runtime``
+        overrides only the model and effort of this message, never the parent or the next message.
         """
         raise NotImplementedError
 
@@ -207,7 +208,7 @@ NATIVE_IDLE_SECONDS = 30 * 60
 class SideQuestions:
     def __init__(self, *, native_factory=None, storage_path=None, notify=None, admission_check=None,
                  native_rewind=None, validate_files=None, resolve_files=None,
-                 comment_storage_path=None, comment_factory=None, comment_notify=None):
+                 comment_storage_path=None, comment_factory=None, comment_notify=None, comment_validate_files=None):
         self.native_factory = native_factory
         self.admission_check = admission_check
         self.receipts: dict[tuple[str, str, str], _Receipt] = {}
@@ -222,6 +223,7 @@ class SideQuestions:
         # idle_seconds=0: every question gets a new handle, a copy of the chat as it stands then.
         self.comment_chats = (SyncedSideChats(comment_storage_path, native_factory=comment_factory,
                                               notify=comment_notify, admission_check=admission_check,
+                                              validate_files=comment_validate_files or validate_files, resolve_files=resolve_files,
                                               idle_seconds=0)
                               if comment_storage_path is not None else None)
 
@@ -646,7 +648,7 @@ class SyncedSideChats:
         summary = f"[Attached files: {', '.join(names)}]" if names else "[Attached files]"
         return f"{text}\n\n{summary}" if text else summary
 
-    async def submit(self, owner, session, request_id, question, side_chat_id, after_request_id=None, file_ids=None):
+    async def submit(self, owner, session, request_id, question, side_chat_id, after_request_id=None, file_ids=None, *, runtime=None):
         key = (owner, session)
         async with self._lock(key):
             if self.stopping:
@@ -685,7 +687,8 @@ class SyncedSideChats:
             timer = self.timers.pop(key, None)
             if timer is not None:
                 timer.cancel()
-            task = asyncio.create_task(self._answer(key, side_chat_id, request_id, stored_question, clean_file_ids), name="synced-side-question")
+            task = asyncio.create_task(self._answer(key, side_chat_id, request_id, stored_question, clean_file_ids, runtime),
+                                       name="synced-side-question")
             self.tasks[key] = task
             def done(completed):
                 if self.tasks.get(key) is completed:
@@ -724,7 +727,7 @@ class SyncedSideChats:
         if cancelled:
             raise asyncio.CancelledError
 
-    async def _answer(self, key, side_chat_id, request_id, question, file_ids=()):
+    async def _answer(self, key, side_chat_id, request_id, question, file_ids=(), runtime=None):
         handle = None
         failed = False
         try:
@@ -750,6 +753,8 @@ class SyncedSideChats:
                           "on_step": lambda step: self._step(key, side_chat_id, request_id, step)}
             if file_ids:
                 ask_kwargs["file_ids"] = tuple(file_ids)
+            if runtime:
+                ask_kwargs["runtime"] = runtime
             result = await handle.ask(question, **ask_kwargs)
             await self._finish(key, side_chat_id, request_id, "completed", **result)
         except asyncio.CancelledError:

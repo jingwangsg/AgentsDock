@@ -1679,6 +1679,13 @@ impl ServerStore {
         model: Option<String>,
         effort: Option<String>,
     ) -> Result<Session> {
+        self.create_session_with_provider(id, title, backend, folder, cwd, model, effort, None)
+    }
+
+    pub(crate) fn create_session_with_provider(
+        &self, id: Option<String>, title: String, backend: Backend, folder: Option<String>,
+        cwd: Option<String>, model: Option<String>, effort: Option<String>, provider: Option<&serde_json::Value>,
+    ) -> Result<Session> {
         let _guard = self.append_lock.lock();
         let sid = id.unwrap_or_else(|| format!("sess_{}", &Uuid::new_v4().simple().to_string()[..16]));
         if self.deleting_sessions.lock().contains(&sid) {
@@ -1722,7 +1729,7 @@ impl ServerStore {
         } else {
             extra.insert("_title_source".into(), serde_json::Value::String("manual".into()));
         }
-        let sess = Session {
+        let mut sess = Session {
             id: sid,
             title: resolved_title,
             folder: Some(
@@ -1741,6 +1748,10 @@ impl ServerStore {
             extra,
             ..Default::default()
         };
+        // A custom chat must never be visible to a concurrent dispatcher as an ordinary account.
+        if let Some(choice) = provider {
+            crate::codex_provider::bind_session(&self.state_dir, &mut sess, choice)?;
+        }
         self.local.upsert_session(PROFILE_LOCAL, &sess)?;
         self.invalidate_cache_and_persist_lsn(lsn);
         self.broadcast_summary(sess.clone());
@@ -2023,6 +2034,27 @@ impl ServerStore {
         Ok(sess)
     }
 
+    pub(crate) fn refresh_codex_catalog(&self, revision: &str, catalog: &serde_json::Value) -> Result<()> {
+        let _guard = self.append_lock.lock();
+        // The current endpoint may have changed. Only chats bound to this revision share its picker.
+        for mut session in self.local.list_sessions(PROFILE_LOCAL)? {
+            if session.codex_provider.as_deref() != Some("custom")
+                || session.extra.get("codex_provider_revision").and_then(|id| id.as_str()) != Some(revision)
+                || session.codex_provider_catalog.as_ref().is_none_or(|old| old == catalog || old["base_url"] != catalog["base_url"])
+                || self.deleting_sessions.lock().contains(&session.id)
+            {
+                continue;
+            }
+            // Notify connected clients without moving the chat in recency order.
+            session.codex_provider_catalog = Some(catalog.clone());
+            session.global_lsn = self.allocate_lsn();
+            self.local.upsert_session(PROFILE_LOCAL, &session)?;
+            self.invalidate_cache_and_persist_lsn(session.global_lsn);
+            self.broadcast_summary(session);
+        }
+        Ok(())
+    }
+
     pub fn patch_session(&self, session_id: &str, patch: &serde_json::Value) -> Result<Session> {
         let _guard = self.append_lock.lock();
         if self.deleting_sessions.lock().contains(session_id) {
@@ -2034,6 +2066,9 @@ impl ServerStore {
             .ok_or_else(|| anyhow!("session not found: {}", session_id))?;
         let prev_archived = sess.archived;
         let prev_handover = sess.handover_and_archive;
+        let previous_backend = sess.backend;
+        let custom = sess.codex_provider.as_deref() == Some("custom");
+        let started = sess.running || sess.backend_locked || sess.effective_provider_session_id().is_some();
         let mut cancel_auto_title = false;
         if let Some(t) = patch.get("title").and_then(|v| v.as_str()) {
             sess.title = t.to_string();
@@ -2176,10 +2211,6 @@ impl ServerStore {
             sess.system_prompt = sp.as_str().filter(|s| !s.is_empty()).map(ToString::to_string);
             sess.extra.remove("system_prompt");
         }
-        if let Some(cp) = patch.get("codex_provider") {
-            sess.codex_provider = cp.as_str().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string);
-            sess.extra.remove("codex_provider");
-        }
         if let Some(b_val) = patch.get("backend") {
             if !sess.backend_locked {
                 if let Ok(b) = serde_json::from_value::<Backend>(b_val.clone()) {
@@ -2187,6 +2218,28 @@ impl ServerStore {
                     cancel_auto_title = true;
                 }
             }
+        }
+        // A legacy permission_mode change must override the per-provider default seeded at creation.
+        // An explicit native selection in the same request still takes precedence.
+        let key = crate::providers::permission_mode_key(sess.backend);
+        if let Some(mode) = patch.get("permission_mode").and_then(|v| v.as_str()).map(str::trim)
+            .filter(|mode| !mode.is_empty() && patch.get(key).is_none())
+        {
+            sess.extra.insert(key.into(), serde_json::json!(mode));
+        }
+        let choice = patch.get("codex_provider").or_else(|| {
+            (custom && previous_backend != sess.backend).then_some(&serde_json::Value::Null)
+        });
+        if let Some(choice) = choice {
+            if custom != (choice == "custom") {
+                if started { return Err(anyhow!("The Codex endpoint cannot change after a conversation has started.")); }
+                if patch.get("model").is_none() { sess.model = None; }
+                if patch.get("effort").is_none() { sess.effort = None; }
+            }
+            crate::codex_provider::bind_session(&self.state_dir, &mut sess, choice)?;
+        } else if custom && (patch.get("model").is_some() || patch.get("effort").is_some()) {
+            if patch.get("effort").is_none() { sess.effort = None; }
+            crate::codex_provider::bind_session(&self.state_dir, &mut sess, &serde_json::json!("custom"))?;
         }
         if let Some(u) = patch.get("manual_unread").and_then(|v| v.as_bool()) {
             sess.manual_unread = u;
@@ -4102,6 +4155,7 @@ impl ServerStore {
             sort_order: src.sort_order,
             subagent_limit: src.subagent_limit,
             codex_provider: src.codex_provider,
+            codex_provider_catalog: src.codex_provider_catalog,
             created_at: Some(now.clone()),
             updated_at: Some(now),
             latest_event_seq: max_seq,

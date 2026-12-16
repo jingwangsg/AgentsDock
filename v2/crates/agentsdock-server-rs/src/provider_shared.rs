@@ -946,20 +946,7 @@ pub async fn discover_session_provider_commands_live(
         && shared.home_override.is_none()
         && crate::providers::codex_app_server_enabled()
     {
-        let manager_opt = match crate::codex_app_server::active_codex_manager() {
-            Some(m) => Some(m),
-            None => crate::providers::resolve_provider_binary(Backend::Codex).map(|bin| {
-                let created = crate::codex_app_server::CodexAppServerSupervisor::new(
-                    bin,
-                    Vec::new(),
-                    PathBuf::from(&cwd),
-                    16,
-                );
-                crate::codex_app_server::set_active_codex_manager(created.clone());
-                created
-            }),
-        };
-        if let Some(mgr) = manager_opt {
+        if let Ok(mgr) = crate::providers::codex_manager(store, sess) {
             let rpc_res = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
                 mgr.list_skills(&cwd, refresh),

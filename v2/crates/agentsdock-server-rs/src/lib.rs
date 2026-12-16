@@ -5,6 +5,7 @@ pub mod canvas_api;
 pub mod chat_shares;
 pub mod claude_runner;
 pub mod codex_app_server;
+mod codex_provider;
 pub mod codex_routes;
 pub mod config;
 pub mod cow_clone;

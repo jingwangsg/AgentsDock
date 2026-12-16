@@ -47,7 +47,7 @@ async def terminate_isolated_process(proc, *, force_group: bool = False):
 
 
 async def run_isolated_command(command, *, prompt: str, cwd: str, env: dict,
-                               timeout: float | None = None) -> str:
+                               timeout: float | None = None, stdout_limit: int | None = None) -> str:
     """Own only this fresh process group, including cancellation during spawn."""
     spawn = asyncio.create_task(asyncio.create_subprocess_exec(
         *command, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
@@ -57,14 +57,14 @@ async def run_isolated_command(command, *, prompt: str, cwd: str, env: dict,
     tasks = []
     completed = False
 
-    async def read(stream):
+    async def read(stream, limit=MAX_OUTPUT_BYTES):
         value = bytearray()
         while True:
-            chunk = await stream.read(min(65536, MAX_OUTPUT_BYTES + 1 - len(value)))
+            chunk = await stream.read(min(65536, limit + 1 - len(value)))
             if not chunk:
                 return bytes(value)
             value.extend(chunk)
-            if len(value) > MAX_OUTPUT_BYTES:
+            if len(value) > limit:
                 raise SideQuestionError(502, "Side question response exceeded the output limit")
 
     async def write():
@@ -82,7 +82,7 @@ async def run_isolated_command(command, *, prompt: str, cwd: str, env: dict,
 
     try:
         proc = await asyncio.shield(spawn)
-        tasks = [asyncio.create_task(read(proc.stdout)), asyncio.create_task(read(proc.stderr)),
+        tasks = [asyncio.create_task(read(proc.stdout, stdout_limit or MAX_OUTPUT_BYTES)), asyncio.create_task(read(proc.stderr)),
                  asyncio.create_task(write()), asyncio.create_task(proc.wait())]
         stdout, _stderr, _, _ = await asyncio.wait_for(asyncio.gather(*tasks), timeout)
         completed = True

@@ -161,7 +161,7 @@ def opencode_error_message(error: Any) -> str:
     return message or name
 
 
-def normalize_opencode_stream_event(raw_line: str) -> dict[str, Any] | None:
+def normalize_opencode_stream_event(raw_line: str, *, include_step_start: bool = False) -> dict[str, Any] | None:
     """Parse one ``--format json`` line into a provider-neutral event.
 
     Returns None for lines that carry no timeline projection. Raises
@@ -224,8 +224,8 @@ def normalize_opencode_stream_event(raw_line: str) -> dict[str, Any] | None:
         )
 
     if event_type == "step_start":
-        # A step boundary carries no user-visible content of its own.
-        return None
+        # No timeline item, but a fork cancelled before any text or tool still needs its validated ID for cleanup.
+        return {"kind": "step_started", "session_id": session_id} if include_step_start else None
 
     if event_type == "text":
         text = part.get("text")
@@ -376,6 +376,7 @@ def build_opencode_env_overrides(
     instruction_paths: list[str] | tuple[str, ...] = (),
     deny_skill_tool: bool = False,
     enforced_agent_name: str | None = None,
+    canvas_directory: str | None = None,
 ) -> dict[str, str]:
     """Return the environment additions that carry the permission mode.
 
@@ -400,6 +401,14 @@ def build_opencode_env_overrides(
     enforced_permissions: dict[str, Any] = {}
     if permission_config is not None:
         enforced_permissions.update(permission_config["permission"])
+        if canvas_directory is not None:
+            # External access is a separate prompt even for a permitted read or edit.
+            if not os.path.isabs(canvas_directory) or any(c in canvas_directory for c in "*?[]{}"):
+                raise ValueError("OpenCode requires a literal Canvas directory")
+            if mode == "plan":
+                # A custom tool could otherwise mutate files even with the built-in writers disabled.
+                enforced_permissions.update({"*": "deny", "read": "allow", "glob": "allow", "grep": "allow", "list": "allow"})
+            enforced_permissions["external_directory"] = {f"{canvas_directory}/*": "allow"}
     if deny_skill_tool:
         enforced_permissions["skill"] = "deny"
         # A selected-skill turn must not escape its skill=deny boundary by
@@ -494,6 +503,7 @@ def build_opencode_cmd(
     workdir: str | None = None,
     attachment_paths: list[str] | tuple[str, ...] = (),
     enforced_agent_name: str | None = None,
+    fork: bool = False,
 ) -> list[str]:
     """Build one `opencode run` argv from a session dict and composed prompt.
 
@@ -513,12 +523,15 @@ def build_opencode_cmd(
     if workdir:
         cmd += ["--dir", workdir]
     resume_id = sess.get("opencode_session_id")
+    if fork and not resume_id:
+        raise ValueError("OpenCode forks require a parent session")
     if resume_id:
         cmd += ["-s", str(resume_id)]
         # Session-level permission rules are applied after agent rules. Forking
         # an enforced resume preserves message history but intentionally does
-        # not copy those mutable session permissions.
-        if enforced_agent_name is not None:
+        # not copy those mutable session permissions. Canvas always forks,
+        # even for an edit that uses the operator's own default agent.
+        if fork or enforced_agent_name is not None:
             cmd.append("--fork")
     model = sess.get("model")
     if model:

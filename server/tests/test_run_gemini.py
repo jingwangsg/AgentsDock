@@ -741,6 +741,23 @@ class GeminiRunnerTests(unittest.IsolatedAsyncioTestCase):
         # Each copy was recorded while it existed, and is forgotten.
         self.assertEqual(server.SIDE_QUESTIONS.synced.store.recorded_copies("gemini"), [])
 
+    async def test_canvas_comment_runtime_is_applied_only_to_the_antigravity_copy(self):
+        self.session.update(model="gemini-4-neon", effort="high", gemini_permission_mode="accept_edits")
+        _, task = self.run_turn("ok")
+        await task
+        diagnostic = {"_executable": str(self.script), "_gemini_families": {"gemini-4-neon": ("Neon", [("xhigh", "XHigh")])}}
+        with patch.object(server, "ensure_runtime_available", AsyncMock(return_value=diagnostic)):
+            for mode, runtime, model, effort, permission in (
+                ("ask", {"model": "gemini-4-argon", "effort": "low"}, "gemini-4-argon", "low", "default"),
+                ("edit", {"model": None, "effort": None}, "gemini-4-neon", "xhigh", "accept-edits"),
+            ):
+                handle = await server.create_canvas_comment_side_chat(self.sid)
+                await handle.ask(self.comment(mode), history=[], runtime=runtime)
+                options = {row["params"]["configId"]: row["params"]["value"] for row in self.calls("session/set_config_option")[-2:]}
+                self.assertEqual(options, {"model": model, "thought_level": effort})
+                self.assertEqual(self.calls("session/set_mode")[-1]["params"]["modeId"], permission)
+                self.assertEqual((self.session["model"], self.session["effort"]), ("gemini-4-neon", "high"))
+
     async def test_a_canvas_question_reads_and_runs_commands_but_edits_nothing(self):
         _, task = self.run_turn("ok")
         await task
