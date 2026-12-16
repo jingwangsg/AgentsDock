@@ -1,5 +1,14 @@
 # Public development log
 
+## 2026-12-16 — Android chat catch-up (214) and Cursor task receipts on Android and Mac (208)
+
+- Android groups replayed activity and progress paragraphs. Large gaps fetch the latest conversation and activity together and resume live updates from the new cursor. Long multi-part replies show the latest paragraphs first. Older tool details load on demand; on older servers the count after a large jump reflects the loaded activity, not necessarily the entire run.
+- On an Android 35 emulator through an isolated Rust 2.0.0-beta.1 Hub and remote, 425 scripted tool calls on an open connection took 2.01 s to show the latest update, down from 16.47 s on 213. With 85 interleaved progress messages it took 1.78 s. Back opened the chat list within 0.73 s during transfer.
+- At 0.2 MiB/s with 900 ms of added page delay, returning after 2,000 tools showed the latest progress in 3.12 s and the next message in 0.89 s. A foreground return after 1,800 tools retained the preceding message in 3.89 s. A 64-paragraph reconnect exceeded 5 s during a concurrent release build and took 1.91 s in isolation. These times measure visible progress, not a full history download.
+- The chat recovered automatically after an outage. Eight incoming paragraphs left the reading position unchanged. Jumping to the latest message, finishing the turn and restarting preserved the final reply and draft.
+- Both clients hid eight legacy Cursor `Task Notification` cards while keeping the question, request history and reply. The updated Rust runner completed background tasks without recording chat rows. Verified scripted updates and a real read-only Cursor turn through the offscreen Mac app, including reopened history. Cached PNG, video and PDF previews made no attachment requests after relaunch.
+- Android 0.1.1 (214) and macOS 2.0.0 (208) were built from `e1df3089`. Type checks, focused regressions, package smoke checks and full byte comparisons of both private arm64 downloads passed. Eight unrelated mobile source-pattern assertions also fail on the baseline. The Mac app is ad hoc signed; the PKG is unsigned and unnotarized. No administrator installation or physical Android test. No server deployment; these client fixes work with the previous server.
+
 ## 2026-12-16 — Android video replay and automatic reconnection (213)
 
 - Android now treats the last frame as completed playback. On an emulator upgraded from 212 to 213, a 32-frame clip kept its replay controls past the old 45-second timeout. Verified replay and file switching in narrow and wide layouts. A 16-second streamed clip played through again after an app restart with no further attachment requests.
