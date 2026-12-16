@@ -48,7 +48,7 @@ and personal machine paths outside tracked source.
   Archiving a chat pauses every interval, cron, and RRULE job attached to it;
   unarchiving leaves those jobs paused until the user explicitly enables them.
 - Gives each live provider turn a private, chat-scoped Jobs/Publish authority
-  and rotates it with the logical run during native steering. Failed steering
+  and rotates it when steering replaces the logical run. Failed steering
   restores the predecessor only when rejection is proven safe; stopped,
   uncertain, and restarted runs fail closed.
 - Provides optional live process and tmux-pane inspection for active work.
@@ -822,6 +822,17 @@ The server marks newly detected crash interruptions of turns admitted while reco
 
 The continuation sends a server-authored instruction to reconcile existing tool and job results in the original conversation. The accepted user prompt and its per-turn grants are never replayed. Its `turn_started` receipt carries `purpose=restart_resume`, `provider_generated=true`, `resumed_from_run_id` and `resumed_from_seq`. Operators can match that receipt to the original crash marker, then check fresh tool or assistant activity. The desktop timeline identifies the continuation as a server action.
 
+### Send now while subagents are working
+
+On Claude, Codex, Cursor and Antigravity, Send now can deliver a follow-up
+inside the running turn when the provider supports it without replacing the
+parent. Once the server observes a subagent launch or activity on that run,
+it will not stop the parent to deliver a message. If in-place delivery is
+unavailable, the message keeps its queue position for normal processing after
+the turn. A successful launch receipt can mean the child is still running in
+the background, so the protection lasts until that parent run ends. Explicit
+Stop still applies the provider's own cancellation rules and pauses the queue.
+
 ### Codex subagent concurrency
 
 A chat's Stop interrupts the active parent turn. Its native child threads can
@@ -975,11 +986,11 @@ message on the same model, effort and runtime, whatever cross-chat routes the
 chat or the running turn holds; the turn keeps its own authority, the
 message's routes are not applied to it. A message with a provider command, a
 purpose or new chat or team references, or one that changes the model or
-effort, stays queued for the next turn. Send now on such a message still
-stops the run and starts its own, and a run that started without provider
-authority still falls back to the logical-run replacement. If the CLI cannot
-take the message because the run is already stopping, the message returns to
-the queue and Send now reports the deferral.
+effort, stays queued for the next turn. Send now can stop and replace the run
+only if it has no observed subagent work or live background tasks. This also
+applies to fallback after a declined injection on a run that started without
+provider authority. If the CLI cannot take the message because the run is already
+stopping, the message returns to the queue and Send now reports the deferral.
 If the frame was written but never confirmed, the message is not sent again,
 Send now reports the uncertain delivery, and the chat's CLI process is retired
 when the run ends.
@@ -1708,16 +1719,16 @@ minute as the run before it, and a `resume` call that the CLI refused, which
 still counts as a run for the calls after it. A transcript without such prompt
 rows is listed whole by every call on its sub-agent.
 
-**Sub-agents interrupted by Stop, Send now, forced Stop, or server shutdown/crash.**
-Both Stop and Send now end the CLI process and, inside it, every sub-agent that
-was still running. Measured with Cursor CLI 2026.11.22 (both `-p` and the hidden
-`acp` subcommand): sub-agents always execute in-process and abort on `SIGTERM` /
-`session/cancel`, so keeping a sub-agent alive across Stop is a CLI architectural
-boundary. Interrupted sub-agents are derived lazily from a bounded tail of the
+**Cursor sub-agents interrupted by Stop, forced Stop, or server shutdown/crash.**
+Stopping the CLI process ends every sub-agent still running inside it. Send now
+therefore leaves a follow-up queued after a `task` call, including one that
+returned a background launch receipt. In Cursor CLI 2026.11.22 (both `-p`
+and the hidden `acp` subcommand), sub-agents run in-process and abort on
+`SIGTERM` / `session/cancel`. Interrupted sub-agents are derived lazily from a bounded tail of the
 chat's event log (`_read_recent_session_events_sync`, 2 MiB tail window, via
 `derive_cursor_interrupted_subagents` on the latest run of the chat's own
 conversation) when the next user message starts — and also eagerly on normal
-Stop/Send now. One unified derivation therefore covers normal Stop, Send now,
+Stop. This covers Stop, historical Send now interruptions,
 forced Stop (`hard_terminalize_active_stop`), graceful server shutdown
 (`SIGTERM` to the server PID alone or to server + CLI together), and
 crash/SIGKILL recovery (`recover_abandoned_turns_after_start`), without relying
@@ -1794,8 +1805,8 @@ The parenthetical progress clause and the `"Do not repeat steps listed as
 completed."` sentence are appended only when `completed_steps` or
 `interrupted_steps` were captured (otherwise the note keeps its shorter form).
 
-When a user Send now directly interrupts the turn that owned those sub-agents
-(or chains across Send-now turns before the first Send-now turn stored its
+For an existing history where Send now interrupted the turn that owned those
+sub-agents (or chained across Send-now turns before the first such turn stored its
 prompt, excluding Cursor goal set/clear turns and never trusting a client-sent
 `steer_interrupted_run_id`), the server uses the same sanitized sub-agent lines
 and progress clause with default-continue wording:

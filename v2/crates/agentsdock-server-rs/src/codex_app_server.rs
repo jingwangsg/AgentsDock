@@ -493,6 +493,9 @@ impl CodexAppServerSupervisor {
     pub fn is_thread_loaded(&self, thread_id: &str) -> bool { self.inner.lock().loaded_threads.iter().any(|t| t == thread_id) }
     pub fn active_turn_count(&self) -> usize { self.inner.lock().active_turns.len() }
     pub(crate) fn active_goal_turn(&self, store: &crate::store::ServerStore, tid: &str) -> Option<(String, String, String)> {
+        self.active_bound_turn(store, tid).filter(|(_, run, _)| run.starts_with("codexgoal_"))
+    }
+    pub(crate) fn active_bound_turn(&self, store: &crate::store::ServerStore, tid: &str) -> Option<(String, String, String)> {
         let (sid, turn_id) = {
             let g = self.inner.lock();
             let turn = g.active_turns.get(tid)?;
@@ -500,9 +503,8 @@ impl CodexAppServerSupervisor {
             (g.thread_sessions.get(tid)?.clone(), turn.turn_id.clone())
         };
         let run = store.active_run_id(&sid)?;
-        if !run.starts_with("codexgoal_") || !store.is_run_active(&sid, &run) { return None; }
         let session = store.get_session(&sid).ok()??;
-        (session.provider_session_id.as_deref() == Some(tid)).then_some((sid, run, turn_id))
+        (session.provider_session_id.as_deref() == Some(tid) && store.is_run_active(&sid, &run)).then_some((sid, run, turn_id))
     }
     pub fn pending_rpc_count(&self) -> usize { self.inner.lock().pending.len() }
     pub fn loaded_threads(&self) -> Vec<String> { self.inner.lock().loaded_threads.iter().cloned().collect() }

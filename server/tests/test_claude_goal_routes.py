@@ -122,7 +122,7 @@ class ClaudeGoalRouteTests(unittest.IsolatedAsyncioTestCase):
         self.ns["run_queued_turn_now"].assert_awaited_once_with("chat", "goal-row")
         self.ns["stop_turn"].assert_awaited_once_with(
             "chat", expected_run_id="starting-run", require_provider_turn_ready=False,
-            cascade_claude_subagents=False, pause_queued_turns_on_stop=False)
+            cascade_claude_subagents=False, pause_queued_turns_on_stop=False, preserve_subagent_work=True)
         # The command has not started yet, so the request binds no run as the goal's pending one.
         self.assertEqual(self.ns["CLAUDE_GOAL_PENDING"], {})
         # A turn the queue started while Force Send ran is not stopped: the stop names the run seen before it.
@@ -138,8 +138,13 @@ class ClaudeGoalRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.ns["stop_turn"].await_args.kwargs["expected_run_id"], "starting-run")
         self.ns["run_queued_turn_now"].side_effect = None
         self.ns["CURRENT_TURNS"]["chat"] = {"run_id": "starting-run"}
-        # Background agents or shells keep the turn running, as Force Send keeps it: the command waits for the turn.
+        # A foreground Agent may not appear in the SDK's background task count.
         self.ns["stop_turn"].reset_mock()
+        self.ns["run_queued_turn_now"].return_value["subagents_preserved"] = True
+        response = await self.client.put("/api/sessions/chat/claude/goal", json={"condition": "Reply DONE"})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.ns["stop_turn"].assert_not_awaited()
+        self.ns["run_queued_turn_now"].return_value.pop("subagents_preserved")
         self.ns["claude_live_background_task_count"] = lambda session_id: 2
         response = await self.client.put("/api/sessions/chat/claude/goal", json={"condition": "Reply DONE"})
         self.assertEqual(response.status_code, 200, response.text)

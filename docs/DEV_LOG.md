@@ -1,5 +1,12 @@
 # Public development log
 
+## 2026-12-17 — Send now preserves subagents (server source only)
+
+- After a subagent starts, Send now delivers a follow-up in the same turn when supported. Otherwise it leaves the message in the queue instead of stopping the parent. A background launch receipt does not count as completion. Explicit Stop still pauses the queue.
+- Based on `3387c561`, tested macOS 2.0.0 (209) offscreen and Android 0.1.1 (215) on an Android 35 emulator against isolated Rust 2.0.0-beta.1, and Mac against Python 1.0.7-beta.11. Three scripted Cursor workers finished under the original parent before one follow-up ran. Android retained the workers and queue across restart and repeated Send now. Explicit Stop and manual resume also worked.
+- Real Cursor, Claude and Antigravity workers returned their results through Rust. Antigravity took the message in place. Codex hit a usage limit before spawning a child; only controlled protocol tests covered its steering, rejection and concurrent Stop.
+- Rust checks, production build, 23 Rust tests, Python compilation and 198 focused Python tests passed. Broader Python runs still have pre-existing stop, side-chat and isolated goal/continuation test failures. Update the Hub or Server running the chat; no client update or deployment was performed.
+
 ## 2026-12-16 — Full replies by default on Mac (209) and Android (215)
 
 - Both clients show Agent replies in full by default. A 7,905-character reply previously hid its last 1,605 characters on Mac and 4,705 on Android. Tool details still open separately. Android also lets readers collapse and reopen the reply.

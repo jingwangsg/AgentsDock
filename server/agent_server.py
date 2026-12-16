@@ -18144,6 +18144,17 @@ async def append_event(
         or session_id in DELETED_SESSION_TOMBSTONES
     ):
         return discarded_event()
+    if payload and event_type in {"tool_started", "tool_finished", "subagent_state"}:
+        tool = payload.get("tool")
+        name = payload.get("tool_name") or (tool.get("name") if isinstance(tool, dict) else "")
+        if event_type == "subagent_state" or re.split(r"[:./]", str(name).lower())[-1] in {
+            "agent", "task", "spawn_agent", "spawnagent", "invoke_subagent", "invoke_agent",
+        }:
+            # Mark the exact owner before yielding to event IO. A tool result can be just
+            # the launch receipt; the worker may live until this provider run ends.
+            active = ACTIVE.get(session_id)
+            if active and payload.get("run_id") and active.get("run_id") == payload["run_id"]:
+                active["_has_subagent_work"] = True
     if event_type == "error":
         # Remembered until this run's terminal event, which resends "go on".
         run_id = str((payload or {}).get("run_id") or "")
@@ -25816,9 +25827,12 @@ async def _run_queued_turn_now_once(
                             # Native goal steering sends input to the running
                             # turn. Picker changes apply to future turns; they
                             # do not need to match its already pinned runtime.
+                            # Only the goal lane preserves the logical owner here.
+                            # Replacing it publishes turn_stopped for its children.
                             and (
-                                goal_followup or queued_codex_runtime_matches_active(
-                                    session_id, selected, active_turn,
+                                goal_followup or (
+                                    not active_turn.get("_has_subagent_work")
+                                    and queued_codex_runtime_matches_active(session_id, selected, active_turn)
                                 )
                             )
                         )
@@ -25869,7 +25883,8 @@ async def _run_queued_turn_now_once(
                         "Claude %s instead of steering session=%s queued_id=%s "
                         "turn_ready=%s steer_queue=%s async_delivery=%s plain=%s backend=%s "
                         "interactive_client=%s same_runtime=%s interrupted_turn_blockers=%s",
-                        "follow-up stays queued" if steer_only else "Force Send interrupts",
+                        "follow-up stays queued" if steer_only or active_turn.get("_has_subagent_work")
+                        else "Force Send interrupts",
                         session_id, queued_id, bool(active_turn.get("provider_turn_ready")),
                         native_steer_queue is not None, selected_async,
                         codex_goal_steer_selection_is_plain(selected), selected_backend,
@@ -26115,6 +26130,7 @@ async def _run_queued_turn_now_once(
                 hard_terminalize_on_timeout=bool(claude_sdk_stop_run_id),
                 pause_queued_turns_on_stop=False,
                 preserve_active_goal=True,
+                preserve_subagent_work=True,
             )
         # A pending interrupt has not released the provider slot. Promoting it
         # would publish "Starting" and leave an unbounded BUSY waiter behind.
@@ -26143,6 +26159,8 @@ async def _run_queued_turn_now_once(
                     "interrupt them; this message stays queued until the turn "
                     "ends."
                 )
+            elif stop_result.get("subagents_preserved"):
+                message = "To avoid interrupting subagents, this message will stay queued until the turn ends."
             elif stop_result.get("run_already_released"):
                 message = (
                     "Claude has already answered; the run is closing and its "
@@ -26178,6 +26196,7 @@ async def _run_queued_turn_now_once(
                 "queued_id": queued_id,
                 "interrupted": False,
                 "deferred": True,
+                **({"subagents_preserved": True} if stop_result.get("subagents_preserved") else {}),
                 "replays_interrupted_message": False,
                 "message": message,
                 "remaining": remaining,
@@ -71893,7 +71912,10 @@ async def run_claude_sdk(
                             delivery_uncertain=True,
                         ))
                     continue
-                if not logical_transition_allowed or request.get("steer_only"):
+                if (
+                    not logical_transition_allowed or request.get("steer_only")
+                    or live.get("_has_subagent_work") or claude_live_background_task_count(session_id)
+                ):
                     logger.info(
                         "Claude follow-up returns to the queue session=%s run=%s: %s",
                         session_id, current_run_id, declined,
@@ -73451,6 +73473,11 @@ async def run_codex_exec(
         if etype in ("item.started", "item.completed"):
             item = event.get("item", {}) or {}
             itype = item.get("type", "")
+            if itype in {"collab_tool_call", "collab_agent_tool_call", "sub_agent_activity"}:
+                # codex exec doesn't project collaboration packets as tool events.
+                active = ACTIVE.get(session_id)
+                if active and active.get("run_id") == run_id:
+                    active["_has_subagent_work"] = True
             if itype == "command_execution":
                 tool = {
                     "id": item.get("id") or f"cmd_{uuid.uuid4().hex[:8]}",
@@ -79823,9 +79850,8 @@ async def run_codex_app_server(
         active_children = active_child_ids
         child_turn_ids: dict[str, str] = {}
         child_activity_items: set[tuple[str, str]] = set()
-        # Force Send preserves running children while replacing their parent
-        # logical turn. Only a live native-generation proof can seed the new
-        # supervisor; old persisted cards never manufacture pending work.
+        # Only a live native-generation proof can seed the supervisor;
+        # old persisted cards never manufacture pending work.
         with CODEX_SUBAGENT_INDEX_LOCK:
             for child, state in CODEX_SUBAGENT_STATE.items():
                 if (
@@ -79955,6 +79981,8 @@ async def run_codex_app_server(
             active_before = len(active_children)
             parent_before = len(received_parent_turn_ids)
             observe_native(notification)
+            if active_children and owner:
+                owner["_has_subagent_work"] = True
             params = notification.get("params") or {}
             if (
                 active_before != len(active_children)
@@ -79965,6 +79993,8 @@ async def run_codex_app_server(
 
         child_notification_handler = observe
         owner["codex_child_continuation_stop"] = child_continuation_stop
+        if active_children and owner:
+            owner["_has_subagent_work"] = True
         add_handler(observe)
 
     async def retain_ordinary_child_continuation(notification: dict[str, Any]) -> bool:
@@ -80710,9 +80740,11 @@ async def run_codex_app_server(
                 ) from exc
             async with ACTIVE_LOCK:
                 active = ACTIVE.get(session_id)
+                # A spawn can arrive during the durable fence or authority handoff.
                 delivery_still_allowed = bool(
                     active
                     and not active.get("stop_requested")
+                    and not active.get("_has_subagent_work")
                     and active.get("logical_transition_ready")
                     is transition_ready
                     and str(
@@ -80726,7 +80758,7 @@ async def run_codex_app_server(
                 candidate_authority_path = None
                 await release_transition_boundary()
                 raise NativeSteerHandoffError(
-                    "the active Codex turn stopped before steering delivery",
+                    "the active Codex turn could no longer be replaced before steering delivery",
                     safe_to_requeue=True,
                 )
             steer_with_watermark = getattr(
@@ -102082,7 +102114,10 @@ async def force_send_goal_command(session_id: str, queued_id: str) -> dict[str, 
         async with ACTIVE_LOCK:
             running_run_id = str((CURRENT_TURNS.get(session_id) or {}).get("run_id") or "")
         outcome = await run_queued_turn_now(session_id, queued_id)
-        if outcome.get("deferred") and running_run_id and not claude_live_background_task_count(session_id):
+        if (
+            outcome.get("deferred") and not outcome.get("subagents_preserved")
+            and running_run_id and not claude_live_background_task_count(session_id)
+        ):
             # Force Send deferred without interrupting the running turn, for example because that turn's CLI is still
             # starting, and put the command back in its place in the queue. When the command is next, stop that turn
             # without waiting for its CLI to accept it, with the queue left running, so that the command runs as soon
@@ -102118,7 +102153,8 @@ async def force_send_goal_command(session_id: str, queued_id: str) -> dict[str, 
         # load-bearing: shielded and outside the withdrawal above: once this stop begins, the turn ends as stopped,
         # so a cancelled request leaves the command queued to run next.
         await asyncio.shield(stop_turn(session_id, expected_run_id=stop_run_id, require_provider_turn_ready=False,
-                                       cascade_claude_subagents=False, pause_queued_turns_on_stop=False))
+                                       cascade_claude_subagents=False, pause_queued_turns_on_stop=False,
+                                       preserve_subagent_work=True))
     return outcome
 
 
@@ -102682,6 +102718,8 @@ async def start_cursor_goal_turn(
         except BaseException:
             await _discard_orphaned_cursor_goal_queue_item(session_id, queued_id)
             raise
+        if outcome.get("subagents_preserved"):
+            return accepted
         if outcome.get("deferred"):
             # Pre-init Cursor turn declined Force Send's provider-ready interrupt.
             # Issue a real stop without pausing the queue so the queued goal/clear
@@ -102694,6 +102732,7 @@ async def start_cursor_goal_turn(
                     require_provider_turn_ready=False,
                     pause_queued_turns_on_stop=False,
                     preserve_active_goal=True,
+                    preserve_subagent_work=True,
                 )
             except BaseException:
                 await _discard_orphaned_cursor_goal_queue_item(session_id, queued_id)
@@ -110816,6 +110855,7 @@ async def stop_turn(
     hard_terminalize_on_timeout: bool = True,
     pause_queued_turns_on_stop: bool = True,
     preserve_active_goal: bool = False,
+    preserve_subagent_work: bool = False,
     keep_follow_up: bool = False,
     preserve_claude_subagents: bool = False,
     _admission_ready: asyncio.Event | None = None,
@@ -110879,6 +110919,14 @@ async def stop_turn(
                     retryable=True,
                 ),
             )
+        # A child can start while Force Send waits to acquire ACTIVE_LOCK. Do not take
+        # the stop reservation or revoke its parent's authority. Explicit Stop still can.
+        if preserve_subagent_work and active and (
+            active.get("_has_subagent_work") or active.get("codex_child_continuation_waiting")
+        ):
+            if _admission_ready is not None:
+                _admission_ready.set()
+            return {"ok": True, "stopped": False, "deferred": True, "subagents_preserved": True}
         if active:
             if (
                 active.get("transport") == CLAUDE_TRANSPORT_AGENT_SDK

@@ -6150,6 +6150,30 @@ class ClaudeSDKRunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any(call.args[1] in {"turn_steered", "turn_stopped"} for call in append_event.await_args_list))
         self.assertEqual([call.args[1]["run_id"] for call in append_finished.await_args_list], ["run-claude"])
 
+    async def test_declined_steer_never_interrupts_a_claude_run_with_background_work(self) -> None:
+        first = FakeClaudeRun()
+        manager = FakeClaudeManager(first)
+        with (
+            self._run_claude_sdk_patches(manager, AsyncMock(return_value={}), AsyncMock(return_value={})),
+            patch.object(agent_server, "claude_live_background_task_count", return_value=1),
+            patch.object(first, "interrupt", AsyncMock(side_effect=RuntimeError("unexpected interrupt"))) as interrupt,
+        ):
+            # This run has no provider authority, so a decline normally permits replacement.
+            runner = asyncio.create_task(agent_server.run_claude_sdk(
+                "chat-claude", "run-claude", "Prompt", dict(self.session), Path(self.cwd) / ".manifest.json",
+            ))
+            try:
+                future = await self._put_follow_up()
+                with self.assertRaises(agent_server.NativeSteerHandoffError) as raised:
+                    await asyncio.wait_for(future, 3)
+                self.assertTrue(raised.exception.safe_to_requeue)
+            finally:
+                await first.messages.put({"type": "result", "result": "finished", "terminal_reason": "end_turn"})
+                await asyncio.wait_for(runner, 5)
+            interrupt.assert_not_awaited()
+            self.assertEqual(len(manager.steer_calls), 1)
+            self.assertEqual(len(manager.start_calls), 1)
+
     async def test_empty_natural_completion_during_steer_is_failed(self) -> None:
         first = FakeClaudeRun()
         second = FakeClaudeRun()

@@ -230,7 +230,7 @@ impl QueueCoordinator {
             && !req.prompt.trim_start().starts_with('/')
             && self.steer_hook.lock().is_none()
             && ((sess.backend == Backend::Gemini && crate::gemini_acp::is_gemini_session_steerable(session_id))
-                || (sess.backend == Backend::Codex && self.store.active_run_id(session_id).is_some_and(|r| r.starts_with("codexgoal_"))));
+                || (sess.backend == Backend::Codex && is_running));
         let receipt = if is_running || is_fenced || has_active_queue {
             self.enqueue_locked(&sess, req)?
         } else {
@@ -1021,25 +1021,39 @@ impl QueueCoordinator {
     async fn run_queued_turn_now_inner(&self, session_id: &str, queued_id: &str, steer_only: bool) -> Result<TurnReceipt, (StatusCode, Value)> {
         struct InFlightGuard<'a> {
             coord: &'a QueueCoordinator,
-            session_id: String,
+            session_id: &'a str,
             notify: Arc<Notify>,
         }
         impl Drop for InFlightGuard<'_> {
             fn drop(&mut self) {
-                self.coord.in_flight_run_now.lock().remove(&self.session_id);
+                self.coord.in_flight_run_now.lock().remove(self.session_id);
                 self.notify.notify_waiters();
             }
         }
+        impl InFlightGuard<'_> {
+            async fn release_and_drain(self) {
+                // The parent may have finished during the RPC. Its normal drain skips
+                // sessions with an in-flight handoff, so release the reservation first.
+                let (coord, sid) = (self.coord, self.session_id);
+                drop(self);
+                if !coord.store.is_session_running(sid) && coord.has_active_queue(sid) {
+                    let _ = coord.drain_next_queued_turn(sid).await;
+                }
+            }
+        }
 
-        // Coalesce concurrent requests for the same `(session_id, queued_id)` (e.g. auto-steer + client Run Now).
-        loop {
+        // Auto-steer and client Run now can race. Observe and reserve under one
+        // admission lock, and subscribe before the other request can notify us.
+        let lock = self.admission_lock(session_id)?;
+        let (sess, item, in_flight) = loop {
+            let guard = lock.lock().await;
             if let Some(cached) = self.cached_run_now(session_id, queued_id) {
                 return Ok(cached);
             }
             let wait_notify = {
                 let in_flight = self.in_flight_run_now.lock();
                 match in_flight.get(session_id) {
-                    Some((other_qid, notify)) if other_qid == queued_id => Some(Arc::clone(notify)),
+                    Some((other_qid, notify)) if other_qid == queued_id => Some(Arc::clone(notify).notified_owned()),
                     Some(_) => {
                         if steer_only {
                             return Ok(TurnReceipt {
@@ -1058,17 +1072,9 @@ impl QueueCoordinator {
                 }
             };
             if let Some(notify) = wait_notify {
-                notify.notified().await;
+                drop(guard);
+                notify.await;
                 continue;
-            }
-            break;
-        }
-
-        let lock = self.admission_lock(session_id)?;
-        let (sess, item, _in_flight_guard) = {
-            let _guard = lock.lock().await;
-            if let Some(cached) = self.cached_run_now(session_id, queued_id) {
-                return Ok(cached);
             }
             if self.stop_fences.lock().contains(session_id) {
                 return Ok(TurnReceipt {
@@ -1104,34 +1110,47 @@ impl QueueCoordinator {
             }
             let notify = Arc::new(Notify::new());
             self.in_flight_run_now.lock().insert(session_id.to_string(), (queued_id.to_string(), Arc::clone(&notify)));
-            (sess, item, InFlightGuard { coord: self, session_id: session_id.to_string(), notify })
+            break (sess, item, InFlightGuard { coord: self, session_id, notify });
         };
 
         let is_running = sess.running || self.store.is_session_running(session_id);
         if is_running {
             let hook_opt = self.steer_hook.lock().clone();
-            let goal_turn = if sess.backend == Backend::Codex && item.purpose.is_none()
+            let codex_turn = if sess.backend == Backend::Codex && item.purpose.is_none()
                 && item.skill_selection.is_none() && !item.prompt.trim_start().starts_with('/') {
                 crate::codex_app_server::active_codex_manager().and_then(|manager| {
                     let thread = sess.provider_session_id.as_deref()?;
-                    let (owner, run, turn) = manager.active_goal_turn(&self.store, thread)?;
-                    (owner == session_id).then_some((manager, thread, run, turn))
+                    let (owner, run, turn) = manager.active_bound_turn(&self.store, thread)?;
+                    if owner != session_id { return None; }
+                    // Only a plain follow-up can share the running user's provider authority.
+                    if !run.starts_with("codexgoal_") && (
+                        self.store.run_purpose(session_id, &run).is_some()
+                        || item.backend.is_some_and(|b| b != Backend::Codex)
+                        || (item.model.is_some() && item.model != sess.model)
+                        || (item.effort.is_some() && item.effort != sess.effort)
+                        || !item.chat_references.is_empty() || !item.team_references.is_empty()
+                        || item.shared_chat_id.is_some() || item.job_id.is_some() || item.digest_job_id.is_some()
+                        || item.cross_chat_envelope_id.is_some() || item.secure_peer_envelope_id.is_some()
+                    ) { return None; }
+                    Some((manager, thread, run, turn))
                 })
             } else { None };
-            if hook_opt.is_some() || goal_turn.is_some() {
-                let remaining = {
+            if hook_opt.is_some() || codex_turn.is_some() {
+                // Persist removal before the RPC: a lost acknowledgement must never replay
+                // the input. Restore the row only on a definite pre-delivery rejection.
+                let (position, remaining) = {
                     let _guard = lock.lock().await;
                     let mut q = self.queues.lock();
-                    if let Some(list) = q.get_mut(session_id) {
-                        if let Some(idx) = list.iter().position(|t| t.id == queued_id) {
-                            list.remove(idx);
-                            renumber_positions(list);
-                            self.persist_queue(session_id, list);
-                        }
-                        list.len()
-                    } else {
-                        0
+                    let list = q.get_mut(session_id).ok_or_else(|| (StatusCode::NOT_FOUND, Value::String("queued turn not found".into())))?;
+                    let idx = list.iter().position(|t| t.id == queued_id)
+                        .ok_or_else(|| (StatusCode::NOT_FOUND, Value::String("queued turn not found".into())))?;
+                    if list[idx] != item || self.stop_fences.lock().contains(session_id) {
+                        return Err((StatusCode::CONFLICT, Value::String("The queued message changed before delivery.".into())));
                     }
+                    list.remove(idx);
+                    renumber_positions(list);
+                    self.persist_queue(session_id, list);
+                    (idx, list.len())
                 };
                 let mut hook_item = item.clone();
                 if hook_item.display_prompt.is_none() && (!hook_item.file_ids.is_empty() || !hook_item.chat_references.is_empty()) {
@@ -1141,13 +1160,39 @@ impl QueueCoordinator {
                 let steer = if let Some(hook) = hook_opt {
                     hook(session_id, &hook_item)
                 } else {
-                    let (manager, thread, run, turn) = goal_turn.unwrap();
+                    let (manager, thread, run, turn) = codex_turn.unwrap();
                     let input = crate::provider_shared::codex_skill_turn_input(&hook_item.prompt, None);
-                    manager.steer_turn_with_watermark(thread, &turn, input).await
-                        .map(|_| serde_json::json!({"run_id":run, "provider_turn_id":turn, "native_goal_steer":true}))
-                        .map_err(|e| ForceSendError::DeliveryUncertain(e.to_string()))
+                    match manager.steer_turn_with_watermark(thread, &turn, input).await {
+                        Ok(_) => Ok(serde_json::json!({"run_id":run, "provider_turn_id":turn, "native_goal_steer":run.starts_with("codexgoal_")})),
+                        Err(e) if e.downcast_ref::<crate::codex_app_server::CodexRpcError>()
+                            .is_some_and(|rpc| rpc.safe_to_retry || matches!(rpc.code, -32600 | -32601 | -32602)) => {
+                            {
+                                let _guard = lock.lock().await;
+                                let mut restored = item;
+                                // An explicit Stop could have paused the rest of the queue during the RPC.
+                                if self.stop_fences.lock().contains(session_id) || self.store.get_session(session_id)
+                                    .ok().flatten().is_none_or(|s| s.extra.get("_stop_recovery_through_seq") != sess.extra.get("_stop_recovery_through_seq"))
+                                {
+                                    restored.paused = Some(true);
+                                    restored.pause_reason = Some("stopped".into());
+                                }
+                                let mut q = self.queues.lock();
+                                let list = q.entry(session_id.to_owned()).or_default();
+                                list.insert(position.min(list.len()), restored);
+                                renumber_positions(list);
+                                self.persist_queue(session_id, list);
+                            }
+                            in_flight.release_and_drain().await;
+                            return Ok(TurnReceipt {
+                                status_code: StatusCode::OK.as_u16(),
+                                body: serde_json::json!({"ok":false, "interrupted":false, "deferred":true, "queued_id":queued_id,
+                                    "message":"Codex could not take the follow-up in this turn. The message remains queued."}),
+                            });
+                        }
+                        Err(e) => Err(ForceSendError::DeliveryUncertain(e.to_string())),
+                    }
                 };
-                match steer {
+                let outcome = match steer {
                     Ok(steer_res) => {
                         let run_id = steer_res
                             .get("run_id")
@@ -1157,7 +1202,9 @@ impl QueueCoordinator {
                         let mut extra = BTreeMap::new();
                         if steer_res["native_goal_steer"] == true {
                             extra.insert("native_goal_steer".into(), Value::Bool(true));
-                            extra.insert("provider_turn_id".into(), steer_res["provider_turn_id"].clone());
+                        }
+                        if let Some(turn_id) = steer_res.get("provider_turn_id") {
+                            extra.insert("provider_turn_id".into(), turn_id.clone());
                         }
                         extra.insert("native_steer".into(), Value::Bool(true));
                         extra.insert("provider_user_authored".into(), Value::Bool(true));
@@ -1183,38 +1230,35 @@ impl QueueCoordinator {
                             }),
                         };
                         self.record_run_now(session_id, queued_id, &receipt);
-                        return Ok(receipt);
+                        Ok(receipt)
                     }
                     Err(ForceSendError::DeliveryUncertain(msg)) => {
-                        return Err((StatusCode::CONFLICT, serde_json::json!({
+                        Err((StatusCode::CONFLICT, serde_json::json!({
                             "code": "force_send_delivery_uncertain",
                             "message": format!("Force Send delivery could not be confirmed: {}", msg),
                             "action": "Do not retry automatically. Refresh the chat and verify whether the message appeared.",
                             "retryable": false, "delivery_uncertain": true, "queued_id": queued_id,
-                        })));
+                        })))
                     }
                     Err(ForceSendError::NotRetryable(msg)) => {
-                        return Err((StatusCode::CONFLICT, serde_json::json!({
+                        Err((StatusCode::CONFLICT, serde_json::json!({
                             "code": "force_send_not_retryable", "message": msg,
                             "retryable": false, "delivery_uncertain": false, "queued_id": queued_id,
-                        })));
+                        })))
                     }
-                }
+                };
+                in_flight.release_and_drain().await;
+                return outcome;
             }
 
             // Native Antigravity mid-turn ACP steering: send prompt into the live ACP session
             // without killing the subprocess; never steer into a non-user (wake/job/delivery) run.
-            let active_is_user_run = self
-                .store
-                .active_run_id(session_id)
-                .and_then(|rid| self.store.run_purpose(session_id, &rid))
-                .is_none();
             let eligible_gemini_steer = sess.backend == Backend::Gemini
-                && active_is_user_run
+                && self.store.active_run_id(session_id).and_then(|rid| self.store.run_purpose(session_id, &rid)).is_none()
                 && crate::gemini_acp::is_gemini_session_steerable(session_id)
                 && item.purpose.is_none()
                 && !item.prompt.trim_start().starts_with('/');
-            if eligible_gemini_steer {
+            let declined = if eligible_gemini_steer {
                 let provider_prompt = self.build_provider_prompt(&sess, &item.prompt, &item.file_ids, &item.chat_references);
                 let steer_input = crate::gemini_acp::GeminiSteerInput {
                     queued_id: Some(queued_id.to_string()),
@@ -1253,39 +1297,39 @@ impl QueueCoordinator {
                             }),
                         };
                         self.record_run_now(session_id, queued_id, &receipt);
+                        in_flight.release_and_drain().await;
                         return Ok(receipt);
                     }
                     Err(reason) => {
                         tracing::info!(%session_id, %queued_id, %reason, "Native Antigravity steer declined before acceptance");
-                        if steer_only {
-                            drop(_in_flight_guard);
-                            // If the previous run finished while we tried steering, drain immediately so the item is not stranded.
-                            if !self.stop_fences.lock().contains(session_id) && !self.store.is_session_running(session_id) {
-                                let _ = self.drain_next_queued_turn(session_id).await;
-                            }
-                            return Ok(TurnReceipt {
-                                status_code: StatusCode::OK.as_u16(),
-                                body: serde_json::json!({ "ok": false, "deferred": true, "queued_id": queued_id, "message": reason }),
-                            });
-                        }
+                        Some(reason)
                     }
                 }
-            } else if steer_only {
-                drop(_in_flight_guard);
-                // load-bearing: release `in_flight_run_now` before checking idle drain so a turn
-                // finishing during admission never leaves the queued item stranded.
-                if !self.stop_fences.lock().contains(session_id) && !self.store.is_session_running(session_id) {
-                    let _ = self.drain_next_queued_turn(session_id).await;
-                }
+            } else { None };
+
+            // A rejected native handoff isn't consent to kill the parent. If there is no
+            // handoff, the store checks for subagents atomically with cancellation.
+            let stop = if steer_only || declined.is_some() {
+                None
+            } else {
+                Some(self.store.stop_active_run_and_wait(session_id, self.stop_timeout, false).await)
+            };
+            let Some(stop_outcome) = stop.filter(|result| !result.subagents_preserved) else {
+                in_flight.release_and_drain().await;
+                // Normal messages keep their place. A goal-control caller withdraws its command.
+                let message = declined.as_deref().unwrap_or(if steer_only {
+                    "The message remains queued."
+                } else {
+                    "Send now left the current turn running to avoid interrupting subagents."
+                });
                 return Ok(TurnReceipt {
                     status_code: StatusCode::OK.as_u16(),
-                    body: serde_json::json!({ "ok": false, "deferred": true, "queued_id": queued_id }),
+                    body: serde_json::json!({
+                        "ok": false, "deferred": true, "interrupted": false, "queued_id": queued_id, "message": message,
+                    }),
                 });
-            }
+            };
 
-            // Non-native interrupt fallback: wait for the active runner to cancel, emit `turn_stopped`,
-            // and exit cleanly BEFORE starting the promoted turn (prevents colliding runs & dropped messages).
-            let stop_outcome = self.store.stop_active_run_and_wait(session_id, self.stop_timeout, false).await;
             if stop_outcome.timed_out {
                 return Ok(TurnReceipt {
                     status_code: StatusCode::OK.as_u16(),
@@ -1350,10 +1394,7 @@ impl QueueCoordinator {
         }
 
         if steer_only {
-            drop(_in_flight_guard);
-            if !self.stop_fences.lock().contains(session_id) {
-                let _ = self.drain_next_queued_turn(session_id).await;
-            }
+            in_flight.release_and_drain().await;
             return Ok(TurnReceipt {
                 status_code: StatusCode::OK.as_u16(),
                 body: serde_json::json!({ "ok": false, "deferred": true, "queued_id": queued_id }),

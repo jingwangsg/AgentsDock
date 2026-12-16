@@ -64,6 +64,7 @@ pub struct ParsedProviderLine {
     pub final_result_text: Option<String>,
     pub is_terminal_result: bool,
     pub is_error: bool,
+    pub has_subagent_work: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -818,6 +819,7 @@ pub fn parse_provider_ndjson_line(
         final_result_text: None,
         is_terminal_result: false,
         is_error: false,
+        has_subagent_work: false,
     };
 
     let mk_event = |event_type: &str| Event {
@@ -948,6 +950,9 @@ pub fn parse_provider_ndjson_line(
                     if let Some(item) = val.get("item") {
                         let itype = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
                         match itype {
+                            "collab_tool_call" | "collab_agent_tool_call" | "sub_agent_activity" => {
+                                out.has_subagent_work = true;
+                            }
                             "reasoning" if typ == "item.completed" => {
                                 if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
                                     if !t.is_empty() {
@@ -1691,6 +1696,12 @@ async fn run_codex_app_server_turn(
                         let n_tid = n.params.get("threadId").and_then(|v| v.as_str()).unwrap_or("");
                         if !n_tid.is_empty() && n_tid != thread_id {
                             continue;
+                        }
+                        // Codex collaboration packets need not produce a visible tool row.
+                        if n_tid == thread_id && matches!(n.method.as_str(), "item/started" | "item/completed")
+                            && matches!(n.params["item"]["type"].as_str(), Some("collabAgentToolCall" | "collabToolCall" | "subAgentActivity"))
+                        {
+                            store.note_subagent_work(&sess.id, run_id);
                         }
                         watchdog.record_activity(std::time::Instant::now());
                         if n.method == "thread/goal/updated" || n.method == "thread/goal/cleared" {
@@ -3045,6 +3056,9 @@ fn spawn_provider_turn_inner(
                                         }
                                         _ => {
                                             if let Some(parsed) = parse_provider_ndjson_line(backend, &run_id, &line) {
+                                                if parsed.has_subagent_work {
+                                                    store.note_subagent_work(&session_id, &run_id);
+                                                }
                                                 if let Some(pid) = parsed.provider_session_id {
                                                     record_session_id(&pid);
                                                 }
@@ -3616,6 +3630,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(codex_m.events[0].text.as_deref(), Some("codex ok"));
+        assert!(!codex_m.has_subagent_work);
+        let worker = parse_provider_ndjson_line(
+            Backend::Codex, "r2",
+            r#"{"type":"item.started","item":{"type":"collab_tool_call","tool":"spawn_agent"}}"#,
+        ).unwrap();
+        assert!(worker.has_subagent_work);
 
         // 3. Cursor
         let cursor = parse_provider_ndjson_line(

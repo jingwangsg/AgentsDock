@@ -5342,6 +5342,40 @@ class CodexAppServerRunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(raised.exception.safe_to_requeue)
         self.assertGreaterEqual(turn.interrupt_calls, 1)
 
+    async def test_send_now_cannot_replace_the_logical_owner_of_a_live_child(self) -> None:
+        turn = FakeTurn()
+        manager = FakeManager(turn)
+        manager.add_notification_handler = Mock()
+        manager.remove_notification_handler = Mock()
+        selected = {"queued_id": "follow-up", "prompt": "One more thing", "backend": "codex", "file_ids": []}
+        agent_server.QUEUED_TURNS["chat-native"] = deque([selected])
+        stack, events, finished, _ = self.runner_patches(manager)
+        with stack:
+            runner = asyncio.create_task(agent_server.run_codex_app_server(
+                "chat-native", "run-original", "Original request", dict(self.session),
+                Path(self.cwd) / ".runner-test-manifest.json",
+                allow_exec_fallback=True, allow_resume_rollover=False,
+            ))
+            await self.wait_for_native_provider_ready(runner)
+            observe = manager.add_notification_handler.call_args.args[0]
+            observe({"method": "item/started", "params": {
+                "threadId": "thread-native", "turnId": "turn-native",
+                "item": {"type": "subAgentActivity", "agentThreadId": "worker", "kind": "started", "id": "spawn"},
+            }})
+            try:
+                result = await asyncio.wait_for(agent_server.run_queued_turn_now("chat-native", "follow-up"), 3)
+                self.assertFalse(result["interrupted"])
+                self.assertEqual(agent_server.ACTIVE["chat-native"]["run_id"], "run-original")
+                self.assertTrue(result["deferred"])
+                self.assertEqual(list(agent_server.QUEUED_TURNS["chat-native"]), [selected])
+            finally:
+                observe({"method": "thread/closed", "params": {"threadId": "worker"}})
+                turn.feed(completed_notification("completed"))
+                await asyncio.wait_for(runner, 3)
+        self.assertEqual(turn.interrupt_calls, 0)
+        self.assertFalse(any(call.args[1] == "turn_stopped" for call in events.await_args_list))
+        self.assertEqual(finished.await_args.args[1]["run_id"], "run-original")
+
     async def test_explicit_steer_rejection_is_requeued(self) -> None:
         rejection = CodexAppServerRequestError(
             "turn/steer",

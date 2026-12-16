@@ -221,6 +221,9 @@ struct ActiveRunEntry {
     /// Set when an explicit stop/interrupt has been signaled so `finish_active_run` cleans up
     /// without auto-draining the queue ahead of the caller's own stop/promotion flow.
     stopping: bool,
+    // A successful tool result can be just a background launch receipt. Only the end of
+    // this provider run is a reliable boundary across all transports.
+    has_subagent_work: bool,
 }
 
 /// RAII completion handle owned by a spawned provider turn task.
@@ -251,11 +254,12 @@ impl Drop for SessionRewindGuard {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct StopActiveRunOutcome {
     pub stopped: bool,
     pub runner_owns_event: bool,
     pub timed_out: bool,
+    pub subagents_preserved: bool,
     pub interrupted_run_id: Option<String>,
 }
 
@@ -2870,12 +2874,29 @@ impl ServerStore {
             .is_some_and(|e| e.run_id == run_id)
     }
 
+    pub(crate) fn note_subagent_work(&self, session_id: &str, run_id: &str) {
+        if let Some(entry) = self.active_runs.lock().get_mut(session_id).filter(|e| e.run_id == run_id) {
+            entry.has_subagent_work = true;
+        }
+    }
+
     pub fn emit_runner_event(
         &self,
         session_id: &str,
         ev: Event,
         skeleton_threshold: usize,
     ) -> Result<Option<Event>> {
+        if matches!(ev.event_type.as_str(), "tool_started" | "tool_finished" | "subagent_state") {
+            let name = ev.tool_name.as_deref().or_else(|| ev.tool.as_ref()?["name"].as_str()).unwrap_or("");
+            let leaf = name.rsplit([':', '.', '/']).next().unwrap_or(name);
+            if ev.event_type == "subagent_state"
+                || matches!(leaf.to_ascii_lowercase().as_str(), "agent" | "task" | "spawn_agent" | "spawnagent" | "invoke_subagent" | "invoke_agent")
+            {
+                if let Some(run_id) = ev.run_id.as_deref() {
+                    self.note_subagent_work(session_id, run_id);
+                }
+            }
+        }
         if ev.event_type == "reasoning_delta" {
             if self.deleting_sessions.lock().contains(session_id) {
                 return Ok(None);
@@ -3188,6 +3209,7 @@ impl ServerStore {
                 cancel_tx: Some(cancel_tx),
                 done_rx: None,
                 stopping: false,
+                has_subagent_work: false,
             },
         ) {
             if let Some(tx) = old.cancel_tx {
@@ -3220,6 +3242,7 @@ impl ServerStore {
                 cancel_tx: Some(cancel_tx),
                 done_rx: Some(done_rx),
                 stopping: false,
+                has_subagent_work: false,
             },
         ) {
             if let Some(tx) = old.cancel_tx {
@@ -3327,6 +3350,14 @@ impl ServerStore {
         let stop_target = {
             let mut runs = self.active_runs.lock();
             if let Some(entry) = runs.get_mut(session_id) {
+                // Check under the same lock as cancel_tx.take(): an interjection must not
+                // cancel workers that started while native steering was being attempted.
+                if !record_manual_fence && entry.has_subagent_work {
+                    return StopActiveRunOutcome {
+                        subagents_preserved: true,
+                        ..Default::default()
+                    };
+                }
                 let run_id = entry.run_id.clone();
                 let cancel_tx = entry.cancel_tx.take();
                 if let Some(done_rx) = entry.done_rx.clone() {
@@ -3351,12 +3382,7 @@ impl ServerStore {
             if !self.active_runs.lock().contains_key(session_id) {
                 let _ = self.set_session_running(session_id, false);
             }
-            return StopActiveRunOutcome {
-                stopped: false,
-                runner_owns_event: false,
-                timed_out: false,
-                interrupted_run_id: None,
-            };
+            return StopActiveRunOutcome::default();
         };
         let interrupted_run_id = Some(run_id);
         if let Some(tx) = cancel_tx {
@@ -3372,23 +3398,15 @@ impl ServerStore {
                 })
                 .await
                 .is_ok();
-                if completed {
-                    if !self.active_runs.lock().contains_key(session_id) {
-                        let _ = self.set_session_running(session_id, false);
-                    }
-                    StopActiveRunOutcome {
-                        stopped: true,
-                        runner_owns_event: true,
-                        timed_out: false,
-                        interrupted_run_id,
-                    }
-                } else {
-                    StopActiveRunOutcome {
-                        stopped: false,
-                        runner_owns_event: true,
-                        timed_out: true,
-                        interrupted_run_id,
-                    }
+                if completed && !self.active_runs.lock().contains_key(session_id) {
+                    let _ = self.set_session_running(session_id, false);
+                }
+                StopActiveRunOutcome {
+                    stopped: completed,
+                    runner_owns_event: true,
+                    timed_out: !completed,
+                    interrupted_run_id,
+                    ..Default::default()
                 }
             }
             None => {
@@ -3404,9 +3422,8 @@ impl ServerStore {
                 }
                 StopActiveRunOutcome {
                     stopped: true,
-                    runner_owns_event: false,
-                    timed_out: false,
                     interrupted_run_id,
+                    ..Default::default()
                 }
             }
         }

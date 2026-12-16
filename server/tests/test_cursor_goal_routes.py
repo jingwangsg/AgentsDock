@@ -369,8 +369,21 @@ class CursorGoalRouteTests(unittest.IsolatedAsyncioTestCase):
             require_provider_turn_ready=False,
             pause_queued_turns_on_stop=False,
             preserve_active_goal=True,
+            preserve_subagent_work=True,
         )
         self.assertTrue(response.json()["goal_clearing"])
+
+    async def test_goal_clear_does_not_retry_stop_after_preserving_cursor_workers(self) -> None:
+        self.ns["STORE"].sessions["chat"]["cursor_session_id"] = "sess-2"
+        self.ns["ACTIVE"]["chat"] = {"backend": "cursor", "run_id": "working-run"}
+        self.ns["QUEUED_TURNS"]["chat"] = [{"queued_id": "clear"}]
+        self.ns["start_turn"].return_value = {"queued": True, "queued_id": "clear"}
+        self.ns["run_queued_turn_now"].return_value = {"ok": False, "deferred": True, "subagents_preserved": True}
+        response = await self.client.delete("/api/sessions/chat/cursor/goal")
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertTrue(response.json()["goal_clearing"])
+        self.ns["stop_turn"].assert_not_awaited()
+        self.ns["unqueue_turn"].assert_not_awaited()
 
     async def test_runtime_snapshot_prunes_stale_pending_from_replaced_run_and_rejects_deleting(self) -> None:
         self.ns["ACTIVE"]["chat"] = {"backend": "cursor", "run_id": "new-run"}

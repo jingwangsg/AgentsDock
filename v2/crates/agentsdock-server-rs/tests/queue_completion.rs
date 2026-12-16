@@ -97,6 +97,183 @@ async fn normal_completion_drains_one_pending_turn_and_reconciles_the_client_que
 }
 
 #[tokio::test]
+async fn run_now_preserves_subagents_and_drains_the_follow_up_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(ServerStore::open(dir.path().join("db").to_str().unwrap(), "test".into(), String::new()).unwrap());
+    let (started, mut launches) = tokio::sync::mpsc::unbounded_channel();
+    let coord = Arc::new(QueueCoordinator::new(store.clone(), dir.path().into()).with_launcher(Arc::new(
+        move |st, session, run, prompt| {
+            let (cancel, rx) = tokio::sync::oneshot::channel();
+            st.register_active_run(&session.id, &run, cancel);
+            started.send((run, prompt, rx)).unwrap();
+        },
+    )));
+    let _router = router_with_state(coord.clone());
+
+    for (backend, name) in [
+        (Backend::Cursor, "task"),
+        (Backend::Claude, "Agent"),
+        (Backend::Codex, "spawn_agent"),
+        (Backend::Gemini, "invoke_subagent"),
+        (Backend::Gemini, "acp:invoke_agent"),
+    ] {
+        let sid = store.create_session(None, "Workers".into(), backend, None, None, None, None).unwrap().id;
+        let send = |text: &str| coord.admit_turn(&sid, TurnRequest { prompt: text.into(), ..Default::default() });
+        send("parent").await.unwrap();
+        let (run, _, mut cancel) = launches.recv().await.unwrap();
+        let child = Event {
+            run_id: Some(run.clone()), backend: Some(backend), event_type: "tool_started".into(),
+            tool: Some(json!({"id":"worker", "name":name})), ..Default::default()
+        };
+        store.append_event(&sid, child.clone(), 4096).unwrap();
+        if backend == Backend::Cursor {
+            // A successful Task result acknowledges the launch, not the end of the worker.
+            let mut receipt = child.clone();
+            receipt.event_type = "tool_finished".into();
+            receipt.exit_code = Some(0);
+            receipt.output = Some(json!({"agentId":"a", "backgroundReason":"USER_REQUESTED"}).to_string());
+            receipt.extra.insert("background_task_started".into(), json!("a"));
+            store.append_event(&sid, receipt, 4096).unwrap();
+            // A goal-control request withdraws its command on deferral, unlike an ordinary message.
+            let (status, reason) = coord.force_send_command(&sid, "/goal clear".into()).await.unwrap_err();
+            assert_eq!(status.as_u16(), 409);
+            assert!(!reason.as_str().unwrap().contains("stay queued"));
+            assert!(coord.list_queue(&sid).is_empty());
+        }
+        let queued = send("follow-up").await.unwrap();
+        let id = queued.body["queued_id"].as_str().unwrap();
+        for _ in 0..2 {
+            let result = coord.run_queued_turn_now(&sid, id).await.unwrap();
+            assert_eq!(result.body["interrupted"], false, "{backend:?}: {}", result.body);
+            assert_eq!(result.body["deferred"], true);
+            assert_eq!(store.active_run_id(&sid).as_ref(), Some(&run));
+            assert!(matches!(cancel.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+            assert_eq!(store.list_queued(&sid).unwrap()[0].id, id);
+            assert!(launches.try_recv().is_err());
+        }
+        store.append_event(&sid, Event {
+            event_type: "turn_finished".into(), run_id: Some(run.clone()), ..Default::default()
+        }, 4096).unwrap();
+        store.finish_active_run(&sid, &run);
+        let (next, prompt, next_cancel) = tokio::time::timeout(Duration::from_secs(2), launches.recv()).await.unwrap().unwrap();
+        assert_eq!(prompt, "follow-up");
+        assert!(coord.list_queue(&sid).is_empty());
+        let events = store.load_all_events_asc(&sid).unwrap();
+        assert_eq!(events.iter().filter(|e| e.event_type == "turn_started" && e.queued_id.as_deref() == Some(id)).count(), 1);
+        assert!(!events.iter().any(|e| matches!(e.event_type.as_str(), "turn_stopped" | "turn_queue_run_now")));
+
+        // A late event for the old run must not turn off ordinary Run now on the next one.
+        store.append_event(&sid, child.clone(), 4096).unwrap();
+        let q = send("replace ordinary work").await.unwrap();
+        let res = coord.run_queued_turn_now(&sid, q.body["queued_id"].as_str().unwrap()).await.unwrap();
+        assert_eq!(res.body["interrupted"], true);
+        assert!(next_cancel.await.is_ok());
+        let (replacement, _, stop_rx) = launches.recv().await.unwrap();
+        assert_ne!(replacement, next);
+        store.append_event(&sid, Event { run_id: Some(replacement), ..child }, 4096).unwrap();
+        send("park on stop").await.unwrap();
+        let stop = coord.stop_session_fenced(&sid).await.unwrap();
+        assert_eq!(stop["paused_queued"], 1);
+        assert!(stop_rx.await.is_ok(), "explicit Stop must still reach the parent");
+        assert!(launches.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn ordinary_codex_turn_steers_in_place_with_subagents_and_deduplicates_run_now() {
+    use agentsdock_server_rs::codex_app_server::{set_active_codex_manager, CodexAppServerSupervisor};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(ServerStore::open(dir.path().join("db").to_str().unwrap(), "test".into(), String::new()).unwrap());
+    let sid = store.create_session(None, "Codex".into(), Backend::Codex, None, None, None, None).unwrap().id;
+    let coord = Arc::new(QueueCoordinator::new(store.clone(), dir.path().into()).with_launcher(Arc::new(
+        |st, s, run, _| st.register_active_run(&s.id, &run, tokio::sync::oneshot::channel().0),
+    )));
+    let _router = router_with_state(coord.clone());
+    let send = |text: &str| coord.admit_turn(&sid, TurnRequest { prompt: text.into(), ..Default::default() });
+    send("parent").await.unwrap();
+    let run = store.active_run_id(&sid).unwrap();
+    store.record_provider_session_id(&sid, Backend::Codex, "thread").unwrap();
+    let cli = r#"
+import json, sys
+sent = False
+for line in sys.stdin:
+    msg = json.loads(line)
+    if 'id' not in msg: continue
+    result = {}
+    if msg['method'] == 'turn/start': result = {'turn': {'id':'parent-turn'}}
+    if msg['method'] == 'test/reject':
+        print(json.dumps({'id':pending, 'error':{'code':-32600,'message':'turn stopped'}}), flush=True)
+    if msg['method'] == 'turn/steer':
+        p = msg['params']
+        assert p['expectedTurnId'] == 'parent-turn' and p['threadId'] == 'thread'
+        if p['input'][0]['text'] == 'race':
+            pending = msg['id']
+            print(json.dumps({'method':'test/pending'}), flush=True)
+            continue
+        if p['input'][0]['text'] == 'declined':
+            print(json.dumps({'id':msg['id'], 'error':{'code':-32600,'message':'no active turn'}}), flush=True)
+            continue
+        assert not sent and p['input'][0]['text'] == 'added'
+        sent = True
+        result = {'turnId':'parent-turn'}
+    print(json.dumps({'id':msg['id'], 'result':result}), flush=True)
+"#;
+    let manager = CodexAppServerSupervisor::new("python3".into(), vec!["-c".into(), cli.into()], dir.path().into(), 2);
+    manager.start().await.unwrap();
+    manager.bind_thread_session("thread", &sid);
+    manager.start_turn("thread", vec![], json!({})).await.unwrap();
+    set_active_codex_manager(manager.clone());
+    store.append_event(&sid, Event {
+        event_type: "subagent_state".into(), run_id: Some(run.clone()),
+        extra: [("subagent_status".into(), json!("running"))].into(), ..Default::default()
+    }, 4096).unwrap();
+    let queued = coord.admit_turn(&sid, TurnRequest {
+        prompt: "added".into(), mode: Some("steer".into()), ..Default::default()
+    }).await.unwrap();
+    let id = queued.body["queued_id"].as_str().unwrap();
+    let (first, duplicate) = tokio::join!(coord.run_queued_turn_now(&sid, id), coord.run_queued_turn_now(&sid, id));
+    let first = first.unwrap();
+    assert_eq!(first.body["native_steer"], true);
+    assert_eq!(first.body["interrupted"], false);
+    assert_eq!(first.body["event"]["type"], "turn_steered");
+    assert_eq!(first.body["event"]["run_id"], run);
+    assert_ne!(first.body["event"]["native_goal_steer"], true);
+    assert_eq!(first.body, duplicate.unwrap().body);
+    assert!(coord.list_queue(&sid).is_empty());
+
+    send("first").await.unwrap();
+    let declined = send("declined").await.unwrap();
+    send("last").await.unwrap();
+    let res = coord.run_queued_turn_now(&sid, declined.body["queued_id"].as_str().unwrap()).await;
+    let body = res.unwrap().body;
+    assert_eq!(body["deferred"], true);
+    assert_eq!(body["interrupted"], false);
+    assert_eq!(store.active_run_id(&sid), Some(run));
+    assert_eq!(coord.list_queue(&sid).into_iter().map(|item| item.prompt).collect::<Vec<_>>(), ["first", "declined", "last"]);
+
+    // Stop can finish while the selected message is out of the queue awaiting acknowledgement.
+    let mut notifications = manager.subscribe_notifications();
+    let raced = send("race").await.unwrap();
+    let (result, ()) = tokio::join!(
+        coord.run_queued_turn_now(&sid, raced.body["queued_id"].as_str().unwrap()),
+        async {
+            let note = tokio::time::timeout(Duration::from_secs(3), notifications.recv()).await.unwrap().unwrap();
+            assert_eq!(note.method, "test/pending");
+            coord.stop_session_fenced(&sid).await.unwrap();
+            manager.request("test/reject", json!({})).await.unwrap();
+        }
+    );
+    manager.close().await;
+    assert_eq!(result.unwrap().body["deferred"], true);
+    let paused = coord.list_queue(&sid);
+    assert_eq!(paused.len(), 4);
+    assert_eq!(paused[3].prompt, "race");
+    assert!(paused.iter().all(|item| item.paused == Some(true)));
+    assert!(!store.is_session_running(&sid));
+}
+
+#[tokio::test]
 async fn stale_disk_and_imported_sqlite_rows_do_not_replay_or_resurrect() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("db.sqlite3");

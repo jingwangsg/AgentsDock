@@ -3053,35 +3053,31 @@ print({last!r}, flush=True)
         self.assertNotIn("cursor_interrupted_subagents", self.session)
         self.assertNotIn("cursor_interrupted_subagents_run_id", self.session)
 
-    async def test_a_message_sent_with_send_now_starts_once_the_cut_off_sub_agents_are_recorded(self) -> None:
+    async def test_send_now_keeps_the_task_running_but_an_explicit_stop_still_records_it(self) -> None:
         agent_server.QUEUED_TURNS[self.session_id] = deque([
             {"queued_id": "queued-1", "prompt": "next", "file_ids": [], "backend": agent_server.BACKEND_CURSOR},
         ])
-        recorded_at_start: list[tuple[object, object]] = []
-        start_turn = AsyncMock(side_effect=lambda *_args, **_kwargs: recorded_at_start.append(
-            (self.session.get("cursor_interrupted_subagents"), self.session.get("cursor_interrupted_subagents_run_id")),
-        ) or {})
-        with patch.object(agent_server, "append_durable_event", AsyncMock(return_value={})), patch.object(
-            agent_server, "_start_turn_locked", start_turn,
-        ), patch.object(agent_server, "STEERING_SESSIONS", set()), patch.object(
-            agent_server, "STEERING_WAIT_TASKS", {},
-        ), patch.object(agent_server, "RUN_NOW_REQUESTS", {}), patch.object(agent_server, "RUN_NOW_COMPLETED_RESULTS", OrderedDict()):
-            script = self._retried_cli({"hang": 60, "events": self._task("task-a", "Scan the server")})
-            self._sub_agent_stores({"agent-a": "task-a"})
-            task = self._start_script(script, "run-send-now-agents")
-            try:
-                await self._reach_the_call(task, "task-a")
-                result = await asyncio.wait_for(agent_server.run_queued_turn_now(self.session_id, "queued-1"), timeout=8)
-                await asyncio.wait_for(task, timeout=8)
-                for _ in range(300):
-                    if start_turn.await_count:
-                        break
-                    await asyncio.sleep(0.01)
-            finally:
-                task.cancel()
+        script = self._retried_cli({"hang": 60, "events": self._task("task-a", "Scan the server")})
+        self._sub_agent_stores({"agent-a": "task-a"})
+        task = self._start_script(script, "run-send-now-agents")
+        try:
+            await self._reach_the_call(task, "task-a")
+            proc = agent_server.ACTIVE[self.session_id]["proc"]
+            result = await asyncio.wait_for(agent_server.run_queued_turn_now(self.session_id, "queued-1"), timeout=8)
+            self.assertTrue(result["deferred"])
+            self.assertFalse(result["interrupted"])
+            self.assertIs(agent_server.ACTIVE[self.session_id]["proc"], proc)
+            self.assertIsNone(proc.returncode)
+            self.assertNotIn("cursor_interrupted_subagents", self.session)
+            self.assertEqual(len(self._cli_starts()), 1)
 
-        self.assertEqual((result["ok"], result["interrupted"]), (True, True))
-        self.assertEqual(recorded_at_start, [(self.CUT_OFF[:1], "run-send-now-agents")])
+            await asyncio.wait_for(agent_server.stop_turn(self.session_id), timeout=8)
+            await asyncio.wait_for(task, timeout=8)
+        finally:
+            task.cancel()
+        self.assertTrue(agent_server.QUEUED_TURNS[self.session_id][0]["_paused_after_stop"])
+        self.assertEqual(self.session["cursor_interrupted_subagents"], self.CUT_OFF[:1])
+        self.assertEqual(self.session["cursor_interrupted_subagents_run_id"], "run-send-now-agents")
 
     async def _send(self, script: str, prompt: str, **request: object) -> dict:
         """A message through start_turn, to the end of its turn. Returns the turn's row of the timeline."""
@@ -3276,19 +3272,20 @@ print({last!r}, flush=True)
         self.assertNotIn("cursor_interrupted_subagents", self.session)
         self.assertNotIn("cursor_interrupted_subagents_run_id", self.session)
 
-    async def test_send_now_end_to_end_via_run_queued_turn_now_and_double_send_now_chain(self) -> None:
-        # Drive real run_queued_turn_now -> start_next_queued_turn -> _start_turn_locked (no mock on _start_turn_locked).
-        # Turn 1 hangs with agent-a; Send now M1 interrupts Turn 1 and hangs after init without storing prompt;
-        # Send now M2 interrupts Turn 2 before prompt_stored; Turn 3 still receives default-continue wording (R1, R11).
+    async def test_send_now_keeps_an_interrupted_chain_recovered_from_an_older_server(self) -> None:
+        # Older servers already interrupted the parent and persisted M1 as a promotion.
+        # M2 can still interrupt M1 before it stores the prompt or starts any workers.
         script = self._retried_cli(
-            {"hang": 60, "events": self._task("task-a", "Scan the server")},
             {"hang": 60, "events": []},
             {"events": [_result_event()]},
         )
         self._sub_agent_stores({"agent-a": "task-a"})
+        self.session.update(cursor_session_id="cursor-sess-test", session_id="cursor-sess-test",
+                            cursor_interrupted_subagents=self.CUT_OFF[:1], cursor_interrupted_subagents_run_id="run-initial")
+        agent_server.BUSY_SESSIONS.clear()
+        agent_server.CURRENT_TURNS.clear()
         executable = _write_fake_cli(Path(self.tempdir.name), script)
         agent_server.QUEUED_TURNS[self.session_id] = deque([
-            {"queued_id": "queued-m1", "prompt": "First remark.", "file_ids": [], "backend": agent_server.BACKEND_CURSOR},
             {"queued_id": "queued-m2", "prompt": "Second remark.", "file_ids": [], "backend": agent_server.BACKEND_CURSOR},
         ])
         with patch.object(
@@ -3298,12 +3295,12 @@ print({last!r}, flush=True)
         ), patch.object(agent_server, "STEERING_WAIT_TASKS", {}), patch.object(
             agent_server, "RUN_NOW_REQUESTS", {},
         ), patch.object(agent_server, "RUN_NOW_COMPLETED_RESULTS", OrderedDict()):
-            task1 = self._start_script(script, "run-initial")
-            try:
-                await self._reach_the_call(task1, "task-a")
-                res1 = await asyncio.wait_for(agent_server.run_queued_turn_now(self.session_id, "queued-m1"), timeout=8)
-                self.assertEqual((res1["ok"], res1["interrupted"]), (True, True))
-                await asyncio.wait_for(task1, timeout=8)
+            with patch.dict(agent_server.RUN_NOW_TURNS, {self.session_id: {
+                "queued_id": "queued-m1", "prompt": "First remark.", "file_ids": [],
+                "backend": agent_server.BACKEND_CURSOR, "steer_interrupted_run_id": "run-initial",
+            }}):
+                # The promotion task must exit to release queue ownership before M2.
+                agent_server.schedule_next_queued_turn(self.session_id)
                 # Wait until Turn 2 (queued-m1) has launched and reached provider-turn-ready (emitted init).
                 run2_id = None
                 for _ in range(500):
@@ -3337,8 +3334,6 @@ print({last!r}, flush=True)
                     await asyncio.sleep(0.01)
                 else:
                     self.fail("Turn 3 (queued-m2) did not finish")
-            finally:
-                task1.cancel()
 
         self.assertEqual(started_m2.get("steer_interrupted_run_id"), run2_id)
         self.assertIn("The message above was sent with Send now", self._cli_starts()[-1]["prompt"])
@@ -3348,17 +3343,17 @@ print({last!r}, flush=True)
 
     async def test_cursor_goal_set_and_clear_force_sends_stay_neutral_and_never_chain_send_now(self) -> None:
         # Goal set (/goal ...) and goal clear (CURSOR_GOAL_CLEAR_PROMPT) go through start_cursor_goal_turn ->
-        # run_queued_turn_now, and must NEVER get default-continue wording or chain Send now (R5).
+        # run_queued_turn_now. Only an earlier interruption can leave a note; a live worker prevents promotion.
         script = self._retried_cli(
-            {"hang": 60, "events": self._task("task-a", "Scan the server")},
+            {"hang": 60, "events": [dict(e, call_id="read-a") for e in TOOL_CALL]},
             {"events": [_result_event()]},
-            {"hang": 60, "events": self._task("task-b", "Scan the clients")},
+            {"hang": 60, "events": [dict(e, call_id="read-b") for e in TOOL_CALL]},
             {"events": [_result_event()]},
-            {"hang": 60, "events": self._task("task-c", "Check logs")},
+            {"hang": 60, "events": [dict(e, call_id="read-c") for e in TOOL_CALL]},
             {"hang": 60, "events": []},
             {"events": [_result_event()]},
         )
-        self._sub_agent_stores({"agent-a": "task-a", "agent-b": "task-b", "agent-c": "task-c"})
+        self.session.update(cursor_session_id="cursor-sess-test", session_id="cursor-sess-test")
         executable = _write_fake_cli(Path(self.tempdir.name), script)
         with patch.object(
             agent_server, "ensure_runtime_available", return_value={"status": "ready", "_executable": str(executable)},
@@ -3369,6 +3364,15 @@ print({last!r}, flush=True)
         ), patch.object(agent_server, "STEERING_WAIT_TASKS", {}), patch.object(
             agent_server, "RUN_NOW_REQUESTS", {},
         ), patch.object(agent_server, "RUN_NOW_COMPLETED_RESULTS", OrderedDict()):
+            async def start_legacy_promotion(run_id: str) -> asyncio.Task:
+                # The following goal must break a real Send-now chain back to the interrupted worker.
+                source = f"stopped-{run_id}"
+                self.session.update(cursor_interrupted_subagents=list(self.NOTED), cursor_interrupted_subagents_run_id=source)
+                await agent_server.append_event(self.session_id, "turn_started", {
+                    "run_id": run_id, "backend": agent_server.BACKEND_CURSOR, "steer_interrupted_run_id": source,
+                })
+                return self._start_script(script, run_id)
+
             async def wait_goal_turn_finished(accepted: dict, label: str) -> str:
                 for _ in range(500):
                     events = self._read_events()
@@ -3391,10 +3395,10 @@ print({last!r}, flush=True)
                     await asyncio.sleep(0.01)
                 self.fail(f"{label} turn did not finish")
 
-            # 1. Goal set (/goal ...) interrupting a turn with sub-agents gets neutral wording.
-            task_a = self._start_script(script, "run-before-goal-set")
+            # 1. Goal set (/goal ...) retains neutral wording about an earlier interruption.
+            task_a = await start_legacy_promotion("run-before-goal-set")
             try:
-                await self._reach_the_call(task_a, "task-a")
+                await self._reach_the_call(task_a, "read-a")
                 goal_set = await asyncio.wait_for(
                     agent_server.start_cursor_goal_turn(
                         self.session_id, "/goal Ship release", queue_if_busy=True, pending_action="start",
@@ -3409,10 +3413,10 @@ print({last!r}, flush=True)
             self.assertIn("An earlier turn of this conversation was interrupted", goal_set_prompt)
             self.assertNotIn("The message above was sent with Send now", goal_set_prompt)
 
-            # 2. Goal clear interrupting a turn with sub-agents also gets neutral wording.
-            task_b = self._start_script(script, "run-before-goal-clear")
+            # 2. Goal clear does too.
+            task_b = await start_legacy_promotion("run-before-goal-clear")
             try:
-                await self._reach_the_call(task_b, "task-b")
+                await self._reach_the_call(task_b, "read-b")
                 goal_clear = await asyncio.wait_for(
                     agent_server.start_cursor_goal_turn(
                         self.session_id, agent_server.CURSOR_GOAL_CLEAR_PROMPT, queue_if_busy=True, pending_action="clear",
@@ -3428,9 +3432,9 @@ print({last!r}, flush=True)
             self.assertNotIn("The message above was sent with Send now", goal_clear_prompt)
 
             # 3. A user Send now interrupting an unstored goal-clear turn does NOT chain across the goal turn.
-            task_c = self._start_script(script, "run-before-chained-goal")
+            task_c = await start_legacy_promotion("run-before-chained-goal")
             try:
-                await self._reach_the_call(task_c, "task-c")
+                await self._reach_the_call(task_c, "read-c")
                 goal_turn = await asyncio.wait_for(
                     agent_server.start_cursor_goal_turn(
                         self.session_id, agent_server.CURSOR_GOAL_CLEAR_PROMPT, queue_if_busy=True, pending_action="clear",

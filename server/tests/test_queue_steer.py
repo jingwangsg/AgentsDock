@@ -3281,6 +3281,59 @@ class RunQueuedTurnNowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(append_event.await_args.args[1], "turn_deferred")
         schedule_next.assert_not_called()
 
+    async def test_send_now_keeps_the_worker_turn_alive_and_the_original_queue_order(self) -> None:
+        sid = "chat-1"
+        agent_server.BUSY_SESSIONS.add(sid)
+        for backend, tool in (
+            ("cursor", "task"), ("claude", "Agent"), ("codex", "spawn_agent"),
+            ("gemini", "acp:invoke_subagent"), ("gemini", None),
+        ):
+            with (
+                self.subTest(backend=backend, tool=tool),
+                tempfile.TemporaryDirectory() as tmp,
+                patch.object(agent_server, "events_path", return_value=Path(tmp) / "events.jsonl"),
+                patch.object(agent_server, "next_event_seq", AsyncMock(side_effect=range(1, 10))),
+                patch.object(agent_server, "update_session_event_metadata", AsyncMock()),
+                patch.object(agent_server.HUB, "broadcast", AsyncMock()),
+                patch.object(agent_server, "HISTORY_SEARCH_DIRTY", set()),
+                patch.object(agent_server, "terminate_process_tree", AsyncMock(side_effect=AssertionError("worker stopped"))) as terminate,
+            ):
+                agent_server.STORE.sessions[sid]["backend"] = backend
+                agent_server.CURRENT_TURNS[sid] = {"run_id": "run-original", "backend": backend}
+                active = {
+                    "run_id": "run-original", "backend": backend, "provider_turn_ready": True,
+                    "proc": SimpleNamespace(returncode=None),
+                }
+                agent_server.ACTIVE[sid] = active
+                selected = {"queued_id": "add", "prompt": "One more thing", "backend": backend}
+                original = [{"queued_id": "first"}, selected, {"queued_id": "last"}]
+                agent_server.QUEUED_TURNS[sid] = deque(original)
+                if tool:
+                    payload = {"run_id": "run-original", "tool": {"id": "task-1", "name": tool}}
+                    await agent_server.append_event(sid, "tool_started", payload)
+                    if backend == "cursor":
+                        await agent_server.append_event(sid, "tool_finished", {
+                            **payload, "exit_code": 0,
+                            "output": json.dumps({"agentId": "worker", "backgroundReason": "USER_REQUESTED"}),
+                        })
+                else:
+                    await agent_server.append_event(sid, "subagent_state", {
+                        "run_id": "run-original", "subagent_id": "worker", "subagent_status": "running",
+                    })
+                with patch.object(agent_server, "append_event", AsyncMock()) as events:
+                    for _ in range(2):
+                        result = await run_queued_turn_now(sid, "add")
+                        terminate.assert_not_awaited()
+                        self.assertFalse(active.get("stop_requested"))
+                        self.assertTrue(result["deferred"])
+                        self.assertTrue(result["subagents_preserved"])
+                        self.assertFalse(result["interrupted"])
+                        self.assertIn("subagent", result["message"].lower())
+                        self.assertEqual(list(agent_server.QUEUED_TURNS[sid]), original)
+                    self.assertEqual([c.args[1] for c in events.await_args_list], ["turn_deferred"])
+                self.assertNotIn(sid, agent_server.RUN_NOW_TURNS)
+                self.assertNotIn(sid, agent_server.STEERING_SESSIONS)
+
     async def test_repeated_force_send_emits_one_deferred_notice_for_the_queue_item(self) -> None:
         append_event = AsyncMock(return_value={})
         with patch.object(
