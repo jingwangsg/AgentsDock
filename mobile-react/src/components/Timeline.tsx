@@ -24,7 +24,8 @@ const MAX_RECYCLED_TIMELINE_ITEMS = 18
 
 export function Timeline({ sessionId, scrollRequest, keyboardVisible, keyboardSettleRequest, bottomInset, onReview }: { sessionId: string; scrollRequest: number; keyboardVisible: boolean; keyboardSettleRequest: number; bottomInset: number; onReview: (runId: string) => void }) {
   const colors = usePalette()
-  const liveSnapshot = useAppStore(state => state.snapshots[sessionId])
+  const incomingSnapshot = useAppStore(state => state.snapshots[sessionId])
+  const incomingReasoning = useAppStore(state => state.reasoningStreams[sessionId])
   const profileGeneration = useAppStore(state => state.profileGeneration)
   const timelineVisit = useAppStore(state => state.timelineVisit)
   const visitKey = `${profileGeneration}:${timelineVisit}:${sessionId}`
@@ -45,6 +46,25 @@ export function Timeline({ sessionId, scrollRequest, keyboardVisible, keyboardSe
   const activeHistoryWindow = matchingHistoryWindow && projectedHistoryRows
     ? matchingHistoryWindow
     : null
+  const detached = Boolean(activeHistoryWindow?.detached)
+  // Android can paint a prepend before even a layout-effect scroll. Keep the
+  // live edge at native offset zero; projection and search stay chronological.
+  const inverted = Platform.OS === 'android' && !detached
+  const [nearBottom, setNearBottom] = useState(true)
+  // An inverted cell grows upward even when its key and offset stay put.
+  // Hold only this view's tail while reading; the store continues syncing.
+  const incoming = { visitKey, activeHistoryWindow, liveSnapshot: incomingSnapshot, liveReasoningStream: incomingReasoning }
+  const displayed = useRef(incoming)
+  const previous = displayed.current
+  const reading = inverted && !nearBottom && previous.visitKey === visitKey
+    && previous.activeHistoryWindow === activeHistoryWindow
+    && previous.liveSnapshot && incomingSnapshot
+    && previous.liveSnapshot.historyRevision === incomingSnapshot.historyRevision
+    && (previous.liveSnapshot.latestSeq ?? 0) <= (incomingSnapshot.latestSeq ?? 0)
+  const { liveSnapshot, liveReasoningStream } = reading ? previous : incoming
+  useLayoutEffect(() => {
+    if (!reading) displayed.current = incoming
+  })
   const snapshot = useMemo(
     () => activeHistoryWindow
       ? activeHistoryWindow.detached
@@ -54,7 +74,6 @@ export function Timeline({ sessionId, scrollRequest, keyboardVisible, keyboardSe
     [activeHistoryWindow, liveSnapshot],
   )
   const loading = useAppStore(state => state.loadingSessionId === sessionId)
-  const liveReasoningStream = useAppStore(state => state.reasoningStreams[sessionId])
   const loadingOlder = useAppStore(state => Boolean(state.loadingOlder[sessionId]))
   const hasSubagentSnapshot = useAppStore(state => Boolean(state.subagentSnapshotMetaBySession[sessionId]))
   const loadOlder = useAppStore(state => state.loadOlder)
@@ -65,7 +84,6 @@ export function Timeline({ sessionId, scrollRequest, keyboardVisible, keyboardSe
   const fontScale = useAppStore(state => state.fontScale)
   const canLoadOlder = Boolean(snapshot?.hasMore)
   const list = useRef<Pick<FlashListRef<TimelineRow>, 'scrollToEnd' | 'scrollToIndex' | 'recomputeViewableItems'>>(null)
-  const [nearBottom, setNearBottom] = useState(true)
   const [searchTargetAlignmentLocked, setSearchTargetAlignmentLocked] = useState(false)
   const nearBottomRef = useRef(true)
   const [viewportWidth, setViewportWidth] = useState(0)
@@ -167,10 +185,6 @@ export function Timeline({ sessionId, scrollRequest, keyboardVisible, keyboardSe
     }
   }, [hasSubagentSnapshot, latestLiveSeq, scrollRequest, visitKey])
   const hasRows = rows.length > 0
-  const detached = Boolean(activeHistoryWindow?.detached)
-  // Android can paint a prepend before even a layout-effect scroll. Keep the
-  // live edge at native offset zero; projection and search stay chronological.
-  const inverted = Platform.OS === 'android' && !detached
   const listRows = useMemo(() => inverted ? [...rows].reverse() : rows, [inverted, rows])
   const attachList = useCallback((ref: FlashListRef<TimelineRow> | null) => {
     list.current = !ref || !inverted ? ref : {

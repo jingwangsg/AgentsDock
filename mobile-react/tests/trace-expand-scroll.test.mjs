@@ -303,6 +303,48 @@ test('Android attaches older rows beyond the live edge without replacing the nat
   }
 })
 
+test('Android keeps a paragraph in place while its reply grows, then shows the latest text in one step', async () => {
+  const start = ev(1, 'run-1', 'turn_started', { prompt: 'Question' })
+  const snapshot = count => ({
+    session: fixture.state.sessions[0], files: [], hasMore: false, latestSeq: count + 1,
+    events: [start, ...Array.from({ length: count }, (_, i) => ev(i + 2, 'run-1', 'assistant_text', { text: `Paragraph ${i}` }))],
+  })
+  const drag = y => act(async () => {
+    const event = { nativeEvent: { contentSize: { height: 3000 }, contentOffset: { y }, layoutMeasurement: { height: 700 } } }
+    fixture.flashListProps.onScrollBeginDrag(event)
+    fixture.flashListProps.onScroll(event)
+    fixture.flashListProps.onScrollEndDrag()
+  })
+  const reply = () => fixture.flashListProps.data.find(row => row.role === 'assistant')
+  fixture.platform = 'android'
+  fixture.setState({ snapshots: { chat: snapshot(8) }, historyWindow: null })
+  let renderer
+  try {
+    await act(async () => { renderer = TestRenderer.create(React.createElement(Timeline, {
+      sessionId: 'chat', scrollRequest: 0, keyboardVisible: false, keyboardSettleRequest: 0, bottomInset: 0, onReview() {},
+    })) })
+    const original = reply()
+    assert.equal(original.events.length, 8)
+    await drag(850)
+    await act(async () => fixture.setState({ snapshots: { chat: snapshot(16) } }))
+    assert.ok(reply() === original, 'growing the inverted cell moves its first paragraph even without a scroll command')
+    await act(async () => hosts(renderer, node => node.props.accessibilityLabel === 'Scroll to latest message')[0].props.onPress())
+    assert.equal(reply().events.at(-1).text, 'Paragraph 15')
+    await drag(850)
+    await act(async () => fixture.setState({ snapshots: { chat: snapshot(17) } }))
+    await drag(0)
+    assert.equal(reply().events.at(-1).text, 'Paragraph 16')
+    await drag(850)
+    await act(async () => fixture.setState({ snapshots: { chat: { ...snapshot(1), historyRevision: 1 } } }))
+    assert.equal(reply().events.length, 1, 'a rewind invalidates the reading position')
+    await act(async () => fixture.setState({ timelineVisit: 7, snapshots: { chat: snapshot(3) } }))
+    assert.equal(reply().events.length, 3, 'reopening starts at the live edge')
+  } finally {
+    await act(async () => renderer.unmount())
+    fixture.platform = 'ios'
+  }
+})
+
 test('measured rows and viewport follow once per frame, only while reading the live edge', async () => {
   const events = [ev(1, 'run-1', 'turn_started', { prompt: 'Question' })]
   const snapshot = { session: fixture.state.sessions[0], events, files: [], hasMore: false, latestSeq: 1 }
