@@ -1,5 +1,13 @@
 # Public development log
 
+## 2026-12-17 — New chat defaults on Mac 211 and Android 218, CSV and JSON previews on Android
+
+- Both clients now offer an Effort setting in New chat defaults for models that support it. Each client saves its own choice per workspace. Changing the model updates the available choices. Existing chats keep their settings.
+- Android opens CSV files as scrollable tables with a fixed header and a Source option. Large tables show a limit notice. JSON opens with syntax highlighting. Format and Original switch the view without rewriting the file. Invalid JSON stays visible with an explanation.
+- Built both arm64 clients from `a439767a`. After restarting each packaged client, creating a Codex chat with + sent High from Mac 2.0.0 (211) and Extra High from Android 0.1.1 (218) to an isolated Rust 2.0.0-beta.1 Hub. Both clients adjusted to Medium on a test model with a lower limit. These checks used a test model catalog without live inference.
+- An Android 35 emulator upgraded from 217 with the same signing key. Checks covered CSV attachments and workspace files, scrolling in both directions, highlighted JSON, formatting and invalid input. The original files stayed byte-identical. No physical device was tested.
+- Both type checks and production builds passed, along with 473 desktop tests and 17 mobile preview tests. One pre-existing mobile test for new chat creation still expects an older source condition. Both private downloads matched the local packages byte for byte. The Mac app is ad hoc signed and its installer is unsigned and unnotarized. These changes need no server update.
+
 ## 2026-12-17 — Drag to reorder servers on Android (217)
 
 - The Servers modal now handles drag gestures in its own Android window. Drag the six-dot grip beside a remote to change its position. The Hub stays first and a hidden remote stays hidden.
