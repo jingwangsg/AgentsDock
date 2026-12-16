@@ -4813,16 +4813,104 @@ async fn agent_title_h(State(mb): State<Arc<CrossChatMailbox>>, req: Request) ->
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct HandoverArchive {
+    owner: String,
+    route_id: String,
+    revision: i64,
+}
+
+impl CrossChatMailbox {
+    pub(crate) async fn archive_handover(
+        &self,
+        target: &str,
+        request: HandoverArchive,
+        finished_run: Option<&str>,
+    ) -> Result<Value, ApiError> {
+        // Serialize the final idle check and patch with turn admission and queue draining.
+        let queue = self.store.queue_owner.read().upgrade();
+        let _admission = if let Some(queue) = &queue {
+            let lock = queue.admission_lock(target).map_err(|(status, body)| ApiError::detail_value(status, body))?;
+            let guard = lock.lock_owned().await;
+            if queue.has_any_queued_turn_or_fence(target) {
+                return Err(ApiError::detail(StatusCode::CONFLICT, "cannot handover-archive target chat while it has queued messages"));
+            }
+            Some(guard)
+        } else {
+            None
+        };
+        let session = self.store.get_session(target).map_err(db_err)?.ok_or_else(ApiError::not_found)?;
+        if let Some(run_id) = finished_run {
+            if session.archived || session.running || self.store.is_session_running(target) || self.store.is_session_rewinding(target) {
+                return Err(ApiError::detail(StatusCode::CONFLICT, "handover target is no longer idle"));
+            }
+            // A dropped provider guard also fires after failure, stop or panic. Only a durable
+            // successful terminal for this exact run permits the previously requested action.
+            let events = self.store.load_session_events_by_types(
+                target, &["turn_started", "turn_finished", "turn_stopped", "turn_interrupted"],
+            ).map_err(db_err)?;
+            if !events.last().is_some_and(|e| {
+                e.run_id.as_deref() == Some(run_id) && e.event_type == "turn_finished"
+                    && e.is_error != Some(true) && e.exit_code.unwrap_or(0) == 0
+                    && e.extra.get("stopped") != Some(&Value::Bool(true))
+                    && e.extra.get("status").and_then(Value::as_str) != Some("failed")
+            }) {
+                return Err(ApiError::detail(StatusCode::CONFLICT, "handover turn did not finish successfully"));
+            }
+        }
+        let unread = self.db.read(|conn| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM chat_mailbox_messages m WHERE m.pair_id=r.pair_id \
+                 AND m.excluded_at IS NULL AND m.read_at IS NULL) FROM agent_handoff_routes r \
+                 WHERE r.route_id=?1 AND r.source_session_id=?2 AND r.target_session_id=?3 \
+                 AND r.revision_num=?4 AND r.revoked_at IS NULL AND r.handover_and_archive=1",
+                params![request.route_id, request.owner, target, request.revision],
+                |row| row.get::<_, bool>(0),
+            ).optional()
+        }).map_err(db_err)?.ok_or_else(ApiError::forbidden)?;
+        if unread {
+            return Err(ApiError::detail(StatusCode::CONFLICT, "cannot handover-archive target chat while unread mailbox messages remain on the pair"));
+        }
+        if finished_run.is_none() {
+            let reply = json!({
+                "ok": true, "action": "archive", "route_id": request.route_id, "deferred": true,
+                "message": "Archive requested. The chat will be archived after its current turn finishes successfully if the handover is still authorized and there are no queued or unread messages.",
+                "chat": { "title": session.title, "folder": session.folder, "pinned": session.pinned, "archived": false }
+            });
+            if self.store.defer_handover_archive(target, &request) {
+                return Ok(reply);
+            }
+        }
+        self.archive_via_route(&request.owner, &request.route_id, target, true)
+    }
+
+    fn archive_via_route(&self, owner: &str, route_id: &str, target: &str, handover: bool) -> Result<Value, ApiError> {
+        let updated = self.store.patch_session(target, &json!({"archived": true})).map_err(db_err)?;
+        let _ = self.store.append_event(owner, Event {
+            event_type: "agent_handoff_chat_archived".into(),
+            target_session_id: Some(target.into()),
+            target_title: Some(updated.title.clone()),
+            extra: BTreeMap::from([
+                ("route_id".into(), json!(route_id)),
+                ("handover_and_archive".into(), json!(handover)),
+            ]),
+            ..Default::default()
+        }, 32 * 1024);
+        Ok(json!({ "ok": true, "action": "archive", "route_id": route_id,
+            "chat": { "title": updated.title, "folder": updated.folder, "pinned": updated.pinned, "archived": updated.archived } }))
+    }
+}
+
 async fn agent_chat_action_h(State(mb): State<Arc<CrossChatMailbox>>, req: Request) -> Response {
     let (peer, headers, body) = match parse_json::<AgentChatActionBody>(req).await { Ok(x) => x, Err(r) => return r };
     let cap = match mb.registry.authorize(peer, &headers, AgentScope::Chats, None) { Ok(c) => c, Err(e) => return e.into_response() };
     let source_is_user_turn = cap.purpose.is_none();
-    let (target, handover_ok, pair_id_opt) = match body.route_id.as_deref() {
+    let (target, handover_ok, revision) = match body.route_id.as_deref() {
         None => {
             if matches!(body.action.as_str(), "archive" | "delete") {
                 return ApiError::detail(StatusCode::CONFLICT, "a chat cannot archive or delete itself while its turn runs").into_response();
             }
-            (cap.session_id.clone(), false, None)
+            (cap.session_id.clone(), false, 0)
         }
         Some(rid) => {
             if body.action == "delete" {
@@ -4830,63 +4918,32 @@ async fn agent_chat_action_h(State(mb): State<Arc<CrossChatMailbox>>, req: Reque
             }
             let local = mb.db.read(|conn| {
                 conn.query_row(
-                    "SELECT target_session_id, pair_id, handover_and_archive FROM agent_handoff_routes \
+                    "SELECT target_session_id, revision_num, handover_and_archive FROM agent_handoff_routes \
                      WHERE route_id=?1 AND source_session_id=?2 AND revoked_at IS NULL",
                     params![rid, &cap.session_id],
-                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)? != 0)),
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)? != 0)),
                 )
                 .optional()
                 .unwrap_or(None)
             });
             match local {
-                Some((tgt, pid, ha)) => (tgt, ha, Some(pid)),
+                Some((tgt, rev, ha)) => (tgt, ha, rev),
                 None => return ApiError::detail(StatusCode::FORBIDDEN, "agent handoff route is no longer authorized").into_response(),
             }
         }
     };
-    if body.action == "archive" && body.route_id.is_some() {
-        if !handover_ok && !source_is_user_turn {
+    if let ("archive", Some(route_id)) = (body.action.as_str(), body.route_id.as_deref()) {
+        if handover_ok {
+            let request = HandoverArchive { owner: cap.session_id, route_id: route_id.into(), revision };
+            return res_json(mb.archive_handover(&target, request, None).await);
+        }
+        if !source_is_user_turn {
             return ApiError::detail(
                 StatusCode::FORBIDDEN,
                 "archiving another chat requires explicit handover_and_archive authorization or a user turn",
-            )
-            .into_response();
+            ).into_response();
         }
-        if handover_ok {
-            if mb.store.is_session_running(&target) {
-                return ApiError::detail(
-                    StatusCode::CONFLICT,
-                    "cannot handover-archive target chat while it is still running",
-                )
-                .into_response();
-            }
-            if let Some(queue) = mb.store.queue_owner.read().upgrade() {
-                if queue.has_any_queued_turn_or_fence(&target) {
-                    return ApiError::detail(
-                        StatusCode::CONFLICT,
-                        "cannot handover-archive target chat while it has queued messages",
-                    )
-                    .into_response();
-                }
-            }
-            if let Some(ref pid) = pair_id_opt {
-                let unread_pair: i64 = mb.db.read(|conn| {
-                    conn.query_row(
-                        "SELECT COUNT(*) FROM chat_mailbox_messages WHERE pair_id=?1 AND excluded_at IS NULL AND read_at IS NULL",
-                        [pid],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or(0)
-                });
-                if unread_pair > 0 {
-                    return ApiError::detail(
-                        StatusCode::CONFLICT,
-                        "cannot handover-archive target chat while unread mailbox messages remain on the pair",
-                    )
-                    .into_response();
-                }
-            }
-        }
+        return res_json(mb.archive_via_route(&cap.session_id, route_id, &target, false));
     }
     if body.action == "delete" {
         if !source_is_user_turn {
@@ -4904,7 +4961,6 @@ async fn agent_chat_action_h(State(mb): State<Arc<CrossChatMailbox>>, req: Reque
     let patch = match body.action.as_str() {
         "pin" => json!({ "pinned": true }),
         "unpin" => json!({ "pinned": false }),
-        "archive" => json!({ "archived": true }),
         "unarchive" => json!({ "archived": false }),
         "mark-unread" => json!({ "manual_unread": true }),
         "mark-read" => json!({ "manual_unread": false }),
@@ -4917,23 +4973,6 @@ async fn agent_chat_action_h(State(mb): State<Arc<CrossChatMailbox>>, req: Reque
         _ => return ApiError::detail(StatusCode::BAD_REQUEST, "unsupported chat action").into_response(),
     };
     let updated = match mb.store.patch_session(&target, &patch) { Ok(s) => s, Err(e) => return db_err(e).into_response() };
-    if body.action == "archive" && body.route_id.is_some() {
-        let extra = BTreeMap::from([
-            ("route_id".into(), json!(body.route_id)),
-            ("handover_and_archive".into(), json!(handover_ok)),
-        ]);
-        let _ = mb.store.append_event(
-            &cap.session_id,
-            Event {
-                event_type: "agent_handoff_chat_archived".into(),
-                target_session_id: Some(target.clone()),
-                target_title: Some(updated.title.clone()),
-                extra,
-                ..Default::default()
-            },
-            32 * 1024,
-        );
-    }
     (StatusCode::OK, Json(json!({ "ok": true, "action": body.action, "route_id": body.route_id, "chat": { "title": updated.title, "folder": updated.folder, "pinned": updated.pinned, "archived": updated.archived } }))).into_response()
 }
 
@@ -5105,6 +5144,65 @@ mod tests {
     use std::net::SocketAddr;
     use tempfile::TempDir;
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn handover_archive_waits_for_the_verified_run_and_rechecks_authority_and_mail() {
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(ServerStore::open(tmp.path().join("archive.sqlite3").to_str().unwrap(), "mb".into(), "tok".into()).unwrap());
+        let reg = Arc::new(AgentAuthorityRegistry::new(store.server_identity(), tmp.path()));
+        let mb = CrossChatMailbox::open(store.clone(), reg.clone(), tmp.path().to_path_buf()).unwrap();
+        let queue = Arc::new(crate::queue_ops::QueueCoordinator::from_store(store.clone()));
+        queue.set_mailbox(mb.clone());
+        *store.queue_owner.write() = Arc::downgrade(&queue);
+        store.create_session(Some("owner".into()), "Owner".into(), Backend::Codex, None, None, None, None).unwrap();
+        let cap = reg.mint(MintCapabilityRequest::new("owner", "verify", [AgentScope::Chats])).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/api/agent/cross-chat/chat-action", listener.local_addr().unwrap());
+        let app = router_with_mailbox(mb.clone());
+        let srv = tokio::spawn(async move { axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap() });
+        let client = reqwest::Client::new();
+
+        for sid in ["success", "failed", "stop", "revoked", "unread", "missing_terminal"] {
+            store.create_session(Some(sid.into()), sid.into(), Backend::Cursor, None, None, None, None).unwrap();
+            let route = mb.create_route("owner", sid, sid, vec!["instruction".into()], true).unwrap();
+            let (tx, mut rx) = tokio::sync::oneshot::channel();
+            let run = store.register_active_run_with_completion(sid, "old", tx);
+            let archive = || client.post(&url).header(PROVIDER_CAPABILITY_HEADER, &cap.token)
+                .json(&json!({"action":"archive","route_id":route["route_id"]})).send();
+            for _ in 0..2 {
+                let res = archive().await.unwrap();
+                let status = res.status();
+                let body = res.json::<Value>().await.unwrap();
+                assert_eq!(status, StatusCode::OK, "{body}");
+                assert_eq!(body["deferred"], true);
+                assert_eq!(body["chat"]["archived"], false);
+            }
+            assert!(matches!(rx.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+            assert!(!store.get_session(sid).unwrap().unwrap().archived);
+            if sid == "revoked" {
+                store.patch_session(sid, &json!({"handover_and_archive":false})).unwrap();
+            }
+            if sid == "unread" {
+                mb.store_mailbox_envelope("owner", sid, route["pair_id"].as_str().unwrap(), "verify", "new question", None).unwrap();
+                assert_eq!(archive().await.unwrap().status(), StatusCode::CONFLICT);
+            }
+            if sid != "missing_terminal" {
+                store.append_event(sid, Event {
+                    event_type: if sid == "stop" { "turn_stopped" } else { "turn_finished" }.into(),
+                    run_id: Some("old".into()), is_error: Some(sid == "failed"), ..Default::default()
+                }, 4096).unwrap();
+            }
+            drop(run);
+            tokio::task::yield_now().await;
+            let old = store.get_session(sid).unwrap().unwrap();
+            assert_eq!(old.archived, sid == "success", "{sid}");
+            if old.archived { assert!(!old.handover_and_archive); }
+        }
+        let receipts = store.load_session_events_by_types("owner", &["agent_handoff_chat_archived"]).unwrap();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].target_session_id.as_deref(), Some("success"));
+        srv.abort();
+    }
 
     #[tokio::test]
     async fn routes_cas_mailbox_wake_live_exchange_actions_template_and_digest() {

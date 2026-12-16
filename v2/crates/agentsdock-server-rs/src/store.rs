@@ -224,6 +224,7 @@ struct ActiveRunEntry {
     // A successful tool result can be just a background launch receipt. Only the end of
     // this provider run is a reliable boundary across all transports.
     has_subagent_work: bool,
+    handover_archive: Option<crate::mailbox_cross_chat::HandoverArchive>,
 }
 
 /// RAII completion handle owned by a spawned provider turn task.
@@ -3263,6 +3264,7 @@ impl ServerStore {
                 done_rx: None,
                 stopping: false,
                 has_subagent_work: false,
+                handover_archive: None,
             },
         ) {
             if let Some(tx) = old.cancel_tx {
@@ -3296,6 +3298,7 @@ impl ServerStore {
                 done_rx: Some(done_rx),
                 stopping: false,
                 has_subagent_work: false,
+                handover_archive: None,
             },
         ) {
             if let Some(tx) = old.cancel_tx {
@@ -3309,6 +3312,18 @@ impl ServerStore {
             run_id: run_id.to_string(),
             done_tx,
         }
+    }
+
+    pub(crate) fn defer_handover_archive(
+        &self,
+        session_id: &str,
+        request: &crate::mailbox_cross_chat::HandoverArchive,
+    ) -> bool {
+        // Registration and removal share one lock, so completion cannot miss an accepted request.
+        let mut runs = self.active_runs.lock();
+        let Some(run) = runs.get_mut(session_id) else { return false };
+        run.handover_archive = Some(request.clone());
+        true
     }
 
     pub fn finish_active_run(&self, session_id: &str, run_id: &str) {
@@ -3334,7 +3349,15 @@ impl ServerStore {
                 }
                 if !entry.stopping {
                     let session_id = session_id.to_owned();
+                    let archive = entry.handover_archive.map(|request| (request, run_id.to_owned()));
                     tokio::spawn(async move {
+                        if let Some((request, run_id)) = archive {
+                            if let Some(mb) = queue.mailbox() {
+                                if let Err(err) = mb.archive_handover(&session_id, request, Some(&run_id)).await {
+                                    tracing::info!(%session_id, status = %err.status, "Deferred handover archive skipped");
+                                }
+                            }
+                        }
                         match queue.drain_next_queued_turn(&session_id).await {
                             Ok(None) => {
                                 if let Some(mb) = queue.mailbox() {
