@@ -9,6 +9,7 @@ import { ActivityIndicator } from './material/ActivityIndicator'
 import { Alert, IOS_ONLY_CANCEL } from '../lib/alert'
 import { Switch } from './material/Switch'
 import { MenuView, type MenuAction } from './material/MenuView'
+import { GestureHandlerRootView } from 'react-native-gesture-handler'
 import { NestableDraggableFlatList, NestableScrollContainer, ScaleDecorator } from 'react-native-draggable-flatlist'
 import { Check, ChevronDown, Cloud, Download, Eye, EyeOff, GripVertical, KeyRound, MoreHorizontal, Pencil, Plus, RotateCw, Server, UploadCloud, Wifi, X } from 'lucide-react-native'
 import {
@@ -182,7 +183,8 @@ export function ServerProfilesSheet({ visible, onClose, ...props }: ServerProfil
     presentationStyle="fullScreen"
     onRequestClose={onClose}
   >
-    <View style={[styles.sheet, { backgroundColor: colors.surface }]}>
+    {/* Android modals have a separate native window from the app's gesture root. */}
+    <GestureHandlerRootView style={[styles.sheet, { backgroundColor: colors.surface }]}>
       <ModalSafeArea style={styles.sheetSafeArea} edges={['bottom']}>
         <View style={[styles.grabber, { backgroundColor: colors.selected }]} />
         <View style={[styles.sheetHeader, { borderColor: colors.border }]}>
@@ -194,7 +196,7 @@ export function ServerProfilesSheet({ visible, onClose, ...props }: ServerProfil
         </View>
         <ServerProfilesManager key={`${visible}:${props.initialMode ?? 'manage'}`} {...props} />
       </ModalSafeArea>
-    </View>
+    </GestureHandlerRootView>
   </Modal>
 }
 

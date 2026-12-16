@@ -2,8 +2,10 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import React from 'react'
 import { act, create } from 'react-test-renderer'
-import { lists } from 'react-native-draggable-flatlist'
-import { ServerProfilesManager } from '../src/components/ServerProfiles'
+import { Modal } from 'react-native'
+import { GestureHandlerRootView } from 'react-native-gesture-handler'
+import { NestableDraggableFlatList } from 'react-native-draggable-flatlist'
+import { ServerProfilesSheet } from '../src/components/ServerProfiles'
 import type { ServerProfileListItem } from '../src/lib/server-profile-ui'
 
 const profile = (id: string, serverUrl: string): ServerProfileListItem => ({
@@ -15,7 +17,9 @@ test('servers below the pinned hub are dragged into a new order', async () => {
   const [hub, r1, r2] = [profile('hub', 'http://hub.test:7850'), profile('r1', 'http://hub.test:7850/api/remote/r1'), profile('r2', 'http://hub.test:7850/api/remote/r2')]
   let tree: ReturnType<typeof create> | null = null
   await act(async () => {
-    tree = create(<ServerProfilesManager
+    tree = create(<ServerProfilesSheet
+      visible
+      onClose={() => undefined}
       profiles={[hub, r1, r2]}
       activeProfileId="hub"
       onSwitchProfile={() => true}
@@ -29,7 +33,9 @@ test('servers below the pinned hub are dragged into a new order', async () => {
   })
   assert.equal(tree!.root.findAllByProps({ accessibilityLabel: 'Drag hub to reorder' }).length, 0, 'the hub is pinned and has no grip')
   assert.equal(tree!.root.findAllByProps({ accessibilityLabel: 'Drag r1 to reorder' }).length, 1)
-  const list = lists.at(-1)!
+  const modal = tree!.root.findByType(Modal)
+  const gestureRoot = modal.findByType(GestureHandlerRootView)
+  const list = gestureRoot.findByType(NestableDraggableFlatList).props
   assert.deepEqual(list.data.map((item: ServerProfileListItem) => item.id), ['r1', 'r2'], 'only the remotes are in the draggable list')
 
   await act(async () => { list.onDragEnd({ data: [r2, r1], from: 1, to: 0 }) })
