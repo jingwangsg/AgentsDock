@@ -181,7 +181,7 @@ function MessageRowView({ row, sessionId, fontScale }: { row: Extract<TimelineRo
       visible: `${hideEarlier ? '…\n\n' : ''}${preview.visible.trimEnd()}${preview.folded ? '\n\n…' : ''}`,
     }
   }, [full, row])
-  const [expanded, setExpanded] = useRecyclingState(false, [row.key])
+  const [expanded, setExpanded] = useRecyclingState(row.role === 'assistant', [row.key])
   const [feedback, setFeedback] = useRecyclingState<'Copied' | 'Pinned' | 'Unpinned' | 'Copy failed' | 'Pin failed' | null>(null, [row.key])
   const folded = fold.folded && !expanded
   const visible = folded ? fold.visible : full

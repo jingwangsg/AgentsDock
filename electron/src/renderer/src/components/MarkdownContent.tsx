@@ -94,10 +94,10 @@ export const MarkdownContent = memo(function MarkdownContent({
     [normalized, preparedChatReferences.markers]
   )
   const clipped = useMemo(
-    () => clipText(normalized, preparedChatReferences.markers),
-    [normalized, preparedChatReferences.markers]
+    () => fold ? clipText(normalized, preparedChatReferences.markers) : null,
+    [fold, normalized, preparedChatReferences.markers]
   )
-  const shouldFold = fold && clipped.hidden > 0
+  const shouldFold = clipped !== null && clipped.hidden > 0
   const shown = shouldFold && !expanded ? clipped.text : normalized
   const remarkPlugins = useMemo<NonNullable<ReactMarkdownOptions['remarkPlugins']>>(() => (
     preparedChatReferences.markers.length > 0

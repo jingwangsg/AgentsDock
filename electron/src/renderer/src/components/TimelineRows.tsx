@@ -122,10 +122,11 @@ function Message({ item, sessionId, profileScope, pinned, rewindIdle, checkpoint
           {canRestoreCheckpoint && <button type="button" title={t('timeline.rewind.restoreCheckpoint')} onClick={() => window.dispatchEvent(new CustomEvent('agentsdock:confirm-restore-checkpoint', { detail: { sessionId, runId: item.runId, files } }))}><RotateCcw size={12} /></button>}
         </header>
         <div className="message-parts" onCopy={role === 'user' ? copySelectionWithChatTokens : undefined}>
-          {role === 'assistant' && events.length > 1
+          {role === 'assistant'
             ? <MarkdownContent
               key={primary.id}
-              text={text}
+              text={events.length > 1 ? text : messageText(primary)}
+              fold={false}
               files={files}
               sessionId={sessionId}
               onChatReferenceClick={selectTimelineChatReference}
@@ -135,8 +136,8 @@ function Message({ item, sessionId, profileScope, pinned, rewindIdle, checkpoint
               text={messageText(part)}
               files={files}
               sessionId={sessionId}
-              inlineChatReferences={role === 'user' ? inlineTimelineChatReferences(part) : []}
-              inlineTeamReferences={role === 'user' ? part.team_references ?? [] : []}
+              inlineChatReferences={inlineTimelineChatReferences(part)}
+              inlineTeamReferences={part.team_references ?? []}
               onChatReferenceClick={selectTimelineChatReference}
             />)}
         </div>

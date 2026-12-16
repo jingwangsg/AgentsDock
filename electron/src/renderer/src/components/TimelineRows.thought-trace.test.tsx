@@ -250,8 +250,24 @@ describe('a turn is read by its own backend, not by the chat\'s current one', ()
   })
 })
 
-describe('Antigravity UI parity with Cursor, Claude, and Codex', () => {
-  it('folds a multi-part long Antigravity assistant message as one MarkdownContent block', () => {
+describe('Long assistant replies', () => {
+  it('shows the last section of a single Cursor reply without expanding a preview', () => {
+    const text = `${'正文'.repeat(3300)}\n\n## 最后一节\n\n结论。`
+    const events = [
+      event(1, 'turn_started', { run_id: 'r1', backend: 'cursor', prompt: 'Write long' }),
+      event(2, 'assistant_text', { run_id: 'r1', backend: 'cursor', text }),
+      event(3, 'turn_finished', { run_id: 'r1', backend: 'cursor', result_text: text })
+    ]
+    const reply = rows(events, false, 'cursor').find(item => item.kind === 'message' && item.role === 'assistant')!
+    const { container } = render(
+      <TimelineRowView item={reply} sessionId="chat-1" profileScope={null} onFindFile={() => {}} pinnedItemIds={new Set()} />
+    )
+    expect(container.querySelector('.message-parts h2')?.textContent).toBe('最后一节')
+    expect(container.querySelector('.message-parts')?.textContent).toContain('结论。')
+    expect(container.querySelector('.fold-notice')).toBeNull()
+  })
+
+  it('renders all lines of a multi-part Antigravity reply as one Markdown document', () => {
     useAppStore.setState({ sessions: [{ id: 'chat-1', title: 'Antigravity', backend: 'gemini' }], snapshots: {} })
     const partA = Array.from({ length: 45 }, (_, i) => `Line A-${i + 1}`).join('\n')
     const partB = Array.from({ length: 45 }, (_, i) => `Line B-${i + 1}`).join('\n')
@@ -266,9 +282,12 @@ describe('Antigravity UI parity with Cursor, Claude, and Codex', () => {
       <TimelineRowView item={messageRow} sessionId="chat-1" profileScope={null} onFindFile={() => {}} pinnedItemIds={new Set()} />
     )
     expect(container.querySelectorAll('.message-parts > .markdown')).toHaveLength(1)
-    expect(container.querySelector('.fold-notice')).not.toBeNull()
+    expect(container.querySelector('.message-parts')?.textContent).toContain('Line B-45')
+    expect(container.querySelector('.fold-notice')).toBeNull()
   })
+})
 
+describe('Antigravity UI parity with Cursor, Claude, and Codex', () => {
   it('shows Antigravity run_command headline in collapsed trace preview and renders invoke_subagent rows under RunActivity', () => {
     const runEvents = [
       event(1, 'turn_started', { run_id: 'r2', backend: 'gemini', prompt: 'Inspect' }),

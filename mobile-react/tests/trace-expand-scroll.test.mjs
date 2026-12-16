@@ -378,13 +378,13 @@ test('Android keeps a paragraph in place while its reply grows, then shows the l
   }
 })
 
-test('folding a long reply keeps the most recent complete updates and the final result visible', async () => {
+test('long replies start in full and keep the latest updates when manually collapsed', async () => {
   const start = ev(1, 'run-1', 'turn_started', { prompt: 'Question' })
-  const old = 'Old progress. '.repeat(250).trim()
+  const old = 'Old progress. '.repeat(250) + 'Last section $x^2$.'
   const reports = [old, 'Previous check', 'Latest check $x^2$']
   const events = [start, ...reports.map((text, i) => ev(i + 2, 'run-1', 'assistant_text', { text }))]
   const snapshot = { session: fixture.state.sessions[0], files: [], hasMore: false, events, latestSeq: 4 }
-  fixture.setState({ snapshots: { chat: snapshot }, historyWindow: null })
+  fixture.setState({ snapshots: { chat: { ...snapshot, events: events.slice(0, 2), latestSeq: 2 } }, historyWindow: null })
   fixture.platform = 'android'
   let renderer
   const answer = () => hosts(renderer, node => node.type === 'MarkdownContent' && node.props.value !== 'Question')[0].props.value
@@ -393,6 +393,10 @@ test('folding a long reply keeps the most recent complete updates and the final 
     await act(async () => { renderer = TestRenderer.create(React.createElement(Timeline, {
       sessionId: 'chat', scrollRequest: 0, keyboardVisible: false, keyboardSettleRequest: 0, bottomInset: 0, onReview() {},
     })) })
+    assert.equal(answer(), old)
+    await act(async () => fixture.setState({ snapshots: { chat: snapshot } }))
+    assert.equal(answer(), reports.join('\n\n'))
+    await press('Collapse message')
     assert.ok(answer().endsWith('Previous check\n\nLatest check $x^2$'))
     assert.ok(answer().length <= 3_203)
     await press('Show full message')
