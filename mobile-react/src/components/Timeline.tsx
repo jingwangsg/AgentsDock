@@ -21,6 +21,10 @@ const TIMELINE_DRAW_DISTANCE = 250
 // Bound recycled UITextView/Markdown/media trees after a long fling. Row-local
 // state uses FlashList's semantic-key-aware recycling hooks.
 const MAX_RECYCLED_TIMELINE_ITEMS = 18
+// At completion the trace moves above the answer. Following its old key
+// would scroll the whole answer off screen. Keep offset zero instead.
+// load-bearing: search mounts a separate key; never toggle disabled on a mounted list.
+const INVERTED_TIMELINE_POSITION = { disabled: true, startRenderingFromBottom: false } as const
 
 export function Timeline({ sessionId, scrollRequest, keyboardVisible, keyboardSettleRequest, bottomInset, onReview }: { sessionId: string; scrollRequest: number; keyboardVisible: boolean; keyboardSettleRequest: number; bottomInset: number; onReview: (runId: string) => void }) {
   const colors = usePalette()
@@ -539,7 +543,7 @@ export function Timeline({ sessionId, scrollRequest, keyboardVisible, keyboardSe
         onMomentumScrollBegin={handleMomentumScrollBegin}
         onMomentumScrollEnd={handleMomentumScrollEnd}
         initialScrollIndex={activeHistoryWindow?.detached && seekTargetIndex >= 0 ? seekTargetIndex : undefined}
-        maintainVisibleContentPosition={timelineMaintainVisiblePosition(inverted || (detached && searchTargetAlignmentLocked))}
+        maintainVisibleContentPosition={inverted ? INVERTED_TIMELINE_POSITION : timelineMaintainVisiblePosition(detached && searchTargetAlignmentLocked)}
         onLoad={() => {
           const revision = activeHistoryWindow?.detached ? activeHistoryWindow.anchorRevision : null
           if (revision != null && seekTargetIndex >= 0 && !userScrolling.current) {

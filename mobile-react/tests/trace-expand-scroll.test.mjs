@@ -181,6 +181,7 @@ test('a tool-only tail backfills once on live, without paging normal chats or de
     fixture.setState({ snapshots: { chat: normal } })
     await act(async () => { renderer = TestRenderer.create(view) })
     await act(async () => renderer.unmount())
+    fixture.resetScrollTracking() // The previous live visit can legitimately follow seq 102 before unmount.
     fixture.setState({
       snapshots: { chat: tail },
       historyWindow: { sessionId: 'chat', profileGeneration: 1, detached: true, snapshot: normal },
@@ -294,12 +295,44 @@ test('Android attaches older rows beyond the live edge without replacing the nat
     assert.equal(fixture.scrollToTopCalls.length, 1, 'manual reading keeps its anchor')
     await act(async () => fixture.setState({ historyWindow: { ...page, detached: true, anchorSeq: 1, anchorEventId: 'ev-1' } }))
     assert.equal(fixture.flashListProps.inverted, false)
+    assert.ok(first !== renderer.root.findByType('FlashList'), 'search must mount its own list before changing native anchoring')
+    assert.notEqual(fixture.flashListProps.maintainVisibleContentPosition.disabled, true)
     assert.equal(fixture.flashListProps.data[0].role, 'user')
     assert.equal(fixture.flashListProps.initialScrollIndex, 0)
   } finally {
     await act(async () => renderer.unmount())
     fixture.platform = 'ios'
     fixture.setState({ historyWindow: null, loadOlder })
+  }
+})
+
+test('Android keeps the reply at the live edge when completion moves the trace above it', async () => {
+  const events = [
+    ev(1, 'run-1', 'turn_started', { prompt: 'Question' }),
+    ev(2, 'run-1', 'assistant_text', { text: 'Checking' }),
+    ev(3, 'run-1', 'tool_finished', { tool_id: '1', tool: { name: 'glob' } }),
+  ]
+  const snapshot = { session: fixture.state.sessions[0], files: [], events, latestSeq: 3 }
+  fixture.platform = 'android'
+  fixture.setState({ snapshots: { chat: snapshot }, historyWindow: null })
+  let renderer
+  try {
+    await act(async () => { renderer = TestRenderer.create(React.createElement(Timeline, {
+      sessionId: 'chat', scrollRequest: 0, keyboardVisible: false, keyboardSettleRequest: 0, bottomInset: 0, onReview() {},
+    })) })
+    const trace = fixture.flashListProps.data[0]
+    assert.equal(trace.kind, 'trace')
+    const position = fixture.flashListProps.maintainVisibleContentPosition
+    await act(async () => fixture.setState({ snapshots: { chat: {
+      ...snapshot, events: [...events, ev(4, 'run-1', 'turn_finished', { result_text: 'Done' })], latestSeq: 4,
+    } } }))
+    assert.equal(fixture.flashListProps.data[0].role, 'assistant')
+    assert.equal(fixture.flashListProps.data[1].key, trace.key)
+    assert.equal(fixture.flashListProps.maintainVisibleContentPosition, position)
+    assert.equal(position.disabled, true, 'anchoring the previous first key scrolls by the entire height of the new answer')
+  } finally {
+    await act(async () => renderer.unmount())
+    fixture.platform = 'ios'
   }
 })
 
