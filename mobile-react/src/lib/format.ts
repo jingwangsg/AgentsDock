@@ -1,4 +1,5 @@
 import type { AgentFile, Backend, Event, RuntimeCatalog, Session } from '../types'
+import { sessionRuntimeCatalog } from './runtime-catalog'
 import { runtimeChipLabel } from './runtime-chip'
 
 const fullDateTimeFormatter = new Intl.DateTimeFormat(undefined, {
@@ -173,8 +174,9 @@ export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-export function backendLabel(backend: Backend): string {
+export function backendLabel(backend: Backend | 'opencode'): string {
   if (backend === 'gemini') return 'Antigravity'
+  if (backend === 'opencode') return 'OpenCode'
   return backend === 'codex' ? 'Codex' : backend === 'cursor' ? 'Cursor' : 'Claude'
 }
 
@@ -185,7 +187,7 @@ export function agentFileAbsolutePath(file: AgentFile): string | null {
 
 /** Like the desktop, an unset model or effort shows the server's default, by its catalog label. */
 export function runtimeSummary(session: Session, catalog: RuntimeCatalog | null): string {
-  return `${backendLabel(session.backend)} · ${runtimeChipLabel(catalog, session.backend, session.model, session.effort)}`
+  return `${backendLabel(session.backend)} · ${runtimeChipLabel(sessionRuntimeCatalog(session, catalog), session.backend, session.model, session.effort)}`
 }
 
 export function filesNewestFirst(files: readonly AgentFile[]): AgentFile[] {

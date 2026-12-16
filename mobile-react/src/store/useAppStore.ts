@@ -100,7 +100,7 @@ import { publishSideChatChanged } from '../lib/side-chat'
 import { reconcileTeamReferences, requireTeamReferenceSupport, restoreFailedTeamReferences, teamMessagesAvailable, teamReferenceContractSupported, teamReferencesEqual, teamReferenceTokenPresent, validTeamReferences } from '../lib/team-references'
 import { BUILT_IN_HUB_TOKEN, DEFAULT_SERVER_URL, localHubAlive } from '../lib/server-setup'
 import { serverSearchQuery } from '../lib/server-search'
-import { geminiBackendSupported, runtimeSelectionError } from '../lib/runtime-catalog'
+import { geminiBackendSupported, runtimeCurrentEffort, runtimeSelectionError, sessionRuntimeCatalog } from '../lib/runtime-catalog'
 import { clearCodeReviewFallbacks } from '../lib/code-review'
 import { SessionMutationReconciler, clearOmittedPendingInteractions, type SessionReadToken } from '../lib/session-mutation-reconciler'
 import { subagentSnapshotMeta, type SubagentSnapshotMeta } from '../lib/run-subagents'
@@ -4035,7 +4035,8 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (!prompt && !files.length) return false
     const session = get().sessions.find(value => value.id === sessionId)
     if (!session || (options?.allowBackgroundSession && session.archived)) return false
-    const selectionError = runtimeSelectionError(get().health, get().runtime, session.backend, session.model)
+    const runtime = sessionRuntimeCatalog(session, get().runtime)
+    const selectionError = runtimeSelectionError(get().health, runtime, session.backend, session.model)
     if (selectionError) {
       set({ error: selectionError })
       return false
@@ -4171,8 +4172,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         sessionId,
         prompt,
         fileIds,
-        session?.model,
-        session?.effort,
+        session.model,
+        runtimeCurrentEffort(runtime, session.backend, session.model, session.effort),
         clientCapabilities,
         chatReferences,
         teamReferences,
@@ -4473,8 +4474,9 @@ export const useAppStore = create<AppState>((set, get) => ({
     const before = get().sessions.find(value => value.id === sessionId)
     const nextBackend = patch.backend ?? before?.backend
     const nextModel = patch.model !== undefined ? patch.model : before?.model
-    if (nextBackend && (patch.backend !== undefined || patch.model !== undefined)) {
-      const selectionError = runtimeSelectionError(get().health, get().runtime, nextBackend, nextModel)
+    if (nextBackend && (patch.backend !== undefined || patch.model !== undefined || (before?.codex_provider === 'custom' && patch.effort !== undefined))) {
+      const runtime = sessionRuntimeCatalog(before?.backend === nextBackend ? before : undefined, get().runtime)
+      const selectionError = runtimeSelectionError(get().health, runtime, nextBackend, nextModel)
       if (selectionError) {
         set({ error: selectionError })
         return false

@@ -1,7 +1,8 @@
 import { t } from '@shared/i18n'
-import type { CanvasCommentAnchor, CanvasCommentMessage, CanvasCommentMode, CanvasCommentReply, CanvasCommentThread } from '@shared/types'
-import { Check, LoaderCircle, RotateCcw, Trash2, X } from 'lucide-react'
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { agentFileBelongsToSession } from '@shared/session-files'
+import type { CanvasCommentAnchor, CanvasCommentMessage, CanvasCommentReply, CanvasCommentThread } from '@shared/types'
+import { Check, LoaderCircle, Paperclip, RotateCcw, Trash2, X } from 'lucide-react'
+import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { formatDuration } from '../lib/format'
 import { useDocumentVisible } from '../lib/use-document-visible'
 import { MarkdownContent } from './MarkdownContent'
@@ -12,14 +13,6 @@ export function canvasAnchorLabel(anchor: Pick<CanvasCommentAnchor, 'canvas_id' 
   const text = anchor.text.replace(/\s+/g, ' ').trim().slice(0, 40)
   if (anchor.canvas_id) return text ? `${anchor.canvas_id} · ${text}` : anchor.canvas_id
   return text || anchor.tag.toUpperCase()
-}
-
-/** Ask/Edit submit pair shared by the new-comment footer and each thread's reply box. */
-export function CanvasCommentSubmit({ disabled, onSubmit }: { disabled: boolean; onSubmit: (mode: CanvasCommentMode) => void }) {
-  return <div className="canvas-comment-submit">
-    <button type="button" className="quiet-button" disabled={disabled} title={t('canvas.askHint')} onClick={() => onSubmit('ask')}>{t('canvas.modeAsk')}</button>
-    <button type="button" className="primary-button" disabled={disabled} title={t('canvas.editHint')} onClick={() => onSubmit('edit')}>{t('canvas.modeEdit')}</button>
-  </div>
 }
 
 /** What a reply shows besides an answer: that it is still coming, or how it ended. Null for a completed answer. */
@@ -60,7 +53,7 @@ function Reply({ sessionId, message }: { sessionId: string; message: CanvasComme
   </div>
 }
 
-export function CanvasCommentThreads({ sessionId, threads, activeId, located, onActivate, onDeactivate, onReply, onStatus, onDelete }: {
+export function CanvasCommentThreads({ sessionId, threads, activeId, located, onActivate, onDeactivate, renderReply, onStatus, onDelete }: {
   sessionId: string
   threads: CanvasCommentThread[]
   activeId: string | null
@@ -68,13 +61,10 @@ export function CanvasCommentThreads({ sessionId, threads, activeId, located, on
   located: ReadonlySet<string> | null
   onActivate: (id: string) => void
   onDeactivate: () => void
-  onReply: (thread: CanvasCommentThread, mode: CanvasCommentMode, body: string) => Promise<boolean>
+  renderReply: (thread: CanvasCommentThread) => ReactNode
   onStatus: (thread: CanvasCommentThread, status: CanvasCommentThread['status']) => void
   onDelete: (thread: CanvasCommentThread) => void
 }) {
-  // Per thread, so switching threads neither carries nor drops a half-written reply.
-  const [drafts, setDrafts] = useState<Record<string, string>>({})
-  const [sending, setSending] = useState(false)
   const [showResolved, setShowResolved] = useState(false)
   const listRef = useRef<HTMLElement>(null)
   // Activating a thread collapses the active one. A thread below it then moves up, and one taller than the list
@@ -119,19 +109,21 @@ export function CanvasCommentThreads({ sessionId, threads, activeId, located, on
       {active && thread.messages.map(message => <div key={message.id} className="canvas-comment-exchange">
         <div className="canvas-comment-message">
           <span className={`canvas-comment-mode ${message.mode}`}>{t(message.mode === 'ask' ? 'canvas.modeAsk' : 'canvas.modeEdit')}</span>
-          <p>{message.body}</p>
+          {message.body && <p>{message.body}</p>}
         </div>
+        {message.model !== undefined && <span className="canvas-comment-model-info">
+          {t('ui.Composer.RuntimeMenu.model_5e2c614')}: {message.model ?? t('ui.Composer.composerCommandValue.server_default_42b9983')}
+          {message.effort && ` · ${message.effort}`}
+        </span>}
+        {(message.file_ids?.length ? message.file_ids : message.files?.map(file => file.id))?.map(id => {
+          const file = message.files?.find(item => item.id === id && agentFileBelongsToSession(item, sessionId))
+          return <span className="canvas-comment-file" key={id}>
+            <Paperclip size={13} aria-hidden="true" /><span title={file?.filename}>{file?.filename ?? t('composer.queue.attachment')}</span>
+          </span>
+        })}
         <Reply sessionId={sessionId} message={message} />
       </div>)}
-      {active && <div className="canvas-comment-reply-box">
-        <textarea value={drafts[thread.id] ?? ''} placeholder={t('canvas.replyPlaceholder')} onChange={event => setDrafts(current => ({ ...current, [thread.id]: event.target.value }))} />
-        <CanvasCommentSubmit disabled={!(drafts[thread.id] ?? '').trim() || sending} onSubmit={mode => {
-          setSending(true)
-          void onReply(thread, mode, (drafts[thread.id] ?? '').trim())
-            .then(sent => { if (sent) setDrafts(current => ({ ...current, [thread.id]: '' })) })
-            .finally(() => setSending(false))
-        }} />
-      </div>}
+      {active && <div className="canvas-comment-reply-box">{renderReply(thread)}</div>}
     </article>
   }
 

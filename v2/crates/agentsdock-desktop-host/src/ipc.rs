@@ -731,6 +731,24 @@ async fn refresh_and_emit_jobs(state: &DesktopHostState, pid: Option<&str>) {
     }
 }
 
+async fn refresh_codex_picker(state: &DesktopHostState, profile: &crate::state::StoredProfile, gen: u64) {
+    // Saving a configuration must still succeed if the endpoint or CLI is offline.
+    if state.profile_generation() != gen || !state.endpoint_matches(profile) {
+        return;
+    }
+    let Ok(catalog) = state.hub_json(Some(&profile.id), Method::GET, "/api/runtime/catalog", None, HubAuthMode::Bearer).await else {
+        return;
+    };
+    if state.profile_generation() != gen || !state.endpoint_matches(profile) {
+        return;
+    }
+    state.accept_runtime_catalog(profile, &catalog);
+    state.emit("server:runtime", json!({
+        "profileId": profile.id, "profileGeneration": gen,
+        "serverIdentity": profile.server_identity, "runtimeCatalog": catalog,
+    }));
+}
+
 fn tokenize_search_query(query: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut chars = query.chars().peekable();
@@ -4092,37 +4110,53 @@ async fn dispatch_providers_and_collab(state: &Arc<DesktopHostState>, channel: &
         "codex:server-goals:set" => state.hub_json(None, Method::PUT, "/api/admin/codex/goals", Some(json!({ "enabled": arg_bool(args, 0) })), HubAuthMode::NativeAdmin).await,
         "codex:auth:get" => state.hub_json(scope_profile_id(args, 0), Method::GET, "/api/admin/codex/auth", None, HubAuthMode::NativeAdmin).await,
         "codex:provider:get" => state.hub_json(scope_profile_id(args, 0), Method::GET, "/api/admin/codex/provider", None, HubAuthMode::NativeAdmin).await,
-        "codex:provider:models" => {
-            let pid = scope_profile_id(args, 0);
-            let q = build_query(&[("session_id", arg_opt_str(args, 1).map(String::from))]);
-            state.hub_json(pid, Method::GET, &format!("/api/admin/codex/provider/models{q}"), None, HubAuthMode::NativeAdmin).await
+        "codex:provider:set" | "codex:provider:reset" | "codex:provider:models" | "codex:provider:test" | "codex:provider:test-model" => {
+            let scope = require_workspace_scope(state, args.first())?;
+            let gen = scope.profile_generation;
+            let profile = state.bound_profile(&scope.profile_id)?;
+            let pid = Some(profile.id.as_str());
+            let health = state.get_runtime_health(&profile.id).unwrap_or_default();
+            let cap = &health["capabilities"]["codex_provider_v1"];
+            // Older implementations changed the global Codex login instead of a per-chat binding.
+            if cap["per_chat"] != true || cap["per_chat_models"] != true
+                || (channel == "codex:provider:test-model" && cap["model_compatibility"] != true) {
+                return Err(anyhow!("CODEX_PROVIDER_UPDATE"));
+            }
+            let session_id = match channel {
+                "codex:provider:models" => arg_opt_str(args, 1),
+                "codex:provider:test-model" => args.get(1).and_then(|v| v["session_id"].as_str()),
+                _ => None,
+            };
+            let result = match channel {
+                "codex:provider:set" => state.hub_json(pid, Method::PUT, "/api/admin/codex/provider", Some(arg_val(args, 1)), HubAuthMode::NativeAdmin).await?,
+                "codex:provider:reset" => state.hub_json(pid, Method::DELETE, "/api/admin/codex/provider", None, HubAuthMode::NativeAdmin).await?,
+                "codex:provider:models" => {
+                    let q = build_query(&[("session_id", session_id.map(String::from))]);
+                    state.hub_json(pid, Method::GET, &format!("/api/admin/codex/provider/models{q}"), None, HubAuthMode::NativeAdmin).await?
+                }
+                _ => state.hub_json_with_timeout(pid, Method::POST, "/api/admin/codex/provider/test",
+                    Some(arg_val(args, 1)), HubAuthMode::NativeAdmin, CODEX_PROVIDER_TEST_TIMEOUT).await?,
+            };
+            assert_current_scope(state, &scope)?;
+            if !state.endpoint_matches(&profile) { return Err(anyhow!(STALE_WORKSPACE_SCOPE_ERROR)); }
+            if let Some(sid) = session_id {
+                state.refresh_codex_session_catalog(&profile, gen, sid).await?;
+            } else if channel != "codex:provider:test" {
+                refresh_codex_picker(state, &profile, gen).await;
+            }
+            assert_current_scope(state, &scope)?;
+            if channel == "codex:provider:set" {
+                // Discover once on explicit Save. Editing a draft and opening a picker do no I/O.
+                let state = Arc::clone(state);
+                tokio::spawn(async move {
+                    if state.profile_generation() == gen && state.endpoint_matches(&profile)
+                        && state.hub_json(Some(&profile.id), Method::GET, "/api/admin/codex/provider/models", None, HubAuthMode::NativeAdmin).await.is_ok() {
+                        refresh_codex_picker(&state, &profile, gen).await;
+                    }
+                });
+            }
+            Ok(result)
         }
-        "codex:provider:test" => {
-            state
-                .hub_json_with_timeout(
-                    scope_profile_id(args, 0),
-                    Method::POST,
-                    "/api/admin/codex/provider/test",
-                    Some(arg_val(args, 1)),
-                    HubAuthMode::NativeAdmin,
-                    CODEX_PROVIDER_TEST_TIMEOUT,
-                )
-                .await
-        }
-        "codex:provider:test-model" => {
-            state
-                .hub_json_with_timeout(
-                    scope_profile_id(args, 0),
-                    Method::POST,
-                    "/api/admin/codex/provider/test",
-                    Some(arg_val(args, 1)),
-                    HubAuthMode::NativeAdmin,
-                    CODEX_PROVIDER_TEST_TIMEOUT,
-                )
-                .await
-        }
-        "codex:provider:set" => state.hub_json(scope_profile_id(args, 0), Method::PUT, "/api/admin/codex/provider", Some(arg_val(args, 1)), HubAuthMode::NativeAdmin).await,
-        "codex:provider:reset" => state.hub_json(scope_profile_id(args, 0), Method::DELETE, "/api/admin/codex/provider", None, HubAuthMode::NativeAdmin).await,
         "codex:server-subagents:get" => state.hub_json(scope_profile_id(args, 0), Method::GET, "/api/admin/codex/subagents", None, HubAuthMode::NativeAdmin).await,
         "codex:server-subagents:set" => {
             let (pid, limit) = if args.len() >= 2 || args.first().is_some_and(|v| v.is_object()) {

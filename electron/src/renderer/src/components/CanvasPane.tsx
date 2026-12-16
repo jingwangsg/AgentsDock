@@ -1,7 +1,7 @@
 import { CANVAS_HOST_MESSAGE_SOURCE, CANVAS_PAGE_MESSAGE_SOURCE, canvasNameFromPath, canvasPageURL, sameCanvasState, type CanvasHostTheme } from '@shared/canvas'
 export { canvasNameFromPath }
 import { t } from '@shared/i18n'
-import type { CanvasCommentMode, CanvasCommentThread, CanvasRecord, CanvasSummary, Session } from '@shared/types'
+import type { CanvasCommentInput, CanvasCommentThread, CanvasRecord, CanvasSummary, Session } from '@shared/types'
 import { isImeComposingKeyEvent } from '../lib/ime'
 import { ChevronDown, ChevronUp, Crosshair, Eye, FileCode2, FileDown, MessageSquare, RefreshCw, Search, TableOfContents, X } from 'lucide-react'
 import {
@@ -15,11 +15,14 @@ import {
   useRef,
   useState
 } from 'react'
+import { createStore } from 'zustand'
+import { useLocale } from '../lib/i18n'
 import { saveLocalStorage } from '../lib/local-storage'
 import { parseWorkspaceCodeReference, requestOpenCodeReference } from '../lib/workspace-file-links'
 import { notifyTimelineViewportLayout } from '../lib/workspace-layout'
-import { interactiveClientCapabilities, useAppStore } from '../store/app-store'
-import { CanvasCommentSubmit, CanvasCommentThreads, canvasAnchorLabel } from './CanvasCommentThreads'
+import { useAppStore } from '../store/app-store'
+import { CanvasCommentComposer, type CanvasCommentDrafts } from './CanvasCommentComposer'
+import { CanvasCommentThreads, canvasAnchorLabel } from './CanvasCommentThreads'
 import { CodeMirrorEditor } from './CodeMirrorEditor'
 import { DownloadProgressBar, usePreviewDownloadProgress } from './DownloadProgressBar'
 import { decodeLinkTarget } from './MarkdownContent'
@@ -88,6 +91,7 @@ function appendDraft(sessionId: string, text: string): void {
 }
 
 export function CanvasPane({ session, target, onClose }: { session: Session; target: CanvasTarget; onClose: () => void }) {
+  useLocale()
   const profileId = useAppStore(state => state.activeProfileId)
   const profileGeneration = useAppStore(state => state.profileGeneration)
   const canvasCapability = useAppStore(state => state.health?.capabilities?.canvas_v1)
@@ -110,12 +114,16 @@ export function CanvasPane({ session, target, onClose }: { session: Session; tar
   const [reloadToken, setReloadToken] = useState(0)
   const [selecting, setSelecting] = useState(false)
   const [selection, setSelection] = useState<SelectedElement[] | null>(null)
-  const [feedback, setFeedback] = useState('')
+  const selectionLive = useRef(selection)
+  selectionLive.current = selection
+  // Collapsing a thread unmounts its input. Keep drafts local to this Canvas without rerendering history on every keystroke.
+  const drafts = useMemo(() => createStore<CanvasCommentDrafts>(() => ({})),
+    [profileId, profileGeneration, session.id, session.backend, session.codex_provider ?? 'default', name])
+  useLayoutEffect(() => { setSelection(null); setSelecting(false) }, [drafts])
   const [threads, setThreads] = useState<CanvasCommentThread[]>([])
   const [commentsOpen, setCommentsOpen] = useState(false)
   const [activeThread, setActiveThread] = useState<string | null>(null)
   const [located, setLocated] = useState<ReadonlySet<string> | null>(null)
-  const [commentBusy, setCommentBusy] = useState(false)
   const [commentError, setCommentError] = useState<string | null>(null)
   /** Unsaved source edits and the revision they started from; null while the editor shows the saved source. */
   const [sourceDraft, setSourceDraft] = useState<{ text: string; baseRevision: number } | null>(null)
@@ -245,7 +253,6 @@ export function CanvasPane({ session, target, onClose }: { session: Session; tar
     setActiveThread(null)
     setLocated(null)
     setCommentError(null)
-    setCommentBusy(false)
     let finishedEdits = new Set<string>()
     let initial = true
     let reading = false
@@ -433,16 +440,15 @@ export function CanvasPane({ session, target, onClose }: { session: Session; tar
 
   const clearComposer = () => {
     setSelection(null)
-    setFeedback('')
     postToPage('clearSelection')
   }
 
-  const commentInput = (mode: CanvasCommentMode, body: string) => ({
-    mode, body, revision: record?.revision ?? 0,
-    // Same capabilities as a composer message, so the comment's turn uses the same transport.
-    client_capabilities: interactiveClientCapabilities(session, useAppStore.getState().health),
-    side_chat: true as const
-  })
+  const isCurrent = () => {
+    const state = useAppStore.getState()
+    return !state.switchingProfileId && state.activeProfileId === profileId && state.profileGeneration === profileGeneration
+      && state.selectedSessionId === session.id
+  }
+  const composer = { session, revision: record?.revision ?? 0, drafts, isCurrent }
 
   // An acknowledgement invalidates older reads, but belongs only to the original profile, chat and Canvas.
   const writeComment = async <T,>(request: Promise<T>, apply: (result: T) => void): Promise<boolean> => {
@@ -450,21 +456,26 @@ export function CanvasPane({ session, target, onClose }: { session: Session; tar
     setCommentError(null)
     try {
       const result = await request
-      if (scope !== commentScope.current) return false
+      if (scope !== commentScope.current || !isCurrent()) return false
       scope.writes++
       apply(result)
       return true
     } catch (caught) {
-      if (scope === commentScope.current) setCommentError(errorText(caught))
+      if (scope === commentScope.current && isCurrent()) throw caught
       return false
     }
   }
 
+  const element = selection?.[0]
+  const anchor = element && {
+    canvas_id: element.id, tag: element.tag, text: element.text.slice(0, 400), html: element.html.slice(0, 2000)
+  }
+  const draftId = JSON.stringify(anchor)
   /** Ask answers in the thread and leaves the canvas alone; Edit asks the agent to change it. */
-  const submitComment = async (mode: CanvasCommentMode) => {
-    if (!record || !selection?.length || !feedback.trim()) return
-    const body = feedback.trim()
+  const submitComment = async (input: CanvasCommentInput) => {
+    if (!record || !selection || !anchor) return false
     if (!commentsAvailable) {
+      const { mode, body } = input
       const elements = selection.map(element => ({ id: element.id, tag: element.tag, text: element.text.slice(0, 400) }))
       appendDraft(session.id, [
         `Canvas ${record.path} (revision ${record.revision}) ${mode === 'ask' ? 'question about' : 'requested change to'} the selected elements:`,
@@ -472,38 +483,34 @@ export function CanvasPane({ session, target, onClose }: { session: Session; tar
         mode === 'ask' ? `Question (answer it without modifying the canvas): ${body}` : `Requested change: ${body}`
       ].join('\n'))
       clearComposer()
-      return
+      return true
     }
-    const element = selection[0]
-    const scope = commentScope.current
-    setCommentBusy(true)
-    await writeComment(window.agentsDock.canvas.comment(session.id, name, {
-      canvas_id: element.id, tag: element.tag, text: element.text.slice(0, 400), html: element.html.slice(0, 2000)
-    }, commentInput(mode, body)), ({ thread }) => {
+    return writeComment(window.agentsDock.canvas.comment(session.id, name, anchor, input), ({ thread }) => {
       // The socket notification can arrive before the POST acknowledges this same message.
       setThreads(current => current.some(item => item.id === thread.id) ? current : [...current, thread])
+      if (selectionLive.current !== selection) return
       setActiveThread(thread.id)
       setCommentsOpen(true)
       clearComposer()
     })
-    if (scope === commentScope.current) setCommentBusy(false)
   }
 
-  const replyToThread = (thread: CanvasCommentThread, mode: CanvasCommentMode, body: string) =>
-    writeComment(window.agentsDock.canvas.reply(session.id, name, thread.id, commentInput(mode, body)), ({ thread: updated }) => {
+  const replyToThread = (thread: CanvasCommentThread, input: CanvasCommentInput) =>
+    writeComment(window.agentsDock.canvas.reply(session.id, name, thread.id, input), ({ thread: updated }) => {
       const last = updated.messages.at(-1)
       setThreads(current => current.map(item => item.id === thread.id && !item.messages.some(m => m.id === last?.id) ? updated : item))
     })
+  const reportThreadError = (caught: unknown) => setCommentError(errorText(caught))
   const setThreadStatus = (thread: CanvasCommentThread, status: CanvasCommentThread['status']) => {
     void writeComment(window.agentsDock.canvas.setCommentStatus(session.id, name, thread.id, status), () => {
       setThreads(current => current.map(item => item.id === thread.id ? { ...item, status } : item))
-    })
+    }).catch(reportThreadError)
   }
   const deleteThread = (thread: CanvasCommentThread) => {
     if (!window.confirm(t('canvas.deleteCommentConfirm'))) return
     void writeComment(window.agentsDock.canvas.deleteComment(session.id, name, thread.id), () => {
       setThreads(current => current.filter(item => item.id !== thread.id))
-    })
+    }).catch(reportThreadError)
   }
   const activateThread = (id: string) => {
     setActiveThread(id)
@@ -731,15 +738,15 @@ export function CanvasPane({ session, target, onClose }: { session: Session; tar
       located={located}
       onActivate={activateThread}
       onDeactivate={() => setActiveThread(null)}
-      onReply={replyToThread}
+      renderReply={thread => <CanvasCommentComposer {...composer} draftId={`reply:${thread.id}`} placeholder={t('canvas.replyPlaceholder')}
+        onSubmit={input => replyToThread(thread, input)} />}
       onStatus={setThreadStatus}
       onDelete={deleteThread}
     />}
     {commentError && <div className="canvas-pane-notice error" role="alert">{commentError}</div>}
-    {selection && view === 'preview' && <footer className="canvas-pane-feedback">
-      <textarea value={feedback} placeholder={t('canvas.commentPlaceholder')} onChange={event => setFeedback(event.target.value)} />
-      <CanvasCommentSubmit disabled={!feedback.trim() || commentBusy} onSubmit={mode => void submitComment(mode)} />
-      <small>{commentsAvailable ? canvasAnchorLabel({ canvas_id: selection[0].id, tag: selection[0].tag, text: selection[0].text }) : selection.map(element => element.id ?? element.tag).join(', ')}</small>
+    {selection && anchor && view === 'preview' && <footer className="canvas-pane-feedback">
+      <CanvasCommentComposer {...composer} key={draftId} draftId={draftId} placeholder={t('canvas.commentPlaceholder')} onSubmit={submitComment} />
+      <small>{commentsAvailable ? canvasAnchorLabel(anchor) : selection.map(element => element.id ?? element.tag).join(', ')}</small>
     </footer>}
   </aside>
 }

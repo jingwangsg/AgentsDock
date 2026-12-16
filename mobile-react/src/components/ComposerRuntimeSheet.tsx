@@ -12,16 +12,16 @@ import { SheetCloseButton } from './ui'
  * list whose rows show the catalog description under the label. Opened from the
  * toolbar chip and from the `/model` and `/reasoning` commands.
  */
-export function ComposerRuntimeSheet({ section, models, efforts, model, effort, cached, onReload, onPickModel, onPickEffort, onClose }: {
+export function ComposerRuntimeSheet({ section, models, efforts = [], model, effort, cached, onReload, onPickModel, onPickEffort, onClose }: {
   section: 'model' | 'reasoning'
   models: readonly RuntimeOption[]
-  efforts: readonly RuntimeOption[]
+  efforts?: readonly RuntimeOption[]
   model: string | null | undefined
-  effort: string | null | undefined
+  effort?: string | null
   cached?: boolean
   onReload: (force: boolean) => Promise<void>
   onPickModel: (value: string) => void
-  onPickEffort: (value: string) => void
+  onPickEffort?: (value: string) => void
   onClose: () => void
 }) {
   const colors = usePalette()
@@ -41,7 +41,7 @@ export function ComposerRuntimeSheet({ section, models, efforts, model, effort, 
   return <Modal visible animationType="slide" presentationStyle="fullScreen" onRequestClose={onClose}>
     <ModalSafeArea testID="composer-runtime-sheet" style={[styles.sheet, { backgroundColor: colors.background }]} edges={['top', 'bottom']}>
       <View style={[styles.header, { borderBottomColor: colors.border }]}>
-        <Text style={[styles.title, { color: colors.text }]}>Model and reasoning</Text>
+        <Text style={[styles.title, { color: colors.text }]}>{onPickEffort ? 'Model and reasoning' : 'Comment model'}</Text>
         <SheetCloseButton testID="composer-runtime-sheet-close" label="Close model and reasoning" onPress={onClose} />
       </View>
       <ScrollView ref={scroll} contentContainerStyle={styles.content}>
@@ -57,7 +57,7 @@ export function ComposerRuntimeSheet({ section, models, efforts, model, effort, 
           </Pressable> : null}
         </View> : null}
         {models.map(option => <OptionRow key={option.value || 'default'} testID={`composer-runtime-model-${option.value || 'default'}`} option={option} selected={option.value === (model ?? '')} onPress={() => onPickModel(option.value)} />)}
-        {hasEfforts ? <View
+        {hasEfforts && onPickEffort ? <View
           // The model list can run past one screen; `/reasoning` lands on its own section.
           onLayout={section === 'reasoning' ? event => scroll.current?.scrollTo({ y: event.nativeEvent.layout.y, animated: false }) : undefined}
         >

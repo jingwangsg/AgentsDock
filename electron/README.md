@@ -109,10 +109,14 @@ commands automatically; **Plan only** applies a read-only tool policy, not an
 operating-system sandbox. Changing the permission mode or working directory
 resets native OpenCode context while retaining the visible AgentsDock timeline.
 
-This beta does not provide external history import, native session forks,
-side chats, live steering, native goals, or cross-chat routes for OpenCode.
-Ordinary queued follow-ups and Stop remain available. A copied-memory fork
-is not presented as a native clone.
+Canvas Ask, Edit and replies can use a temporary native OpenCode fork with
+their own model and attachments. This requires an existing native conversation
+and a CLI that supports isolated databases. Plan mode cannot edit.
+
+This beta does not provide external history import, user-created native
+session forks, composer Side chat, live steering, native goals, or cross-chat
+routes for OpenCode. Ordinary queued follow-ups and Stop remain available.
+A copied-memory fork is not presented as a native clone.
 
 ## Architecture
 

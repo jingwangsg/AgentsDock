@@ -1,11 +1,12 @@
 // Full-screen sheet that shows one chat's Canvas reports: port of the Electron CanvasPane, with
 // element comments (persistent threads) and an editable source on servers that offer them.
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from 'react'
 import { Linking, Modal, Pressable, ScrollView, StyleSheet, View } from 'react-native'
 import { Alert } from '../lib/alert'
 import AsyncStorage from '@react-native-async-storage/async-storage'
 import { KeyboardAvoidingView } from 'react-native-keyboard-controller'
 import WebView, { type WebViewMessageEvent } from 'react-native-webview'
+import { createStore, useStore } from 'zustand'
 import { ChevronDown, ChevronUp, MessageSquare, MessageSquarePlus, RefreshCw, Search, TableOfContents, X } from 'lucide-react-native'
 import { MobileCodeEditor, type MobileCodeEditorController } from '../editor/MobileCodeEditor'
 import {
@@ -26,9 +27,10 @@ import { interactiveClientCapabilities } from '../lib/chat-references'
 import { fonts } from '../lib/typography'
 import { client, useAppStore } from '../store/useAppStore'
 import { useAppColorScheme, usePalette } from '../theme'
-import type { CanvasCommentMode, CanvasCommentThread, CanvasRecord, CanvasSummary, Event } from '../types'
+import type { CanvasCommentThread, CanvasRecord, CanvasSummary, Event } from '../types'
 import { Text, TextInput } from './AppText'
-import { CanvasCommentSubmit, CanvasCommentThreads, canvasAnchorLabel } from './CanvasCommentThreads'
+import { CanvasCommentComposer, type CanvasCommentDrafts } from './CanvasCommentComposer'
+import { CanvasAnchor, CanvasCommentThreads, canvasAnchorLabel } from './CanvasCommentThreads'
 import { DownloadProgressView } from './file-viewer/DownloadProgressView'
 import { ModalSafeArea } from './ModalSafeArea'
 import { ActivityIndicator } from './material/ActivityIndicator'
@@ -111,11 +113,11 @@ function lastRewindSeq(events: readonly Event[]): number | null {
 
 export function CanvasSheet({ sessionId, name, onClose }: { sessionId: string; name: string | null; onClose: () => void }) {
   const colors = usePalette()
+  const generation = useAppStore(state => state.profileGeneration)
   return <Modal visible={name !== null} animationType="slide" presentationStyle="fullScreen" onRequestClose={onClose}>
-    <ModalSafeArea style={[styles.fill, { backgroundColor: colors.background }]} edges={['bottom']}>
+    <ModalSafeArea style={[styles.fill, { backgroundColor: colors.background }]} edges={['top', 'bottom']}>
       <View style={styles.grabber} />
-      {/* Keyed on the requested name: a link to another canvas replaces the body, and unmounting flushes its pending state. */}
-      {name !== null ? <CanvasSheetBody key={name} sessionId={sessionId} initialName={name} onClose={onClose} /> : null}
+      {name !== null ? <CanvasSheetBody key={`${generation}:${sessionId}:${name}`} sessionId={sessionId} initialName={name} onClose={onClose} /> : null}
     </ModalSafeArea>
   </Modal>
 }
@@ -150,12 +152,15 @@ function CanvasSheetBody({ sessionId, initialName, onClose }: { sessionId: strin
   const sourceEditable = canvasCapability?.source_edit === true
   const [selecting, setSelecting] = useState(false)
   const [selection, setSelection] = useState<CanvasSelectedElement | null>(null)
-  const [commentText, setCommentText] = useState('')
+  const anchor = selection && {
+    canvas_id: selection.id, tag: selection.tag, text: selection.text.slice(0, 400), html: selection.html.slice(0, 2000),
+  }
+  // A draft, including any already uploaded files, belongs to one element or reply thread.
+  const selectionKey = JSON.stringify(anchor)
   const [threads, setThreads] = useState<CanvasCommentThread[]>([])
   const [commentsOpen, setCommentsOpen] = useState(false)
   const [activeThread, setActiveThread] = useState<string | null>(null)
   const [located, setLocated] = useState<ReadonlySet<string> | null>(null)
-  const [commentBusy, setCommentBusy] = useState(false)
   const [commentError, setCommentError] = useState<string | null>(null)
   /** Unsaved source edits and the revision they started from; null while the editor shows the saved source. */
   const [sourceDraft, setSourceDraft] = useState<{ text: string; baseRevision: number } | null>(null)
@@ -172,15 +177,17 @@ function CanvasSheetBody({ sessionId, initialName, onClose }: { sessionId: strin
   const pendingSave = useRef<{ name: string; state: Record<string, unknown> } | null>(null)
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const loadGeneration = useRef(0)
+  const connection = client
 
   const flushSave = useCallback(async () => {
     if (saveTimer.current) clearTimeout(saveTimer.current)
     saveTimer.current = null
     const pending = pendingSave.current
     pendingSave.current = null
-    if (!pending) return
+    if (!pending || connection !== client) return
     try {
-      const saved = await client.putCanvasState(sessionId, pending.name, pending.state)
+      const saved = await connection.putCanvasState(sessionId, pending.name, pending.state)
+      if (connection !== client) return
       // The next open shows the cached copy before it asks the server, so the copy carries the state the page saved.
       const identity = useAppStore.getState().health?.server_identity
       if (identity) cacheCanvasState(identity, sessionId, pending.name, saved.state)
@@ -188,7 +195,7 @@ function CanvasSheetBody({ sessionId, initialName, onClose }: { sessionId: strin
       // pageError renders above the WebView; `error` would replace it and destroy the live canvas.
       setPageError(caught instanceof Error ? caught.message : String(caught))
     }
-  }, [sessionId])
+  }, [connection, sessionId])
 
   const recordLive = useRef<CanvasRecord | null>(null)
   recordLive.current = record
@@ -337,45 +344,81 @@ function CanvasSheetBody({ sessionId, initialName, onClose }: { sessionId: strin
   // Flush when the sheet switches canvases and when it unmounts, so the last reported change is not dropped.
   useEffect(() => () => { void flushSave() }, [flushSave, name])
 
-  const loadComments = useCallback(async () => {
-    if (!commentsAvailable) return
-    try {
-      setThreads((await client.listCanvasComments(sessionId, name)).threads)
-    } catch (caught) {
-      setCommentError(errorText(caught))
-    }
-  }, [commentsAvailable, name, sessionId])
+  // Only the composer subscribes to typing. The report and every previous answer stay out of each keystroke.
+  const scope = useMemo(() => ({
+    active: true, writes: 0, drafts: createStore<CanvasCommentDrafts>(() => ({})),
+  }), [connection, sessionId, name])
+  const sendingSelection = useStore(scope.drafts, state => state[selectionKey]?.sending)
+  const checkRevision = useEffectEvent(async () => {
+    const current = await connection.listCanvases(sessionId)
+      .then(list => list.canvases.find(canvas => canvas.name === name))
+      .catch(() => undefined)
+    if (scope.active && current && (current.revision !== recordLive.current?.revision || error)) setReloadToken(token => token + 1)
+  })
+  const refreshComments = useRef<() => void>(() => {})
   useEffect(() => {
+    scope.active = true
     setThreads([])
     setActiveThread(null)
     setLocated(null)
-    void loadComments()
-  }, [loadComments])
-
-  // A turn starting or ending can answer a comment or edit this canvas. A comment answered in its thread's side
-  // chat does the same and starts and ends no turn: the server sends a notice, counted together with each time the
-  // chat's stream is live again, after one may have been missed. On either, refresh the threads, and check again
-  // only when the canvas has a new revision or the last check failed (a new page resets its own state).
-  const running = useAppStore(state => state.activeSessionIds.has(sessionId))
-  const commentNotice = useAppStore(state => state.canvasCommentNotices[sessionId] ?? 0)
-  const seen = useRef({ running, commentNotice })
+    setCommentError(null)
+    return () => { scope.active = false }
+  }, [scope])
   useEffect(() => {
-    if (seen.current.running === running && seen.current.commentNotice === commentNotice) return
-    seen.current = { running, commentNotice }
-    void loadComments()
-    void client.listCanvases(sessionId)
-      .then(list => list.canvases.find(canvas => canvas.name === name))
-      .then(current => { if (current && (current.revision !== recordLive.current?.revision || error)) setReloadToken(token => token + 1) })
-      .catch(() => undefined)
-  }, [commentNotice, error, loadComments, name, running, sessionId])
+    if (!commentsAvailable) return
+    let disposed = false
+    let reading = false
+    let pending = false
+    let finished: Set<string> | null = null
+    // Steps are signalled by notices, not deltas. A burst during one GET needs only one more snapshot.
+    const refresh = async () => {
+      if (reading) { pending = true; return }
+      reading = true
+      const writes = scope.writes
+      try {
+        const result = await connection.listCanvasComments(sessionId, name)
+        if (disposed) return
+        if (scope.writes !== writes) { pending = true; return }
+        setThreads(result.threads)
+        const ended = result.threads.flatMap(thread => thread.messages.filter(message => message.mode === 'edit'
+          && message.reply && !['running', 'queued'].includes(message.reply.status)).map(message => message.id))
+        if (finished && ended.some(id => !finished?.has(id))) void checkRevision()
+        finished = new Set(ended)
+      } catch (caught) {
+        if (!disposed) setCommentError(errorText(caught))
+      } finally {
+        reading = false
+        if (pending && !disposed) { pending = false; void refresh() }
+      }
+    }
+    refreshComments.current = () => {
+      // An Edit can finish before even the initial snapshot arrives.
+      finished ??= new Set()
+      void refresh()
+    }
+    void refresh()
+    return () => { disposed = true; refreshComments.current = () => {} }
+  }, [commentsAvailable, connection, name, scope, sessionId])
+
+  const running = useAppStore(state => state.activeSessionIds.has(sessionId))
+  const live = useAppStore(state => state.syncStatus === 'live')
+  const commentNotice = useAppStore(state => state.canvasCommentNotices[sessionId] ?? 0)
+  const seen = useRef({ live, running, commentNotice })
+  useEffect(() => {
+    const turnOrReconnect = seen.current.running !== running || (live && !seen.current.live)
+    if (turnOrReconnect || seen.current.commentNotice !== commentNotice) refreshComments.current()
+    if (turnOrReconnect) void checkRevision()
+    seen.current = { live, running, commentNotice }
+  }, [commentNotice, live, running])
 
   // Pins for the open threads, numbered like the list; re-injected whenever the page (re)loads.
   const pins = useMemo<CanvasCommentPin[]>(() => threads.flatMap((thread, index) => thread.status === 'open' ? [{
     id: thread.id, number: index + 1, canvasId: thread.anchor.canvas_id, tag: thread.anchor.tag, text: thread.anchor.text, label: canvasAnchorLabel(thread.anchor),
   }] : []), [threads])
+  const pinScript = useMemo(() => canvasCommentPinsScript(pins, activeThread), [activeThread, pins])
   const injectPins = useCallback(() => {
-    webViewRef.current?.injectJavaScript(canvasCommentPinsScript(pins, activeThread))
-  }, [activeThread, pins])
+    webViewRef.current?.injectJavaScript(pinScript)
+  }, [pinScript])
   useEffect(() => { injectPins() }, [injectPins])
 
   useEffect(() => {
@@ -404,10 +447,12 @@ function CanvasSheetBody({ sessionId, initialName, onClose }: { sessionId: strin
         setTocAvailable(message.available)
         break
       case 'selection':
-        if (message.elements.length) setSelection(message.elements[0])
+        if (message.elements.length && !sendingSelection) setSelection(message.elements[0])
         if (message.complete) setSelecting(false)
         break
       case 'comment-open':
+        if (sendingSelection) break
+        setSelection(null)
         setCommentsOpen(true)
         setActiveThread(message.id)
         break
@@ -468,55 +513,55 @@ function CanvasSheetBody({ sessionId, initialName, onClose }: { sessionId: strin
   }
   const clearComposer = () => {
     setSelection(null)
-    setCommentText('')
+    scope.drafts.setState({ [selectionKey]: {} })
     webViewRef.current?.injectJavaScript(canvasSelectingScript(false))
   }
-  const commentInput = (mode: CanvasCommentMode, body: string) => {
-    const state = useAppStore.getState()
-    const session = state.sessions.find(value => value.id === sessionId)
-    // Same capabilities as a composer message, so the comment's turn uses the same transport.
-    return { mode, body, revision: record?.revision ?? 0, client_capabilities: interactiveClientCapabilities(session, state.health), side_chat: true as const }
-  }
-  /** Ask answers in the thread and leaves the canvas alone; Edit asks the agent to change it. */
-  const submitComment = async (mode: CanvasCommentMode) => {
-    if (!record || !selection || !commentText.trim()) return
-    setCommentBusy(true)
+  const writeComment = async <T,>(request: Promise<T>, apply: (result: T) => void) => {
     setCommentError(null)
-    try {
-      const { thread } = await client.createCanvasComment(sessionId, name, {
-        canvas_id: selection.id, tag: selection.tag, text: selection.text.slice(0, 400), html: selection.html.slice(0, 2000),
-      }, commentInput(mode, commentText.trim()))
-      setThreads(current => [...current, thread])
-      setActiveThread(thread.id)
-      setCommentsOpen(true)
-      clearComposer()
-    } catch (caught) {
-      setCommentError(errorText(caught))
-    } finally {
-      setCommentBusy(false)
-    }
+    const result = await request
+    if (!scope.active) return
+    scope.writes++
+    apply(result)
   }
-  const replaceThread = (thread: CanvasCommentThread) => setThreads(current => current.map(item => item.id === thread.id ? thread : item))
-  const replyToThread = async (thread: CanvasCommentThread, mode: CanvasCommentMode, body: string): Promise<boolean> => {
-    setCommentError(null)
-    try {
-      replaceThread((await client.replyCanvasComment(sessionId, name, thread.id, commentInput(mode, body))).thread)
-      return true
-    } catch (caught) {
-      setCommentError(errorText(caught))
-      return false
-    }
-  }
+  const composer = (draftKey = selectionKey, replyTo?: number) => <CanvasCommentComposer key={draftKey} sessionId={sessionId}
+    replyTo={replyTo} drafts={scope.drafts} draftKey={draftKey}
+    onSubmit={async (mode, body, options) => {
+      if (!scope.active) return
+      const state = useAppStore.getState()
+      const session = state.sessions.find(value => value.id === sessionId)
+      if (state.health?.capabilities?.canvas_v1?.comment_options !== true && Object.keys(options).length) {
+        throw new Error('Update the server for models and files.')
+      }
+      const input = { mode, body, revision: record?.revision ?? 0, client_capabilities: interactiveClientCapabilities(session, state.health), side_chat: true as const, ...options }
+      if (replyTo !== undefined) {
+        await writeComment(connection.replyCanvasComment(sessionId, name, draftKey, input), ({ thread }) => {
+          // A pushed snapshot can already contain a newer answer than the POST acknowledgement.
+          const last = thread.messages.at(-1)
+          setThreads(current => current.map(item => item.id === thread.id && !item.messages.some(msg => msg.id === last?.id) ? thread : item))
+        })
+      } else if (anchor && record) {
+        await writeComment(connection.createCanvasComment(sessionId, name, anchor, input), ({ thread }) => {
+          setThreads(current => current.some(item => item.id === thread.id) ? current : [...current, thread])
+          setActiveThread(thread.id)
+          setCommentsOpen(true)
+          clearComposer()
+        })
+      }
+    }} />
+  const writeError = (caught: unknown) => { if (scope.active) setCommentError(errorText(caught)) }
   const setThreadStatus = (thread: CanvasCommentThread, status: CanvasCommentThread['status']) => {
-    void client.setCanvasCommentStatus(sessionId, name, thread.id, status)
-      .then(result => replaceThread(result.thread), caught => setCommentError(errorText(caught)))
+    void writeComment(connection.setCanvasCommentStatus(sessionId, name, thread.id, status), () => {
+      setThreads(current => current.map(item => item.id === thread.id ? { ...item, status } : item))
+    }).catch(writeError)
   }
   const deleteThread = (thread: CanvasCommentThread) => {
     Alert.alert('Delete this comment thread?', 'A reply still running in the background is stopped; messages sent to the chat stay there.', [
       { text: 'Cancel', style: 'cancel' },
       { text: 'Delete', style: 'destructive', onPress: () => {
-        void client.deleteCanvasComment(sessionId, name, thread.id)
-          .then(() => setThreads(current => current.filter(item => item.id !== thread.id)), caught => setCommentError(errorText(caught)))
+        if (!scope.active) return
+        void writeComment(connection.deleteCanvasComment(sessionId, name, thread.id), () => {
+          setThreads(current => current.filter(item => item.id !== thread.id))
+        }).catch(writeError)
       } },
     ])
   }
@@ -587,7 +632,7 @@ function CanvasSheetBody({ sessionId, initialName, onClose }: { sessionId: strin
       <Text style={[styles.title, { color: colors.text }]} numberOfLines={1}>Canvas · {name}</Text>
       {compiled && !showSource ? <IconButton icon={Search} size={16} selected={findOpen} label="Find in canvas" testID="canvas-find" onPress={() => (findOpen ? closeFind() : setFindOpen(true))} /> : null}
       {compiled && !showSource ? <IconButton icon={TableOfContents} size={16} selected={tocVisible} disabled={!tocAvailable} label="Table of contents" testID="canvas-toc" onPress={toggleToc} /> : null}
-      {commentsAvailable && compiled && !showSource ? <IconButton icon={MessageSquarePlus} size={16} selected={selecting} label="Comment on an element" testID="canvas-comment-select" onPress={toggleSelecting} /> : null}
+      {commentsAvailable && compiled && !showSource ? <IconButton icon={MessageSquarePlus} size={16} disabled={sendingSelection} selected={selecting} label="Comment on an element" testID="canvas-comment-select" onPress={toggleSelecting} /> : null}
       {commentsAvailable ? <Pressable testID="canvas-comments-toggle" accessibilityRole="button" accessibilityLabel={`Comments, ${pins.length} open`} accessibilityState={{ selected: commentsOpen }} onPress={() => setCommentsOpen(value => !value)}
         style={({ pressed }) => [styles.commentsToggle, { backgroundColor: commentsOpen ? colors.raised : 'transparent', opacity: pressed ? 0.7 : 1 }]}>
         <MessageSquare size={16} color={commentsOpen ? colors.text : colors.muted} />
@@ -697,33 +742,24 @@ function CanvasSheetBody({ sessionId, initialName, onClose }: { sessionId: strin
                 {selecting ? <Text pointerEvents="none" style={[styles.selectingHint, { color: colors.text, backgroundColor: colors.raised, borderColor: colors.border }]}>Tap an element in the canvas to comment on it</Text> : null}
               </>}
     </View>
-      {commentsAvailable && commentsOpen ? <CanvasCommentThreads
+      {commentsAvailable && commentsOpen && !selection ? <CanvasCommentThreads
+        sessionId={sessionId}
         threads={threads}
         activeId={activeThread}
         located={located}
         onActivate={activateThread}
         onDeactivate={() => setActiveThread(null)}
-        onReply={replyToThread}
+        composer={composer}
         onStatus={setThreadStatus}
         onDelete={deleteThread}
       /> : null}
       {commentError ? <Text accessibilityRole="alert" style={[styles.commentError, { color: colors.red }]}>{commentError}</Text> : null}
-      {selection && !showSource ? <View testID="canvas-comment-composer" style={[styles.composer, { borderColor: colors.border, backgroundColor: colors.surface }]}>
-        <Text testID="canvas-comment-anchor" style={[styles.anchorLabel, { color: colors.muted }]} numberOfLines={1}>{canvasAnchorLabel({ canvas_id: selection.id, tag: selection.tag, text: selection.text })}</Text>
-        <TextInput
-          testID="canvas-comment-input"
-          value={commentText}
-          onChangeText={setCommentText}
-          placeholder="Ask about this element, or describe a change…"
-          placeholderTextColor={colors.muted}
-          multiline
-          autoFocus
-          style={[styles.commentInput, { color: colors.text, borderColor: colors.border, backgroundColor: colors.background }]}
-        />
+      {commentsAvailable && anchor && !showSource ? <View testID="canvas-comment-composer" style={[styles.composer, { borderColor: colors.border, backgroundColor: colors.surface }]}>
         <View style={styles.composerActions}>
-          <Pressable accessibilityRole="button" accessibilityLabel="Cancel comment" onPress={clearComposer} style={styles.actionButton}><Text style={[styles.action, { color: colors.muted }]}>Cancel</Text></Pressable>
-          <CanvasCommentSubmit disabled={!commentText.trim() || commentBusy} onSubmit={mode => void submitComment(mode)} />
+          <CanvasAnchor anchor={anchor} />
+          <Pressable accessibilityRole="button" accessibilityLabel="Cancel comment" disabled={sendingSelection} onPress={clearComposer} style={styles.actionButton}><Text style={[styles.action, { color: colors.muted }]}>Cancel</Text></Pressable>
         </View>
+        {composer()}
       </View> : null}
     </KeyboardAvoidingView>
   </>
@@ -778,13 +814,11 @@ const styles = StyleSheet.create({
   sourceNote: { paddingHorizontal: 14, paddingBottom: 6, fontSize: 12 },
   noticeActions: { flexDirection: 'row', gap: 16 },
   selectingHint: { position: 'absolute', top: 8, alignSelf: 'center', borderRadius: 8, borderWidth: StyleSheet.hairlineWidth, paddingHorizontal: 10, paddingVertical: 5, fontSize: 12, overflow: 'hidden' },
-  anchorLabel: { fontSize: 11, fontFamily: fonts.mono },
   commentsToggle: { minHeight: 44, minWidth: 44, borderRadius: 8, paddingHorizontal: 8, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 4 },
   commentCount: { minWidth: 18, paddingHorizontal: 5, borderRadius: 9, overflow: 'hidden', fontSize: 11, fontWeight: '800', textAlign: 'center', lineHeight: 18 },
   commentError: { paddingHorizontal: 14, paddingVertical: 6, fontSize: 12 },
   composer: { borderTopWidth: StyleSheet.hairlineWidth, padding: 10, gap: 8 },
-  commentInput: { minHeight: 44, maxHeight: 140, borderWidth: StyleSheet.hairlineWidth, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 8, fontSize: 14 },
-  composerActions: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  composerActions: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   updateBar: { marginHorizontal: 14, marginBottom: 8, borderRadius: 6, borderWidth: StyleSheet.hairlineWidth, paddingHorizontal: 10, paddingVertical: 6, gap: 5 },
   updateBarHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
   updateBarText: { fontSize: 11, fontVariant: ['tabular-nums'] },

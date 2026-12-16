@@ -8,6 +8,7 @@ function source(relativePath) {
 }
 
 const threads = fs.readFileSync(path.resolve('src/components/CanvasCommentThreads.tsx'), 'utf8')
+const composer = source('src/components/CanvasCommentComposer.tsx')
 const sheet = source('src/components/CanvasSheet.tsx')
 const page = source('src/lib/canvas-page.ts')
 const links = source('src/lib/canvas-links.ts')
@@ -75,7 +76,7 @@ test('a canvas opened before renders from its cached copy and downloads the reco
 test('runtime messages persist state with a debounce and surface errors with a source fallback', () => {
   assert.match(sheet, /const STATE_SAVE_DELAY_MS = 400/)
   assert.match(sheet, /case 'state':[\s\S]*?pendingSave\.current = \{ name, state: stateRef\.current \}[\s\S]*?setTimeout\(\(\) => \{ void flushSave\(\) \}, STATE_SAVE_DELAY_MS\)/)
-  assert.match(sheet, /client\.putCanvasState\(sessionId, pending\.name, pending\.state\)/)
+  assert.match(sheet, /if \(!pending \|\| connection !== client\) return[\s\S]*?connection\.putCanvasState\(sessionId, pending\.name, pending\.state\)/)
   assert.match(sheet, /useEffect\(\(\) => \(\) => \{ void flushSave\(\) \}, \[flushSave, name\]\)/, 'switching or closing flushes the last change')
   assert.match(sheet, /case 'error':\s+setPageError\(message\.error\)/)
   assert.match(sheet, /<Notice title="The canvas reported an error" detail=\{pageError\} actions=\{\[showSourceAction\]\} \/>/)
@@ -101,7 +102,8 @@ test('markdown .canvas.tsx links open the sheet instead of Linking', () => {
   // Web links take the app browser tab between the path check and the Linking fallback.
   assert.match(markdown, /if \(openCanvasLink\(url, sourceSessionId \?\? null\)\) return false\n    if \(openWorkspacePathLink\(url, sourceSessionId \?\? null\)\) return false\n    if \(isWebLink\(url\)[\s\S]{0,300}?void Linking\.openURL\(url\)/)
   assert.match(links, /export const OPEN_CANVAS_EVENT = 'agentsdock:open-canvas'/)
-  assert.match(links, /const name = canvasNameFromPath\(href\)\n  if \(!name\) return false\n  DeviceEventEmitter\.emit\(OPEN_CANVAS_EVENT, \{ sessionId, name \}/)
+  assert.match(links, /const name = canvasNameFromPath\(href\)\n  if \(!name\) return false\n  openCanvas\(name, sessionId\)/)
+  assert.match(links, /export function openCanvas\([^\n]+\n  DeviceEventEmitter\.emit\(OPEN_CANVAS_EVENT, \{ sessionId, name \}/)
   assert.match(page, /if \(!clean\.endsWith\(CANVAS_SUFFIX\)\) return null/)
   assert.match(chatScreen, /DeviceEventEmitter\.addListener\(OPEN_CANVAS_EVENT, \(request: OpenCanvasRequest\) => \{\n\s+if \(request\.sessionId && request\.sessionId !== sessionId\) return\n\s+dismissAppKeyboard\(\)\n\s+setCanvasName\(request\.name\)/)
   assert.match(chatScreen, /\{!welcome \? <CanvasSheet sessionId=\{sessionId\} name=\{canvasName\} onClose=\{\(\) => setCanvasName\(null\)\} \/> : null\}/)
@@ -133,7 +135,7 @@ test('the Outputs panel lists the chat canvases as Canvas rows that open the she
   assert.match(panel, /client\.listCanvases\(sessionId\)\.then\(list => \{ if \(!stale\) setCanvases\(list\.canvases\) \}\)/)
   assert.match(panel, /\}, \[sessionId, visible\]\)/, 'canvases are listed when the panel opens')
   assert.match(panel, /case 'canvas':\n\s+return <Row key=\{`canvas:\$\{item\.path\}`\} icon=\{Frame\} label=\{item\.label\} secondary="Canvas" onPress=\{\(\) => closeThen\(\(\) => onOpenCanvas\(item\.name\)\)\}\n\s+onLongPress=/)
-  assert.match(collector, /const outputs: ChatOutputItem\[\] = canvases\.map\(canvas => \(\{\n\s+kind: 'canvas', label: canvasLinkText\.get\(canvas\.name\) \?\? canvas\.name, name: canvas\.name, path: canvas\.path,/)
+  assert.match(collector, /const outputs: ChatOutputItem\[\] = canvases\.map\(canvas => \(\{\n\s+kind: 'canvas', label: canvasLinkText\.get\(canvas\.name\) \?\? canvasArtifactTitle\.get\(canvas\.name\) \?\? canvas\.name, name: canvas\.name, path: canvas\.path,/)
   assert.match(chatScreen, /onOpenCanvas=\{setCanvasName\}/)
 })
 
@@ -141,58 +143,60 @@ test('comments: pick an element, Ask or Edit it as a stored thread, and pin open
   // Gated on the server, which stores threads and starts each comment's turn itself.
   assert.match(sheet, /const commentsAvailable = canvasCapability\?\.comments === true/)
   assert.match(sheet, /injectJavaScript\(canvasSelectingScript\(next\)\)/)
-  assert.match(sheet, /case 'selection':\n\s*if \(message\.elements\.length\) setSelection\(message\.elements\[0\]\)/)
-  assert.match(sheet, /client\.createCanvasComment\(sessionId, name, \{\n\s*canvas_id: selection\.id, tag: selection\.tag, text: selection\.text\.slice\(0, 400\), html: selection\.html\.slice\(0, 2000\),\n\s*\}, commentInput\(mode, commentText\.trim\(\)\)\)/)
+  assert.match(sheet, /case 'selection':\n\s*if \(message\.elements\.length && !sendingSelection\) setSelection\(message\.elements\[0\]\)/)
+  assert.match(sheet, /canvas_id: selection\.id, tag: selection\.tag, text: selection\.text\.slice\(0, 400\), html: selection\.html\.slice\(0, 2000\),/)
+  assert.match(sheet, /connection\.createCanvasComment\(sessionId, name, anchor, input\)/)
   assert.match(sheet, /client_capabilities: interactiveClientCapabilities\(session, state\.health\)/)
-  assert.match(sheet, /<CanvasCommentSubmit disabled=\{!commentText\.trim\(\) \|\| commentBusy\} onSubmit=\{mode => void submitComment\(mode\)\} \/>/)
+  assert.match(composer, /const disabled = busy \|\| \(!body && !files\.length\)/)
   // The composer sits at the bottom of a Modal: only keyboard-controller follows the IME in a
   // Modal's window on edge-to-edge Android (React Native's KeyboardAvoidingView let it hide).
   assert.match(sheet, /import \{ KeyboardAvoidingView \} from 'react-native-keyboard-controller'/)
   assert.match(sheet, /<KeyboardAvoidingView behavior="padding" style=\{styles\.fill\}>/)
   // The picking hint floats over the page instead of pushing it down under the finger.
   assert.match(sheet, /selectingHint: \{ position: 'absolute'/)
-  assert.match(threads, /onPress=\{\(\) => onSubmit\('ask'\)\}/)
-  assert.match(threads, /onPress=\{\(\) => onSubmit\('edit'\)\}/)
+  assert.match(composer, /onPress=\{\(\) => void submit\('ask'\)\}/)
+  assert.match(composer, /onPress=\{\(\) => void submit\('edit'\)\}/)
   // Pins follow the open threads and the page asks for a thread by tapping its pin.
   assert.match(sheet, /thread\.status === 'open' \? \[\{\n\s*id: thread\.id, number: index \+ 1/)
-  assert.match(sheet, /injectJavaScript\(canvasCommentPinsScript\(pins, activeThread\)\)/)
-  assert.match(sheet, /case 'comment-open':\n\s*setCommentsOpen\(true\)\n\s*setActiveThread\(message\.id\)/)
+  assert.match(sheet, /const pinScript = useMemo\(\(\) => canvasCommentPinsScript\(pins, activeThread\)[\s\S]*?injectJavaScript\(pinScript\)/)
+  assert.match(sheet, /case 'comment-open':[\s\S]*?setCommentsOpen\(true\)\n\s*setActiveThread\(message\.id\)/)
   // A question may be answered in its thread's side chat, without a turn: the client says it can follow that,
   // and reads the threads again on the server's notice or when the chat's stream is live again.
-  assert.match(sheet, /client_capabilities: interactiveClientCapabilities\(session, state\.health\), side_chat: true as const \}/)
+  assert.match(sheet, /client_capabilities: interactiveClientCapabilities\(session, state\.health\), side_chat: true as const, \.\.\.options \}/)
   assert.match(client, /if \(isCanvasCommentsUpdated\(packet\)\) \{\n\s*if \(packet\.session_id === sessionId\) onCanvasCommentsChanged\?\.\(\)/)
   assert.match(store, /syncStatus: 'live',[\s\S]{0,240}?noticeCanvasComments\(\)/)
-  assert.match(store, /onCanvasCommentsChanged: guarded\(noticeCanvasComments\)/)
+  assert.match(store, /onCanvasCommentsChanged: \(\) => \{\s*if \(!isLiveEntry\(\)\) return\s*noticeCanvasComments\(\)/)
   assert.match(sheet, /const commentNotice = useAppStore\(state => state\.canvasCommentNotices\[sessionId\] \?\? 0\)/)
-  assert.match(sheet, /seen\.current = \{ running, commentNotice \}\n\s*void loadComments\(\)/)
+  assert.match(sheet, /if \(turnOrReconnect \|\| seen\.current\.commentNotice !== commentNotice\) refreshComments\.current\(\)/)
   // A turn starting or ending refreshes the threads and reloads a canvas the agent changed.
   assert.match(sheet, /const running = useAppStore\(state => state\.activeSessionIds\.has\(sessionId\)\)/)
-  assert.match(sheet, /if \(current && \(current\.revision !== recordLive\.current\?\.revision \|\| error\)\) setReloadToken/, 'a failed check is repeated for the same revision')
+  assert.match(sheet, /if \(scope\.active && current && \(current\.revision !== recordLive\.current\?\.revision \|\| error\)\) setReloadToken/, 'a failed check is repeated for the same revision')
 })
 
-test('a comment notice reloads a canvas that a comment changed without a turn', () => {
-  // An Edit answered in its thread's side chat changes the canvas and starts no turn: the notice runs the
-  // check a turn's start and end run, which reloads the canvas when its revision changed.
-  assert.match(sheet, /const seen = useRef\(\{ running, commentNotice \}\)/)
-  assert.match(sheet, /if \(seen\.current\.running === running && seen\.current\.commentNotice === commentNotice\) return\n\s*seen\.current = \{ running, commentNotice \}\n\s*void loadComments\(\)\n\s*void client\.listCanvases\(sessionId\)\n\s*\.then\(list => list\.canvases\.find\(canvas => canvas\.name === name\)\)\n\s*\.then\(current => \{ if \(current && \(current\.revision !== recordLive\.current\?\.revision \|\| error\)\) setReloadToken\(token => token \+ 1\) \}\)/)
-  assert.match(sheet, /\}, \[commentNotice, error, loadComments, name, running, sessionId\]\)/)
+test('a turn or reconnect rechecks revisions, while side-chat progress reads only comments until an Edit ends', () => {
+  assert.match(sheet, /const turnOrReconnect = seen\.current\.running !== running \|\| \(live && !seen\.current\.live\)/)
+  assert.match(sheet, /if \(turnOrReconnect\) void checkRevision\(\)/)
+  // canvas-comments.test.tsx exercises sustained activity, an interrupted Edit and repeated notices.
+  assert.match(sheet, /message\.mode === 'edit'\s*&& message\.reply && !\['running', 'queued'\]\.includes\(message\.reply\.status\)/)
+  assert.match(sheet, /const current = await connection\.listCanvases\(sessionId\)\n\s*\.then\(list => list\.canvases\.find\(canvas => canvas\.name === name\)\)/)
 })
 
 test('comment threads: the active thread shows its messages, another one is its header line with the state of its reply, and the active one collapses from its header', () => {
   // A thread that is not active renders no messages and no reply box.
   assert.match(threads, /\{active \? thread\.messages\.map\(message => <View key=\{message\.id\} style=\{styles\.exchange\}>/)
-  assert.match(threads, /<\/View>\) : null\}\n\s*\{active \? <View style=\{styles\.replyBox\}>/)
+  assert.match(threads, /const selected = \(showResolved \? numbered : open\)\.find\(item => item\.thread\.id === activeId\)/)
+  assert.match(threads, /<\/ScrollView>[\s\S]*?\{selected \? <View style=\{styles\.footer\}>\{composer\(selected\.thread\.id, selected\.number\)\}/)
   // Its header says that a reply is still coming, or how the latest one ended; a completed answer says nothing.
   assert.match(threads, /const noted = active \? undefined : thread\.messages\.find\(message => !message\.reply \|\| message\.reply\.status === 'queued' \|\| message\.reply\.status === 'running'\) \?\? thread\.messages\.at\(-1\)/)
   assert.match(threads, /const status = noted && replyStatus\(noted\.reply\)/)
   assert.match(threads, /\{status \? <Text style=\{\[styles\.status, \{ color: colors\.muted \}\]\}>\{status\}<\/Text> : null\}\n\s*\{thread\.status === 'open'/)
   assert.match(threads, /if \(reply\.status === 'done'\) return null\n\s*return reply\.status === 'stopped' \? 'Stopped' : 'The reply failed'/)
   // The texts are the ones the active thread shows under a question.
-  assert.match(threads, /const status = <Text style=\{\[styles\.status, \{ color: colors\.muted \}\]\}>\{replyStatus\(reply\)\}<\/Text>/)
+  assert.match(threads, /const status = live \? null : replyStatus\(reply\)/)
   // The header button says whether its thread is expanded.
   assert.match(threads, /accessibilityState=\{\{ expanded: active \}\} onPress=\{\(\) => onActivate\(thread\.id\)\}/)
-  // Activating a thread collapses the active one; a thread below it moves up, and the list follows it there.
-  assert.match(threads, /if \(active && before !== undefined && before !== y\) scrollRef\.current\?\.scrollTo\(\{ y: Math\.max\(0, y - 8\), animated: true \}\)\n\s*offsets\.current\.set\(thread\.id, y\)/)
+  // Reveal the active thread's new position or its pending reply once.
+  assert.match(threads, /scrollRef\.current\?\.scrollTo\(\{ y: Math\.max\(0, rect\.y - 8, bottom\), animated: true \}\)/)
   // The active thread collapses from the right end of its header, after Resolve and Delete.
   // Its reply input may hold the keyboard, which Android leaves on screen when the input is removed.
   assert.match(threads, /label="Delete thread" onPress=\{\(\) => onDelete\(thread\)\} \/>\n\s*\{active \? <IconButton icon=\{X\} size=\{16\} touchSize=\{36\} label="Collapse thread" onPress=\{\(\) => \{/)

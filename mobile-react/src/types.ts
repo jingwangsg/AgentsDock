@@ -1,3 +1,5 @@
+import type { SideChatStep } from './lib/side-chat'
+
 export type Backend = 'claude' | 'codex' | 'cursor' | 'gemini'
 export type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue }
 
@@ -456,6 +458,20 @@ export interface Session {
   folder?: string | null
   cwd?: string | null
   backend: Backend
+  codex_provider?: 'default' | 'custom'
+  codex_provider_catalog?: {
+    configured: boolean
+    available: boolean
+    base_url?: string | null
+    credential_id?: string | null
+    model?: string | null
+    models?: RuntimeOption[]
+    efforts?: RuntimeOption[]
+    model_efforts?: Record<string, RuntimeOption[]>
+    model_capabilities?: RuntimeBackendCatalog['model_capabilities']
+    default_model?: string | null
+    default_effort?: string | null
+  }
   model?: string | null
   effort?: string | null
   system_prompt?: string | null
@@ -568,6 +584,7 @@ export interface RuntimeBackendCatalog {
   efforts: RuntimeOption[]
   available?: boolean
   model_efforts?: Record<string, RuntimeOption[]>
+  model_capabilities?: Record<string, { compatibility: 'verified' | 'unverified' | 'unsupported' }>
   // Cursor can rule out unlisted models only after a complete discovery or a known plan restriction.
   model_list_complete?: boolean
   model_source?: string | null
@@ -1880,15 +1897,24 @@ export type CanvasCommentMode = 'ask' | 'edit'
 
 export interface CanvasCommentReply {
   status: 'queued' | 'running' | 'done' | 'failed' | 'stopped' | 'cancelled'
+  steps?: SideChatStep[]
   /** The final answer of the turn or of the side chat, once it is over. */
   text?: string
   finished_at?: string | null
 }
 
-export interface CanvasCommentMessage {
+export interface CanvasCommentOptions {
+  /** Omit to inherit the chat; null explicitly asks for the server default. */
+  model?: string | null
+  effort?: string | null
+  file_ids?: string[]
+}
+
+export interface CanvasCommentMessage extends CanvasCommentOptions {
   id: string
   mode: CanvasCommentMode
   body: string
+  files?: AgentFile[]
   revision: number
   created_at: string
   turn: { run_id: string | null; queued_id: string | null } | null
@@ -1904,7 +1930,7 @@ export interface CanvasCommentThread {
   messages: CanvasCommentMessage[]
 }
 
-export interface CanvasCommentInput {
+export interface CanvasCommentInput extends CanvasCommentOptions {
   mode: CanvasCommentMode
   body: string
   revision: number
@@ -1914,17 +1940,19 @@ export interface CanvasCommentInput {
 }
 
 export interface HealthCapabilities {
-  canvas_v1?: { available: boolean; version: number; runtime_version?: string | null; comments?: boolean; source_edit?: boolean }
+  canvas_v1?: { available: boolean; version: number; runtime_version?: string | null; comments?: boolean; source_edit?: boolean; comment_options?: boolean }
   local_provider_commands_v1?: LocalProviderCommandsCapability
   scheduled_jobs?: ScheduledJobsCapability
   session_rewind_v1?: SessionRewindCapability
   agent_emergency_alerts_v1?: AgentEmergencyAlertsCapability
   provider_jobs_access_control_v1?: ProviderJobsAccessControlCapability
   codex_controls?: InteractiveProviderCapability
+  codex_provider_v1?: { available?: boolean; per_chat?: boolean; per_chat_models?: boolean }
   claude_controls?: InteractiveProviderCapability
   cursor_controls?: InteractiveProviderCapability
   gemini_backend?: { available: boolean; version: number; native_resume?: boolean; goals?: boolean }
   cursor_backend?: CursorBackendCapability
+  opencode_backend?: { available: boolean; version: number }
   agent_team_mail_v1?: AgentTeamMailCapability
   /** The server accepts the access token as a WebSocket subprotocol instead of a query parameter. */
   websocket_auth_v1?: { available: boolean }

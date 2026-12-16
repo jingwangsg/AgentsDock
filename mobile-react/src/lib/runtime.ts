@@ -3,7 +3,7 @@ import type { Backend, Health, RuntimeCatalog, RuntimeDiagnostic } from '../type
 export function runtimeDiagnosticFor(
   health: Health | null | undefined,
   catalog: RuntimeCatalog | null | undefined,
-  backend: Backend,
+  backend: Backend | 'opencode',
 ): RuntimeDiagnostic | null {
   const fromHealth = health?.runtimes?.[backend] ?? null
   const fromCatalog = catalog?.backends?.[backend]?.diagnostic ?? null

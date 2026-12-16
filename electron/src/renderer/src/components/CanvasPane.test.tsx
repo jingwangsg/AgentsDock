@@ -1,10 +1,12 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import type { CanvasCommentThread, Session } from '@shared/types'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { setLocale } from '@shared/i18n'
+import type { CanvasCommentThread, RuntimeCatalog, Session } from '@shared/types'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { CanvasPane } from './CanvasPane'
 
 const fixture = vi.hoisted(() => ({ state: {
   activeProfileId: 'profile', profileGeneration: 1, drafts: {} as Record<string, string>, health: null as unknown,
+  selectedSessionId: 'chat-1', runtimeCatalog: null as RuntimeCatalog | null,
   setDraftForSession: (() => {}) as (sessionId: string, text: string) => void,
   sendPromptForSession: (() => Promise.resolve(true)) as (...args: unknown[]) => Promise<boolean>
 } }))
@@ -21,9 +23,9 @@ vi.mock('./CodeMirrorEditor', () => ({
 const session = { id: 'chat-1' } as Session
 const target = { sessionId: 'chat-1', name: 'report' }
 
-function renderCanvas() {
+function renderCanvas(parent = session) {
   const host = document.body.appendChild(document.createElement('section'))
-  const view = render(<CanvasPane session={session} target={target} onClose={() => {}} />, { container: host })
+  const view = render(<CanvasPane session={parent} target={target} onClose={() => {}} />, { container: host })
   const pane = screen.getByRole('region', { name: 'Canvas' })
   const userWidth = () => host.style.getPropertyValue('--canvas-pane-user-width')
   // jsdom has no layout: apply CanvasPane.css's clamp for a 1000px conversation pane (default 52% = 520px).
@@ -258,11 +260,12 @@ describe('CanvasPane comments and source editing', () => {
   })
   afterEach(() => {
     fixture.state.health = null
+    fixture.state.runtimeCatalog = null
     fixture.state.drafts = {}
     fixture.state.profileGeneration = 1
   })
 
-  async function renderWith(canvas: Record<string, ReturnType<typeof vi.fn>>) {
+  async function renderWith(canvas: Record<string, ReturnType<typeof vi.fn>>, parent = session, files?: Record<string, ReturnType<typeof vi.fn>>) {
     const api: Record<string, ReturnType<typeof vi.fn>> = {
       list: vi.fn().mockResolvedValue({ canvases: [{ name: 'report', path: compiled.path, revision: 1 }] }),
       get: vi.fn().mockResolvedValue(compiled),
@@ -271,8 +274,8 @@ describe('CanvasPane comments and source editing', () => {
       comments: vi.fn().mockResolvedValue({ threads: [] }),
       ...canvas
     }
-    vi.stubGlobal('agentsDock', { canvas: api })
-    const { rerender } = renderCanvas()
+    vi.stubGlobal('agentsDock', { canvas: api, files })
+    const { rerender } = renderCanvas(parent)
     const iframe = (await screen.findByTitle('Canvas report')) as HTMLIFrameElement
     const post = vi.fn()
     Object.defineProperty(iframe, 'contentWindow', { configurable: true, value: { postMessage: post } })
@@ -293,6 +296,9 @@ describe('CanvasPane comments and source editing', () => {
 
     reply({ kind: 'selection', elements: [element], complete: true })
     fireEvent.change(await screen.findByPlaceholderText('Ask about this element, or describe a change…'), { target: { value: ' why so high? ' } })
+    expect(screen.getByText(/Update AgentsServer/)).toBeInTheDocument()
+    expect(screen.queryByRole('combobox', { name: 'Model' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Attach files' })).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: 'Ask' }))
 
     await waitFor(() => expect(api.comment).toHaveBeenCalledWith('chat-1', 'report',
@@ -310,6 +316,252 @@ describe('CanvasPane comments and source editing', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Resolve' }))
     await waitFor(() => expect(post).toHaveBeenLastCalledWith({ source: 'agentsdock-canvas-host', call: 'set-comments', args: [[], 'cmt_1'] }, '*'))
     expect(api.setCommentStatus).toHaveBeenCalledWith('chat-1', 'report', 'cmt_1', 'resolved')
+  })
+
+  describe('Canvas Ask/Edit options', () => {
+    const parent: Session = Object.freeze({ id: 'chat-1', title: 'Parent', backend: 'codex', model: 'retained', effort: 'high' })
+    const ref = { name: 'chart.csv', path: '/picked/chart.csv' }
+    const file = { id: 'file_1', session_id: parent.id, filename: ref.name, size: 12 }
+    const baseInput = { revision: 1, client_capabilities: ['codex_interactive_v1'], side_chat: true }
+    const selectElement = { kind: 'selection', elements: [element], complete: true }
+    const openThread = { kind: 'comment-open', id: 'cmt_1' }
+    beforeEach(() => {
+      fixture.state.health = { capabilities: {
+        canvas_v1: { available: true, version: 1, comments: true, comment_options: true },
+        codex_provider_v1: { per_chat: true, per_chat_models: true }, cursor_backend: { version: 2, available: true }
+      } }
+      fixture.state.runtimeCatalog = { backends: {
+        codex: { default_model: 'plain', models: [
+          { value: 'plain', label: 'Plain' }, { value: 'fast', label: 'Fast' },
+          { value: 'locked', label: 'Locked', locked: true, locked_reason: 'Upgrade to use this model' }
+        ], model_efforts: { plain: [], fast: [{ value: 'low', label: 'Low' }] }, efforts: [] },
+        cursor: { available: true, models: [{ value: 'gpt-6.3-astra-max', label: 'Astra' }], efforts: [] }
+      } }
+    })
+
+    it('asks with just a session upload, then edits with explicit server defaults; shows both choices in history', async () => {
+      let finish!: (files: unknown) => void
+      const upload = vi.fn(() => new Promise(resolve => { finish = resolve }))
+      const first = { ...thread().messages[0], body: '', model: 'fast', effort: 'low', file_ids: [file.id], files: [file] }
+      const second = { ...thread().messages[0], id: 'msg_2', mode: 'edit', body: 'redraw', model: null, effort: null }
+      const { api, reply } = await renderWith({
+        comment: vi.fn().mockResolvedValue({ thread: { ...thread(), messages: [first] } }),
+        reply: vi.fn().mockResolvedValue({ thread: { ...thread(), messages: [first, second] } })
+      }, parent, { choose: vi.fn().mockResolvedValue([ref]), upload })
+      reply(selectElement)
+      const model = await screen.findByRole('combobox', { name: 'Model' })
+      expect(model).toHaveValue('retained')
+      expect(within(model).getAllByRole('option').map(option => (option as HTMLOptionElement).value)).toEqual(['', 'plain', 'fast', 'locked', 'retained'])
+      expect(within(model).getByRole('option', { name: 'Server default (plain)' })).toHaveValue('')
+      expect(within(model).getByRole('option', { name: /Locked/ })).toBeDisabled()
+      fireEvent.change(model, { target: { value: 'fast' } })
+      fireEvent.click(screen.getByRole('button', { name: 'Attach files' }))
+      expect(await screen.findByRole('status', { name: 'Uploading chart.csv' })).toBeInTheDocument()
+      expect(upload).toHaveBeenCalledWith('chat-1', [ref.path])
+      expect(screen.getByRole('button', { name: 'Ask' })).toBeDisabled()
+      await act(async () => finish([file]))
+      fireEvent.click(screen.getByRole('button', { name: 'Ask' }))
+      const input = await screen.findByPlaceholderText('Reply…')
+      expect(api.comment).toHaveBeenCalledWith('chat-1', 'report', thread().anchor, {
+        ...baseInput, mode: 'ask', body: '', model: 'fast', effort: 'low', file_ids: [file.id]
+      })
+      const history = document.querySelector('.canvas-comment-exchange')!
+      expect(history).toHaveTextContent('chart.csv')
+      expect(history).toHaveTextContent(/fast/i)
+      expect(history).not.toHaveTextContent(ref.path)
+      const modelAfter = screen.getByRole('combobox', { name: 'Model' })
+      expect(modelAfter).toHaveValue('retained')
+      fireEvent.change(modelAfter, { target: { value: '' } })
+      fireEvent.change(input, { target: { value: ' redraw ' } })
+      fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
+      await screen.findByText('redraw')
+      expect(api.reply).toHaveBeenCalledWith('chat-1', 'report', 'cmt_1', { ...baseInput, body: 'redraw', mode: 'edit', model: null, effort: null })
+      expect(document.querySelectorAll('.canvas-comment-exchange')[1]).toHaveTextContent('Server default')
+      expect(fixture.state.drafts).toEqual({})
+    })
+
+    it('follows parent model changes until overridden, and uses the retained endpoint catalog including manual models', async () => {
+      const custom: Session = { ...parent, codex_provider: 'custom', codex_provider_catalog: {
+        configured: true, available: true, model: 'own', base_url: null,
+        models: [{ value: 'own', label: 'Own' }, { value: 'bad', label: 'Bad' }],
+        model_capabilities: { bad: { kind: 'chat', compatibility: 'unsupported', reasoning_efforts: [], reasoning_supported: false } }
+      } }
+      const { api, reply, rerender } = await renderWith({ comment: vi.fn().mockResolvedValue({ thread: thread() }) }, custom)
+      reply(selectElement)
+      const model = await screen.findByRole('combobox', { name: 'Model' })
+      expect(model).not.toHaveTextContent('Fast')
+      expect(within(model).getByRole('option', { name: /Bad/ })).toBeDisabled()
+      rerender(<CanvasPane session={{ ...custom, model: 'own' }} target={target} onClose={() => {}} />)
+      expect(model).toHaveValue('own')
+      fireEvent.click(screen.getByRole('button', { name: 'Enter model ID…' }))
+      fireEvent.change(screen.getByLabelText('Model ID'), { target: { value: 'vendor/manual' } })
+      fireEvent.change(screen.getByPlaceholderText('Ask about this element, or describe a change…'), { target: { value: 'change it' } })
+      fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
+      await screen.findByPlaceholderText('Reply…')
+      expect(api.comment).toHaveBeenCalledWith('chat-1', 'report', thread().anchor, {
+        ...baseInput, mode: 'edit', body: 'change it', model: 'vendor/manual', effort: null
+      })
+    })
+
+    it('keeps follow-up text, model and uploads local through live steps, thread switches, retry and failed admission', async () => {
+      const step = { id: 'tool', kind: 'tool', title: 'Read chart', status: 'running' }
+      const live = { ...thread(), messages: [{ ...thread().messages[0], reply: { status: 'running', steps: [step] } }] }
+      const other = { ...thread(), id: 'cmt_2' }
+      const comments = vi.fn().mockResolvedValue({ threads: [live, other] })
+      const upload = vi.fn().mockRejectedValueOnce(new Error('offline')).mockResolvedValue([file])
+      const { api, reply } = await renderWith({
+        comments, reply: vi.fn().mockRejectedValueOnce(new Error('Not accepted')).mockResolvedValue({ thread: live })
+      }, parent, { choose: vi.fn().mockResolvedValue([ref]), upload })
+      reply(openThread)
+      fireEvent.change(await screen.findByPlaceholderText('Reply…'), { target: { value: 'compare' } })
+      fireEvent.change(screen.getByLabelText('Model'), { target: { value: 'fast' } })
+      fireEvent.click(screen.getByRole('button', { name: 'Attach files' }))
+      expect(await screen.findByRole('alert')).toHaveTextContent(/attach/i)
+      expect(screen.getByRole('button', { name: 'Edit' })).toBeDisabled()
+      fireEvent.click(screen.getByRole('button', { name: /Retry/ }))
+      await waitFor(() => expect(screen.getByRole('button', { name: 'Edit' })).toBeEnabled())
+      const steps = screen.getByText('Steps (1)').closest('details')!
+      fireEvent.click(steps.querySelector('summary')!)
+      comments.mockResolvedValue({ threads: [{ ...live, messages: [{ ...live.messages[0], reply: {
+        status: 'running', steps: [step, { ...step, id: 'next', title: 'Compare rows' }]
+      } }] }, other] })
+      window.dispatchEvent(new CustomEvent('agentsdock:canvases-changed', { detail: { sessionId: 'chat-1', commentsOnly: true } }))
+      await screen.findByText('Steps (2)')
+      expect(steps.open).toBe(true)
+      fireEvent.click(screen.getAllByTitle('Show the element')[1])
+      expect(screen.getByPlaceholderText('Reply…')).toHaveValue('')
+      expect(screen.getByLabelText('Model')).toHaveValue('retained')
+      expect(screen.queryByText(ref.name)).toBeNull()
+      fireEvent.click(screen.getAllByTitle('Show the element')[0])
+      fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
+      expect(await screen.findByRole('alert')).toHaveTextContent('Not accepted')
+      expect(screen.getByPlaceholderText('Reply…')).toHaveValue('compare')
+      expect(screen.getByLabelText('Model')).toHaveValue('fast')
+      expect(screen.getByRole('button', { name: 'Remove chart.csv' })).toBeEnabled()
+      expect(api.reply).toHaveBeenCalledWith('chat-1', 'report', 'cmt_1', {
+        ...baseInput, mode: 'edit', body: 'compare', model: 'fast', effort: 'low', file_ids: [file.id]
+      })
+      fireEvent.change(screen.getByPlaceholderText('Reply…'), { target: { value: ' ' } })
+      fireEvent.change(screen.getByLabelText('Model'), { target: { value: 'retained' } })
+      fireEvent.click(screen.getByRole('button', { name: 'Ask' }))
+      await waitFor(() => expect(screen.queryByRole('button', { name: 'Remove chart.csv' })).toBeNull())
+      expect(api.reply).toHaveBeenLastCalledWith('chat-1', 'report', 'cmt_1', { ...baseInput, mode: 'ask', body: '', file_ids: [file.id] })
+      expect(upload).toHaveBeenCalledTimes(2)
+    })
+
+    it('keeps a late rejection with the original element, and blocks a choice removed by a catalog update', async () => {
+      let reject!: (error: Error) => void
+      const comment = vi.fn(() => new Promise((_, fail) => { reject = fail }))
+      const { reply, rerender } = await renderWith({ comment }, parent)
+      reply(selectElement)
+      fireEvent.change(await screen.findByLabelText('Model'), { target: { value: 'fast' } })
+      fireEvent.change(screen.getByRole('textbox'), { target: { value: 'first' } })
+      fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
+      expect(screen.getByRole('button', { name: 'Ask' })).toBeDisabled()
+      act(() => reply({ ...selectElement, elements: [{ ...element, id: 'other' }] }))
+      expect(screen.getByRole('textbox')).toHaveValue('')
+      fireEvent.change(screen.getByRole('textbox'), { target: { value: 'second' } })
+      await act(async () => reject(new Error('Rejected first')))
+      expect(screen.queryByRole('alert')).toBeNull()
+      expect(screen.getByRole('textbox')).toHaveValue('second')
+      act(() => reply(selectElement))
+      expect(screen.getByRole('alert')).toHaveTextContent('Rejected first')
+      expect(screen.getByRole('textbox')).toHaveValue('first')
+      expect(screen.getByRole('button', { name: 'Edit' })).toBeEnabled()
+      fixture.state.runtimeCatalog = { backends: { codex: { models: [], efforts: [] } } }
+      rerender(<CanvasPane session={parent} target={target} onClose={() => {}} />)
+      expect(screen.getByLabelText('Model')).toHaveValue('fast')
+      expect(screen.getByRole('button', { name: 'Edit' })).toBeDisabled()
+      fireEvent.change(screen.getByLabelText('Model'), { target: { value: 'retained' } })
+      expect(screen.getByRole('button', { name: 'Ask' })).toBeEnabled()
+    })
+
+    it('enforces the attachment limit and ignores a removed upload even after reselecting the same file', async () => {
+      let finish!: (files: unknown) => void
+      const upload = vi.fn().mockImplementationOnce(() => new Promise(resolve => { finish = resolve })).mockResolvedValue([file])
+      const choose = vi.fn().mockResolvedValueOnce(Array.from({ length: 21 }, (_, i) => ({ name: `${i}`, path: `/picked/${i}` }))).mockResolvedValue([ref])
+      const { api, reply } = await renderWith({ comment: vi.fn().mockResolvedValue({ thread: thread() }) }, parent, { choose, upload })
+      reply(selectElement)
+      const attach = await screen.findByRole('button', { name: 'Attach files' })
+      fireEvent.click(attach)
+      expect(await screen.findByRole('alert')).toHaveTextContent('20')
+      expect(upload).not.toHaveBeenCalled()
+      fireEvent.click(attach)
+      fireEvent.click(await screen.findByRole('button', { name: 'Remove chart.csv' }))
+      fireEvent.click(attach)
+      await waitFor(() => expect(screen.getByRole('button', { name: 'Ask' })).toBeEnabled())
+      await act(async () => finish([{ ...file, id: 'removed' }]))
+      fireEvent.click(screen.getByRole('button', { name: 'Ask' }))
+      await screen.findByPlaceholderText('Reply…')
+      expect(api.comment).toHaveBeenCalledWith('chat-1', 'report', thread().anchor, { ...baseInput, body: '', mode: 'ask', file_ids: [file.id] })
+    })
+
+    it('uploads each chosen path once, and only sends files belonging to this session', async () => {
+      const other = { path: '/picked/notes.txt', name: 'notes.txt' }
+      const choose = vi.fn().mockResolvedValueOnce([ref]).mockResolvedValueOnce([ref, other])
+      const upload = vi.fn().mockResolvedValueOnce([file]).mockResolvedValueOnce([{ ...file, id: 'foreign', session_id: 'other' }])
+      const { api, reply } = await renderWith({ comment: vi.fn().mockResolvedValue({ thread: thread() }) }, parent, { choose, upload })
+      reply(selectElement)
+      const attach = await screen.findByRole('button', { name: 'Attach files' })
+      fireEvent.click(attach)
+      await waitFor(() => expect(screen.getByRole('button', { name: 'Edit' })).toBeEnabled())
+      fireEvent.click(attach)
+      await screen.findByRole('alert')
+      expect(upload).toHaveBeenLastCalledWith('chat-1', [other.path])
+      expect(screen.getByRole('button', { name: 'Edit' })).toBeDisabled()
+      fireEvent.click(screen.getByRole('button', { name: 'Remove notes.txt' }))
+      fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
+      await screen.findByPlaceholderText('Reply…')
+      expect(api.comment).toHaveBeenCalledWith('chat-1', 'report', thread().anchor, { ...baseInput, body: '', mode: 'edit', file_ids: [file.id] })
+    })
+
+    it('does not route a late picker or upload into another profile with the same thread and session IDs', async () => {
+      let picked!: (refs: unknown) => void
+      let uploaded!: (files: unknown) => void
+      const choose = vi.fn().mockResolvedValueOnce([ref]).mockImplementationOnce(() => new Promise(resolve => { picked = resolve }))
+      const upload = vi.fn(() => new Promise(resolve => { uploaded = resolve }))
+      const { reply, rerender } = await renderWith({ comments: vi.fn().mockResolvedValue({ threads: [thread()] }) }, parent, { choose, upload })
+      reply(openThread)
+      fireEvent.click(await screen.findByRole('button', { name: 'Attach files' }))
+      await screen.findByRole('status', { name: 'Uploading chart.csv' })
+      reply(selectElement)
+      const footer = (await screen.findByPlaceholderText('Ask about this element, or describe a change…')).closest('footer')!
+      fireEvent.change(within(footer).getByLabelText('Model'), { target: { value: 'fast' } })
+      fireEvent.click(within(footer).getByRole('button', { name: 'Attach files' }))
+      fixture.state.profileGeneration++
+      rerender(<CanvasPane session={parent} target={target} onClose={() => {}} />)
+      await act(async () => { picked([ref]); uploaded([file]) })
+      expect(upload).toHaveBeenCalledTimes(1)
+      expect(screen.queryByPlaceholderText('Ask about this element, or describe a change…')).toBeNull()
+      fireEvent.click(await screen.findByTitle('Show the element'))
+      expect(screen.queryByText(ref.name)).toBeNull()
+      expect(screen.getByRole('button', { name: 'Ask' })).toBeDisabled()
+    })
+
+    it('uses Cursor defaults, localizes controls, and never sends options after a server downgrade', async () => {
+      const cursor: Session = { ...parent, backend: 'cursor', model: null }
+      const { api, reply, rerender } = await renderWith({ comment: vi.fn().mockResolvedValue({ thread: thread() }) }, cursor)
+      reply(selectElement)
+      const model = await screen.findByLabelText('Model')
+      expect(model).toHaveValue('')
+      expect(model).toHaveTextContent('Default (Astra)')
+      fireEvent.change(model, { target: { value: 'gpt-6.3-astra-max' } })
+      fireEvent.change(screen.getByPlaceholderText('Ask about this element, or describe a change…'), { target: { value: 'why?' } })
+      try {
+        act(() => setLocale('zh-CN'))
+        expect(screen.getByLabelText('模型')).toHaveValue('gpt-6.3-astra-max')
+        expect(screen.getByRole('button', { name: '添加附件' })).toBeInTheDocument()
+      } finally { act(() => setLocale('en')) }
+      fixture.state.health = { capabilities: { canvas_v1: { comments: true } } }
+      rerender(<CanvasPane session={cursor} target={target} onClose={() => {}} />)
+      expect(screen.getByText(/Update AgentsServer/)).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: 'Ask' })).toBeDisabled()
+      expect(api.comment).not.toHaveBeenCalled()
+      fireEvent.click(screen.getByRole('button', { name: 'Remove model override and attachments' }))
+      fireEvent.click(screen.getByRole('button', { name: 'Ask' }))
+      await screen.findByPlaceholderText('Reply…')
+      expect(api.comment).toHaveBeenCalledWith('chat-1', 'report', thread().anchor, { ...baseInput, mode: 'ask', body: 'why?' })
+    })
   })
 
   it('opens the thread a pin was clicked for and focuses its element from the list', async () => {

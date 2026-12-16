@@ -2613,6 +2613,30 @@ mod tests {
             .route("/api/cross-chat/handoffs/:id/cancel", post(|| async { Json(json!({ "handoff": { "id": "h1", "status": "cancelled" } })) }))
             .route("/api/cross-chat/exchanges/:id", get(|| async { Json(json!({ "exchange": { "id": "ex1" } })) }))
             .route("/api/cross-chat/exchanges/:id/cancel", post(|| async { Json(json!({ "exchange": { "id": "ex1", "status": "cancelled" } })) }))
+            .route("/api/admin/codex/provider", put(|| async { Json(json!({"configured":true})) })
+                .delete(|| async { Json(json!({"configured":false})) }))
+            .route("/api/admin/codex/provider/models", get({
+                let cap = Arc::clone(&cap_c);
+                move |RawQuery(q): RawQuery, headers: HeaderMap| {
+                    let token = headers.get("x-agentsdock-token").and_then(|v| v.to_str().ok()).map(String::from);
+                    cap.lock().push(("GET".into(), "/models".into(), q, token, None, Value::Null));
+                    async { Json(json!({"ok":true})) }
+                }
+            }))
+            .route("/api/runtime/catalog", get({
+                let cap = Arc::clone(&cap_c);
+                move || {
+                    let discovered = cap.lock().iter().any(|r| r.1 == "/models" && r.2.is_none());
+                    async move { Json(json!({"backends":{"codex":{"custom_provider":{"configured":true,
+                        "models":if discovered {json!([{"value":"custom-model"}])} else {json!([])}
+                    }}}})) }
+                }
+            }))
+            .route("/api/sessions/:sid", get(|RawQuery(q): RawQuery| async move {
+                assert_eq!(q.as_deref(), Some("limit=1"));
+                Json(json!({"session":{"id":"s1","title":"old","codex_provider":"custom",
+                    "codex_provider_catalog":{"credential_id":"original","models":[{"value":"retained-model"}]}}}))
+            }))
             .route("/api/admin/codex/provider/test", post({
                 let cap = Arc::clone(&cap_c);
                 move |Json(body): Json<Value>| {
@@ -2821,7 +2845,39 @@ mod tests {
         assert_eq!(ipc::dispatch_ipc(&state, "exchanges:cancel", &[json!("ex1")]).await.unwrap()["status"], "cancelled");
 
         // 7. codex/claude providers & turns:send / turns:stop
-        let _ = ipc::dispatch_ipc(&state, "codex:provider:test-model", &[json!({ "profileId": pid }), json!({ "model": "o3" })]).await.unwrap();
+        let scope = json!({"profileId":pid,"profileGeneration":state.profile_generation()});
+        assert!(ipc::dispatch_ipc(&state, "codex:provider:set", &[scope.clone(), json!({})]).await.is_err());
+        state.set_runtime_health(&pid, json!({"capabilities":{"codex_provider_v1":{
+            "per_chat":true,"per_chat_models":true,"model_compatibility":true
+        }}}));
+        assert!(ipc::dispatch_ipc(&state, "codex:provider:set", &[json!({"profileId":"stale"}), json!({})]).await.is_err());
+        let mut updates = state.event_tx.subscribe();
+        ipc::dispatch_ipc(&state, "codex:provider:set", &[scope.clone(), json!({})]).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let ev = updates.recv().await.unwrap();
+                if ev.name == "server:runtime" &&
+                    ev.payload["runtimeCatalog"]["backends"]["codex"]["custom_provider"]["models"][0]["value"] == "custom-model" {
+                    assert_eq!(ev.payload["profileId"], pid);
+                    assert_eq!(ev.payload["profileGeneration"], scope["profileGeneration"]);
+                    break;
+                }
+            }
+        }).await.expect("the saved endpoint's models must reach the picker without a restart");
+        state.set_runtime_sessions(&pid, vec![json!({"id":"s1","title":"current","codex_provider":"custom",
+            "codex_provider_catalog":{"credential_id":"original"}})]);
+        ipc::dispatch_ipc(&state, "codex:provider:models", &[scope, json!("s1")]).await.unwrap();
+        let updated = state.get_runtime_sessions(&pid);
+        assert_eq!(updated[0]["title"], "current");
+        assert_eq!(updated[0]["codex_provider_catalog"]["models"][0]["value"], "retained-model");
+        let discoveries: Vec<_> = captured.lock().iter().filter(|r| r.1 == "/models").map(|r| (r.2.clone(),r.3.clone())).collect();
+        assert_eq!(discoveries, [(None,Some("tok-c".into())),(Some("session_id=s1".into()),Some("tok-c".into()))]);
+        let changed = json!({"id":"s1","codex_provider":"custom","codex_provider_catalog":{"credential_id":"replacement"}});
+        for rows in [vec![changed], vec![]] {
+            state.set_runtime_sessions(&pid, rows.clone());
+            ipc::dispatch_ipc(&state, "codex:provider:test-model", &[json!({ "profileId": pid }), json!({ "model": "o3", "session_id": "s1" })]).await.unwrap();
+            assert_eq!(state.get_runtime_sessions(&pid), rows);
+        }
         assert!(captured.lock().iter().any(|r| r.1 == "/api/admin/codex/provider/test" && r.5["model"] == "o3"));
         let _ = ipc::dispatch_ipc(&state, "codex:server-subagents:set", &[json!({ "profileId": pid }), json!(4)]).await.unwrap();
         let _ = ipc::dispatch_ipc(&state, "codex:server-subagents:set", &[json!(6)]).await.unwrap();

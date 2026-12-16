@@ -240,3 +240,22 @@ const session = (patch: Partial<Session> = {}): Session => ({
   assert.equal(merged.claude_pending_interaction_count, 0)
   assert.equal(merged.handover_and_archive, false)
 }
+
+{
+  const reconciler = new SessionMutationReconciler()
+  const summary = { configured: true, available: true, model: 'fast', base_url: 'https://first.example/v1', credential_id: 'first' }
+  const full = {
+    ...summary, models: [{ value: 'fast', label: 'Fast' }], model_efforts: { fast: [] },
+    model_capabilities: { fast: { compatibility: 'unsupported' as const } },
+  }
+  const chat = session({ codex_provider: 'custom', codex_provider_catalog: full })
+  const merge = (catalog: Session['codex_provider_catalog']) => reconciler.reconcileIncoming(
+    chat, { ...chat, codex_provider_catalog: catalog }, reconciler.captureRead(),
+  ).codex_provider_catalog
+  assert.deepEqual(merge(summary), full, 'a pushed summary must not remove model-specific reasoning and locks')
+  assert.equal(merge({ ...summary, base_url: 'https://other.example/v1' })?.models, undefined)
+  assert.equal(merge({ ...summary, credential_id: 'second' })?.models, undefined)
+  assert.deepEqual(merge({ ...summary, models: [] })?.models, [])
+  reconciler.begin(chat, { model: 'fast' })
+  assert.deepEqual(merge(summary), full, 'a summary racing a selection must retain the same catalog')
+}

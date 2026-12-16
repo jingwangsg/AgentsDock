@@ -14,6 +14,7 @@ const directory = await mkdtemp(join(process.env.TMPDIR || resolve(projectRoot, 
 const outfile = join(directory, 'test.mjs')
 const aliases = new Map(Object.entries({
   'react-native': 'tests/component-mocks/react-native.ts',
+  '@react-native-async-storage/async-storage': 'tests/mocks/async-storage.ts',
   'react-native-safe-area-context': 'tests/component-mocks/native-wrappers.ts',
   '@bsky.app/react-native-uitextview': 'tests/component-mocks/native-wrappers.ts',
   'react-native-svg': 'tests/component-mocks/native-wrappers.ts',
@@ -70,8 +71,8 @@ try {
           if (/(?:^|\/)store\/useAppStore(?:\.[jt]sx?)?$/.test(args.path)) {
             return { path: resolve(projectRoot, 'tests/component-mocks/app-store.ts') }
           }
-          // FilePreview and Composer's Markdown, zoomable-image, side-chat and editor children draw through native modules and a web engine.
-          if (/\/(?:FilePreview|Composer|SideChatSheet|GroupChatScreen)\.tsx$/.test(args.importer) && /\/(?:MarkdownContent|FullscreenImageViewer|MobileCodeEditor|SideChatSheet)$/.test(args.path)) {
+          // These children draw through native modules and a web engine.
+          if (/\/(?:FilePreview|Composer|SideChatSheet|GroupChatScreen|CanvasSheet|CanvasCommentThreads)\.tsx$/.test(args.importer) && /\/(?:MarkdownContent|FullscreenImageViewer|MobileCodeEditor|SideChatSheet)$/.test(args.path)) {
             return { path: resolve(projectRoot, 'tests/component-mocks/native-wrappers.ts') }
           }
           return undefined

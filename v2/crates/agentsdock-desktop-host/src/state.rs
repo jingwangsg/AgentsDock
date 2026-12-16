@@ -3456,6 +3456,44 @@ impl DesktopHostState {
         }))
     }
 
+    pub(crate) async fn refresh_codex_session_catalog(&self, profile: &StoredProfile, gen: u64, sid: &str) -> Result<()> {
+        // Summary responses can omit models, and the server default can now be a different endpoint.
+        let pid = &profile.id;
+        let path = format!("/api/sessions/{}?limit=1", pct_encode(sid));
+        let page = self.hub_json(Some(pid), reqwest::Method::GET, &path, None, HubAuthMode::Bearer).await?;
+        if self.profile_generation() != gen || self.active_profile_id() != *pid || !self.endpoint_matches(profile) {
+            return Err(anyhow!("Server profile changed during model discovery"));
+        }
+        let detail = &page["session"];
+        let catalog = &detail["codex_provider_catalog"];
+        if detail["id"] != sid || detail["codex_provider"] != "custom" || !catalog["credential_id"].is_string() {
+            return Ok(());
+        }
+        // Merge only the catalog under the same lock as live updates. Never reinsert a deleted chat.
+        let mut revisions = self.session_revisions.lock();
+        let updated = {
+            let mut runtimes = self.runtimes.write();
+            let Some(rt) = runtimes.get_mut(pid) else { return Ok(()) };
+            let Some(row) = rt.sessions.iter_mut().find(|s| s["id"] == sid) else { return Ok(()) };
+            let current = &row["codex_provider_catalog"];
+            if row["codex_provider"] != "custom" || current["credential_id"] != catalog["credential_id"]
+                || current["base_url"] != catalog["base_url"] || current == catalog {
+                return Ok(());
+            }
+            row["codex_provider_catalog"] = catalog.clone();
+            row.clone()
+        };
+        *revisions.entry(pid.to_owned()).or_default() += 1;
+        if let Ok(session) = serde_json::from_value::<Session>(updated) {
+            let _ = self.local_store.lock().upsert_session(pid, &session);
+        }
+        self.emit("server:sessions", json!({
+            "profileId": pid, "profileGeneration": gen, "serverIdentity": profile.server_identity,
+            "sessions": self.get_runtime_sessions(pid),
+        }));
+        Ok(())
+    }
+
     pub(crate) async fn reconcile_summary_list(&self, profile: &StoredProfile, gen: u64, emit: bool) -> Result<()> {
         let pid = &profile.id;
         let revision = self.session_revision(pid);

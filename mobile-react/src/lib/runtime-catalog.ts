@@ -1,6 +1,27 @@
 import type { Backend, Health, RuntimeCatalog, RuntimeDiagnostic, RuntimeOption, Session } from '../types'
 import { runtimeDiagnosticFor } from './runtime'
 
+export type SessionRuntimeCatalog = RuntimeCatalog & Pick<Session, 'codex_provider'>
+
+// A retained chat owns its endpoint revision. Neither the current endpoint nor the account cache belongs to it.
+export function sessionRuntimeCatalog(
+  session: Pick<Session, 'backend' | 'codex_provider' | 'codex_provider_catalog'> | null | undefined,
+  catalog: RuntimeCatalog | null,
+): SessionRuntimeCatalog | null {
+  if (session?.backend !== 'codex' || session.codex_provider !== 'custom') return catalog
+  const custom = session.codex_provider_catalog
+  const fallback = custom?.model || custom?.default_model
+  return { codex_provider: 'custom', backends: { codex: {
+    available: custom?.configured === true && custom.available === true,
+    models: custom?.models ?? (fallback ? [{ value: fallback, label: fallback }] : []),
+    default_model: custom?.default_model || custom?.model,
+    model_capabilities: custom?.model_capabilities,
+    model_efforts: custom?.model_efforts,
+    efforts: [],
+    default_effort: custom?.default_effort,
+  } } }
+}
+
 /**
  * A chat's backend can only change until a provider session exists. Once the
  * agent has started (server sets `backend_locked`, or any provider session id
@@ -63,15 +84,36 @@ export function cursorBackendUnavailableReason(health: Health | null | undefined
     : 'Cursor status is still loading. Recheck CLIs if this does not clear.'
 }
 
-export function runtimeModelLockReason(catalog: RuntimeCatalog | null | undefined, backend: string, model?: string | null): string | null {
-  const selected = model?.trim()
+const CUSTOM_MODEL_UNSUPPORTED = 'This model did not pass the Codex compatibility check. Choose another model.'
+
+export function runtimeModelLockReason(catalog: SessionRuntimeCatalog | null | undefined, backend: string, model?: string | null): string | null {
+  const runtime = catalog?.backends?.[backend]
+  const custom = catalog?.codex_provider === 'custom'
+  const selected = model?.trim() || (custom && runtime?.default_model?.trim())
   if (!selected) return null
-  const option = catalog?.backends?.[backend]?.models?.find(candidate => candidate.value === selected)
+  if (custom && runtime?.model_capabilities?.[selected]?.compatibility === 'unsupported') return CUSTOM_MODEL_UNSUPPORTED
+  const option = runtime?.models?.find(candidate => candidate.value === selected)
   if (option?.locked !== true) return null
   return option.locked_reason?.trim() || `${option.label?.trim() || selected} is unavailable for this account.`
 }
 
-export function runtimeSelectionError(health: Health | null | undefined, catalog: RuntimeCatalog | null | undefined, backend: Backend, model?: string | null): string | null {
+export function runtimeSelectionError(health: Health | null | undefined, catalog: SessionRuntimeCatalog | null | undefined, backend: Backend | 'opencode', model?: string | null): string | null {
+  if (backend === 'codex' && catalog?.codex_provider === 'custom') {
+    const api = health?.capabilities?.codex_provider_v1
+    if (api?.per_chat !== true || api.per_chat_models !== true || api.available === false) return 'This AgentsServer does not support per-chat custom Codex models.'
+    if (!catalog.backends.codex.available) return 'The custom Codex endpoint for this chat is unavailable.'
+  }
+  if (backend === 'opencode') {
+    const api = health?.capabilities?.opencode_backend
+    if (api?.available !== true || !Number.isInteger(api.version) || api.version < 1) return 'Update this AgentsServer to use OpenCode.'
+    const runtime = catalog?.backends.opencode
+    if (!runtime) return 'OpenCode model choices are still loading.'
+    const diagnostic = runtimeDiagnosticFor(health, catalog, backend)
+    if (diagnostic ? diagnostic.available !== true || diagnostic.status !== 'ready' : runtime.available !== true) {
+      return diagnostic?.message || 'OpenCode is unavailable on this server.'
+    }
+    if (model?.trim() && !runtime.models.some(option => option.value === model.trim())) return `${model} is not offered by OpenCode on this AgentsServer.`
+  }
   if (backend === 'gemini') {
     if (!geminiBackendSupported(health)) return 'Update this AgentsServer to use Antigravity.'
     const runtime = catalog?.backends.gemini
@@ -122,7 +164,7 @@ function optionLabel(options: RuntimeOption[], value: string | null | undefined)
  * concrete model pins that model for the chat.
  */
 export function runtimeCatalogOptions(
-  catalog: RuntimeCatalog | null | undefined,
+  catalog: SessionRuntimeCatalog | null | undefined,
   backend: string,
   type: 'models' | 'efforts',
   current?: string | null,
@@ -146,12 +188,20 @@ export function runtimeCatalogOptions(
   }
   const selected = current?.trim()
   if (selected && !seen.has(selected)) options.push({ value: selected, label: selected })
+  if (type === 'models' && catalog?.codex_provider === 'custom') {
+    return options.map(option => {
+      const reason = !option.value ? runtimeModelLockReason(catalog, backend)
+        : backendCatalog?.model_capabilities?.[option.value]?.compatibility === 'unsupported' ? CUSTOM_MODEL_UNSUPPORTED : null
+      return reason ? { ...option, locked: true, locked_reason: reason } : option
+    })
+  }
   return options
 }
 
-function modelEfforts(catalog: RuntimeCatalog | null | undefined, backend: string, model?: string | null): RuntimeOption[] | null {
+function modelEfforts(catalog: SessionRuntimeCatalog | null | undefined, backend: string, model?: string | null): RuntimeOption[] | null {
   const backendCatalog = catalog?.backends[backend]
   const selected = model?.trim() || backendCatalog?.default_model?.trim()
+  if (catalog?.codex_provider === 'custom') return selected ? backendCatalog?.model_efforts?.[selected] ?? [] : []
   if (!backendCatalog || !selected) return null
   const indexed = backendCatalog.model_efforts?.[selected]
   if (indexed?.length) return indexed
@@ -159,7 +209,14 @@ function modelEfforts(catalog: RuntimeCatalog | null | undefined, backend: strin
   return embedded?.length ? embedded : null
 }
 
-export function runtimeEffortOptions(catalog: RuntimeCatalog | null | undefined, backend: string, model?: string | null, current?: string | null): RuntimeOption[] {
+export function runtimeCurrentEffort(catalog: SessionRuntimeCatalog | null | undefined, backend: string, model?: string | null, effort?: string | null) {
+  if (backend === 'opencode') return null
+  if (catalog?.codex_provider !== 'custom') return effort
+  return modelEfforts(catalog, backend, model)?.find(option => option.value === effort && !option.locked)?.value ?? null
+}
+
+export function runtimeEffortOptions(catalog: SessionRuntimeCatalog | null | undefined, backend: string, model?: string | null, current?: string | null): RuntimeOption[] {
+  if (backend === 'opencode') return []
   const scoped = modelEfforts(catalog, backend, model)
   if (backend === 'gemini' && !scoped?.length) {
     return current?.trim() ? [{ value: '', label: 'Server default' }] : []
@@ -172,12 +229,13 @@ export function runtimeEffortOptions(catalog: RuntimeCatalog | null | undefined,
   ]
 }
 
-export function runtimeEffortAfterModelChange(catalog: RuntimeCatalog | null | undefined, backend: string, model: string | null, current?: string | null): string | null {
-  if (backend === 'cursor') return null
+export function runtimeEffortAfterModelChange(catalog: SessionRuntimeCatalog | null | undefined, backend: string, model: string | null, current?: string | null): string | null {
+  if (backend === 'cursor' || backend === 'opencode') return null
   const selected = current?.trim() || ''
   const scoped = modelEfforts(catalog, backend, model)
   if (backend === 'gemini') return selected && scoped?.some(option => option.value === selected) ? selected : null
-  if (!scoped?.length || !selected) return selected || null
+  if (scoped === null || !selected) return selected || null
+  if (!scoped.length) return null
   const supported = scoped.map(option => option.value).filter(Boolean)
   if (supported.includes(selected)) return selected
   const rank = EFFORT_ORDER.indexOf(selected as (typeof EFFORT_ORDER)[number])

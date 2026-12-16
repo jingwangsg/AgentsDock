@@ -1,4 +1,4 @@
-import type { Backend, CodexProvider, Health, RuntimeBackendCatalog, RuntimeCatalog, RuntimeDiagnostic, RuntimeOption } from './types'
+import type { Backend, CodexProvider, Health, RuntimeBackendCatalog, RuntimeCatalog, RuntimeDiagnostic, RuntimeOption, Session } from './types'
 import { t } from './i18n'
 
 /** UI identity only: the native runtime remains Codex for both choices. */
@@ -10,6 +10,15 @@ export function chatBackendChoice(session: { backend: Backend; codex_provider?: 
 
 export function chatBackendSelection(choice: ChatBackendChoice): { backend: Backend; codex_provider: CodexProvider } {
   return { backend: choice === 'codex-custom' ? 'codex' : choice, codex_provider: choice === 'codex-custom' ? 'custom' : 'default' }
+}
+
+/** Compact summaries omit discovery results. A different key at the same URL can expose different models. */
+export function preserveCustomProviderModels(detail: Session, incoming: Session): Session {
+  const saved = detail.codex_provider_catalog
+  const summary = incoming.codex_provider_catalog
+  if (incoming.codex_provider !== 'custom' || detail.codex_provider !== 'custom' || !saved?.models || !summary?.configured
+    || summary.models !== undefined || saved.base_url !== summary.base_url || saved.credential_id !== summary.credential_id) return incoming
+  return { ...incoming, codex_provider_catalog: { ...saved, ...summary } }
 }
 
 export function codexCustomProviderSupported(health: Health | null | undefined): boolean {

@@ -620,6 +620,7 @@ export interface RuntimeBackendCatalog {
     available: boolean
     model: string | null
     base_url: string | null
+    credential_id?: string | null
     models?: RuntimeModelOption[]
     efforts?: RuntimeOption[]
     model_efforts?: Record<string, RuntimeOption[]>
@@ -2213,10 +2214,18 @@ export interface CanvasCommentReply {
   finished_at?: string | null
 }
 
-export interface CanvasCommentMessage {
+interface CanvasCommentOptions {
+  /** Missing inherits the parent chat; null explicitly selects the server default. */
+  model?: string | null
+  effort?: string | null
+  file_ids?: string[]
+}
+
+export interface CanvasCommentMessage extends CanvasCommentOptions {
   id: string
   mode: CanvasCommentMode
   body: string
+  files?: AgentFile[]
   revision: number
   created_at: string
   turn: { run_id: string | null; queued_id: string | null } | null
@@ -2232,7 +2241,7 @@ export interface CanvasCommentThread {
   messages: CanvasCommentMessage[]
 }
 
-export interface CanvasCommentInput {
+export interface CanvasCommentInput extends CanvasCommentOptions {
   mode: CanvasCommentMode
   body: string
   revision: number
@@ -2242,7 +2251,7 @@ export interface CanvasCommentInput {
 }
 
 export interface HealthCapabilities {
-  canvas_v1?: { available: boolean; version: number; runtime_version?: string | null; comments?: boolean; source_edit?: boolean }
+  canvas_v1?: { available: boolean; version: number; runtime_version?: string | null; comments?: boolean; comment_options?: boolean; source_edit?: boolean }
   provider_usage?: { available: boolean; version: number; backends?: Backend[] }
   subagent_limit_v1?: { version: number; backends?: Backend[] }
   codex_provider_v1?: { available?: boolean; version?: number; per_chat?: boolean; per_chat_models?: boolean; model_discovery?: boolean; model_compatibility?: boolean }

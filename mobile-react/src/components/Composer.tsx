@@ -99,7 +99,7 @@ import {
   isCompactComposerToolbar,
   isDenseComposerToolbar,
 } from '../lib/composer-toolbar-layout'
-import { cursorBackendUnavailableReason, isBackendLocked, runtimeCatalogOptions, runtimeEffortAfterModelChange, runtimeEffortOptions, runtimeSelectionError, selectableChatBackends } from '../lib/runtime-catalog'
+import { cursorBackendUnavailableReason, isBackendLocked, runtimeCatalogOptions, runtimeEffortAfterModelChange, runtimeEffortOptions, runtimeSelectionError, selectableChatBackends, sessionRuntimeCatalog } from '../lib/runtime-catalog'
 import { runtimeChipLabel } from '../lib/runtime-chip'
 import { usePalette } from '../theme'
 import type { AgentCrossChatRoute, AgentFile, Backend, ChatReference, ChatReferenceAction, ChatSearchTarget, CrossServerChats, FailedUpload, ProviderCommandSelection, ProviderCommandsSnapshot, QueuedTurn, Session, TeamReference, UploadRef } from '../types'
@@ -185,6 +185,8 @@ export function Composer({ sessionId, keyboardVisible, onSent, onOpenMcp, onShel
     const session = state.sessions.find(value => value.id === sessionId)
     return session ? {
       backend: session.backend,
+      codex_provider: session.codex_provider,
+      codex_provider_catalog: session.codex_provider_catalog,
       model: session.model,
       effort: session.effort,
       folder: session.folder,
@@ -218,7 +220,8 @@ export function Composer({ sessionId, keyboardVisible, onSent, onOpenMcp, onShel
   const updateSession = useAppStore(state => state.updateSession)
   const liveRuntime = useAppStore(state => state.runtime)
   const cachedModelChoices = useAppStore(state => state.cachedModelChoices)
-  const runtime = liveRuntime ?? cachedModelChoices
+  const sessionRuntime = sessionRuntimeCatalog(sourceSession, liveRuntime)
+  const runtime = sessionRuntime ?? cachedModelChoices
   const loadModelChoices = useAppStore(state => state.loadModelChoices)
   const codexRuntime = useCodexRuntime()
   const claudeRuntime = useClaudeRuntime()
@@ -388,7 +391,7 @@ export function Composer({ sessionId, keyboardVisible, onSent, onOpenMcp, onShel
   const effectiveSendBusy = !mcpCommand && (sending || admitting || rewinding)
   const attachmentDisabled = networkDisabled || pickingAttachment || admissionPreflight
   const quickMessageDisabled = networkDisabled || sending || admitting || rewinding
-  const providerReloadDisabled = networkDisabled || active || sending || admitting || rewinding || stopping || providerReloading || !backend || backend === 'gemini' || backend === 'cursor'
+  const providerReloadDisabled = networkDisabled || active || sending || admitting || rewinding || stopping || providerReloading || (backend !== 'claude' && backend !== 'codex')
   // A brand-new chat has no provider session yet, so its coding agent can still
   // change. Once the agent starts (backend_locked or a provider session id) or a
   // turn is in flight, the backend is fixed and only reload remains.
@@ -1365,7 +1368,7 @@ export function Composer({ sessionId, keyboardVisible, onSent, onOpenMcp, onShel
     state: value === backend ? 'on' : 'off',
     attributes: (value === 'gemini' && Boolean(runtimeSelectionError(health, liveRuntime, value)) || value === 'cursor' && Boolean(cursorUnavailableReason)) ? { disabled: true } : undefined,
   })) : []
-  const selectionError = backend ? runtimeSelectionError(health, liveRuntime, backend, model) : null
+  const selectionError = backend ? runtimeSelectionError(health, sessionRuntime, backend, model) : null
   const runtimeActions: MenuAction[] = []
   if (backendActions.length) runtimeActions.push({ id: 'switch-backend', title: 'Backend', subactions: backendActions })
   if (selectionError) runtimeActions.push({ id: 'runtime-selection-error', title: selectionError, attributes: { disabled: true } })
@@ -1602,7 +1605,7 @@ export function Composer({ sessionId, keyboardVisible, onSent, onOpenMcp, onShel
       {!welcome && backend && runtimeSheetSection && !networkDisabled ? <ComposerRuntimeSheet
         section={runtimeSheetSection}
         models={hasModelChoices ? runtimeCatalogOptions(runtime, backend, 'models', model) : []}
-        cached={!liveRuntime && Boolean(hasModelChoices)}
+        cached={!sessionRuntime && Boolean(hasModelChoices)}
         onReload={loadModelChoices}
         efforts={backend === 'cursor' || !runtime?.backends[backend] ? [] : runtimeEffortOptions(runtime, backend, model, effort)}
         model={model}

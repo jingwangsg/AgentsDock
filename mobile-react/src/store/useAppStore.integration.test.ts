@@ -1745,6 +1745,7 @@ try {
       },
     }
     const capturedClientCapabilities: Array<readonly string[]> = []
+    const runtimeBeforeCapabilityChecks = useAppStore.getState().runtime
     try {
       activeClient.sendTurn = async (_sessionId, _prompt, _fileIds, _model, _effort, clientCapabilities = []) => {
         capturedClientCapabilities.push([...clientCapabilities])
@@ -1824,12 +1825,41 @@ try {
         'a server without Claude controls must keep Claude turns on the compatibility transport',
       )
       assert.equal(capturedClientCapabilities.length, 5)
+
+      const custom: Session = {
+        ...liveSession, model: 'retained', effort: 'high', codex_provider: 'custom',
+        codex_provider_catalog: { configured: true, available: true, model: 'retained', model_capabilities: { bad: { compatibility: 'unsupported' } } },
+      }
+      const selections: unknown[] = []
+      activeClient.sendTurn = async (_id, _prompt, _files, model, effort) => {
+        selections.push([model, effort])
+        return { session: useAppStore.getState().sessions[0] }
+      }
+      const prompt = { consumeComposer: false, promptOverride: 'Existing chat' }
+      useAppStore.setState({ sessions: [custom], runtime: null })
+      assert.equal(await useAppStore.getState().sendPrompt(false, generation, custom.id, prompt), false, 'no per-chat API')
+      useAppStore.setState({
+        health: { ...healthWithoutCodexControls, capabilities: { codex_provider_v1: { per_chat: true, per_chat_models: true } } },
+        runtime: { backends: { codex: { models: [{ value: 'retained', label: 'Account', locked: true }], efforts: [] } } },
+      })
+      assert.equal(await useAppStore.getState().updateSession(custom.id, { model: 'bad' }, generation), false)
+      assert.equal(await useAppStore.getState().sendPrompt(false, generation, custom.id, prompt), true, 'the normal account lock does not apply')
+
+      const openCode = { ...liveSession, backend: 'opencode', model: 'vendor/a', effort: 'high' } as Session
+      useAppStore.setState({
+        sessions: [openCode],
+        health: { ...healthWithoutCodexControls, capabilities: { opencode_backend: { available: true, version: 1 } } },
+        runtime: { backends: { opencode: { available: true, models: [{ value: 'vendor/a', label: 'A' }], efforts: [] } } },
+      })
+      assert.equal(await useAppStore.getState().sendPrompt(false, generation, openCode.id, prompt), true)
+      assert.deepEqual(selections, [['retained', null], ['vendor/a', null]], 'unsupported effort must not travel with an existing chat')
     } finally {
       activeClient.sendTurn = sendTurnBeforeCapabilityChecks
       useAppStore.setState({
         sessions: [liveSession],
         selectedSessionId: 'shared-session',
         health: healthBeforeCapabilityChecks,
+        runtime: runtimeBeforeCapabilityChecks,
         uploads: {},
         uploadPending: {},
         uploadFailed: {},

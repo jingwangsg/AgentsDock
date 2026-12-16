@@ -13,7 +13,7 @@ import { applyOpenCodeSessionEvent, openCodeProviderCommandsAvailable } from '@s
 import { applyGeminiGoalEvent } from '@shared/gemini-goal'
 import { folderIsWithin, folderOrderAfterRename, folderParent, folderPath, folderTree, renamedFolder } from '@shared/folders'
 import { t } from '@shared/i18n'
-import { runtimeSelectionError, selectableChatBackends } from '@shared/runtime-catalog'
+import { preserveCustomProviderModels, runtimeSelectionError, selectableChatBackends } from '@shared/runtime-catalog'
 import { isAsyncCrossChatMessage, isNativeSteerEvent, isNativeSteerTransitionStop, timelineSemanticUnits } from '@shared/semantic-timeline'
 import { turnSendErrorMessage } from '@shared/server-errors'
 import { completedPrefixForkAvailable, RUNNING_FORK_UNAVAILABLE } from '@shared/session-fork'
@@ -1175,6 +1175,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             }
           }
           return {
+            sessions: hydrateCustomModels(state.sessions, incoming.session, source === 'server'),
             snapshots: cacheSnapshot(state.snapshots, sessionId, incoming, visibleChatSessionIds(currentChatPaneLayout(state).panes)),
             activeSessionIds,
             health,
@@ -1571,6 +1572,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           const pending = state.pendingTurnSubmissions[sessionId]
           return {
             ...clearSessionLoading(state, sessionId),
+            sessions: hydrateCustomModels(state.sessions, incoming.session),
             snapshots: cacheSnapshot(
               state.snapshots,
               sessionId,
@@ -1601,6 +1603,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (!selectionRequestMatches(request, sessionId, scope)) return
     logTimelineSelection('cold timeline open started', { sessionId, pane, request })
     try {
+      const openingCatalog = get().sessions.find(session => session.id === sessionId)?.codex_provider_catalog
       let snapshot = await window.agentsDock.timeline.open(sessionId, forceRemote)
       if (!selectionRequestMatches(request, sessionId, scope)) return
       const deferred = timelineDeferredEvents.get(sessionId)
@@ -1619,6 +1622,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         const pending = state.pendingTurnSubmissions[sessionId]
         return {
           ...clearSessionLoading(state, sessionId),
+          sessions: hydrateCustomModels(state.sessions, accepted.session, snapshot.historyVerified, openingCatalog),
           snapshots: cacheSnapshot(
             state.snapshots,
             sessionId,
@@ -1740,12 +1744,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       try {
         const snapshot = await window.agentsDock.timeline.cached(sessionId)
         if (!profileScopeMatches(scope, get()) || !snapshot || get().snapshots[sessionId]) return
-        set(state => ({ snapshots: cacheSnapshot(
-          state.snapshots,
-          sessionId,
-          snapshot,
-          visibleChatSessionIds(currentChatPaneLayout(state).panes)
-        ) }))
+        set(state => ({
+          sessions: hydrateCustomModels(state.sessions, snapshot.session),
+          snapshots: cacheSnapshot(state.snapshots, sessionId, snapshot, visibleChatSessionIds(currentChatPaneLayout(state).panes))
+        }))
       } catch { /* prefetch is best effort */ }
       finally { if (prefetchLoads.get(sessionId) === task) prefetchLoads.delete(sessionId) }
     })()
@@ -4238,29 +4240,31 @@ async function runProfileRefresh(
       void hydrateVisibleChatPanes(get)
       return
     }
-    const selectedSessionId = current.selectedSessionId && payload.sessions.some(session => session.id === current.selectedSessionId)
+    // A same-server refresh can return a compact list after the open chat has loaded its models.
+    const sessions = reconcileSessions(current.sessions, payload.sessions)
+    const selectedSessionId = current.selectedSessionId && sessions.some(session => session.id === current.selectedSessionId)
       ? current.selectedSessionId
       : selectedSessionFromBootstrap(payload)
     const layout = reconcileChatPaneLayout(
       currentChatPaneLayout(current),
-      new Set(payload.sessions.map(session => session.id)),
+      new Set(sessions.map(session => session.id)),
       selectedSessionId
     )
     pendingNamespaceAdoption = null
     set({
       profiles: payload.profiles,
       mailHints: mergeMailHintProjections(current, current.mailHints, payload.mailHints),
-      sessions: payload.sessions,
+      sessions,
       jobs: payload.jobs,
       runtimeCatalog: payload.runtimeCatalog ?? null,
       ...focusedPaneAliases(current, layout),
-      snapshots: syncSnapshotSessions(current.snapshots, payload.sessions),
+      snapshots: syncSnapshotSessions(current.snapshots, sessions),
       folderOrder: payload.folderOrder,
       sharedFolderOrder: Boolean(payload.sharedFolderOrder),
       collapsedFolders: new Set(payload.collapsedFolders),
       archivedCollapsed: payload.archivedCollapsed
     })
-    updateBadge(payload.sessions)
+    updateBadge(sessions)
     if (!chatPaneLayoutsEqual(currentChatPaneLayout(current), layout)) void hydrateVisibleChatPanes(get)
   } catch (error) {
     if (!isLatestRefresh()) return
@@ -6084,12 +6088,31 @@ export function interactiveClientCapabilities(
   return capabilities
 }
 
+// The native host returns details in the timeline, while both model pickers read the list.
+function hydrateCustomModels(
+  sessions: Session[], detail: Session, fromServer = false, openingCatalog?: Session['codex_provider_catalog']
+): Session[] {
+  const catalog = detail.codex_provider_catalog
+  if (detail.codex_provider !== 'custom' || !catalog?.models) return sessions
+  const summary = sessions.find(session => session.id === detail.id)
+  const current = summary?.codex_provider_catalog
+  if (summary?.codex_provider !== 'custom' || !current?.configured
+    || current.base_url !== catalog.base_url || current.credential_id !== catalog.credential_id) return sessions
+  // A cache read can only fill a compact summary. A manual refresh can overtake timeline.open.
+  if (current.models && (!fromServer || (openingCatalog && current.models !== openingCatalog.models))) return sessions
+  const next = fromServer ? catalog : { ...catalog, ...current }
+  if (jsonEquivalent(current, next)) return sessions
+  return sessions.map(session => session === summary ? { ...summary, codex_provider_catalog: next } : session)
+}
+
 export function reconcileSessions(previous: Session[], incoming: Session[]): Session[] {
   if (!previous.length) return incoming
   const byId = new Map(previous.map(session => [session.id, session]))
   const next = incoming.map(session => {
     const existing = byId.get(session.id)
-    return existing && jsonEquivalent(existing, session) ? existing : session
+    if (!existing) return session
+    const merged = preserveCustomProviderModels(existing, session)
+    return jsonEquivalent(existing, merged) ? existing : merged
   })
   return next.length === previous.length && next.every((session, index) => session === previous[index]) ? previous : next
 }

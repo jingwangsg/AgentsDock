@@ -121,6 +121,56 @@ test('composer native-host harness keeps ordinary draft typing local without tea
 
 const deferred=()=>{let resolve,reject;const promise=new Promise((yes,no)=>{resolve=yes;reject=no});return {promise,resolve,reject}}
 const click=async(renderer,id)=>act(async()=>byID(renderer,id)[0].props.onPress())
+
+test('the chat picker uses the retained Codex endpoint for labels, locks and model-specific reasoning', async t => {
+  const edits = []
+  const catalog = {
+    configured: true, available: true, model: 'own',
+    models: [{ value: 'own', label: 'Original' }, { value: 'quick', label: 'Quick' }, { value: 'plain', label: 'Plain' }, { value: 'bad', label: 'Bad' }],
+    model_efforts: { own: [{ value: 'high', label: 'Detailed' }], quick: [{ value: 'low', label: 'Low' }] },
+    model_capabilities: { bad: { compatibility: 'unsupported' } },
+  }
+  reset({
+    health: { capabilities: { codex_provider_v1: { per_chat: true, per_chat_models: true } } },
+    sessions: [{ id: 'chat', backend: 'codex', codex_provider: 'custom', codex_provider_catalog: catalog, effort: 'high' }],
+    runtime: { backends: { codex: {
+      default_model: 'account', models: [{ value: 'account', label: 'Account' }], efforts: [{ value: 'ultra', label: 'Ultra' }],
+      custom_provider: { ...catalog, models: [{ value: 'new', label: 'Replacement' }] },
+    } } },
+    updateSession: async (...args) => { edits.push(args); return true },
+  })
+  const renderer = await render()
+  t.after(() => act(() => renderer.unmount()))
+  assert.match(texts(renderer), /Original · Detailed/)
+  await click(renderer, 'chat-runtime-chip')
+  assert.doesNotMatch(texts(renderer), /Account|Replacement|Ultra/)
+  assert.equal(byID(renderer, 'composer-runtime-model-bad')[0].props.disabled, true)
+  assert.equal(byID(renderer, 'composer-runtime-effort-high')[0].props.accessibilityState.selected, true)
+  await click(renderer, 'composer-runtime-model-quick')
+  await act(async () => store.setState({ runtime: null }))
+  await click(renderer, 'chat-runtime-chip')
+  await click(renderer, 'composer-runtime-model-plain')
+  assert.deepEqual(edits, [['chat', { model: 'quick', effort: 'low' }, 1], ['chat', { model: 'plain', effort: null }, 1]])
+})
+
+test('an existing OpenCode chat offers its own models and never sends a reasoning pick', async t => {
+  const edits = []
+  reset({
+    health: { capabilities: { opencode_backend: { available: true, version: 1 } } },
+    sessions: [{ id: 'chat', backend: 'opencode', model: 'vendor/a', effort: 'high', backend_locked: true }],
+    runtime: { backends: { opencode: { available: true, models: [{ value: 'vendor/a', label: 'Model A' }, { value: 'vendor/b', label: 'Model B' }], efforts: [] } } },
+    updateSession: async (_id, patch) => { edits.push(patch); return true },
+  })
+  const renderer = await render()
+  t.after(() => act(() => renderer.unmount()))
+  assert.match(byID(renderer, 'chat-runtime-menu')[0].props.accessibilityLabel, /OpenCode/)
+  assert.doesNotMatch(texts(renderer), /· high/)
+  await click(renderer, 'chat-runtime-chip')
+  assert.equal(byID(renderer, 'composer-runtime-effort-default').length, 0)
+  await click(renderer, 'composer-runtime-model-vendor/b')
+  assert.deepEqual(edits, [{ model: 'vendor/b', effort: null }])
+})
+
 const recipient=renderer=>renderer.root.findAllByType('Pressable').find(node=>node.props.accessibilityLabel==='Reference Mac Studio in My team')
 async function renderPicker(overrides={}){
   let renderer

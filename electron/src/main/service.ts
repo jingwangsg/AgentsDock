@@ -164,7 +164,7 @@ import type {
   WorkingDirectoryCompletion
 } from '../shared/types'
 import { updateQueuedTurns } from '../shared/queue'
-import { geminiBackendSupported, runtimeCatalogHasSelectableModels } from '../shared/runtime-catalog'
+import { geminiBackendSupported, preserveCustomProviderModels, runtimeCatalogHasSelectableModels } from '../shared/runtime-catalog'
 import { incompleteLeadingRunId, isNativeSteerEvent, isNativeSteerTransitionStop } from '../shared/semantic-timeline'
 import { DEFAULT_SERVER_URL, normalizeServerURL } from '../shared/server-url'
 import { isStandaloneTerminalId } from '../shared/terminal'
@@ -10709,19 +10709,6 @@ export function mergeSessionSummaries(previous: Session[], incoming: Session[]):
     const merged = preserveCustomProviderModels(existing, next)
     return jsonEqual(existing, merged) ? existing : merged
   })
-}
-
-function preserveCustomProviderModels(previous: Session, incoming: Session): Session {
-  const saved = previous.codex_provider_catalog
-  const summary = incoming.codex_provider_catalog
-  if (incoming.codex_provider !== 'custom' || previous.codex_provider !== 'custom' || !saved || !summary
-    || !summary.configured || saved.base_url !== summary.base_url || summary.models !== undefined) return incoming
-  return { ...incoming, codex_provider_catalog: {
-    ...summary,
-    ...(saved.models !== undefined ? { models: saved.models } : {}),
-    ...(saved.model_efforts !== undefined ? { model_efforts: saved.model_efforts } : {}),
-    ...(saved.model_capabilities !== undefined ? { model_capabilities: saved.model_capabilities } : {})
-  } }
 }
 
 export function mergePolledSessionSummaries(previous: Session[], incoming: Session[]): Session[] {

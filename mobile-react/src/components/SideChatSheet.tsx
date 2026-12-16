@@ -12,21 +12,16 @@ import {
   ArrowUp,
   ClipboardPaste,
   File as FileIcon,
-  FilePen,
   Frame,
-  Globe,
   Image as ImageIcon,
   MessageCircleQuestion,
-  MessageSquare,
   MessageSquareShare,
   Paperclip,
   Pencil,
   RotateCcw,
   Square,
   SquareCheck,
-  Terminal,
   Trash2,
-  Wrench,
   X,
 } from 'lucide-react-native'
 import { ActivityIndicator } from './material/ActivityIndicator'
@@ -47,10 +42,8 @@ import {
   subscribeSideChatChanged,
   type SideChatExchange,
   type SideChatMessageKey,
-  type SideChatStep,
   type SyncedSideChat,
 } from '../lib/side-chat'
-import { fonts } from '../lib/typography'
 import { isImageUpload, photoAssetsToUploads } from '../lib/uploads'
 import { attachmentImageSource, client, useAppStore } from '../store/useAppStore'
 import { usePalette } from '../theme'
@@ -60,6 +53,7 @@ import { CopyTextButton } from './CopyTextButton'
 import { FileViewerContext } from './file-viewer/FileViewerContext'
 import { MarkdownContent } from './MarkdownContent'
 import { ModalSafeArea } from './ModalSafeArea'
+import { SideChatSteps } from './SideChatSteps'
 import { IconButton, SheetCloseButton } from './ui'
 
 // Draft text and uploaded attachments outlive the sheet, as on the desktop.
@@ -877,34 +871,6 @@ export function SideChatSheet({ sessionId, onClose }: { sessionId: string; onClo
   </Modal>
 }
 
-const STEP_ICONS = { command: Terminal, file_change: FilePen, tool: Wrench, web_search: Globe, message: MessageSquare }
-
-/** A Codex/Cursor/Claude side answer's tool calls and interim messages: listed while it runs, folded behind "Steps (N)" after. */
-function SideChatSteps({ steps, live }: { steps: SideChatStep[]; live: boolean }) {
-  const colors = usePalette()
-  const [open, setOpen] = useState(false)
-  return <View style={styles.steps}>
-    {!live ? <Pressable accessibilityRole="button" accessibilityState={{ expanded: open }} onPress={() => setOpen(!open)} hitSlop={8}>
-      <Text style={[styles.status, { color: colors.blue }]}>Steps ({steps.length})</Text>
-    </Pressable> : null}
-    {(live || open) && steps.map(step => {
-      // A kind added by a newer server renders with a generic icon.
-      const Icon = STEP_ICONS[step.kind] ?? Wrench
-      const color = step.status === 'failed' ? colors.red : colors.muted
-      return <View key={step.id} style={styles.step} accessibilityLabel={step.status === 'failed' ? `${step.title}, failed` : undefined}>
-        <View style={styles.row}>
-          {live && step.status === 'running' ? <ActivityIndicator size="small" color={colors.muted} /> : <Icon size={13} color={color} />}
-          <Text selectable style={[styles.stepTitle, { color: colors.muted }, step.kind !== 'message' && styles.mono]} numberOfLines={3}>{step.title}</Text>
-        </View>
-        {!live && step.output ? <View style={[styles.stepOutputWrap, { backgroundColor: colors.raised }]}>
-          <Text selectable style={[styles.stepOutput, styles.mono, { color: colors.muted }]} numberOfLines={8}>{step.output}</Text>
-          <CopyTextButton text={step.output} label="Copy step output" testID={`side-chat-copy-step-${step.id}`} touchSize={26} />
-        </View> : null}
-      </View>
-    })}
-  </View>
-}
-
 const styles = StyleSheet.create({
   button: { marginVertical: -7 },
   fill: { flex: 1 },
@@ -929,12 +895,6 @@ const styles = StyleSheet.create({
   body: { fontSize: 15, lineHeight: 21 },
   row: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   status: { fontSize: 12.5, lineHeight: 18 },
-  steps: { gap: 4 },
-  step: { gap: 4 },
-  stepTitle: { flex: 1, minWidth: 0, fontSize: 12, lineHeight: 17 },
-  stepOutputWrap: { marginLeft: 21, paddingLeft: 8, paddingRight: 2, paddingVertical: 4, borderRadius: 6, flexDirection: 'row', alignItems: 'flex-start', gap: 4 },
-  stepOutput: { flex: 1, minWidth: 0, fontSize: 11, lineHeight: 15 },
-  mono: { fontFamily: fonts.mono },
   retry: { fontSize: 13, fontWeight: '700' },
   jumpLatest: { position: 'absolute', right: 14, bottom: 10, width: 34, height: 34, borderRadius: 17, borderWidth: StyleSheet.hairlineWidth, alignItems: 'center', justifyContent: 'center' },
   footer: { paddingHorizontal: 12, paddingBottom: 8, gap: 6 },

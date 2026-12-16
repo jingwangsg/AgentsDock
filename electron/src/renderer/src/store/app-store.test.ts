@@ -3449,6 +3449,30 @@ describe('selected live timeline', () => {
     return handlers
   }
 
+  it('uses the subscribed server catalog after showing the cached model choices', async () => {
+    const handlers = await initializeLiveEventHandlers()
+    const id = 'chat-a'
+    const catalog = { configured: true, available: true, base_url: 'https://provider.example/v1', credential_id: 'first', model: 'chat', models: [{ value: 'chat', label: 'Chat' }] }
+    const chat: Session = { ...sessionFor(id), codex_provider: 'custom', codex_provider_catalog: catalog }
+    const page = { ...snapshot(id, [eventFor(id, 1)]), session: chat, historyVerified: false }
+    useAppStore.setState({ sessions: [chat], snapshots: { [id]: page } })
+    const update = (source: string, next: typeof catalog) => handlers.get('server:timeline')?.({
+      profileId: null, profileGeneration: 0, sessionId: id, source, mode: 'merge',
+      snapshot: { ...page, historyVerified: source === 'server', session: { ...chat, codex_provider_catalog: next } }
+    })
+
+    const updated = { ...catalog, models: [{ value: 'added', label: 'Added' }] }
+    update('server', updated)
+    expect(useAppStore.getState().sessions[0].codex_provider_catalog).toEqual(updated)
+    update('cache', catalog)
+    expect(useAppStore.getState().sessions[0].codex_provider_catalog).toEqual(updated)
+    update('server', { ...catalog, credential_id: 'other' })
+    update('server', { ...catalog, base_url: 'https://other.example/v1' })
+    expect(useAppStore.getState().sessions[0].codex_provider_catalog).toEqual(updated)
+    update('server', { ...updated, models: [] })
+    expect(useAppStore.getState().sessions[0].codex_provider_catalog?.models).toEqual([])
+  })
+
   it('installs wheel tracking as a passive capture listener', async () => {
     const addEventListener = vi.spyOn(window, 'addEventListener')
     await initializeLiveEventHandlers()
@@ -4568,6 +4592,90 @@ describe('selected live timeline', () => {
 })
 
 describe('chat selection', () => {
+  it.each(['open', 'cached'])('hydrates custom model choices from %s but never across endpoint revisions', async source => {
+    const id = `retained-${source}`
+    const summary = { configured: true, available: true, base_url: 'https://provider.example/v1', credential_id: 'original', model: 'chat' }
+    const detail = { ...summary, models: [{ value: 'review', label: 'Review' }], model_efforts: { review: [{ value: 'low', label: 'Low' }] } }
+    const chat: Session = { ...sessionFor(id), title: 'Current', codex_provider: 'custom', codex_provider_catalog: summary }
+    const page = { ...snapshot(id, [eventFor(id, 1)]), session: { ...chat, title: 'Old', codex_provider_catalog: detail } }
+    const profile = profileFor(`custom-${source}`)
+    const bootstrap = profileBootstrap(profile, [profile], 1, chat)
+    const refresh = deferred<ProfileBootstrapPayload>()
+    Object.defineProperty(window, 'agentsDock', {
+      configurable: true,
+      value: {
+        bootstrap: vi.fn().mockResolvedValue(bootstrap),
+        servers: { refresh: vi.fn().mockReturnValue(refresh.promise) },
+        timeline: {
+          cached: vi.fn().mockResolvedValue(source === 'cached' ? page : null), open: vi.fn().mockResolvedValue(page),
+          subscribe: vi.fn().mockResolvedValue(undefined), unsubscribe: vi.fn().mockResolvedValue(undefined)
+        },
+        preferences: { getScoped: vi.fn().mockResolvedValue(null), get: vi.fn().mockResolvedValue(null) },
+        native: { log: vi.fn().mockResolvedValue(undefined), setBadge: vi.fn().mockResolvedValue(undefined) },
+        events: { on: vi.fn().mockReturnValue(() => {}) }
+      } as unknown as AgentsDockAPI
+    })
+    useAppStore.setState({
+      initialized: false, profiles: [], activeProfileId: null, profileGeneration: 0, switchingProfileId: null,
+      chatPanes: { primary: null, secondary: null }, focusedChatPane: 'primary', selectedSessionId: null,
+      loadingSessionIds: new Set(), loadingSessionId: null, sessions: [], snapshots: {}
+    })
+    await useAppStore.getState().initialize()
+    const loaded = useAppStore.getState().sessions
+    expect(loaded[0]).toEqual({ ...chat, codex_provider_catalog: detail })
+    refresh.resolve({ ...bootstrap, sessions: [{ ...chat, title: 'New' }] })
+    await vi.waitFor(() => expect(useAppStore.getState().sessions[0].title).toBe('New'))
+    expect(useAppStore.getState().sessions[0].codex_provider_catalog).toEqual(detail)
+    expect(useAppStore.getState().snapshots[id].session.codex_provider_catalog).toEqual(detail)
+    expect(reconcileSessions(loaded, [chat])).toBe(loaded)
+    const changed = { ...chat, codex_provider_catalog: { ...summary, credential_id: 'replacement' } }
+    expect(reconcileSessions(loaded, [changed])[0]).toEqual(changed)
+    const emptied = { ...chat, codex_provider_catalog: { ...summary, models: [] } }
+    expect(reconcileSessions(loaded, [emptied])[0]).toEqual(emptied)
+  })
+
+  it.each(['disk', 'prefetch'])('updates %s model choices from a fresh chat without overwriting a later refresh', async source => {
+    const id = `models-${source}`
+    const endpoint = { configured: true, available: true, base_url: 'https://provider.example/v1', credential_id: 'first', model: 'chat' }
+    const chat: Session = { ...sessionFor(id), title: 'Current', codex_provider: 'custom', codex_provider_catalog: endpoint }
+    const cached = { ...endpoint, models: [{ value: 'chat', label: 'Chat' }] }
+    const updated = { ...cached, models: [...cached.models, { value: 'added', label: 'Added' }] }
+    const page = {
+      ...snapshot(id, [eventFor(id, 1)]),
+      session: { ...chat, title: 'Old', codex_provider_catalog: { ...cached, available: false, model: 'old' } }
+    }
+    const fresh = { ...page, historyVerified: true, session: { ...page.session, codex_provider_catalog: updated } }
+    const pending = deferred<SessionSnapshot>()
+    const open = vi.fn().mockResolvedValueOnce(fresh).mockReturnValueOnce(pending.promise)
+    const cleared = { ...endpoint, models: [] }
+    Object.defineProperty(window, 'agentsDock', {
+      configurable: true,
+      value: {
+        timeline: { cached: vi.fn().mockResolvedValue(page), open, subscribe: vi.fn().mockResolvedValue(undefined) },
+        sessions: { list: vi.fn().mockResolvedValue([{ ...chat, codex_provider_catalog: cleared }]) },
+        native: { setBadge: vi.fn().mockResolvedValue(undefined) }
+      } as unknown as AgentsDockAPI
+    })
+    useAppStore.setState({
+      activeProfileId: 'local', profileGeneration: 1, switchingProfileId: null,
+      chatPanes: { primary: null, secondary: null }, focusedChatPane: 'primary', selectedSessionId: null,
+      sessions: [chat], snapshots: {}
+    })
+    if (source === 'prefetch') await useAppStore.getState().prefetchSession(id)
+    await useAppStore.getState().selectSession(id)
+    expect(useAppStore.getState().sessions[0].codex_provider_catalog).toEqual(cached)
+    expect(open).not.toHaveBeenCalled()
+    await useAppStore.getState().reloadSession(id)
+    expect(useAppStore.getState().sessions[0]).toEqual({ ...chat, codex_provider_catalog: updated })
+
+    const delayed = useAppStore.getState().reloadSession(id)
+    await vi.waitFor(() => expect(open).toHaveBeenCalledTimes(2))
+    await useAppStore.getState().refreshSessions(chat)
+    pending.resolve(fresh)
+    await delayed
+    expect(useAppStore.getState().sessions[0].codex_provider_catalog).toEqual(cleared)
+  })
+
   it('loads split panes independently when their requests resolve out of order', async () => {
     const cacheA = deferred<SessionSnapshot | null>()
     const cacheB = deferred<SessionSnapshot | null>()

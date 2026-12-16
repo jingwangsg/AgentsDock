@@ -67,13 +67,35 @@ body.canvas-resizing .canvas-pane iframe { pointer-events: none; }
 .canvas-pane-find button:hover:not(:disabled) { background: var(--interaction-hover); color: var(--text); }
 .canvas-pane-find button:disabled { opacity: .5; cursor: default; }
 
-.canvas-pane-feedback { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; padding: 8px 12px; border-top: 1px solid var(--border); background: var(--surface); }
-.canvas-pane-feedback textarea {
+.canvas-pane-feedback { max-height: 40vh; overflow: auto; padding: 8px 12px; border-top: 1px solid var(--border); background: var(--surface); }
+.canvas-pane-feedback, .canvas-comment-reply-box { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-3); }
+.canvas-pane-feedback textarea, .canvas-comment-reply-box textarea {
   min-height: 34px; max-height: 120px; resize: vertical; border-radius: var(--radius-control); padding: 6px 8px; font: inherit; font-size: var(--text-size-label);
   background: var(--field-surface); color: var(--field-text); border: 1px solid var(--field-border);
 }
-.canvas-pane-feedback small { grid-column: 1 / -1; color: var(--muted); font-size: var(--text-size-caption); }
-.canvas-pane-feedback .primary-button { align-self: end; }
+.canvas-pane-feedback small, .canvas-comment-reply-box small, .canvas-comment-model-info { color: var(--muted); font-size: var(--text-size-meta); overflow-wrap: anywhere; }
+.canvas-comment-error { color: var(--danger-text); font-size: var(--text-size-meta); overflow-wrap: anywhere; }
+.canvas-comment-submit { display: flex; align-items: center; justify-content: end; gap: var(--space-2); }
+.canvas-comment-submit button, .canvas-comment-file button, .canvas-comment-file svg { flex: none; }
+.canvas-comment-submit .quiet-button, .canvas-comment-submit .primary-button { min-height: var(--control-height-sm); padding: 0 var(--space-4); font-size: var(--text-size-label); }
+.canvas-comment-submit .icon-button:disabled { opacity: .5; }
+.canvas-comment-model {
+  flex: 1; min-width: 0; height: var(--control-height-sm); padding: 0 var(--space-3); border: 1px solid var(--field-border); border-radius: var(--radius-control);
+  background: var(--field-surface); color: var(--field-text); font-size: var(--text-size-label); text-overflow: ellipsis;
+}
+@container (max-width: 340px) {
+  .canvas-comment-submit { flex-wrap: wrap; }
+  .canvas-comment-model { flex-basis: 100%; }
+  .canvas-comment-attach { margin-right: auto; }
+}
+.canvas-comment-attachments { display: flex; flex-wrap: wrap; gap: var(--space-2); max-height: 13vh; overflow: auto; }
+.canvas-comment-file {
+  justify-self: start; display: inline-flex; align-items: center; min-width: 0; max-width: 100%; gap: var(--space-2); padding: 0 var(--space-3);
+  background: var(--surface-3); color: var(--text); border-radius: var(--radius-compact); font-size: var(--text-size-meta);
+}
+.canvas-comment-file > span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.canvas-comment-file > [role="status"] { display: flex; flex: none; color: var(--accent); }
+.canvas-comment-exchange > .canvas-comment-file { padding-block: var(--space-1); }
 
 /* Comment threads sit between the preview and the new-comment footer. */
 .canvas-pane { grid-template-rows: auto minmax(0, 1fr) auto auto auto; }
@@ -106,9 +128,6 @@ body.canvas-resizing .canvas-pane iframe { pointer-events: none; }
 .canvas-comment-status { margin: 0; color: var(--muted); font-size: var(--text-size-caption); }
 .canvas-comment-status.running { display: flex; align-items: center; gap: 6px; min-height: 22px; font-variant-numeric: tabular-nums; }
 .canvas-comment-thread header .canvas-comment-status { flex: none; }
-.canvas-comment-reply-box { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px; }
-.canvas-comment-reply-box textarea { min-height: 34px; max-height: 120px; resize: vertical; border-radius: var(--radius-control); padding: 6px 8px; font: inherit; font-size: var(--text-size-label); background: var(--field-surface); color: var(--field-text); border: 1px solid var(--field-border); }
-.canvas-comment-submit { display: flex; align-items: end; gap: 6px; }
 .canvas-comment-resolved-toggle { justify-self: start; padding: 2px 4px; border: 0; background: transparent; color: var(--muted); font: inherit; font-size: var(--text-size-caption); cursor: pointer; }
 
 /* Editable source: a bar with Save/Discard over the CodeMirror editor. */

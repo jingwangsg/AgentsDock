@@ -123,6 +123,13 @@ export class SessionMutationReconciler {
   /** Merge a full-session response without reviving fields from a stale read. */
   reconcileIncoming(current: Session, incoming: Session, read: SessionReadToken): Session {
     if (read.generation !== this.generation || current.id !== incoming.id) return current
+    // Session summaries omit model discovery. Only the same endpoint revision may retain the detail response.
+    const saved = current.codex_provider_catalog
+    const summary = incoming.codex_provider_catalog
+    if (current.codex_provider === 'custom' && incoming.codex_provider === 'custom' && saved?.models && summary?.configured
+      && summary.models === undefined && summary.base_url === saved.base_url && summary.credential_id === saved.credential_id) {
+      incoming = { ...incoming, codex_provider_catalog: { ...saved, ...summary } }
+    }
     const history = this.histories.get(current.id)
     if (!history) return mergeSession(current, incoming)
 
