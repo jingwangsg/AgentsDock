@@ -604,6 +604,39 @@ try {
     sessionsById.set('chat-3', sessionOf('chat-3', cursor))
   }
 
+  // Replaying one Markdown layout per paragraph blocks navigation even when
+  // there are no tool calls. A trailing tool must not hide the last unread text.
+  for (const run_id of ['paragraphs', 'mixed']) {
+    const socket = currentSocket()
+    const published: number[] = []
+    const unwatch = useAppStore.subscribe((state, previous) => {
+      if (state.snapshots['chat-3']?.events !== previous.snapshots['chat-3']?.events) published.push(currentChat().latestSeq!)
+    })
+    const paragraphs = Array.from({ length: 64 }, (_, i) => `progress ${i}`)
+    for (const text of paragraphs) {
+      socket.emitMessage({ ...eventOf('chat-3', ++cursor, text), run_id })
+      if (run_id === 'mixed') socket.emitMessage({ ...eventOf('chat-3', ++cursor), type: 'tool_finished', run_id })
+    }
+    await waitFor(() => currentChat().latestSeq === cursor, `${run_id} never reached the last event`)
+    unwatch()
+    assert.ok(published.length <= 2, `${run_id}: expected at most the first and last render, got ${published.length}`)
+    const received = currentChat().events.filter(ev => ev.run_id === run_id && ev.type === 'assistant_text')
+    assert.deepEqual(received.map(ev => ev.text), paragraphs)
+    const summary = useAppStore.getState().sessions.find(s => s.id === 'chat-3')!
+    assert.equal(summary.latest_agent_event_seq, received.at(-1)!.seq)
+    assert.equal(summary.latest_event_type, 'assistant_text')
+  }
+  const socket = currentSocket()
+  socket.emitMessage(eventOf('chat-3', ++cursor, 'first progress'))
+  socket.emitMessage(eventOf('chat-3', ++cursor, 'more progress'))
+  socket.emitMessage({ ...eventOf('chat-3', ++cursor, 'streaming'), delta: true })
+  assert.equal(currentChat().events.at(-1)?.text, 'streaming', 'native text deltas must remain immediate')
+  socket.emitMessage(eventOf('chat-3', ++cursor, 'last progress'))
+  socket.emitMessage({ ...eventOf('chat-3', ++cursor), type: 'turn_stopped' })
+  assert.equal(currentChat().events.at(-1)?.type, 'turn_stopped')
+  assert.equal(currentChat().events.at(-2)?.text, 'last progress')
+  assert.equal(useAppStore.getState().sessions.find(s => s.id === 'chat-3')?.latest_agent_event_seq, cursor - 1)
+
   // The rest of a much larger backlog is still on the wire. Get the
   // authoritative latest page without waiting to receive the missing packets.
   const slowSocket = currentSocket()

@@ -7150,7 +7150,7 @@ function applyLiveEvent(
   event: Event,
   set: (value: Partial<AppState> | ((state: AppState) => Partial<AppState>)) => void,
   get: () => AppState,
-  precedingTrace: Event[] = [],
+  preceding: Event[] = [],
 ): void {
   if (!connectionIsCurrent(scope)) return
   const sessionId = event.session_id
@@ -7171,9 +7171,15 @@ function applyLiveEvent(
   if (event.type === 'turn_started' || event.type === 'process_started' || terminalEvent || standaloneRunSessionId) {
     activeSessionRevision += 1
   }
+  // A tool or control can close a batch after its last visible reply. Keep
+  // the reply's unread marker and read receipt independent of that last packet.
+  let activity = isAgentActivityEvent(event) ? event : undefined
+  for (let i = preceding.length - 1; !activity && i >= 0; i--) {
+    if (preceding[i].type === 'assistant_text') activity = preceding[i]
+  }
+  const metadata = SESSION_METADATA_PASSIVE_EVENT_TYPES.has(event.type) ? activity : event
   set(state => {
     const snapshot = state.snapshots[sessionId]
-    const agentActivity = isAgentActivityEvent(event)
     let active = state.activeSessionIds
     if ((event.type === 'turn_started' || event.type === 'process_started') && !active.has(sessionId)) {
       active = new Set(active)
@@ -7188,17 +7194,16 @@ function applyLiveEvent(
       active = new Set(active)
       active.delete(standaloneRunSessionId)
     }
-    const updateSessionMetadata = !SESSION_METADATA_PASSIVE_EVENT_TYPES.has(event.type)
-    const updatedSessions = updateSessionMetadata
+    const updatedSessions = metadata
       ? state.sessions.map(session => session.id === sessionId ? {
           ...session,
-          latest_event_seq: Math.max(session.latest_event_seq ?? 0, event.seq),
-          latest_event_at: event.ts,
-          latest_event_type: event.type,
-          ...(agentActivity ? {
-            latest_agent_event_seq: Math.max(session.latest_agent_event_seq ?? 0, event.seq),
-            latest_agent_event_at: event.ts,
-            latest_agent_event_type: event.type,
+          latest_event_seq: Math.max(session.latest_event_seq ?? 0, metadata.seq),
+          latest_event_at: metadata.ts,
+          latest_event_type: metadata.type,
+          ...(activity ? {
+            latest_agent_event_seq: Math.max(session.latest_agent_event_seq ?? 0, activity.seq),
+            latest_agent_event_at: activity.ts,
+            latest_agent_event_type: activity.type,
           } : {}),
         } : session)
       : state.sessions
@@ -7208,7 +7213,7 @@ function applyLiveEvent(
     const sessions = event.type === 'gemini_goal_changed' && before?.backend === 'gemini' && event.seq > (before.latest_event_seq ?? 0)
       ? updatedSessions.map(session => session.id === sessionId ? { ...session, gemini_goal: event.goal ?? null } : session)
       : updatedSessions
-    const profiles = updateSessionMetadata
+    const profiles = metadata
       ? updateProfileRuntime(state.profiles, scope.profileId, { cachedUnreadCount: unreadCount(sessions) })
       : state.profiles
     const selectedSync = state.selectedSessionId === sessionId ? {
@@ -7219,7 +7224,7 @@ function applyLiveEvent(
       lastTimelineSyncAt: Date.now(),
     } : {}
     if (!snapshot) return { activeSessionIds: active, sessions, profiles, ...selectedSync }
-    const next = ingestSnapshot(snapshot, { events: [...precedingTrace, event] })
+    const next = ingestSnapshot(snapshot, { events: [...preceding, event] })
     const queuedRunStatus = queuedRunStatusForEvent(state.queuedRunStatus, sessionId, next.queuedTurns, event)
     // Queue, job and subagent bookkeeping update their own projections; an event that left the
     // snapshot untouched keeps its reference stable so long chats do not re-render.
@@ -7267,7 +7272,7 @@ function applyLiveEvent(
   if (
     NativeAppState.currentState === 'active'
     && get().selectedSessionId === sessionId
-    && isAgentActivityEvent(event)
+    && activity
   ) scheduleReadReceipt(scope, sessionId, get)
   // The chat on screen is the only one with a live stream; its turn ends
   // notify here while the app is in the background. Other chats notify from
@@ -7904,32 +7909,33 @@ function startSelectedStream(
   const noticeCanvasComments = () => set(state => ({
     canvasCommentNotices: { ...state.canvasCommentNotices, [sessionId]: (state.canvasCommentNotices[sessionId] ?? 0) + 1 },
   }))
-  let pendingTrace: Event[] = []
-  let traceTimer: ReturnType<typeof setTimeout> | null = null
-  let traceStartedAt = 0
-  let lastTraceAt = 0
+  let pending: Event[] = []
+  let batchTimer: ReturnType<typeof setTimeout> | null = null
+  let batchStartedAt = 0
+  let lastPacketAt = 0
+  let lastProgress: { seq: number; at: number } | null = null
   let requestedTail = false
-  const flushTrace = (following?: Event) => {
-    if (traceTimer) clearTimeout(traceTimer)
-    traceTimer = null
+  const flushBatch = (following?: Event) => {
+    if (batchTimer) clearTimeout(batchTimer)
+    batchTimer = null
     requestedTail = false
     const through = entry.reconciledThrough
-    const trace = through === null ? pendingTrace : pendingTrace.filter(ev => eventEndSeq(ev) > through)
-    pendingTrace = []
-    const last = following ?? trace.pop()
-    if (last && isLiveEntry()) applyLiveEvent(scope, last, set, get, trace)
+    const batch = through === null ? pending : pending.filter(ev => eventEndSeq(ev) > through)
+    pending = []
+    const last = following ?? batch.pop()
+    if (last && isLiveEntry()) applyLiveEvent(scope, last, set, get, batch)
   }
-  const settleTrace = () => {
-    traceTimer = null
+  const settleBatch = () => {
+    batchTimer = null
     const now = Date.now()
     // A dense network packet can take longer than a normal live update to
     // arrive. Don't mistake the gap between two packets for an idle stream.
-    const quiet = pendingTrace.length > PARALLEL_STREAM_MAX_KNOWN_LAG ? TRACE_BURST_QUIET_MS : TRACE_QUIET_MS
+    const quiet = pending.length > PARALLEL_STREAM_MAX_KNOWN_LAG ? TRACE_BURST_QUIET_MS : TRACE_QUIET_MS
     const catchingUp = entry.reconciling || syncInFlight?.replaying === entry
-    const deadline = traceStartedAt + (catchingUp ? TRACE_CATCHUP_MAX_WAIT_MS : TRACE_MAX_WAIT_MS)
-    const remaining = Math.min(lastTraceAt + quiet, deadline) - now
-    if (remaining <= 0) flushTrace()
-    else traceTimer = setTimeout(settleTrace, remaining)
+    const deadline = batchStartedAt + (catchingUp ? TRACE_CATCHUP_MAX_WAIT_MS : TRACE_MAX_WAIT_MS)
+    const remaining = Math.min(lastPacketAt + quiet, deadline) - now
+    if (remaining <= 0) flushBatch()
+    else batchTimer = setTimeout(settleBatch, remaining)
   }
   const stop = scope.client.stream(sessionId, after, {
     onEvent: event => {
@@ -7942,21 +7948,27 @@ function startSelectedStream(
         entry.bufferedDuringReconcile.push(event)
         return
       }
-      // Only passive trace rows can be deferred. A message, queue change,
-      // rewind or turn end publishes the preceding trace in the same commit.
-      if (!BATCHABLE_TRACE_TYPES.has(event.type) || SUBAGENT_TOOLS.has(event.tool?.name?.toLowerCase() ?? '')) {
+      // Replayed progress paragraphs can interleave with tools. Rebuilding
+      // Markdown per paragraph stalls the same queue as Back. A standalone
+      // first message, native deltas and controls still publish immediately.
+      const now = Date.now()
+      const progress = event.type === 'assistant_text' && !event.delta && !entry.reconciling
+      const batchProgress = progress && (pending.length > PARALLEL_STREAM_MAX_KNOWN_LAG
+        || (lastProgress && lastProgress.seq > (entry.reconciledThrough ?? 0) && now - lastProgress.at < TRACE_BURST_QUIET_MS))
+      if (progress) lastProgress = { seq: eventEndSeq(event), at: now }
+      if ((!batchProgress && !BATCHABLE_TRACE_TYPES.has(event.type)) || SUBAGENT_TOOLS.has(event.tool?.name?.toLowerCase() ?? '')) {
         if (entry.reconciling) entry.reconcileAppliedCount += 1
-        return flushTrace(event)
+        return flushBatch(event)
       }
-      pendingTrace.push(event)
-      lastTraceAt = Date.now()
-      if (!traceTimer) {
-        traceStartedAt = lastTraceAt
-        traceTimer = setTimeout(settleTrace, TRACE_QUIET_MS)
+      pending.push(event)
+      lastPacketAt = now
+      if (!batchTimer) {
+        batchStartedAt = now
+        batchTimer = setTimeout(settleBatch, TRACE_QUIET_MS)
       }
-      const overflow = pendingTrace.length >= LIVE_TIMELINE_EVENT_LIMIT * 2
-      if (overflow) pendingTrace = boundLiveTimelineEvents(pendingTrace)
-      const sustained = pendingTrace.length > PARALLEL_STREAM_MAX_KNOWN_LAG && lastTraceAt - traceStartedAt >= TRACE_BURST_QUIET_MS / 2
+      const overflow = pending.length >= LIVE_TIMELINE_EVENT_LIMIT * 2
+      if (overflow) pending = boundLiveTimelineEvents(pending)
+      const sustained = pending.length > PARALLEL_STREAM_MAX_KNOWN_LAG && now - batchStartedAt >= TRACE_BURST_QUIET_MS / 2
       if ((overflow || sustained) && !requestedTail && isSelectedEntry()) {
         requestedTail = true
         void get().syncSelectedSession('backlog')
@@ -7976,7 +7988,7 @@ function startSelectedStream(
     onState: (connected, detail) => {
       if (!isLiveEntry()) return
       // The transport retries after the last received sequence, not the last paint.
-      if (!connected && pendingTrace.length) flushTrace()
+      if (!connected && pending.length) flushBatch()
       entry.connected = connected
       if (isParkedEntry()) {
         if (connected) return
@@ -8096,7 +8108,7 @@ function startSelectedStream(
   // If synchronous callbacks closed or superseded this entry before `stream()` returned, stop it immediately.
   if (selectedStream === entry || warmTimelineStreams.get(sessionId) === entry) {
     entry.stop = () => {
-      if (traceTimer) clearTimeout(traceTimer)
+      if (batchTimer) clearTimeout(batchTimer)
       stop()
     }
   } else {
