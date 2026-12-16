@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import type { CanvasCommentThread, Session } from '@shared/types'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { CanvasPane } from './CanvasPane'
@@ -259,6 +259,7 @@ describe('CanvasPane comments and source editing', () => {
   afterEach(() => {
     fixture.state.health = null
     fixture.state.drafts = {}
+    fixture.state.profileGeneration = 1
   })
 
   async function renderWith(canvas: Record<string, ReturnType<typeof vi.fn>>) {
@@ -271,7 +272,7 @@ describe('CanvasPane comments and source editing', () => {
       ...canvas
     }
     vi.stubGlobal('agentsDock', { canvas: api })
-    renderCanvas()
+    const { rerender } = renderCanvas()
     const iframe = (await screen.findByTitle('Canvas report')) as HTMLIFrameElement
     const post = vi.fn()
     Object.defineProperty(iframe, 'contentWindow', { configurable: true, value: { postMessage: post } })
@@ -280,7 +281,7 @@ describe('CanvasPane comments and source editing', () => {
       Object.defineProperty(event, 'source', { value: iframe.contentWindow })
       window.dispatchEvent(event)
     }
-    return { api, post, reply }
+    return { api, post, reply, rerender }
   }
 
   it('asks about a picked element as a stored thread, pins it, and drops the pin once resolved', async () => {
@@ -316,6 +317,164 @@ describe('CanvasPane comments and source editing', () => {
     reply({ kind: 'comment-open', id: 'cmt_1' })
     fireEvent.click(await screen.findByTitle('Show the element'))
     expect(post).toHaveBeenLastCalledWith({ source: 'agentsdock-canvas-host', call: 'focus-comment', args: ['cmt_1'] }, '*')
+  })
+
+  it('shows the heading as text in the selection, pin and thread without changing the h2 anchor', async () => {
+    const anchor = { canvas_id: null, tag: 'h2', text: 'Measurements', html: '<h2>Measurements</h2>' }
+    const { api, post, reply } = await renderWith({ comment: vi.fn().mockResolvedValue({ thread: { ...thread(), anchor } }) })
+    reply({ kind: 'selection', elements: [{ ...anchor, id: null }], complete: true })
+    const input = await screen.findByPlaceholderText('Ask about this element, or describe a change…')
+    expect(input.closest('.canvas-pane-feedback')).not.toHaveTextContent('<h2>')
+    expect(screen.getByText('Measurements')).toBeInTheDocument()
+    fireEvent.change(input, { target: { value: 'Change this heading' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
+    const header = await screen.findByTitle('Show the element')
+    expect(header).toHaveTextContent('Measurements')
+    expect(header).not.toHaveTextContent('<h2>')
+    expect(api.comment).toHaveBeenCalledWith('chat-1', 'report', anchor, expect.objectContaining({ mode: 'edit', side_chat: true }))
+    expect(post).toHaveBeenLastCalledWith(expect.objectContaining({ call: 'set-comments', args: [
+      [expect.objectContaining({ label: 'Measurements', tag: 'h2', text: 'Measurements' })], 'cmt_1'] }), '*')
+  })
+
+  it('shows the latest action, expands earlier steps and tool output, and retains them with the answer', async () => {
+    const step = { id: 'tool-1', kind: 'tool', title: 'Read /folder/with spaces/report/sample.txt', status: 'running' }
+    const earlier = { id: 'text-1', kind: 'message', title: 'Checking the report', status: 'completed' }
+    const current = (status: string, steps: object[]) => ({ ...thread(), messages: [
+      { ...thread().messages[0], turn: null, reply: { status, steps, text: status === 'done' ? 'Sample **verified**.' : undefined } }
+    ] })
+    const other = { ...current('running', [{ ...step, title: 'Unrelated tool' }]), id: 'cmt_other' }
+    const comments = vi.fn().mockResolvedValue({ threads: [current('running', [earlier, step]), other] })
+    const { api, reply } = await renderWith({ comments })
+    reply({ kind: 'comment-open', id: 'cmt_1' })
+    const summary = await screen.findByText('Steps (2)')
+    const steps = summary.closest('details')!
+    expect(steps.open).toBe(false)
+    expect(steps.querySelector('summary')).toHaveTextContent('Read sample.txt')
+    expect(screen.queryByText('Unrelated tool')).toBeNull()
+    fireEvent.click(summary)
+    expect(steps.open).toBe(true)
+    expect(steps.querySelector('ol')).toHaveTextContent('Checking the report')
+    expect(steps.querySelector('ol')).toHaveTextContent(step.title)
+    const input = screen.getByPlaceholderText('Reply…')
+    fireEvent.change(input, { target: { value: 'my draft' } })
+    const changed = () => window.dispatchEvent(new CustomEvent('agentsdock:canvases-changed', { detail: { sessionId: 'chat-1', commentsOnly: true } }))
+    const finished = { ...step, status: 'completed', output: 'Output from the tool' }
+    const next = { ...step, id: 'tool-2', title: 'Check result' }
+    comments.mockResolvedValue({ threads: [current('running', [earlier, finished, next]), other] })
+    changed()
+    await waitFor(() => expect(steps.querySelector('summary')).toHaveTextContent('Check result'))
+    expect(steps.open).toBe(true)
+    expect(steps.querySelectorAll('li')).toHaveLength(3)
+    const output = steps.querySelector<HTMLDetailsElement>('li details')!
+    expect(output.open).toBe(false)
+    fireEvent.click(output.querySelector('summary')!)
+    expect(output).toHaveTextContent('Output from the tool')
+    expect(input).toHaveValue('my draft')
+    expect(api.list).toHaveBeenCalledTimes(1)
+    fireEvent.click(steps.querySelector('summary')!)
+    comments.mockResolvedValue({ threads: [current('done', [earlier, finished, { ...next, status: 'completed' }]), other] })
+    changed()
+    expect(await screen.findByText('verified')).toBeInTheDocument()
+    expect(steps.open).toBe(false)
+    expect(steps.querySelector('summary')).toHaveTextContent('Steps (3)')
+    expect(steps.querySelector('summary')).not.toHaveTextContent('Check result')
+    fireEvent.click(steps.querySelector('summary')!)
+    expect(steps.querySelector('ol')).toHaveTextContent('Output from the tool')
+    expect(steps.querySelector('.spin')).toBeNull()
+  })
+
+  it('keeps the newer pushed answer when an earlier create acknowledgement arrives last', async () => {
+    let acknowledge!: (value: unknown) => void
+    const created = new Promise(resolve => { acknowledge = resolve })
+    const { api, reply } = await renderWith({ comment: vi.fn(() => created) })
+    reply({ kind: 'selection', elements: [element], complete: true })
+    fireEvent.change(await screen.findByPlaceholderText('Ask about this element, or describe a change…'), { target: { value: 'why so high?' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Ask' }))
+    const done = { ...thread(), messages: [{ ...thread().messages[0], reply: { status: 'done', text: 'Fast answer' } }] }
+    api.comments.mockResolvedValue({ threads: [done] })
+    window.dispatchEvent(new CustomEvent('agentsdock:canvases-changed', { detail: { sessionId: 'chat-1', commentsOnly: true } }))
+    await waitFor(() => expect(document.querySelector('.canvas-pane-comment-count')).toHaveTextContent('1'))
+    acknowledge({ thread: thread() })
+    expect(await screen.findByText('Fast answer')).toBeInTheDocument()
+    expect(screen.getAllByRole('article')).toHaveLength(1)
+    expect(screen.queryByText('Waiting for the agent…')).toBeNull()
+  })
+
+  it('checks an Edit that finished before the first read returned', async () => {
+    let sendOld!: (snapshot: unknown) => void
+    const edit = { ...thread().messages[0], mode: 'edit', turn: null, created_at: new Date(Date.now() - 5000).toISOString() }
+    const done = { ...thread(), messages: [{ ...edit, reply: { status: 'done', text: 'Changed' } }] }
+    const comments = vi.fn().mockImplementationOnce(() => new Promise(resolve => { sendOld = resolve })).mockResolvedValue({ threads: [done] })
+    const { api, reply } = await renderWith({ comments, comment: vi.fn().mockResolvedValue({
+      thread: { ...thread(), messages: [{ ...edit, reply: { status: 'running' } }] }
+    }) })
+    reply({ kind: 'selection', elements: [element], complete: true })
+    fireEvent.change(await screen.findByPlaceholderText('Ask about this element, or describe a change…'), { target: { value: 'Edit' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
+    expect((await screen.findByText(/^Working for \d+s$/)).querySelector('.spin')).toBeInTheDocument()
+    api.list.mockResolvedValue({ canvases: [{ name: 'report', revision: 2 }] })
+    await act(async () => sendOld({ threads: [] }))
+    expect(await screen.findByText('Changed')).toBeInTheDocument()
+    await waitFor(() => expect(api.get).toHaveBeenCalledTimes(2))
+  })
+
+  it('drops late comment activity after reconnecting to another profile with the same chat and Canvas names', async () => {
+    let sendOld!: (snapshot: unknown) => void
+    const comments = vi.fn().mockResolvedValueOnce({ threads: [thread()] })
+      .mockImplementationOnce(() => new Promise(resolve => { sendOld = resolve })).mockResolvedValue({ threads: [] })
+    const { reply, rerender } = await renderWith({ comments })
+    reply({ kind: 'comment-open', id: 'cmt_1' })
+    await screen.findByTitle('Show the element')
+    window.dispatchEvent(new CustomEvent('agentsdock:canvases-changed', { detail: { sessionId: 'chat-1', commentsOnly: true } }))
+    await waitFor(() => expect(comments).toHaveBeenCalledTimes(2))
+    fixture.state.profileGeneration++
+    rerender(<CanvasPane session={session} target={target} onClose={() => {}} />)
+    await waitFor(() => expect(comments).toHaveBeenCalledTimes(3))
+    await act(async () => sendOld({ threads: [thread()] }))
+    expect(screen.queryByTitle('Show the element')).toBeNull()
+  })
+
+  it('coalesces comment notices and checks the revision when an Edit ends, even on interruption', async () => {
+    const job = (status: string) => ({ ...thread(), messages: [{
+      ...thread().messages[0], mode: 'edit', turn: null,
+      reply: { status, steps: [{ id: 'tool', kind: 'file_change', title: 'report.canvas.tsx', status: 'running' }] }
+    }] })
+    const comments = vi.fn().mockResolvedValue({ threads: [job('running')] })
+    const { api, reply } = await renderWith({ comments })
+    reply({ kind: 'comment-open', id: 'cmt_1' })
+    await screen.findByText('Steps (1)')
+    comments.mockResolvedValue({ threads: [job('stopped')] })
+    api.list.mockResolvedValue({ canvases: [{ name: 'report', revision: 2 }] })
+    for (let i = 0; i < 5; i++) {
+      window.dispatchEvent(new CustomEvent('agentsdock:canvases-changed', { detail: { sessionId: 'chat-1', commentsOnly: true } }))
+    }
+    expect(await screen.findByText('Stopped')).toBeInTheDocument()
+    expect(comments).toHaveBeenCalledTimes(2)
+    await waitFor(() => expect(api.get).toHaveBeenCalledTimes(2))
+    const steps = screen.getByText('Steps (1)').closest('details')!
+    expect(steps.querySelector('.spin')).toBeNull()
+    fireEvent.click(steps.querySelector('summary')!)
+    expect(steps).toHaveTextContent('report.canvas.tsx')
+  })
+
+  it('reveals a follow-up at the bottom of a long thread once, not on every tool update', async () => {
+    const prior = { ...thread().messages[0], reply: { status: 'done', text: 'First answer. '.repeat(80) } }
+    const latest = { ...prior, id: 'msg_2', body: 'What next?', created_at: new Date().toISOString(), reply: { status: 'running' } }
+    const comments = vi.fn().mockResolvedValue({ threads: [{ ...thread(), messages: [prior] }] })
+    const { reply } = await renderWith({ comments, reply: vi.fn().mockResolvedValue({ thread: { ...thread(), messages: [prior, latest] } }) })
+    reply({ kind: 'comment-open', id: 'cmt_1' })
+    const input = await screen.findByPlaceholderText('Reply…')
+    const reveal = vi.fn()
+    Object.defineProperty(input.closest('.canvas-comment-reply-box')!, 'scrollIntoView', { value: reveal })
+    fireEvent.change(input, { target: { value: latest.body } })
+    fireEvent.click(screen.getByRole('button', { name: 'Ask' }))
+    await screen.findByText(latest.body)
+    expect(reveal).toHaveBeenCalledTimes(1)
+    const steps = [{ id: 'tool', kind: 'tool', title: 'Read data', status: 'running' }]
+    comments.mockResolvedValue({ threads: [{ ...thread(), messages: [prior, { ...latest, reply: { status: 'running', steps } }] }] })
+    window.dispatchEvent(new CustomEvent('agentsdock:canvases-changed', { detail: { sessionId: 'chat-1', commentsOnly: true } }))
+    await screen.findByText('Steps (1)')
+    expect(reveal).toHaveBeenCalledTimes(1)
   })
 
   it('shows the messages of the active thread only: another thread is its header line, which says that a reply is pending', async () => {

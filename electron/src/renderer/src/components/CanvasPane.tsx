@@ -9,6 +9,7 @@ import {
   type PointerEvent as ReactPointerEvent,
   useCallback,
   useEffect,
+  useEffectEvent,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -227,48 +228,78 @@ export function CanvasPane({ session, target, onClose }: { session: Session; tar
     return () => { wanted = false }
   }, [checking, error, load, name, record, session.id, view])
 
-  const loadComments = useCallback(async () => {
-    if (!commentsAvailable) return
-    try {
-      setThreads((await window.agentsDock.canvas.comments(session.id, name)).threads)
-    } catch (caught) {
-      setCommentError(errorText(caught))
-    }
-  }, [commentsAvailable, name, session.id])
+  const commentScope = useRef({ writes: 0 })
+  const checkRevision = useEffectEvent(async () => {
+    const scope = commentScope.current
+    const current = await window.agentsDock.canvas.list(session.id)
+      .then(list => list.canvases.find(canvas => canvas.name === name) ?? null)
+      .catch(() => undefined)
+    if (scope !== commentScope.current) return
+    if (current === null) onClose()
+    // A failed check is retried even when the revision matches. Don't reload the page from a stale cache.
+    else if (current === undefined || current.revision !== recordLive.current?.revision || error) void load()
+  })
   useEffect(() => {
+    const scope = commentScope.current
     setThreads([])
     setActiveThread(null)
     setLocated(null)
-    void loadComments()
-  }, [loadComments])
+    setCommentError(null)
+    setCommentBusy(false)
+    let finishedEdits = new Set<string>()
+    let initial = true
+    let reading = false
+    let pending = false
+    let timer: number | undefined
+    // Coalesce bursts of steps and keep one read in flight. A notice during that read needs one more snapshot.
+    const refresh = async () => {
+      if (!commentsAvailable) return
+      if (reading) { pending = true; return }
+      reading = true
+      const writes = scope.writes
+      try {
+        const { threads } = await window.agentsDock.canvas.comments(session.id, name)
+        if (scope !== commentScope.current) return
+        if (writes !== scope.writes) { pending = true; return }
+        setThreads(threads)
+        const ended = threads.flatMap(thread => thread.messages.filter(message => message.mode === 'edit'
+          && message.reply && !['running', 'queued'].includes(message.reply.status)).map(message => message.id))
+        if (!initial && ended.some(id => !finishedEdits.has(id))) void checkRevision()
+        finishedEdits = new Set(ended)
+      } catch (caught) {
+        if (scope === commentScope.current) setCommentError(errorText(caught))
+      } finally {
+        initial = false
+        reading = false
+        if (pending && scope === commentScope.current) { pending = false; void refresh() }
+      }
+    }
+    const changed = (event: Event) => {
+      const detail = (event as CustomEvent<{ sessionId?: string; commentsOnly?: boolean }>).detail
+      if (detail?.sessionId !== session.id) return
+      // A quick edit can already be in the first response if a notification overtakes it.
+      initial = false
+      if (!detail.commentsOnly) {
+        void checkRevision()
+        void refresh()
+      } else {
+        timer ??= window.setTimeout(() => { timer = undefined; void refresh() }, 100)
+      }
+    }
+    void refresh()
+    window.addEventListener('agentsdock:canvases-changed', changed)
+    return () => {
+      commentScope.current = { writes: 0 }
+      window.clearTimeout(timer)
+      window.removeEventListener('agentsdock:canvases-changed', changed)
+    }
+  }, [commentsAvailable, name, profileGeneration, profileId, session.id])
 
   // Pins for the open threads, numbered like the list; resent whenever the page (re)loads.
   const pins = useMemo(() => threads.flatMap((thread, index) => thread.status === 'open' ? [{
     id: thread.id, number: index + 1, canvasId: thread.anchor.canvas_id, tag: thread.anchor.tag, text: thread.anchor.text, label: canvasAnchorLabel(thread.anchor)
   }] : []), [threads])
   const pinsLive = useRef({ pins, active: activeThread })
-  pinsLive.current = { pins, active: activeThread }
-
-  // Turns and rewinds can change the canvases: re-list, reload when the open one has a new
-  // revision (an agent edit, a comment's Edit), leave when it is gone, and refresh the threads.
-  useEffect(() => {
-    const changed = (event: Event) => {
-      if ((event as CustomEvent<{ sessionId?: string }>).detail?.sessionId !== session.id) return
-      void loadComments()
-      void window.agentsDock.canvas.list(session.id)
-        .then(list => list.canvases.find(canvas => canvas.name === name) ?? null)
-        // Unknown → keep the pane; load() surfaces the error itself.
-        .catch(() => undefined)
-        .then(current => {
-          if (current === null) onClose()
-          // load(), not a new reloadToken: that would reload the page at once from the outdated cached copy.
-          // After a failed check the same revision is checked again.
-          else if (current === undefined || current.revision !== recordLive.current?.revision || error) void load()
-        })
-    }
-    window.addEventListener('agentsdock:canvases-changed', changed)
-    return () => window.removeEventListener('agentsdock:canvases-changed', changed)
-  }, [error, load, loadComments, name, onClose, session.id])
 
   // Flush when the pane switches canvases and when it unmounts, so the last reported change is not dropped.
   useEffect(() => () => { void flushSave() }, [flushSave, name])
@@ -360,7 +391,14 @@ export function CanvasPane({ session, target, onClose }: { session: Session; tar
     return () => window.removeEventListener('message', onMessage)
   }, [flushSave, handleAction, name, postToPage, runFind, session.id])
 
-  useEffect(() => { postToPage('set-comments', [pins, activeThread]) }, [activeThread, pins, postToPage])
+  useEffect(() => {
+    const previous = pinsLive.current
+    // An existing thread's anchor is immutable. Tool updates must not make the page locate every pin again.
+    if (previous.active === activeThread && pins.length === previous.pins.length
+      && pins.every((pin, i) => pin.id === previous.pins[i].id && pin.number === previous.pins[i].number)) return
+    pinsLive.current = { pins, active: activeThread }
+    postToPage('set-comments', [pins, activeThread])
+  }, [activeThread, pins, postToPage])
 
   // Follow the app's light/dark and color theme switches inside the frame.
   useEffect(() => {
@@ -406,6 +444,22 @@ export function CanvasPane({ session, target, onClose }: { session: Session; tar
     side_chat: true as const
   })
 
+  // An acknowledgement invalidates older reads, but belongs only to the original profile, chat and Canvas.
+  const writeComment = async <T,>(request: Promise<T>, apply: (result: T) => void): Promise<boolean> => {
+    const scope = commentScope.current
+    setCommentError(null)
+    try {
+      const result = await request
+      if (scope !== commentScope.current) return false
+      scope.writes++
+      apply(result)
+      return true
+    } catch (caught) {
+      if (scope === commentScope.current) setCommentError(errorText(caught))
+      return false
+    }
+  }
+
   /** Ask answers in the thread and leaves the canvas alone; Edit asks the agent to change it. */
   const submitComment = async (mode: CanvasCommentMode) => {
     if (!record || !selection?.length || !feedback.trim()) return
@@ -421,42 +475,35 @@ export function CanvasPane({ session, target, onClose }: { session: Session; tar
       return
     }
     const element = selection[0]
+    const scope = commentScope.current
     setCommentBusy(true)
-    setCommentError(null)
-    try {
-      const { thread } = await window.agentsDock.canvas.comment(session.id, name, {
-        canvas_id: element.id, tag: element.tag, text: element.text.slice(0, 400), html: element.html.slice(0, 2000)
-      }, commentInput(mode, body))
-      setThreads(current => [...current, thread])
+    await writeComment(window.agentsDock.canvas.comment(session.id, name, {
+      canvas_id: element.id, tag: element.tag, text: element.text.slice(0, 400), html: element.html.slice(0, 2000)
+    }, commentInput(mode, body)), ({ thread }) => {
+      // The socket notification can arrive before the POST acknowledges this same message.
+      setThreads(current => current.some(item => item.id === thread.id) ? current : [...current, thread])
       setActiveThread(thread.id)
       setCommentsOpen(true)
       clearComposer()
-    } catch (caught) {
-      setCommentError(errorText(caught))
-    } finally {
-      setCommentBusy(false)
-    }
+    })
+    if (scope === commentScope.current) setCommentBusy(false)
   }
 
-  const replaceThread = (thread: CanvasCommentThread) => setThreads(current => current.map(item => item.id === thread.id ? thread : item))
-  const replyToThread = async (thread: CanvasCommentThread, mode: CanvasCommentMode, body: string): Promise<boolean> => {
-    setCommentError(null)
-    try {
-      replaceThread((await window.agentsDock.canvas.reply(session.id, name, thread.id, commentInput(mode, body))).thread)
-      return true
-    } catch (caught) {
-      setCommentError(errorText(caught))
-      return false
-    }
-  }
+  const replyToThread = (thread: CanvasCommentThread, mode: CanvasCommentMode, body: string) =>
+    writeComment(window.agentsDock.canvas.reply(session.id, name, thread.id, commentInput(mode, body)), ({ thread: updated }) => {
+      const last = updated.messages.at(-1)
+      setThreads(current => current.map(item => item.id === thread.id && !item.messages.some(m => m.id === last?.id) ? updated : item))
+    })
   const setThreadStatus = (thread: CanvasCommentThread, status: CanvasCommentThread['status']) => {
-    void window.agentsDock.canvas.setCommentStatus(session.id, name, thread.id, status)
-      .then(result => replaceThread(result.thread), caught => setCommentError(errorText(caught)))
+    void writeComment(window.agentsDock.canvas.setCommentStatus(session.id, name, thread.id, status), () => {
+      setThreads(current => current.map(item => item.id === thread.id ? { ...item, status } : item))
+    })
   }
   const deleteThread = (thread: CanvasCommentThread) => {
     if (!window.confirm(t('canvas.deleteCommentConfirm'))) return
-    void window.agentsDock.canvas.deleteComment(session.id, name, thread.id)
-      .then(() => setThreads(current => current.filter(item => item.id !== thread.id)), caught => setCommentError(errorText(caught)))
+    void writeComment(window.agentsDock.canvas.deleteComment(session.id, name, thread.id), () => {
+      setThreads(current => current.filter(item => item.id !== thread.id))
+    })
   }
   const activateThread = (id: string) => {
     setActiveThread(id)

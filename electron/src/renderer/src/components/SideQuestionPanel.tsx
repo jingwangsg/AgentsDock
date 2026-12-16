@@ -398,10 +398,7 @@ export function SideQuestionPanel({ session, scope, controller, active = true, f
             </div>}
           </div>
         </div>
-        {exchange.steps?.length ? exchange.state === 'pending'
-          ? <ol className="side-chat-steps">{exchange.steps.map(step => sideChatStep(step, true))}</ol>
-          : <details className="side-chat-steps"><summary>{t('sideChat.steps', { count: exchange.steps.length })}</summary>
-            <ol>{exchange.steps.map(step => sideChatStep(step, false))}</ol></details> : null}
+        <SideChatSteps steps={exchange.steps} live={exchange.state === 'pending'} />
         {exchange.answer && <div
           className={`side-chat-assistant${isSelecting && assistantSelectable ? ' selectable' : ''}${assistantSelected ? ' selected' : ''}`}
           onClick={isSelecting && assistantSelectable ? event => {
@@ -533,7 +530,27 @@ export function SideQuestionPanel({ session, scope, controller, active = true, f
 
 const STEP_ICONS = { command: Terminal, file_change: FilePen, tool: Wrench, web_search: Globe, message: MessageSquare }
 
-/** A Codex side answer's tool call or interim message; a command with output expands to show it. */
+export function SideChatSteps({ steps, live, compact }: { steps?: SideChatStep[]; live: boolean; compact?: boolean }) {
+  if (!steps?.length) return null
+  const rows = steps.map(step => sideChatStep(step, live))
+  if (live && !compact) return <ol className="side-chat-steps">{rows}</ol>
+  const latest = live && (steps.findLast(step => step.status === 'running') ?? steps.at(-1))
+  // In a narrow pane the directory prefix alone can fill the row. Keep full paths in the tooltip and list.
+  const label = latest && (latest.kind === 'tool' || latest.kind === 'file_change'
+    ? latest.title.replace(/(^|\s)(?:[a-z]:)?[/\\].*[/\\]/i, '$1')
+    : latest.title.split('\n', 1)[0])
+  return <details className="side-chat-steps">
+    <summary>
+      <span>{t('sideChat.steps', { count: steps.length })}</span>
+      {latest && <span className="side-chat-latest" aria-live="polite">
+        <LoaderCircle className="spin" size={12} />
+        <span title={latest.title}>{label}</span>
+      </span>}
+    </summary>
+    <ol>{rows}</ol>
+  </details>
+}
+
 function sideChatStep(step: SideChatStep, live: boolean) {
   const Icon = STEP_ICONS[step.kind] ?? Wrench
   const row = <>

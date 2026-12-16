@@ -1,8 +1,9 @@
 //! Agent Canvas API (`E-01`): per-session `.canvas.tsx` storage, in-process Oxc TSX compilation
 //! (with optional Node/`tsc` strict typechecking) and content-hash caching, optimistic source
-//! editing, 4 MiB UI state, comment threads with side-chat trigger hook, turn-rewind snapshotting,
+//! editing, 4 MiB UI state, comment threads with native side-chat activity, turn-rewind snapshotting,
 //! and bundled runtime asset serving.
 
+use crate::side_chat::{carrier_descriptor_for_session, upsert_step, SideChatDispatch, SideChatService, SideChatTarget, SIDE_CHAT_TIMEOUT_SECS};
 use crate::store::ServerStore;
 use crate::surfaces_folders::{check_auth, default_state_dir, json_error, load_all_events_asc, sanitize_segment};
 use axum::{
@@ -32,8 +33,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::sync::{broadcast, Mutex as AsyncMutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::{broadcast, watch, Mutex as AsyncMutex};
+use tokio::task::AbortHandle;
 use uuid::Uuid;
 
 pub const CANVAS_SUFFIX: &str = ".canvas.tsx";
@@ -110,22 +112,39 @@ pub struct CanvasRestoreReport { pub restored: Vec<String>, pub removed: Vec<Str
 
 pub type SideChatCommentHook = Arc<dyn Fn(&str, &str, &str, &str) -> Result<Value, (StatusCode, String)> + Send + Sync>;
 
+#[derive(Default)]
+struct CommentRuns {
+    active: HashMap<String, (String, AbortHandle)>,
+    // Only editors wait for one another. Never hold the comments file lock across a provider call.
+    edits: Arc<AsyncMutex<()>>,
+}
+
 pub struct CanvasService {
     pub store: Arc<ServerStore>, pub state_dir: PathBuf, pub runtime_dir: Option<PathBuf>,
-    comment_locks: Mutex<HashMap<PathBuf, Arc<AsyncMutex<()>>>>,
+    side_chats: Arc<SideChatService>,
+    comment_locks: Mutex<HashMap<PathBuf, Arc<AsyncMutex<CommentRuns>>>>,
     broadcast_tx: broadcast::Sender<Value>, side_chat_hook: Mutex<Option<SideChatCommentHook>>,
 }
 
 impl CanvasService {
     pub fn new(store: Arc<ServerStore>, state_dir: PathBuf, runtime_dir: Option<PathBuf>) -> Self {
+        let side_chats = Arc::new(SideChatService::from_store(store).expect("open side chat store"));
+        Self::with_side_chats(side_chats, state_dir, runtime_dir)
+    }
+    fn with_side_chats(side_chats: Arc<SideChatService>, state_dir: PathBuf, runtime_dir: Option<PathBuf>) -> Self {
         let (broadcast_tx, _) = broadcast::channel(256);
-        Self { store, state_dir, runtime_dir, comment_locks: Mutex::new(HashMap::new()), broadcast_tx, side_chat_hook: Mutex::new(None) }
+        Self { store: side_chats.store.clone(), side_chats, state_dir, runtime_dir, comment_locks: Mutex::new(HashMap::new()), broadcast_tx, side_chat_hook: Mutex::new(None) }
     }
     pub fn from_store(store: Arc<ServerStore>) -> Self { let d = default_state_dir(&store); Self::new(store, d, discover_runtime_dir()) }
     pub fn subscribe(&self) -> broadcast::Receiver<Value> { self.broadcast_tx.subscribe() }
     pub fn set_side_chat_hook(&self, hook: Option<SideChatCommentHook>) { *self.side_chat_hook.lock() = hook; }
-    fn emit_comments_updated(&self, session_id: &str) { let _ = self.broadcast_tx.send(json!({ "type": "canvas_comments_updated", "session_id": session_id })); }
-    fn comment_lock(&self, path: &Path) -> Arc<AsyncMutex<()>> { self.comment_locks.lock().entry(path.to_path_buf()).or_insert_with(|| Arc::new(AsyncMutex::new(()))).clone() }
+    fn emit_comments_updated(&self, session_id: &str) {
+        let _ = self.broadcast_tx.send(json!({ "type": "canvas_comments_updated", "session_id": session_id }));
+        self.store.broadcast_ephemeral_event(session_id, agentsdock_proto::Event {
+            event_type: "canvas_comments_updated".into(), ..Default::default()
+        });
+    }
+    fn comment_lock(&self, path: &Path) -> Arc<AsyncMutex<CommentRuns>> { self.comment_locks.lock().entry(path.to_path_buf()).or_default().clone() }
     fn auth_session_dir(&self, headers: &HeaderMap, session_id: &str) -> Result<PathBuf, Response> {
         check_auth(&self.store, headers)?;
         match self.store.get_session(session_id) {
@@ -947,10 +966,32 @@ fn read_comments_sync(path: &Path) -> Vec<Value> {
 }
 
 fn write_comments_sync(path: &Path, threads: &[Value]) -> Result<(), (StatusCode, String)> {
-    let payload = serde_json::to_string_pretty(&json!({ "threads": threads }))
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    if payload.len() > MAX_COMMENTS_BYTES { return Err((StatusCode::PAYLOAD_TOO_LARGE, "Canvas comments are larger than 4 MiB".into())); }
-    atomic_replace(&sidecar_path(path, "", COMMENTS_SUFFIX), format!("{payload}\n").as_bytes())
+    let encode = |v: &Value| serde_json::to_vec_pretty(v).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+    let mut doc = json!({ "threads": threads });
+    let mut payload = encode(&doc)?;
+    if payload.len() >= MAX_COMMENTS_BYTES {
+        // Retire optional activity before it can crowd out an answer. Keep live steps last.
+        let mut excess = payload.len() + 1 - MAX_COMMENTS_BYTES;
+        let mut replies: Vec<_> = doc["threads"].as_array_mut().unwrap().iter_mut()
+            .filter_map(|t| t.get_mut("messages")?.as_array_mut()).flatten()
+            .filter_map(|m| m.get_mut("reply")?.as_object_mut())
+            .filter(|r| r.contains_key("steps")).collect();
+        replies.sort_by_cached_key(|r| {
+            let end = r.get("finished_at").and_then(Value::as_str);
+            (end.is_none(), end.map(str::to_owned))
+        });
+        for reply in replies {
+            let bytes = encode(&reply.remove("steps").unwrap())?.len();
+            if bytes >= excess { break; }
+            excess -= bytes;
+        }
+        payload = encode(&doc)?;
+        if payload.len() >= MAX_COMMENTS_BYTES {
+            return Err((StatusCode::PAYLOAD_TOO_LARGE, "Canvas comments are larger than 4 MiB".into()));
+        }
+    }
+    payload.push(b'\n');
+    atomic_replace(&sidecar_path(path, "", COMMENTS_SUFFIX), &payload)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
@@ -1065,6 +1106,11 @@ fn resolve_turn_replies(threads: &mut [Value], store: &ServerStore, session_id: 
 
 pub fn router(store: Arc<ServerStore>) -> Router { router_with_state(Arc::new(CanvasService::from_store(store))) }
 
+pub(crate) fn router_with_side_chats(side_chats: Arc<SideChatService>) -> Router {
+    let state_dir = default_state_dir(&side_chats.store);
+    router_with_state(Arc::new(CanvasService::with_side_chats(side_chats, state_dir, discover_runtime_dir())))
+}
+
 pub fn router_with_state(state: Arc<CanvasService>) -> Router {
     Router::new()
         .route("/api/sessions/:id/canvases", get(list_canvases_handler))
@@ -1166,6 +1212,9 @@ async fn put_source_handler(State(svc): State<Arc<CanvasService>>, AxumPath((id,
 
 async fn delete_canvas_handler(State(svc): State<Arc<CanvasService>>, AxumPath((id, name)): AxumPath<(String, String)>, headers: HeaderMap) -> Response {
     let path = match svc.auth_canvas(&headers, &id, &name) { Ok(p) => p, Err(r) => return r };
+    let lock = svc.comment_lock(&path);
+    let mut runs = lock.lock().await;
+    for (_, (_, task)) in runs.active.drain() { task.abort(); }
     for p in [path.clone(), sidecar_path(&path, "", STATE_SUFFIX), sidecar_path(&path, BUILD_CACHE_PREFIX, BUILD_CACHE_SUFFIX), sidecar_path(&path, "", COMMENTS_SUFFIX)] { let _ = fs::remove_file(p); }
     Json(json!({ "deleted": name })).into_response()
 }
@@ -1184,54 +1233,169 @@ async fn put_state_handler(State(svc): State<Arc<CanvasService>>, AxumPath((id, 
 async fn list_comments_handler(State(svc): State<Arc<CanvasService>>, AxumPath((id, name)): AxumPath<(String, String)>, headers: HeaderMap) -> Response {
     let path = match svc.auth_canvas(&headers, &id, &name) { Ok(p) => p, Err(r) => return r };
     let lock = svc.comment_lock(&path);
-    let _g = lock.lock().await;
+    let runs = lock.lock().await;
     let mut threads = read_comments_sync(&path);
-    if resolve_turn_replies(&mut threads, &svc.store, &id) { let _ = write_comments_sync(&path, &threads); }
-    Json(json!({ "threads": threads })).into_response()
-}
-
-fn build_comment_message(svc: &CanvasService, session_id: &str, thread_id: &str, path: &Path, body: &Value) -> Result<Value, Response> {
-    let (mode, text, rev) = parse_comment_msg(body).map_err(|e| json_error(StatusCode::BAD_REQUEST, e))?;
-    let msg_id = format!("msg_{}", &Uuid::new_v4().simple().to_string()[..12]);
-    let now = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
-    if body.get("side_chat").and_then(Value::as_bool) == Some(true) {
-        if let Some(hook) = svc.side_chat_hook.lock().clone() {
-            let prompt = format!("Canvas comment ({}) on {} at revision {}.\n\n{}", if mode == "ask" { "question" } else { "edit request" }, path.display(), rev, text);
-            hook(session_id, thread_id, &msg_id, &prompt).map_err(|(st, msg)| json_error(st, msg))?;
+    let mut changed = resolve_turn_replies(&mut threads, &svc.store, &id);
+    // A restart (or an older server that never dispatched the request) left no owner.
+    // Never replay an edit: the provider may already have changed the file.
+    for thread in &mut threads {
+        let active = thread["id"].as_str().and_then(|cid| runs.active.get(cid));
+        for msg in thread["messages"].as_array_mut().into_iter().flatten() {
+            if msg["side_chat"] == true && matches!(msg["reply"]["status"].as_str(), Some("running" | "queued"))
+                && !active.is_some_and(|(mid, task)| msg["id"] == *mid && !task.is_finished()) {
+                msg["reply"]["status"] = json!("stopped");
+                msg["reply"]["finished_at"] = json!(Utc::now().to_rfc3339());
+                changed = true;
+            }
         }
-        return Ok(json!({ "id": msg_id, "mode": mode, "body": text, "revision": rev, "created_at": now, "turn": Value::Null, "side_chat": true, "reply": { "status": "running" } }));
     }
-    let run_id = format!("run_{}", &Uuid::new_v4().simple().to_string()[..12]);
-    Ok(json!({ "id": msg_id, "mode": mode, "body": text, "revision": rev, "created_at": now, "turn": { "run_id": run_id, "queued_id": Value::Null }, "reply": { "status": "running" } }))
+    if changed { let _ = write_comments_sync(&path, &threads); }
+    Json(json!({ "threads": threads })).into_response()
 }
 
 async fn create_comment_handler(State(svc): State<Arc<CanvasService>>, AxumPath((id, name)): AxumPath<(String, String)>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     let path = match svc.auth_canvas(&headers, &id, &name) { Ok(p) => p, Err(r) => return r };
-    let anchor = match parse_anchor(body.get("anchor")) { Ok(a) => a, Err(e) => return json_error(StatusCode::BAD_REQUEST, e) };
-    let thread_id = format!("cmt_{}", &Uuid::new_v4().simple().to_string()[..12]);
-    let msg = match build_comment_message(&svc, &id, &thread_id, &path, &body) { Ok(m) => m, Err(r) => return r };
-    let now = msg["created_at"].clone();
-    let thread = json!({ "id": thread_id, "anchor": anchor, "status": "open", "created_at": now, "updated_at": now, "messages": [msg] });
-    let lock = svc.comment_lock(&path); let _g = lock.lock().await;
-    let mut threads = read_comments_sync(&path); threads.push(thread.clone());
-    if let Err((st, m)) = write_comments_sync(&path, &threads) { return json_error(st, m); }
-    svc.emit_comments_updated(&id);
-    Json(json!({ "thread": thread })).into_response()
+    post_comment(svc, id, path, None, body).await
 }
 
 async fn reply_comment_handler(State(svc): State<Arc<CanvasService>>, AxumPath((id, name, cid)): AxumPath<(String, String, String)>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     let path = match svc.auth_canvas(&headers, &id, &name) { Ok(p) => p, Err(r) => return r };
-    let lock = svc.comment_lock(&path); let _g = lock.lock().await;
+    post_comment(svc, id, path, Some(cid), body).await
+}
+
+async fn post_comment(svc: Arc<CanvasService>, id: String, path: PathBuf, cid: Option<String>, body: Value) -> Response {
+    let (mode, text, rev) = match parse_comment_msg(&body) { Ok(m) => m, Err(e) => return json_error(StatusCode::BAD_REQUEST, e) };
+    let lock = svc.comment_lock(&path);
+    let mut runs = lock.lock().await;
+    if !path.is_file() { return json_error(StatusCode::NOT_FOUND, "canvas not found"); }
     let mut threads = read_comments_sync(&path);
-    let Some(idx) = threads.iter().position(|t| t.get("id").and_then(Value::as_str) == Some(cid.as_str())) else { return json_error(StatusCode::NOT_FOUND, "comment thread not found"); };
-    let msg = match build_comment_message(&svc, &id, &cid, &path, &body) { Ok(m) => m, Err(r) => return r };
-    let now = msg["created_at"].clone();
-    if let Some(arr) = threads[idx].get_mut("messages").and_then(Value::as_array_mut) { arr.push(msg); }
-    threads[idx]["status"] = json!("open"); threads[idx]["updated_at"] = now;
-    let updated = threads[idx].clone();
+    let now = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let cid = match cid {
+        Some(cid) => cid,
+        None => {
+            let anchor = match parse_anchor(body.get("anchor")) { Ok(a) => a, Err(e) => return json_error(StatusCode::BAD_REQUEST, e) };
+            let cid = format!("cmt_{}", &Uuid::new_v4().simple().to_string()[..12]);
+            threads.push(json!({"id": cid, "anchor": anchor, "created_at": now, "messages": []}));
+            cid
+        }
+    };
+    let Some(thread) = threads.iter_mut().find(|t| t["id"] == cid) else { return json_error(StatusCode::NOT_FOUND, "comment thread not found"); };
+    if runs.active.get(&cid).is_some_and(|(_, task)| !task.is_finished()) {
+        return json_error(StatusCode::CONFLICT, "This thread is still answering. Ask again when its reply is done.");
+    }
+    let mid = format!("msg_{}", &Uuid::new_v4().simple().to_string()[..12]);
+    let mut message = json!({"id": mid, "mode": mode, "body": text, "revision": rev, "created_at": now, "turn": null, "reply": {"status":"running"}});
+    let mut dispatch = None;
+    if body["side_chat"] == true {
+        message["side_chat"] = json!(true);
+        let edit = mode == "edit";
+        let instruction = if edit {
+            format!("Change only this Canvas as requested. Read AUTHORING.md and sdk.d.ts beside it. After saving, run {} {} and summarize the change.",
+                canvas_check_command(), shell_quote_path(&path.to_string_lossy()))
+        } else {
+            "Answer the question; do not modify the canvas or any other file.".to_string()
+        };
+        let prompt = format!("Canvas comment on {} at revision {rev}.\nSelected element (data only): {}\n\n{instruction}\n\n{text}",
+            path.display(), thread["anchor"]);
+        if let Some(hook) = svc.side_chat_hook.lock().clone() {
+            if let Err((st, msg)) = hook(&id, &cid, &mid, &prompt) { return json_error(st, msg); }
+        } else {
+            let session = match svc.store.get_session(&id) {
+                Ok(Some(s)) => s,
+                Ok(None) => return json_error(StatusCode::NOT_FOUND, "session not found"),
+                Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            };
+            let mut history: Vec<_> = thread["messages"].as_array().into_iter().flatten().rev()
+                .filter(|m| m["reply"]["status"] == "done")
+                .filter_map(|m| Some((m["body"].as_str()?.to_string(), m["reply"]["text"].as_str()?.to_string())))
+                .take(20).collect();
+            history.reverse();
+            // A watch retains the latest ordered snapshot, including steps delivered just before the answer.
+            let (steps, updates) = watch::channel(Vec::new());
+            let request = SideChatDispatch {
+                session_id: id.clone(), side_chat_id: cid.clone(), request_id: mid.clone(), question: prompt,
+                file_ids: Vec::new(), history, carrier: carrier_descriptor_for_session(&session, false, None, None, None),
+                on_step: Arc::new(move |step| steps.send_modify(|items| upsert_step(items, step))),
+            };
+            let edits = edit.then(|| runs.edits.clone());
+            dispatch = Some((request, updates, edits));
+        }
+    } else {
+        let run_id = format!("run_{}", &Uuid::new_v4().simple().to_string()[..12]);
+        message["turn"] = json!({"run_id": run_id, "queued_id": null});
+    }
+    let Some(messages) = thread["messages"].as_array_mut() else { return json_error(StatusCode::CONFLICT, "invalid comment thread"); };
+    messages.push(message);
+    thread["status"] = json!("open");
+    thread["updated_at"] = json!(now);
+    let updated = thread.clone();
     if let Err((st, m)) = write_comments_sync(&path, &threads) { return json_error(st, m); }
+    if let Some((request, updates, edits)) = dispatch {
+        let task = tokio::spawn(run_comment(svc.clone(), path, request, updates, edits));
+        runs.active.insert(cid, (mid, task.abort_handle()));
+    }
     svc.emit_comments_updated(&id);
     Json(json!({ "thread": updated })).into_response()
+}
+
+async fn run_comment(
+    svc: Arc<CanvasService>, path: PathBuf, request: SideChatDispatch,
+    mut steps: watch::Receiver<Vec<Value>>, edits: Option<Arc<AsyncMutex<()>>>,
+) {
+    let id = request.session_id.clone();
+    let cid = request.side_chat_id.clone();
+    let mid = request.request_id.clone();
+    let target = if edits.is_some() { SideChatTarget::CanvasEdit } else { SideChatTarget::CanvasAsk };
+    let _editor = match edits { Some(lock) => Some(lock.lock_owned().await), None => None };
+    let execution = tokio::time::timeout(Duration::from_secs(SIDE_CHAT_TIMEOUT_SECS), svc.side_chats.dispatch_execution(target, request));
+    tokio::pin!(execution);
+    let lock = svc.comment_lock(&path);
+    let mut next_update = tokio::time::Instant::now();
+    loop {
+        // A burst of steps needs one sidecar rewrite and one notification. Never delay the answer.
+        let result = tokio::select! {
+            answer = &mut execution => Some(answer),
+            Ok(()) = async {
+                tokio::time::sleep_until(next_update).await;
+                steps.changed().await
+            } => None,
+        };
+        let mut runs = lock.lock().await;
+        if !runs.active.get(&cid).is_some_and(|(current, _)| current == &mid) { return; }
+        let finished = result.is_some();
+        if finished { runs.active.remove(&cid); }
+        let mut threads = read_comments_sync(&path);
+        let Some(msg) = threads.iter_mut().find(|t| t["id"] == cid)
+            .and_then(|t| t["messages"].as_array_mut()).and_then(|ms| ms.iter_mut().find(|m| m["id"] == mid))
+        else { runs.active.remove(&cid); return };
+        let reply = &mut msg["reply"];
+        let activity = steps.borrow_and_update().clone();
+        if !activity.is_empty() { reply["steps"] = Value::Array(activity); }
+        if let Some(result) = result {
+            reply["finished_at"] = json!(Utc::now().to_rfc3339());
+            match result {
+                Ok(Ok(answer)) => {
+                    reply["status"] = json!("done");
+                    reply["text"] = json!(answer.answer.chars().take(MAX_REPLY_CHARS).collect::<String>());
+                }
+                // Provider errors can contain the complete prompt. Keep them out of the public reply.
+                Ok(Err((status, _))) => {
+                    reply["status"] = json!("failed");
+                    reply["text"] = json!(format!("The side chat did not answer ({}). Try again or ask in the main chat.", status.as_u16()));
+                }
+                Err(_) => {
+                    reply["status"] = json!("stopped");
+                    reply["text"] = json!("The side chat timed out.");
+                }
+            }
+        }
+        if let Err((status, _)) = write_comments_sync(&path, &threads) {
+            tracing::warn!(%status, "Could not persist Canvas comment activity");
+        }
+        svc.emit_comments_updated(&id);
+        if finished { break; }
+        next_update = tokio::time::Instant::now() + Duration::from_millis(100);
+    }
 }
 
 async fn patch_comment_handler(State(svc): State<Arc<CanvasService>>, AxumPath((id, name, cid)): AxumPath<(String, String, String)>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
@@ -1249,12 +1413,13 @@ async fn patch_comment_handler(State(svc): State<Arc<CanvasService>>, AxumPath((
 
 async fn delete_comment_handler(State(svc): State<Arc<CanvasService>>, AxumPath((id, name, cid)): AxumPath<(String, String, String)>, headers: HeaderMap) -> Response {
     let path = match svc.auth_canvas(&headers, &id, &name) { Ok(p) => p, Err(r) => return r };
-    let lock = svc.comment_lock(&path); let _g = lock.lock().await;
+    let lock = svc.comment_lock(&path); let mut runs = lock.lock().await;
     let threads = read_comments_sync(&path);
     let before = threads.len();
     let kept: Vec<Value> = threads.into_iter().filter(|t| t.get("id").and_then(Value::as_str) != Some(cid.as_str())).collect();
     if kept.len() == before { return json_error(StatusCode::NOT_FOUND, "comment thread not found"); }
     if let Err((st, m)) = write_comments_sync(&path, &kept) { return json_error(st, m); }
+    if let Some((_, task)) = runs.active.remove(&cid) { task.abort(); }
     svc.emit_comments_updated(&id);
     Json(json!({ "deleted": cid })).into_response()
 }
@@ -1312,6 +1477,140 @@ mod tests {
         let addr = l.local_addr().unwrap();
         tokio::spawn(async move { let _ = axum::serve(l, app).await; });
         format!("http://{addr}")
+    }
+
+    #[test]
+    fn comment_activity_cannot_crowd_out_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.canvas.tsx");
+        let replies = json!({"messages":[
+            {"reply":{"status":"done","text":"First","steps":[{"id":"a","output":"x".repeat(MAX_COMMENTS_BYTES)}]}},
+            {"reply":{"status":"done","text":"Last","steps":[{"id":"b","title":"Checked"}]}}
+        ]});
+        write_comments_sync(&path, std::slice::from_ref(&replies)).unwrap();
+        let oversized = json!({"messages":[{"body":"x".repeat(MAX_COMMENTS_BYTES)}]});
+        assert_eq!(write_comments_sync(&path, &[oversized]).unwrap_err().0, StatusCode::PAYLOAD_TOO_LARGE);
+        let saved = &read_comments_sync(&path)[0]["messages"];
+        assert_eq!(saved[0]["reply"], json!({"status":"done", "text":"First"}));
+        assert_eq!(saved[1], replies["messages"][1]);
+    }
+
+    #[tokio::test]
+    async fn canvas_comments_dispatch_and_stream_only_to_their_thread() {
+        use crate::http_compat::{build_router_with_services, ServerServices};
+        use crate::side_chat::SideChatAnswer;
+        use tokio::time::{timeout, Duration};
+
+        let (svc, dir, sid) = test_env();
+        let store = svc.store.clone();
+        let path = provision_session_canvas_dir(dir.path(), &sid).unwrap().join("report.canvas.tsx");
+        fs::write(&path, "export default function Report() { return <h2>Results</h2> }").unwrap();
+        let services = ServerServices::new(store.clone(), crate::emergency_api::EmergencyAlertHub::from_store_deferred(store.clone()));
+        let (send, mut dispatched) = tokio::sync::mpsc::unbounded_channel();
+        services.side_chat.set_executor(Arc::new(move |req| {
+            let (finish, mut release) = tokio::sync::mpsc::channel(1);
+            send.send((req.clone(), finish)).unwrap();
+            Box::pin(async move {
+                release.recv().await.unwrap();
+                (req.on_step)(json!({"id": "call", "kind": "command", "status": "completed", "title": "canvas check", "output": "OK"}));
+                Ok(SideChatAnswer { answer: "Checked".into(), context_note: "".into(), provider_turn_id: None })
+            })
+        }));
+        let base = spawn(build_router_with_services(store.clone(), &services)).await;
+        let url = format!("{base}/api/sessions/{sid}/canvases/report/comments");
+        let client = reqwest::Client::new();
+        let before = load_all_events_asc(&store, &sid).unwrap().len();
+        let mut updates = store.subscribe_session(&sid);
+        let body = json!({"anchor":{"tag":"h2","text":"Results"}, "side_chat":true, "mode":"edit", "body":"Check the table", "revision":4});
+        let created: Value = client.post(&url).json(&body).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        let id = created["thread"]["id"].as_str().unwrap();
+        let follow = format!("{url}/{id}/messages");
+        let (req, finish) = timeout(Duration::from_secs(2), dispatched.recv()).await.expect("Edit was not dispatched").unwrap();
+        assert_eq!(req.session_id, sid);
+        assert!(req.question.contains("Results") && req.question.contains("Check the table") && req.question.contains("report.canvas.tsx"));
+        assert_eq!(client.post(&follow).json(&body).send().await.unwrap().status(), StatusCode::CONFLICT);
+        (req.on_step)(json!({"id":"text", "kind":"message", "status":"completed", "title":"Checking the table"}));
+        (req.on_step)(json!({"id":"call", "kind":"command", "status":"running", "title":"canvas check"}));
+        for status in ["running", "done"] {
+            let reply = timeout(Duration::from_secs(3), async {
+                loop {
+                    let ev = updates.recv().await.unwrap();
+                    assert_eq!((ev.event_type.as_str(), ev.seq), ("canvas_comments_updated", 0));
+                    let listed: Value = client.get(&url).send().await.unwrap().json().await.unwrap();
+                    let reply = &listed["threads"][0]["messages"][0]["reply"];
+                    if reply["status"] == status && reply["steps"][1]["id"] == "call" { break reply.clone(); }
+                }
+            }).await.expect("missing progress notification");
+            assert_eq!(reply["steps"].as_array().unwrap().len(), 2);
+            assert_eq!(reply["steps"][0]["title"], "Checking the table");
+            if status == "running" {
+                assert_eq!(reply["steps"][1]["status"], "running");
+                finish.send(()).await.unwrap();
+            } else {
+                assert_eq!(reply["steps"][1]["output"], "OK");
+                assert_eq!(reply["text"], "Checked");
+                assert_eq!(read_comments_sync(&path)[0]["messages"][0]["reply"], reply);
+            }
+        }
+        let ask = json!({ "mode":"ask", "body":"Why?", "revision":4, "side_chat":true });
+        client.post(&follow).json(&ask).send().await.unwrap().error_for_status().unwrap();
+        let (next, pending) = timeout(Duration::from_secs(2), dispatched.recv()).await.unwrap().unwrap();
+        assert_eq!(next.history, vec![("Check the table".to_string(), "Checked".to_string())]);
+        assert!(next.question.contains("Why?") && next.question.contains("do not modify"));
+        client.delete(format!("{url}/{id}")).send().await.unwrap().error_for_status().unwrap();
+        timeout(Duration::from_secs(2), pending.closed()).await.expect("deleted thread did not stop");
+        assert!(read_comments_sync(&path).is_empty());
+        assert_eq!(load_all_events_asc(&store, &sid).unwrap().len(), before);
+        assert!(services.side_chat.snapshot("ordinary", &sid).await.unwrap().exchanges.is_empty());
+
+        // An older server could persist `running` without starting the editor. Never rerun that edit on read.
+        write_comments_sync(&path, std::slice::from_ref(&created["thread"])).unwrap();
+        let old: Value = client.get(&url).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        assert_eq!(old["threads"][0]["messages"][0]["reply"]["status"], "stopped");
+        assert_eq!(read_comments_sync(&path)[0]["messages"][0]["reply"]["status"], "stopped");
+        assert!(dispatched.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn another_thread_can_ask_while_two_edits_to_the_same_file_are_serialized() {
+        let (svc, dir, sid) = test_env();
+        let path = provision_session_canvas_dir(dir.path(), &sid).unwrap().join("report.canvas.tsx");
+        fs::write(&path, "export default function Report() { return <h2>Results</h2> }").unwrap();
+        let (send, mut dispatched) = tokio::sync::mpsc::unbounded_channel();
+        svc.side_chats.set_executor(Arc::new(move |request| {
+            let (finish, wait) = tokio::sync::oneshot::channel();
+            send.send((request.side_chat_id, finish)).unwrap();
+            Box::pin(async move {
+                let _ = wait.await;
+                Err((StatusCode::SERVICE_UNAVAILABLE, "provider echoed private prompt".into()))
+            })
+        }));
+        let base = spawn(router_with_state(svc)).await;
+        let url = format!("{base}/api/sessions/{sid}/canvases/report/comments");
+        let client = reqwest::Client::new();
+        let post = async |mode: &str| {
+            let body = json!({"anchor":{"tag":"h2"}, "side_chat":true, "mode":mode, "body":"Check", "revision":4});
+            let result: Value = client.post(&url).json(&body).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+            result["thread"]["id"].as_str().unwrap().to_string()
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let first = post("edit").await;
+            let (editor, finish) = dispatched.recv().await.unwrap();
+            assert_eq!(editor, first);
+            let second = post("edit").await;
+            let ask = post("ask").await;
+            let (reader, _reading) = dispatched.recv().await.unwrap();
+            assert_eq!(reader, ask);
+            finish.send(()).unwrap();
+            let (editor, _editing) = dispatched.recv().await.unwrap();
+            assert_eq!(editor, second);
+            let state: Value = client.get(&url).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+            assert_eq!(state["threads"][0]["messages"][0]["reply"]["status"], "failed");
+            assert!(!state.to_string().contains("private prompt"));
+            assert_eq!(state["threads"][2]["messages"][0]["reply"]["status"], "running");
+            client.delete(format!("{base}/api/sessions/{sid}/canvases/report")).send().await.unwrap().error_for_status().unwrap();
+            assert!(!path.exists());
+        }).await.unwrap();
     }
 
     #[tokio::test]

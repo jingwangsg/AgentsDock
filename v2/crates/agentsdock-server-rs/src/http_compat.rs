@@ -218,7 +218,7 @@ pub fn build_router_with_services(
         ))
         // Wave 2 — Domain E: Canvas, Side Chat, Public & Interactive Shares, Shared Media
         .merge(
-            crate::canvas_api::router(store.clone())
+            crate::canvas_api::router_with_side_chats(services.side_chat.clone())
                 .layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
         )
         .merge(crate::side_chat::router_with_state(services.side_chat.clone()))
@@ -2863,6 +2863,7 @@ fn is_ephemeral_ws_event(event_type: &str) -> bool {
             | "provider_usage_changed"
             | "timeline_pins_changed"
             | "side_chat_updated"
+            | "canvas_comments_updated"
     )
 }
 

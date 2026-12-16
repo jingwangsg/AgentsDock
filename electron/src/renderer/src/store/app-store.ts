@@ -1203,7 +1203,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       // A Canvas question answered in its thread's side chat starts and ends no turn, so the open Canvas refreshes on this event.
       window.agentsDock.events.on('canvas-comments:changed', payload => {
         if (!profileEventMatches(payload, get())) return
-        window.dispatchEvent(new CustomEvent('agentsdock:canvases-changed', { detail: { sessionId: payload.sessionId } }))
+        window.dispatchEvent(new CustomEvent('agentsdock:canvases-changed', { detail: { sessionId: payload.sessionId, commentsOnly: true } }))
       }),
       window.agentsDock.events.on('server:reasoning-stream', payload => {
         if (!profileEventMatches(payload, get())) return

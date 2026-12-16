@@ -74,6 +74,24 @@ pub struct SideChatDispatch {
     pub on_step: Arc<dyn Fn(Value) + Send + Sync>,
 }
 
+// Only the Canvas route selects Edit. Neither prompt text nor a caller-supplied side chat ID grants it.
+#[derive(Clone, Copy)]
+pub(crate) enum SideChatTarget<'a> {
+    Composer(&'a str),
+    CanvasAsk,
+    CanvasEdit,
+}
+
+pub(crate) fn upsert_step(steps: &mut Vec<Value>, step: Value) {
+    let id = step.get("id").and_then(Value::as_str);
+    if let Some(previous) = id.and_then(|id| steps.iter_mut().find(|s| s["id"] == id)) {
+        *previous = step;
+    } else {
+        steps.push(step);
+        if steps.len() > MAX_SIDE_STEPS { steps.drain(..steps.len() - MAX_SIDE_STEPS); }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SideChatAnswer { pub answer: String, pub context_note: String, pub provider_turn_id: Option<String> }
 
@@ -130,8 +148,10 @@ pub fn carrier_descriptor_for_session(session: &Session, allow_commands: bool, m
 fn valid_id(s: &str) -> bool { !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') }
 fn now_iso() -> String { Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string() }
 
-fn format_stateless_side_prompt(question: &str, history: &[(String, String)]) -> String {
-    let mut prefix = String::from(SIDE_QUESTION_INSTRUCTION);
+fn format_stateless_side_prompt(question: &str, history: &[(String, String)], edit: bool) -> String {
+    let mut prefix = String::from(if edit {
+        "This is a Canvas edit in a separate side chat. Use the parent conversation and earlier exchanges only as context. Edit only the requested Canvas.\n\n"
+    } else { SIDE_QUESTION_INSTRUCTION });
     for (q, a) in history.iter().rev().take(20).rev() {
         let ans_trimmed: String = a.chars().take(MAX_HISTORY_ANSWER_CHARS).collect();
         prefix.push_str("Earlier question in this side chat:\n");
@@ -140,7 +160,8 @@ fn format_stateless_side_prompt(question: &str, history: &[(String, String)]) ->
         prefix.push_str(&ans_trimmed);
         prefix.push_str("\n\n");
     }
-    format!("{prefix}Question:\n{question}")
+    let label = if edit { "Request" } else { "Question" };
+    format!("{prefix}{label}:\n{question}")
 }
 
 fn home_dir() -> Option<PathBuf> {
@@ -438,21 +459,21 @@ impl SideChatService {
         }
     }
 
-    async fn dispatch_execution(
+    pub(crate) async fn dispatch_execution(
         self: &Arc<Self>,
-        owner: &str,
+        target: SideChatTarget<'_>,
         dispatch: SideChatDispatch,
     ) -> Result<SideChatAnswer, (StatusCode, String)> {
         let custom = self.executor_override.lock().clone();
         if let Some(custom) = custom {
             return (custom)(dispatch).await;
         }
-        self.execute_native(owner, dispatch).await
+        self.execute_native(target, dispatch).await
     }
 
     async fn execute_native(
         self: &Arc<Self>,
-        owner: &str,
+        target: SideChatTarget<'_>,
         req: SideChatDispatch,
     ) -> Result<SideChatAnswer, (StatusCode, String)> {
         let session = self
@@ -467,11 +488,22 @@ impl SideChatService {
         };
         let question_with_files =
             inject_attached_files_into_prompt(&self.store, &req.session_id, &base_q, &req.file_ids);
+        let edit = matches!(target, SideChatTarget::CanvasEdit);
+        if edit && crate::providers::resolve_permission_mode(&session) == "plan" {
+            return Err((StatusCode::CONFLICT, "This conversation is read-only.".into()));
+        }
+        // A composer's Codex fork resumes itself. Canvas always forks the current parent and
+        // receives only this thread's earlier answers, like the copied-session carriers.
+        let prompt = if session.backend == Backend::Codex && matches!(target, SideChatTarget::Composer(_)) {
+            question_with_files
+        } else {
+            format_stateless_side_prompt(&question_with_files, &req.history, edit)
+        };
 
         match session.backend {
+            Backend::Gemini if edit => Err((StatusCode::CONFLICT, "Antigravity side chats are read-only.".into())),
             Backend::Gemini => {
                 let state_dir = default_state_dir(&self.store);
-                let wrapped = format_stateless_side_prompt(&question_with_files, &req.history);
                 let svc_rec = Arc::clone(self);
                 let record_cb: Arc<dyn Fn(&str, &str) + Send + Sync> = Arc::new(move |cid, cwd| {
                     svc_rec.record_copy("gemini", cid, cwd);
@@ -483,7 +515,7 @@ impl SideChatService {
                 let out = crate::gemini_acp::run_gemini_side_chat(
                     &session,
                     &state_dir,
-                    &wrapped,
+                    &prompt,
                     req.carrier.model.as_deref(),
                     req.carrier.effort.as_deref(),
                     true,
@@ -499,9 +531,9 @@ impl SideChatService {
                     provider_turn_id: None,
                 })
             }
-            Backend::Codex => self.execute_codex_side_chat(owner, &session, req, &question_with_files).await,
-            Backend::Claude => self.execute_claude_side_chat(&session, req, &question_with_files).await,
-            Backend::Cursor => self.execute_cursor_side_chat(&session, req, &question_with_files).await,
+            Backend::Codex => self.execute_codex_side_chat(target, &session, req, &prompt).await,
+            Backend::Claude => self.execute_claude_side_chat(&session, req, &prompt, edit).await,
+            Backend::Cursor => self.execute_cursor_side_chat(&session, req, &prompt, edit).await,
             Backend::OpenCode => Err((
                 StatusCode::SERVICE_UNAVAILABLE,
                 "This backend does not support side questions".into(),
@@ -511,7 +543,7 @@ impl SideChatService {
 
     async fn execute_codex_side_chat(
         self: &Arc<Self>,
-        owner: &str,
+        target: SideChatTarget<'_>,
         session: &Session,
         req: SideChatDispatch,
         question_with_files: &str,
@@ -525,9 +557,10 @@ impl SideChatService {
             (StatusCode::SERVICE_UNAVAILABLE, "Codex CLI is not installed or not on PATH.".into())
         })?;
 
-        let saved_state = self
-            .load_provider_state(owner, &req.session_id, &req.side_chat_id)
-            .await;
+        let saved_state = match target {
+            SideChatTarget::Composer(owner) => self.load_provider_state(owner, &req.session_id, &req.side_chat_id).await,
+            _ => None,
+        };
         let saved_fork_tid = saved_state
             .as_ref()
             .and_then(|v| v.pointer("/codex/thread_id"))
@@ -563,10 +596,26 @@ impl SideChatService {
 
         let mut fork_overrides = json!({
             "cwd": cwd_str,
-            "ephemeral": false,
+            "ephemeral": !matches!(target, SideChatTarget::Composer(_)),
             "developerInstructions": CODEX_SIDE_INSTRUCTIONS,
             "config": side_cfg,
         });
+        if matches!(target, SideChatTarget::CanvasAsk) {
+            fork_overrides["sandbox"] = json!("read-only");
+            fork_overrides["approvalPolicy"] = json!("never");
+        } else if matches!(target, SideChatTarget::CanvasEdit) {
+            let fallback = match crate::providers::resolve_permission_mode(session) {
+                "full_access" => "danger-full-access",
+                _ => "workspace-write",
+            };
+            let policy = crate::codex_app_server::resolve_codex_policy(session, fallback);
+            fork_overrides["sandbox"] = json!(policy.sandbox_mode);
+            fork_overrides["approvalPolicy"] = json!(policy.approval_policy);
+            fork_overrides["approvalsReviewer"] = json!(policy.approvals_reviewer);
+            if let Some(profile) = policy.permission_profile {
+                fork_overrides["permissionProfile"] = json!(profile);
+            }
+        }
         if let Some(ref st) = req.carrier.service_tier {
             fork_overrides["serviceTier"] = json!(st);
         }
@@ -587,17 +636,18 @@ impl SideChatService {
             })?
         };
 
-        self.save_provider_state(
-            owner,
-            &req.session_id,
-            &req.side_chat_id,
-            json!({
-                "backend": "codex",
-                "parent_id": parent_tid,
-                "codex": { "thread_id": fork_tid },
-            }),
-        )
-        .await;
+        if let SideChatTarget::Composer(owner) = target {
+            self.save_provider_state(
+                owner,
+                &req.session_id,
+                &req.side_chat_id,
+                json!({
+                    "backend": "codex",
+                    "parent_id": parent_tid,
+                    "codex": { "thread_id": fork_tid },
+                }),
+            ).await;
+        }
 
         let mut input_items = vec![json!({ "type": "text", "text": question_with_files })];
         if !req.file_ids.is_empty() {
@@ -735,7 +785,8 @@ impl SideChatService {
         self: &Arc<Self>,
         session: &Session,
         req: SideChatDispatch,
-        question_with_files: &str,
+        wrapped: &str,
+        edit: bool,
     ) -> Result<SideChatAnswer, (StatusCode, String)> {
         let parent_id = provider_session_id_for(session, "claude_session_id").ok_or_else(|| {
             (StatusCode::CONFLICT, "The native conversation has not started yet".into())
@@ -745,8 +796,6 @@ impl SideChatService {
             (StatusCode::SERVICE_UNAVAILABLE, "Claude Code CLI is not installed or not on PATH.".into())
         })?;
         let copy_id = Uuid::new_v4().hyphenated().to_string();
-        let wrapped = format_stateless_side_prompt(question_with_files, &req.history);
-
         let mut env = build_scrubbed_env(std::env::vars());
         if let Ok(tok) = std::env::var("CLAUDE_CODE_OAUTH_TOKEN") {
             if !tok.trim().is_empty() {
@@ -764,13 +813,16 @@ impl SideChatService {
             "--session-id".into(),
             copy_id.clone(),
             "--no-session-persistence".into(),
-            "--tools".into(),
-            "Read".into(),
-            "--allowedTools".into(),
-            "Read".into(),
-            "--permission-mode".into(),
-            "dontAsk".into(),
         ];
+        if edit {
+            let mode = crate::claude_runner::resolve_claude_permission_mode(session);
+            if mode != "bypassPermissions" {
+                return Err((StatusCode::CONFLICT, "This edit needs approval in the main chat.".into()));
+            }
+            args.extend(["--permission-mode".into(), mode.into()]);
+        } else {
+            args.extend(["--tools".into(), "Read".into(), "--allowedTools".into(), "Read".into(), "--permission-mode".into(), "dontAsk".into()]);
+        }
         if let Some(ref m) = req.carrier.model {
             args.extend(["--model".into(), m.clone()]);
         }
@@ -931,7 +983,8 @@ impl SideChatService {
         self: &Arc<Self>,
         session: &Session,
         req: SideChatDispatch,
-        question_with_files: &str,
+        wrapped: &str,
+        edit: bool,
     ) -> Result<SideChatAnswer, (StatusCode, String)> {
         let parent_id = provider_session_id_for(session, "cursor_session_id").ok_or_else(|| {
             (StatusCode::CONFLICT, "The native conversation has not started yet".into())
@@ -1013,7 +1066,6 @@ impl SideChatService {
         .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Failed to copy Cursor session.".into()))?
         .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, format!("Failed to copy Cursor session: {e}")))?;
 
-        let wrapped = format_stateless_side_prompt(question_with_files, &req.history);
         let state_dir = default_state_dir(&self.store);
         let mut env = build_cursor_subprocess_env(std::env::vars(), &state_dir);
         let mut secret_token: Option<String> = None;
@@ -1039,10 +1091,12 @@ impl SideChatService {
             "stream-json".into(),
             "--resume".into(),
             copy_id.clone(),
-            "--trust".into(),
-            "--mode".into(),
-            "ask".into(),
         ];
+        if edit {
+            args.extend(crate::cursor_runner::cursor_permission_flags(crate::providers::resolve_permission_mode(session)));
+        } else {
+            args.extend(["--trust".into(), "--mode".into(), "ask".into()]);
+        }
         if let Some(ref m) = req.carrier.model {
             args.extend(["--model".into(), m.clone()]);
         }
@@ -1512,7 +1566,7 @@ impl SideChatService {
             });
             let res = svc
                 .dispatch_execution(
-                    &owner,
+                    SideChatTarget::Composer(&owner),
                     SideChatDispatch {
                         session_id: sid.clone(), side_chat_id: sc_id.clone(), request_id: req_id.clone(),
                         question: stored_q, file_ids: dedup_files, history, carrier, on_step,
@@ -1532,13 +1586,7 @@ impl SideChatService {
             let Ok(mut doc) = self.load_doc(owner, session_id) else { return };
             if doc.side_chat_id != side_chat_id { return; }
             let Some(ex) = doc.exchanges.iter_mut().find(|e| e.request_id == request_id && e.status == "running") else { return };
-            let sid_step = step.get("id").and_then(Value::as_str).map(ToString::to_string);
-            if let Some(idx) = sid_step.as_deref().and_then(|id| ex.steps.iter().position(|s| s.get("id").and_then(Value::as_str) == Some(id))) {
-                ex.steps[idx] = step;
-            } else {
-                ex.steps.push(step);
-                if ex.steps.len() > MAX_SIDE_STEPS { ex.steps.drain(..ex.steps.len() - MAX_SIDE_STEPS); }
-            }
+            upsert_step(&mut ex.steps, step);
             doc.revision = doc.revision.saturating_add(1);
             if self.save_doc(owner, session_id, &doc, None).is_err() { return; }
             doc.revision
@@ -1786,7 +1834,7 @@ async fn post_side_question_sync(State(svc): State<Arc<SideChatService>>, AxumPa
     };
     let svc_run = Arc::clone(&svc);
     let owner_run = owner.clone();
-    let handle = tokio::spawn(async move { svc_run.dispatch_execution(&owner_run, dispatch).await });
+    let handle = tokio::spawn(async move { svc_run.dispatch_execution(SideChatTarget::Composer(&owner_run), dispatch).await });
     let abort_handle = handle.abort_handle();
     svc.tasks.lock().insert(task_key.clone(), abort_handle.clone());
 

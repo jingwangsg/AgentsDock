@@ -1201,6 +1201,17 @@ class CanvasCommentTests(unittest.TestCase):
         # The comments file is not a canvas.
         assert [item["name"] for item in canvas.list_canvases(self.tmp_path)] == ["report"]
 
+    def test_activity_cannot_crowd_the_answers_out_of_the_comments_file(self) -> None:
+        first = {"status": "done", "text": "First", "steps": [{"id": "a", "output": "测" * 1000}]}
+        last = {"status": "done", "text": "Last", "steps": [{"id": "b", "title": "Checked"}]}
+        with patch.object(canvas, "MAX_COMMENTS_BYTES", 1024):
+            canvas.write_comments(self.path, [{"messages": [{"reply": first}, {"reply": last}]}])
+            with self.assertRaises(ValueError):
+                canvas.write_comments(self.path, [{"messages": [{"body": "x" * 1024}]}])
+        saved = canvas.read_comments(self.path)[0]["messages"]
+        assert saved[0]["reply"] == {"status": "done", "text": "First"}
+        assert saved[1]["reply"] == last
+
     def test_anchor_and_message_validation(self) -> None:
         assert canvas.comment_anchor({**ANCHOR, "text": "x" * 900})["text"] == "x" * 400
         assert canvas.comment_anchor({"canvas_id": None, "tag": "div"})["canvas_id"] is None
@@ -1461,14 +1472,19 @@ class CanvasCommentSideChatTests(unittest.IsolatedAsyncioTestCase):
 
         class Fork:
             async def ask(self, question, *, history, on_step):
-                assert on_step is None  # nothing shows a comment's steps
                 body = re.split("(?:Question|Request): ", question)[-1]
+                if body == "check report":
+                    await on_step({"id": "intro", "kind": "message", "status": "completed", "title": "Checking"})
+                    tool = {"id": "tool", "kind": "command", "title": "canvas check"}
+                    await on_step({**tool, "status": "running"})
                 test.asked.append((body, history))
                 try:
                     await test.release.setdefault(body, asyncio.Event()).wait()
                 except asyncio.CancelledError:
                     test.stopped.append(body)
                     raise
+                if body == "check report":
+                    await on_step({**tool, "status": "completed", "output": "OK"})
                 return {"answer": "answer to " + body, "backend": "codex", "context_note": "native"}
 
             async def close(self):
@@ -1534,6 +1550,26 @@ class CanvasCommentSideChatTests(unittest.IsolatedAsyncioTestCase):
         # Stored beside the canvas: the answers outlive the side chats.
         self.runtime.delete_history("sess_1")
         assert [reply[0]["text"] for reply in await self.replies()] == ["answer to why?", "answer to how?"]
+
+    async def test_activity_stays_with_its_reply_while_running_and_after_the_side_chat_is_gone(self) -> None:
+        thread = (await self.comment("why?")).json()["thread"]["id"]
+        await self.until(lambda: "why?" in self.release)
+        self.release["why?"].set()
+        await self.until(lambda: self.closed == 1)
+        before = len(self.notices)
+        await self.comment("check report", thread=thread, mode="edit")
+        await self.until(lambda: "check report" in self.release)
+        assert len(self.notices) > before + 1
+        first, live = (await self.replies())[0]
+        assert "steps" not in first and live["status"] == "running"
+        assert [(s["id"], s["status"]) for s in live["steps"]] == [("intro", "completed"), ("tool", "running")]
+        self.release["check report"].set()
+        await self.until(lambda: self.closed == 2)
+        final = (await self.replies())[0][1]
+        assert final["status"] == "done" and final["text"] == "answer to check report"
+        assert len(final["steps"]) == 2 and final["steps"][1]["output"] == "OK"
+        self.runtime.delete_history("sess_1")
+        assert (await self.replies())[0] == [first, final]
 
     async def test_a_follow_up_is_refused_while_the_thread_answers_then_continues_its_side_chat(self) -> None:
         thread = (await self.comment("why?")).json()["thread"]["id"]

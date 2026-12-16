@@ -220,10 +220,9 @@ class SideQuestions:
         # One side chat per Canvas comment thread, keyed by the thread id where a client's side chat is keyed
         # by its owner, so the threads' questions run at the same time.
         # idle_seconds=0: every question gets a new handle, a copy of the chat as it stands then.
-        # record_steps=False: nothing shows a comment's steps, and each step would notify the clients.
         self.comment_chats = (SyncedSideChats(comment_storage_path, native_factory=comment_factory,
                                               notify=comment_notify, admission_check=admission_check,
-                                              idle_seconds=0, record_steps=False)
+                                              idle_seconds=0)
                               if comment_storage_path is not None else None)
 
     @property
@@ -559,7 +558,7 @@ class SyncedSideChats:
 
     def __init__(self, path, *, native_factory, notify=None, admission_check=None,
                  native_rewind=None, validate_files=None, resolve_files=None,
-                 idle_seconds=NATIVE_IDLE_SECONDS, record_steps=True):
+                 idle_seconds=NATIVE_IDLE_SECONDS):
         self.store = SideChatStore(path)
         self.native_factory = native_factory
         self.notify = notify
@@ -568,7 +567,6 @@ class SyncedSideChats:
         self.validate_files = validate_files
         self.resolve_files = resolve_files
         self.idle_seconds = idle_seconds
-        self.record_steps = record_steps
         self.locks = {}
         self.tasks = {}
         self.handles = {}
@@ -749,7 +747,7 @@ class SyncedSideChats:
             history = [{"question": self._history_question_text(key[1], item), "response": item["answer"]}
                        for item in document["exchanges"] if item["status"] == "completed"][-20:]
             ask_kwargs = {"history": history,
-                          "on_step": (lambda step: self._step(key, side_chat_id, request_id, step)) if self.record_steps else None}
+                          "on_step": lambda step: self._step(key, side_chat_id, request_id, step)}
             if file_ids:
                 ask_kwargs["file_ids"] = tuple(file_ids)
             result = await handle.ask(question, **ask_kwargs)

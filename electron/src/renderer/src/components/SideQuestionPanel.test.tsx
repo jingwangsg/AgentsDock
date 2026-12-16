@@ -400,7 +400,7 @@ describe('Side chat panel', () => {
       size: 64,
       created_at: 'now'
     })))
-    const mediaURL = vi.fn().mockResolvedValue('data:image/png;base64,iVBORw0KGgo=')
+    const mediaURL = vi.fn().mockReturnValue('data:image/png;base64,iVBORw0KGgo=')
 
     Object.assign(window.agentsDock, {
       sideQuestions: { ask, cancel, close, read, submit: vi.fn(), stop: vi.fn(), clear: vi.fn(), rewind: vi.fn() },

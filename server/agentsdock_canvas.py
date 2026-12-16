@@ -335,10 +335,20 @@ def read_comments(path: Path) -> list[dict[str, Any]]:
 
 
 def write_comments(path: Path, threads: list[dict[str, Any]]) -> None:
-    payload = json.dumps({"threads": threads}, ensure_ascii=False, indent=2)
-    if len(payload.encode("utf-8")) > MAX_COMMENTS_BYTES:
-        raise ValueError("Canvas comments are larger than 4 MiB")
-    replace_file(comments_path(path), payload + "\n")
+    payload = json.dumps({"threads": threads}, ensure_ascii=False, indent=2) + "\n"
+    excess = len(payload.encode("utf-8")) - MAX_COMMENTS_BYTES
+    if excess > 0:
+        # Optional activity must never prevent a final answer from being saved. Keep live steps last.
+        replies = (message["reply"] for thread in threads for message in thread.get("messages") or []
+                   if isinstance(message, dict) and isinstance(message.get("reply"), dict) and "steps" in message["reply"])
+        for reply in sorted(replies, key=lambda item: item.get("finished_at") or "z"):
+            excess -= len(json.dumps(reply.pop("steps"), ensure_ascii=False).encode("utf-8"))
+            if excess <= 0:
+                break
+        payload = json.dumps({"threads": threads}, ensure_ascii=False, indent=2) + "\n"
+        if len(payload.encode("utf-8")) > MAX_COMMENTS_BYTES:
+            raise ValueError("Canvas comments are larger than 4 MiB")
+    replace_file(comments_path(path), payload)
 
 
 def comment_anchor(value: Any) -> dict[str, Any]:
@@ -522,16 +532,17 @@ def side_chat_reply(exchange: dict[str, Any] | None) -> dict[str, Any]:
         return {"status": "failed", "text": "The side chat that was answering this is gone. Ask again.",
                 "finished_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
     status = exchange["status"]
+    activity = {"steps": exchange["steps"]} if exchange.get("steps") else {}
     if status == "running":
-        return {"status": "running"}
+        return {"status": "running", **activity}
     finished_at = exchange.get("updated_at")
     if status == "completed":
-        return {"status": "done", "text": str(exchange.get("answer") or "")[:MAX_REPLY_CHARS], "finished_at": finished_at}
+        return {"status": "done", "text": str(exchange.get("answer") or "")[:MAX_REPLY_CHARS], "finished_at": finished_at, **activity}
     if status in ("cancelled", "interrupted"):
         # Interrupted: the server stopped while the side chat was answering.
-        return {"status": "cancelled" if status == "cancelled" else "stopped", "text": "", "finished_at": finished_at}
+        return {"status": "cancelled" if status == "cancelled" else "stopped", "text": "", "finished_at": finished_at, **activity}
     return {"status": "failed", "text": f"The side chat did not answer ({exchange.get('error') or status}). Ask again.",
-            "finished_at": finished_at}
+            "finished_at": finished_at, **activity}
 
 
 def build(path: Path) -> dict[str, Any]:

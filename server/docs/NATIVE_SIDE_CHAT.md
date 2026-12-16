@@ -285,8 +285,13 @@ interface:
 with the run's tool calls and interim messages: `{"id", "kind", "title",
 "status", "output"?}`, `kind` one of `command`, `file_change`, `tool`,
 `web_search`, `message`, `status` one of `running`, `completed`, `failed`. A
-step sent again under the same `id` replaces the earlier one. The composer's
-Side chat shows the steps; a Canvas comment passes None.
+step sent again under the same `id` replaces the earlier one. Both the
+composer's Side chat and Canvas comment threads record these steps. A
+comment exposes them in the optional `reply.steps`, including after the
+reply ends. No provider session state or prompt is part of that field.
+Each reply keeps up to 50 steps. If activity would exceed the 4 MiB
+comments file limit, the oldest completed step lists are dropped first
+to preserve questions and final replies.
 
 Errors: `SideQuestionError(status, message)`. 409 means retry later, 410 that
 the side conversation is over and the user has to Clear, 503 that the provider
@@ -513,10 +518,11 @@ comment's mode is read from the first line of its prompt. The server builds
 that line; the lines after it hold the element's HTML as the client sent it.
 
 The server announces each change of a thread with a `canvas_comments_updated`
-packet on the chat's stream, including the end of an answer. On it the
-desktop reads the threads again and lists the canvases to reload one whose
-revision changed: that is how an edit shows without a turn. The mobile app
-reads the threads only.
+packet on the chat's stream, including the end of an answer. The desktop
+coalesces notices and reads the threads again. It shows the latest action
+while the reply runs; the full list and tool outputs expand independently.
+When an edit ends it checks the Canvas revision and reloads a changed file.
+The mobile app reads the threads only.
 
 A comment starts a turn in the chat when the client does not send
 `side_chat`, the chat has no native conversation yet, the backend is

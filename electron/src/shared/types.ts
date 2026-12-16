@@ -1,6 +1,6 @@
 import type { LanguagePreference } from './i18n'
 import type { SharedChatAttribution } from './chat-shares'
-import type { SideQuestionsCapability } from './side-questions'
+import type { SideChatStep, SideQuestionsCapability } from './side-questions'
 import type { MailHintProjection, TeamMailHintsCapability } from './team-mail-hints'
 import type { TeamActivityHintsCapability } from './team-bulletin-hints'
 
@@ -2206,6 +2206,8 @@ export type CanvasCommentMode = 'ask' | 'edit'
 
 export interface CanvasCommentReply {
   status: 'queued' | 'running' | 'done' | 'failed' | 'stopped' | 'cancelled'
+  /** Public activity of this reply, absent on servers without comment progress. */
+  steps?: SideChatStep[]
   /** The final answer of the turn or of the side chat, once it is over. */
   text?: string
   finished_at?: string | null

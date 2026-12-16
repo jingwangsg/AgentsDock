@@ -1,18 +1,17 @@
 import { t } from '@shared/i18n'
 import type { CanvasCommentAnchor, CanvasCommentMessage, CanvasCommentMode, CanvasCommentReply, CanvasCommentThread } from '@shared/types'
-import { Check, RotateCcw, Trash2, X } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { Check, LoaderCircle, RotateCcw, Trash2, X } from 'lucide-react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { formatDuration } from '../lib/format'
+import { useDocumentVisible } from '../lib/use-document-visible'
 import { MarkdownContent } from './MarkdownContent'
+import { SideChatSteps } from './SideQuestionPanel'
 
-/**
- * "loss-table · 1.92" or `<td> 1.92` — how a thread names the element it is about. The id is
- * the nearest data-canvas-id, often a whole section, so the element's own text follows it.
- * Same format as the server's display prompt (agentsdock_canvas.comment_prompt).
- */
+/** The id can name a whole section. Prefer the selected text to raw markup for an unnamed element. */
 export function canvasAnchorLabel(anchor: Pick<CanvasCommentAnchor, 'canvas_id' | 'tag' | 'text'>): string {
   const text = anchor.text.replace(/\s+/g, ' ').trim().slice(0, 40)
   if (anchor.canvas_id) return text ? `${anchor.canvas_id} · ${text}` : anchor.canvas_id
-  return `<${anchor.tag}> ${text}`.trim()
+  return text || anchor.tag.toUpperCase()
 }
 
 /** Ask/Edit submit pair shared by the new-comment footer and each thread's reply box. */
@@ -32,12 +31,31 @@ function replyStatus(reply: CanvasCommentReply | null): string | null {
   return t(reply.status === 'stopped' ? 'canvas.replyStopped' : 'canvas.replyFailed')
 }
 
+// A native copy can take several seconds to emit its first action. Only this line needs a clock.
+function WaitingForActivity({ since }: { since: string }) {
+  const visible = useDocumentVisible()
+  const [now, setNow] = useState(Date.now)
+  useEffect(() => {
+    if (!visible) return
+    setNow(Date.now())
+    const timer = window.setInterval(() => setNow(Date.now()), 1000)
+    return () => window.clearInterval(timer)
+  }, [visible])
+  const duration = formatDuration((now - Date.parse(since)) / 1000)
+  return <p className="canvas-comment-status running">
+    <LoaderCircle className="spin" size={12} />{t('timeline.activity.workingFor', { duration })}
+  </p>
+}
+
 function Reply({ sessionId, message }: { sessionId: string; message: CanvasCommentMessage }) {
   const reply = message.reply
-  const status = <p className="canvas-comment-status">{replyStatus(reply)}</p>
-  if (!reply || reply.status === 'queued' || reply.status === 'running' || reply.status === 'cancelled') return status
+  const live = reply?.status === 'running'
+  if (live && !reply.steps?.length) return <WaitingForActivity since={message.created_at} />
+  const status = live ? null : replyStatus(reply)
+  if (!reply || (!reply.steps?.length && !reply.text)) return <p className="canvas-comment-status">{status}</p>
   return <div className={`canvas-comment-reply ${reply.status}`}>
-    {reply.status !== 'done' && status}
+    <SideChatSteps steps={reply.steps} live={live} compact />
+    {status && <p className="canvas-comment-status">{status}</p>}
     {reply.text ? <MarkdownContent text={reply.text} sessionId={sessionId} compact fold={false} /> : null}
   </div>
 }
@@ -58,16 +76,21 @@ export function CanvasCommentThreads({ sessionId, threads, activeId, located, on
   const [drafts, setDrafts] = useState<Record<string, string>>({})
   const [sending, setSending] = useState(false)
   const [showResolved, setShowResolved] = useState(false)
-  // A new comment or a clicked pin makes a thread active; bring it into view.
   const listRef = useRef<HTMLElement>(null)
-  useEffect(() => {
-    listRef.current?.querySelector('.canvas-comment-thread.active')?.scrollIntoView?.({ block: 'nearest' })
-  }, [activeId, threads])
   // Activating a thread collapses the active one. A thread below it then moves up, and one taller than the list
   // ends with its header above the list's top edge, where 'nearest' leaves it: bring the header into view.
-  useEffect(() => {
-    listRef.current?.querySelector('.canvas-comment-thread.active header')?.scrollIntoView?.({ block: 'nearest' })
+  useLayoutEffect(() => {
+    const thread = listRef.current?.querySelector('.canvas-comment-thread.active')
+    thread?.scrollIntoView?.({ block: 'nearest' })
+    thread?.querySelector('header')?.scrollIntoView?.({ block: 'nearest' })
   }, [activeId])
+  // WebKit won't scroll a thread that already spans the viewport. Reveal its new reply once;
+  // later steps must not scroll past a tool the reader has expanded.
+  const last = threads.find(thread => thread.id === activeId)?.messages.at(-1)
+  const pendingId = last && (!last.reply || last.reply.status === 'queued' || last.reply.status === 'running') ? last.id : null
+  useLayoutEffect(() => {
+    if (pendingId) listRef.current?.querySelector('.canvas-comment-thread.active .canvas-comment-reply-box')?.scrollIntoView?.({ block: 'nearest' })
+  }, [pendingId])
   // Numbers follow creation order and match the pins, so a resolved thread keeps its number.
   const numbered = threads.map((thread, index) => ({ thread, number: index + 1 }))
   const open = numbered.filter(item => item.thread.status === 'open')
@@ -82,6 +105,7 @@ export function CanvasCommentThreads({ sessionId, threads, activeId, located, on
       <header>
         <button type="button" className="canvas-comment-anchor" aria-expanded={active} onClick={() => onActivate(thread.id)} title={t('canvas.showElement')}>
           <span className="canvas-comment-number">{number}</span>
+          {/^h[1-6]$/.test(thread.anchor.tag) && thread.anchor.text.trim() && <span className="canvas-comment-mode">{thread.anchor.tag.toUpperCase()}</span>}
           <span className="canvas-comment-label">{canvasAnchorLabel(thread.anchor)}</span>
         </button>
         {located && !located.has(thread.id) && <span className="canvas-comment-detached">{t('canvas.elementGone')}</span>}
