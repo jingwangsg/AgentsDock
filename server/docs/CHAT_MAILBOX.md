@@ -115,6 +115,21 @@ Regression coverage exercises send → archive sender → fresh-turn inbox/read,
 pre-archive grants, stable read retries, idle wake, revocation and narrow delivery
 authority using the extracted handlers and a temporary real mailbox ledger.
 
+## Archive after handover
+
+After verifying a handover, the receiving agent can request `chats archive
+--route <route_id>` on the authorized route. When the original turn is still
+running, `deferred: true` and `chat.archived: false` mean the request was
+accepted and the chat remains active. The agent can finish its own turn
+without polling. The archive receipt appears only after the archive succeeds.
+
+The request belongs to the original running turn. On successful completion
+the server checks the route again, along with the queue and unread mail on
+the pair. Revoked permissions, a replacement turn, stopped or failed work,
+or a server restart prevent the pending request from archiving the chat.
+A handover badge alone never requests an archive. After an earlier rejection
+or a restart, verify the handover again before requesting an archive.
+
 ## Quiet availability
 
 Unread availability is event-driven, with no polling loop. An active Codex run

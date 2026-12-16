@@ -1,5 +1,30 @@
 # Public development log
 
+## 2026-12-17 — Handover archiving and private Canvas builds for Mac 210 and Android 216
+
+- After a verified handover, an authorized archive request can wait for the original turn to finish. The initial response reports a pending request and the chat stays active. The server checks the grant, queued work and unread mail again before archiving. A stopped or failed turn, revoked grant or restart cancels the pending request. Earlier 409 responses require a fresh request.
+- On isolated Rust 2.0.0-beta.1, a controlled Cursor process used the native archive helper while another turn ran. The old turn completed normally. The new chat received one receipt. The offscreen Mac client restored the archived chat from the sidebar and displayed the original answer. Python 1.0.7-beta.11 also accepted duplicate requests and recorded one receipt in an isolated HTTP test with a simulated active turn.
+- The custom Codex picker now accepts newer network results after a disk cache hit. On Mac, both the chat and Canvas menus updated from three to four models after reopening. OpenCode discovery now shares the refresh time budget and retries incomplete catalogs sooner. A delayed CLI and OpenCode 1.18.29 with a loopback provider exercised discovery.
+- Built both arm64 clients from `b4f0d920`. The packaged Mac 2.0.0 (210) used Antigravity CLI 1.5.32 with live Gemini inference. An Ask used an earlier tool result and an attachment. Edit changed only the requested heading. The Canvas recompiled, both replies reopened and the original native database stayed byte-identical. Mac used synthetic file selections with real staging and transfer.
+- An Android 35 emulator upgraded from 215 to 0.1.1 (216) with the same signer. The system file picker, per-message models, follow-up and edit worked against a local Codex test endpoint with a real CLI. No physical device or live custom Codex endpoint was tested.
+- Focused desktop, Android, Rust and Python tests and type checks passed. Both private downloads matched their local packages byte for byte. The Mac app is ad hoc signed and its installer is unsigned and unnotarized. No user device or server was updated. Canvas options require an updated client and serving backend. Deferred archiving requires a server update.
+
+## 2026-12-17 — Canvas comments for OpenCode, custom Codex and Antigravity (local verification)
+
+- Mac and Android support per-message models and files for OpenCode and custom Codex questions, edits and replies, and for Antigravity edits. OpenCode uses a temporary native fork. Antigravity edits require Full access or Accept edits. Read-only modes still block edits.
+- Existing custom Codex chats keep their original endpoint after the default is changed or removed. The desktop picker updates after saving or refreshing models. A late compact chat list no longer removes models already loaded for the same endpoint revision.
+- Based on `3b26dfc9`, tested offscreen macOS 2.0.0 (209) and Android 0.1.1 (215) on an Android 35 emulator through an isolated Rust 2.0.0-beta.1 Hub and Server. Both clients selected models, attached files, used earlier tool results, followed up and edited a disposable Canvas without starting a main turn. Mac also checked cancellation and reopening. Android used the system picker; Mac used test selections with real uploads. Additional checks used Python 1.0.7-beta.11.
+- Codex and OpenCode ran their real CLIs against local scripted model endpoints. Antigravity used a scripted ACP process and conversation copies. Live inference and a physical Android device remain unverified. Focused tests, type checks, Python compilation and local builds passed. A separate Python shutdown test still counts 22 phases against 20 declared.
+- Requires updated clients and the Hub or Server handling the chat. Local builds only; no release, user installation or deployment.
+
+## 2026-12-17 — Canvas comment models, attachments and Android activity (local verification)
+
+- On Mac and Android, Ask, Edit and follow-ups use the current chat’s model list and accept images and files. Each message starts with the chat’s model and no files. A different choice affects only that message. Older services retain text comments and show an update hint.
+- Android previously showed a waiting message even with three recorded steps. It now shows elapsed time, then the current action, with expandable steps and outputs even for a heading missing from the latest revision. A new answer scrolls into view unless the reader has moved up. File and photo selection preserve the draft and release keyboard space.
+- Based on `3b26dfc9`, tested the rebuilt renderer in an isolated offscreen macOS 2.0.0 (209) host and the same Android changes on `3387c561` in an Android 35 emulator, build 0.1.1 (215). Through an isolated Rust 2.0.0-beta.1 Hub and Server, real Cursor on both clients and Claude on Mac read attachments and prior tool results, answered follow-ups and edited a disposable Canvas. The changed Canvas recompiled and refreshed without a new main turn. Mac matched all 53 Cursor and 10 Claude picker entries, including locked states, and cancelled a pending thread.
+- Android used the system pickers. Mac used fixture selections with real staging and uploads. Python 1.0.7-beta.11 used a scripted provider. No physical Android test or live Codex or Antigravity acceptance. Focused client and server tests, type checks, Python compilation and desktop, Android and Rust builds passed.
+- Model and file support requires updated clients and the Hub or Server handling the chat, with a supported native side conversation. Local tests only; no release, user installation or deployment.
+
 ## 2026-12-17 — Send now preserves subagents (server source only)
 
 - After a subagent starts, Send now delivers a follow-up in the same turn when supported. Otherwise it leaves the message in the queue instead of stopping the parent. A background launch receipt does not count as completion. Explicit Stop still pauses the queue.
