@@ -15245,6 +15245,17 @@ CLAUDE_STOP_FENCE_ATTEMPT_LOCKS: dict[str, asyncio.Lock] = {}
 CLAUDE_STOP_FENCE_ATTEMPT_TASKS: dict[str, set[asyncio.Task[Any]]] = {}
 SERVER_SHUTTING_DOWN = False
 CURRENT_TURNS: dict[str, dict[str, Any]] = {}
+
+
+@dataclass(frozen=True)
+class PendingHandoverArchive:
+    run_id: str
+    owner: str
+    route: dict[str, Any]
+
+
+# A grant alone is not a request. An interrupted server must never replay a pending archive.
+PENDING_HANDOVER_ARCHIVES: dict[str, PendingHandoverArchive] = {}
 STOP_REQUESTS: set[str] = set()
 STOPPED_RUNS: set[str] = set()
 # Explicit Stop owns only the short admission edge under the session lifecycle
@@ -18635,6 +18646,14 @@ async def update_session_event_metadata(
     active_run_changed = False
     compaction_state_changed = False
     imported_event = event.get("imported") is True or run_id.startswith("import_")
+    if not imported_event and event_type in {"turn_started", "turn_stopped", "turn_queued"}:
+        pending = PENDING_HANDOVER_ARCHIVES.get(session_id)
+        if pending and (
+            event_type == "turn_queued"
+            or (event_type == "turn_started" and run_id != pending.run_id)
+            or (event_type == "turn_stopped" and run_id == pending.run_id)
+        ):
+            PENDING_HANDOVER_ARCHIVES.pop(session_id, None)
     if event_type == "turn_started" and run_id and not imported_event:
         # Imported history is a replay of old transcript messages; it never
         # represents a live run and must not make the chat look busy.
@@ -32961,6 +32980,8 @@ async def finalize_owned_turn_finished(
     )
     try:
         if released:
+            if stopped and (pending := PENDING_HANDOVER_ARCHIVES.get(session_id)) and pending.run_id == run_id:
+                PENDING_HANDOVER_ARCHIVES.pop(session_id, None)
             await append_turn_finished_event(session_id, payload)
     finally:
         RUN_METADATA.pop(run_id, None)
@@ -50787,6 +50808,20 @@ async def append_turn_finished_event(session_id: str, payload: dict[str, Any]) -
         if is_group_internal:
             await notify_group_chat_exec_turn_finished(session_id, event)
     schedule_model_capacity_resend(session_id, event)
+    pending = PENDING_HANDOVER_ARCHIVES.get(session_id)
+    if pending and pending.run_id == event.get("run_id") and not event.get("imported"):
+        try:
+            if (event.get("exit_code") == 0 and not event.get("stopped") and not event.get("is_error")
+                    and not event.get("delivery_unknown") and event.get("status") not in {"failed", "cancelled"}
+                    and not event.get("reason") and pending.run_id not in STOPPED_RUNS and not SERVER_SHUTTING_DOWN):
+                result = await _update_session(session_id, UpdateSessionRequest(archived=True), handover=pending)
+                await record_provider_archive(pending.owner, pending.route, result["session"])
+        except Exception as exc:
+            # The provider's terminal event is already committed. A rejected archive cannot fail that turn.
+            logger.warning("Deferred handover archive skipped for %s: %s", session_id, concise_error_message(exc))
+        finally:
+            if PENDING_HANDOVER_ARCHIVES.get(session_id) is pending:
+                PENDING_HANDOVER_ARCHIVES.pop(session_id, None)
     return event
 
 
@@ -100628,6 +100663,12 @@ async def revoke_handover_and_archive_for_owner(owner_session_id: str) -> list[s
 
 @app.patch("/api/sessions/{session_id}")
 async def update_session(session_id: str, req: UpdateSessionRequest) -> dict[str, Any]:
+    return await _update_session(session_id, req)
+
+
+async def _update_session(
+    session_id: str, req: UpdateSessionRequest, *, handover: PendingHandoverArchive | None = None,
+) -> dict[str, Any]:
     ensure_session_not_initializing(session_id)
     patch = req.model_dump(exclude_unset=True)
     cancel_handover_and_archive = False
@@ -100635,7 +100676,13 @@ async def update_session(session_id: str, req: UpdateSessionRequest) -> dict[str
     archived_changed = False
     owner_revoked_handover_targets: list[str] = []
     if SESSION_LIFECYCLE_UPDATE_FIELDS.intersection(patch):
-        async with session_lifecycle_lock(session_id):
+        # Serialize the final checks with mail, route revocation and new turns, even for reciprocal requests.
+        first, second = sorted((session_id, handover.owner)) if handover else (session_id, None)
+        async with session_lifecycle_lock(first), session_lifecycle_lock(second) if second else nullcontext():
+            if handover:
+                if PENDING_HANDOVER_ARCHIVES.get(session_id) is not handover:
+                    raise HTTPException(status_code=409, detail="The original turn no longer owns this archive request.")
+                await check_handover_archive(handover.owner, handover.route, defer=False)
             current = STORE.sessions.get(session_id)
             if not current:
                 raise HTTPException(status_code=404, detail="session not found")
@@ -104830,6 +104877,7 @@ async def delete_session(session_id: str) -> dict[str, Any]:
                 ACTIVE.pop(session_id, None)
                 BUSY_SESSIONS.discard(session_id)
                 CURRENT_TURNS.pop(session_id, None)
+                PENDING_HANDOVER_ARCHIVES.pop(session_id, None)
                 STOP_REQUESTS.discard(session_id)
             if provider_thread_ids:
                 async with CODEX_APP_SERVER_THREAD_LRU_LOCK:
@@ -108038,6 +108086,61 @@ async def set_provider_chat_title(req: ProviderChatTitleRequest, request: Reques
     return {"ok": True, "title": title, "changed": changed, "route_id": req.route_id}
 
 
+async def check_handover_archive(owner: str, route: dict[str, Any], *, defer: bool) -> str | None:
+    target = route["target_session_id"]
+    turn = CURRENT_TURNS.get(target)
+    run_id = (turn or {}).get("run_id")
+    pair_id = route.get("pair_id")
+    if pair_id:
+        for recipient, sender in ((owner, target), (target, owner)):
+            unread = await CROSS_CHAT.mailbox_call(
+                "list_messages", recipient, sender, {pair_id}, unread_only=True, limit=1,
+            )
+            if unread.get("messages"):
+                raise HTTPException(status_code=409, detail="cannot archive this chat while it still has unread "
+                                    "or undelivered messages in this conversation; read all replies first")
+    live = live_provider_cross_chat_route(owner, route)
+    if not live or live.get("handover_and_archive") is not True or "instruction" not in live["actions"]:
+        raise HTTPException(status_code=403, detail="agent handoff route is no longer authorized")
+    if QUEUED_TURNS.get(target) or RUN_NOW_TURNS.get(target):
+        raise HTTPException(status_code=409, detail="cannot archive this chat while it has queued messages waiting to run")
+    if (target in STEERING_SESSIONS or target in STOP_REQUESTS or target in SERVER_MAINTENANCE_SESSIONS
+            or (ACTIVE.get(target) or {}).get("stop_requested")
+            or stop_cleanup_in_progress(target) or run_id in STOPPED_RUNS
+            or CURRENT_TURNS.get(target) is not turn or (turn or {}).get("run_id") != run_id):
+        raise HTTPException(status_code=409, detail="the target turn is changing; retry after it finishes")
+    if target in ACTIVE or target in BUSY_SESSIONS or turn is not None:
+        if defer and run_id and pair_id and (ACTIVE.get(target) or {}).get("run_id") in (None, run_id):
+            return run_id
+        raise HTTPException(status_code=409, detail="cannot archive this chat while its turn is still running")
+    return None
+
+
+async def record_provider_archive(source_session_id: str, route: dict[str, Any], session: dict[str, Any]) -> None:
+    target_session_id = route["target_session_id"]
+    archived_title = str(session.get("title") or "Untitled chat")
+    handover_flag = bool(route.get("handover_and_archive") is True)
+    try:
+        await append_durable_event(source_session_id, "agent_handoff_chat_archived", {
+            "route_id": route["route_id"],
+            "target_session_id": target_session_id,
+            "target_title": archived_title,
+            "handover_and_archive": handover_flag,
+            "message": (
+                f"Archived {archived_title} (handover and archive)."
+                if handover_flag
+                else f"Archived {archived_title}."
+            ),
+        })
+    except Exception as exc:
+        logger.warning(
+            "handover archive timeline event failed source=%s target=%s error=%s",
+            source_session_id,
+            target_session_id,
+            concise_error_message(exc),
+        )
+
+
 @app.post("/api/agent/cross-chat/chat-action")
 async def apply_provider_chat_action(req: ProviderChatActionRequest, request: Request) -> dict[str, Any]:
     """The agent uses the chat list's menu on its own chat, or on one it holds an instruction route to."""
@@ -108086,45 +108189,15 @@ async def apply_provider_chat_action(req: ProviderChatActionRequest, request: Re
             # A job, a delivery, a mail wake or a guest's message is not the user asking, unless the user explicitly
             # authorized handover_and_archive on this specific route.
             raise HTTPException(status_code=403, detail=f"only a turn the user started can {req.action} a chat")
-        if req.action == "archive" and req.route_id is not None and (live or {}).get("handover_and_archive") is True:
-            if (
-                target_session_id in ACTIVE
-                or target_session_id in BUSY_SESSIONS
-                or target_session_id in CURRENT_TURNS
-                or target_session_id in STEERING_SESSIONS
-            ):
-                raise HTTPException(
-                    status_code=409,
-                    detail="cannot archive this chat while its turn is still running; wait for it to finish first",
-                )
-            if QUEUED_TURNS.get(target_session_id) or RUN_NOW_TURNS.get(target_session_id):
-                raise HTTPException(
-                    status_code=409,
-                    detail="cannot archive this chat while it has queued messages waiting to run",
-                )
-            pair_id = str((live or {}).get("pair_id") or "")
-            if pair_id:
-                unread_from_target = await CROSS_CHAT.mailbox_call(
-                    "list_messages",
-                    source_session_id,
-                    target_session_id,
-                    {pair_id},
-                    unread_only=True,
-                    limit=1,
-                )
-                unread_at_target = await CROSS_CHAT.mailbox_call(
-                    "list_messages",
-                    target_session_id,
-                    source_session_id,
-                    {pair_id},
-                    unread_only=True,
-                    limit=1,
-                )
-                if unread_from_target.get("messages") or unread_at_target.get("messages"):
-                    raise HTTPException(
-                        status_code=409,
-                        detail="cannot archive this chat while it still has unread or undelivered messages in this conversation; read all replies first",
-                    )
+        if req.action == "archive" and live and live.get("handover_and_archive") is True:
+            run_id = await check_handover_archive(source_session_id, live, defer=True)
+            if run_id:
+                PENDING_HANDOVER_ARCHIVES[target_session_id] = PendingHandoverArchive(run_id, source_session_id, live)
+                target = STORE.sessions[target_session_id]
+                return {"ok": True, "action": req.action, "route_id": req.route_id, "deferred": True,
+                        "message": "Archive requested. The chat will be archived after its current turn finishes "
+                                   "successfully if the handover is still authorized and there are no queued or unread messages.",
+                        "chat": {key: target.get(key) for key in ("title", "folder", "pinned", "archived")}}
         if req.action == "export":
             await authorize_provider_action(request, action="publish", session_id=source_session_id)
 
@@ -108168,27 +108241,7 @@ async def apply_provider_chat_action(req: ProviderChatActionRequest, request: Re
         )
         session = (await update_session(target_session_id, UpdateSessionRequest(**patch)))["session"]
         if req.action == "archive" and req.route_id is not None and not already_archived:
-            archived_title = str(session.get("title") or "Untitled chat")
-            handover_flag = bool((live or {}).get("handover_and_archive") is True)
-            try:
-                await append_durable_event(source_session_id, "agent_handoff_chat_archived", {
-                    "route_id": req.route_id,
-                    "target_session_id": target_session_id,
-                    "target_title": archived_title,
-                    "handover_and_archive": handover_flag,
-                    "message": (
-                        f"Archived {archived_title} (handover and archive)."
-                        if handover_flag
-                        else f"Archived {archived_title}."
-                    ),
-                })
-            except Exception as exc:
-                logger.warning(
-                    "handover archive timeline event failed source=%s target=%s error=%s",
-                    source_session_id,
-                    target_session_id,
-                    concise_error_message(exc),
-                )
+            await record_provider_archive(source_session_id, live, session)
     return {"ok": True, "action": req.action, "route_id": req.route_id,
             "chat": {key: session.get(key) for key in ("title", "folder", "pinned", "archived")}}
 

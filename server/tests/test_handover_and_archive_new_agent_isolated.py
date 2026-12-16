@@ -25,6 +25,7 @@ def _provider_request(token: str, path: str = "/api/agent/cross-chat/inbox/read"
 
 class NewAgentHandoverAndArchiveTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
+        self.enterContext(patch.dict(agent_server.PENDING_HANDOVER_ARCHIVES, clear=True))
         self.temporary = tempfile.TemporaryDirectory()
         self.root = Path(self.temporary.name)
         self.original_state_dir = agent_server.STATE_DIR
@@ -128,6 +129,117 @@ class NewAgentHandoverAndArchiveTests(unittest.IsolatedAsyncioTestCase):
             chat_routes_live=True,
         )
         return str(json.loads(authority.read_text())["provider_capability"])
+
+    async def _running_handover(self):
+        owner, target = "sess_main000000000000", "sess_worker0000000000"
+        await agent_server.persist_provider_cross_chat_pair_grants(
+            owner, [target], admission_id="grant_admission_" + "e" * 32,
+            event_type="turn_started", handover_archive_targets={target: "new_agent"},
+        )
+        for sid in (owner, target):
+            agent_server.STORE.sessions[sid].pop(agent_server.PENDING_PROVIDER_CROSS_CHAT_GRANT_KEY, None)
+        route, = agent_server.provider_cross_chat_routes(agent_server.STORE.sessions[owner])
+        token = await self._issue(owner, "run_owner", user_turn=False, handover_archive_allowed=True)
+        agent_server.BUSY_SESSIONS.add(target)
+        agent_server.CURRENT_TURNS[target] = {"run_id": "run_worker"}
+        agent_server.ACTIVE[target] = {"run_id": "run_worker"}
+        request = _provider_request(token, path="/api/agent/cross-chat/chat-action")
+        action = agent_server.ProviderChatActionRequest(action="archive", route_id=route["route_id"])
+        return owner, target, route, request, action
+
+    async def _finish_worker(self, target, run_id="run_worker", **fields):
+        return await agent_server.finalize_owned_turn_finished(
+            target, run_id, stopped=bool(fields.get("stopped")),
+            payload={"run_id": run_id, "backend": "claude", "exit_code": 0, "result_text": "Done", **fields},
+        )
+
+    async def test_archive_waits_for_the_requested_turn_and_emits_one_receipt(self):
+        owner, target, route, request, action = await self._running_handover()
+        with patch.object(agent_server, "append_durable_event", AsyncMock()) as receipt:
+            for _ in range(2):
+                response = await agent_server.apply_provider_chat_action(action, request)
+                self.assertTrue(response["ok"])
+                self.assertTrue(response["deferred"])
+                self.assertFalse(response["chat"]["archived"])
+                self.assertEqual(response["route_id"], route["route_id"])
+            receipt.assert_not_awaited()
+            self.assertFalse(agent_server.STORE.sessions[target]["archived"])
+            self.assertIn(target, agent_server.BUSY_SESSIONS)
+            self.assertNotIn(target, agent_server.STOP_REQUESTS)
+            self.assertTrue(await self._finish_worker(target))
+            self.assertFalse(await self._finish_worker(target))
+            self.assertTrue(agent_server.STORE.sessions[target]["archived"])
+            receipt.assert_awaited_once()
+            self.assertEqual(receipt.await_args.args[:2], (owner, "agent_handoff_chat_archived"))
+            self.assertEqual(receipt.await_args.args[2]["route_id"], route["route_id"])
+
+    async def test_handover_grant_alone_never_archives_the_target(self):
+        _, target, *_ = await self._running_handover()
+        await self._finish_worker(target)
+        self.assertFalse(agent_server.STORE.sessions[target]["archived"])
+
+    async def test_deferred_archive_requires_success_without_stop_error_or_new_work(self):
+        for fields in ({"stopped": True}, {"exit_code": 1}, {"is_error": True}, {"delivery_unknown": True}):
+            with self.subTest(fields=fields):
+                _, target, _, request, action = await self._running_handover()
+                await agent_server.apply_provider_chat_action(action, request)
+                await self._finish_worker(target, **fields)
+                self.assertFalse(agent_server.STORE.sessions[target]["archived"])
+                self.assertNotIn(target, agent_server.PENDING_HANDOVER_ARCHIVES)
+
+    async def test_deferred_archive_does_not_follow_a_replacement_turn(self):
+        _, target, _, request, action = await self._running_handover()
+        await agent_server.apply_provider_chat_action(action, request)
+        agent_server.CURRENT_TURNS[target]["run_id"] = "run_new"
+        agent_server.ACTIVE[target]["run_id"] = "run_new"
+        await agent_server.append_event(target, "turn_started", {"run_id": "run_new", "prompt": "More work"})
+        self.assertFalse(await self._finish_worker(target))
+        self.assertTrue(await self._finish_worker(target, "run_new"))
+        self.assertFalse(agent_server.STORE.sessions[target]["archived"])
+
+    async def test_revoking_then_granting_again_does_not_restore_the_pending_archive(self):
+        owner, target, _, request, action = await self._running_handover()
+        await agent_server.apply_provider_chat_action(action, request)
+        await agent_server.update_session(target, agent_server.UpdateSessionRequest(handover_and_archive=False))
+        await agent_server.persist_provider_cross_chat_pair_grants(
+            owner, [target], admission_id="grant_admission_" + "d" * 32,
+            event_type="turn_started", handover_archive_targets={target: "new_agent"},
+        )
+        for sid in (owner, target):
+            agent_server.STORE.sessions[sid].pop(agent_server.PENDING_PROVIDER_CROSS_CHAT_GRANT_KEY, None)
+        await self._finish_worker(target)
+        self.assertFalse(agent_server.STORE.sessions[target]["archived"])
+
+    async def test_queue_blocks_both_archive_request_and_completion(self):
+        _, target, _, request, action = await self._running_handover()
+        agent_server.QUEUED_TURNS[target] = [{"queued_id": "q1"}]
+        with self.assertRaises(HTTPException) as blocked:
+            await agent_server.apply_provider_chat_action(action, request)
+        self.assertEqual(blocked.exception.status_code, 409)
+        self.assertNotIn(target, agent_server.PENDING_HANDOVER_ARCHIVES)
+        agent_server.QUEUED_TURNS.pop(target)
+        await agent_server.apply_provider_chat_action(action, request)
+        agent_server.QUEUED_TURNS[target] = [{"queued_id": "q2"}]
+        with patch.object(agent_server, "schedule_next_queued_turn") as drain:
+            await self._finish_worker(target)
+            drain.assert_called_once_with(target)
+        self.assertFalse(agent_server.STORE.sessions[target]["archived"])
+
+    async def test_unread_reply_blocks_both_archive_request_and_completion(self):
+        owner, target, route, request, action = await self._running_handover()
+        await agent_server.apply_provider_chat_action(action, request)
+        await agent_server.CROSS_CHAT.create_instruction(
+            envelope_id="env_last_report", source_session_id=target, source_run_id="run_worker",
+            target_session_id=owner, body="Additional findings", source_user_instruction="",
+            idempotency_key="idem_last_report", authorization_kind="configured_route",
+            authorization_route_id=route["paired_route_id"], authorization_pair_id=route["pair_id"],
+            initial_status="stored",
+        )
+        with self.assertRaises(HTTPException) as blocked:
+            await agent_server.apply_provider_chat_action(action, request)
+        self.assertEqual(blocked.exception.status_code, 409)
+        await self._finish_worker(target)
+        self.assertFalse(agent_server.STORE.sessions[target]["archived"])
 
     async def test_chat_reference_mode_validation_and_route_block_stripping(self) -> None:
         with self.assertRaises(ValueError):

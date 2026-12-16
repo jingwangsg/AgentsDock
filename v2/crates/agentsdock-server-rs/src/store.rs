@@ -3321,7 +3321,7 @@ impl ServerStore {
     ) -> bool {
         // Registration and removal share one lock, so completion cannot miss an accepted request.
         let mut runs = self.active_runs.lock();
-        let Some(run) = runs.get_mut(session_id) else { return false };
+        let Some(run) = runs.get_mut(session_id).filter(|run| !run.stopping) else { return false };
         run.handover_archive = Some(request.clone());
         true
     }

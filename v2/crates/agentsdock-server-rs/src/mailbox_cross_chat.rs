@@ -4871,15 +4871,18 @@ impl CrossChatMailbox {
         if unread {
             return Err(ApiError::detail(StatusCode::CONFLICT, "cannot handover-archive target chat while unread mailbox messages remain on the pair"));
         }
-        if finished_run.is_none() {
-            let reply = json!({
+        if session.running {
+            // A persisted busy flag alone is not a live run to which we can bind an archive.
+            if queue.as_ref().and_then(|q| q.mailbox()).is_none()
+                || !self.store.defer_handover_archive(target, &request)
+            {
+                return Err(ApiError::detail(StatusCode::CONFLICT, "cannot bind handover archive to a live turn"));
+            }
+            return Ok(json!({
                 "ok": true, "action": "archive", "route_id": request.route_id, "deferred": true,
                 "message": "Archive requested. The chat will be archived after its current turn finishes successfully if the handover is still authorized and there are no queued or unread messages.",
                 "chat": { "title": session.title, "folder": session.folder, "pinned": session.pinned, "archived": false }
-            });
-            if self.store.defer_handover_archive(target, &request) {
-                return Ok(reply);
-            }
+            }));
         }
         self.archive_via_route(&request.owner, &request.route_id, target, true)
     }
@@ -5151,25 +5154,44 @@ mod tests {
         let store = Arc::new(ServerStore::open(tmp.path().join("archive.sqlite3").to_str().unwrap(), "mb".into(), "tok".into()).unwrap());
         let reg = Arc::new(AgentAuthorityRegistry::new(store.server_identity(), tmp.path()));
         let mb = CrossChatMailbox::open(store.clone(), reg.clone(), tmp.path().to_path_buf()).unwrap();
-        let queue = Arc::new(crate::queue_ops::QueueCoordinator::from_store(store.clone()));
+        let queue = Arc::new(crate::queue_ops::QueueCoordinator::from_store(store.clone()).with_launcher(Arc::new(|_, _, _, _| {})));
         queue.set_mailbox(mb.clone());
         *store.queue_owner.write() = Arc::downgrade(&queue);
         store.create_session(Some("owner".into()), "Owner".into(), Backend::Codex, None, None, None, None).unwrap();
-        let cap = reg.mint(MintCapabilityRequest::new("owner", "verify", [AgentScope::Chats])).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/api/agent/cross-chat/chat-action", listener.local_addr().unwrap());
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let url = format!("{base}/api/agent/cross-chat/chat-action");
+        let mut req = MintCapabilityRequest::new("owner", "verify", [AgentScope::Chats]);
+        req.server_origin = Some(base);
+        req.purpose = Some("chat_mailbox_wake".into());
+        let cap = reg.mint(req).unwrap();
         let app = router_with_mailbox(mb.clone());
         let srv = tokio::spawn(async move { axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap() });
         let client = reqwest::Client::new();
 
-        for sid in ["success", "failed", "stop", "revoked", "unread", "missing_terminal"] {
+        for sid in ["success", "failed", "stop", "revoked", "regranted", "unread", "queued", "missing_terminal", "no_grant"] {
             store.create_session(Some(sid.into()), sid.into(), Backend::Cursor, None, None, None, None).unwrap();
-            let route = mb.create_route("owner", sid, sid, vec!["instruction".into()], true).unwrap();
+            let route = mb.create_route("owner", sid, sid, vec!["instruction".into()], sid != "no_grant").unwrap();
             let (tx, mut rx) = tokio::sync::oneshot::channel();
             let run = store.register_active_run_with_completion(sid, "old", tx);
             let archive = || client.post(&url).header(PROVIDER_CAPABILITY_HEADER, &cap.token)
                 .json(&json!({"action":"archive","route_id":route["route_id"]})).send();
-            for _ in 0..2 {
+            if sid == "no_grant" {
+                assert_eq!(archive().await.unwrap().status(), StatusCode::FORBIDDEN);
+                continue;
+            }
+            if sid == "success" {
+                let rid = route["route_id"].as_str().unwrap().to_owned();
+                let env = HashMap::from([("AGENTSDOCK_PROVIDER_AUTHORITY_FILE".into(), cap.authority_file.to_string_lossy().into_owned())]);
+                let out = tokio::task::spawn_blocking(move || crate::helper_cli::execute_helper_cli_with_io(
+                    &["chats".into(), "archive".into(), "--route".into(), rid], &env, None,
+                )).await.unwrap();
+                assert_eq!(out.exit_code, 0, "{}", out.stderr);
+                let reply: Value = serde_json::from_str(&out.stdout).unwrap();
+                assert_eq!(reply["deferred"], true);
+                assert_eq!(reply["chat"]["archived"], false);
+            }
+            {
                 let res = archive().await.unwrap();
                 let status = res.status();
                 let body = res.json::<Value>().await.unwrap();
@@ -5181,6 +5203,16 @@ mod tests {
             assert!(!store.get_session(sid).unwrap().unwrap().archived);
             if sid == "revoked" {
                 store.patch_session(sid, &json!({"handover_and_archive":false})).unwrap();
+            }
+            if sid == "regranted" {
+                let rid = route["route_id"].as_str().unwrap();
+                mb.patch_route("owner", rid, 1, None, None, Some(false)).unwrap();
+                mb.patch_route("owner", rid, 2, None, None, Some(true)).unwrap();
+            }
+            if sid == "queued" {
+                let receipt = queue.admit_turn(sid, crate::queue_ops::TurnRequest { prompt: "new work".into(), ..Default::default() }).await.unwrap();
+                assert_eq!(receipt.status_code, 202);
+                assert_eq!(archive().await.unwrap().status(), StatusCode::CONFLICT);
             }
             if sid == "unread" {
                 mb.store_mailbox_envelope("owner", sid, route["pair_id"].as_str().unwrap(), "verify", "new question", None).unwrap();
