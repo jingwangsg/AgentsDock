@@ -66277,7 +66277,7 @@ def discover_runtime_backend_catalog(backend: str, *, force_runtime_probe: bool 
         catalog = discover_opencode_catalog(executable=executable) if ready and not runtime_catalog_budget_expired() else {
             "models": [],
             "efforts": [],
-            "model_source": "Runtime refresh deadline" if ready else "OpenCode runtime unavailable",
+            "model_source": "Runtime refresh deadline" if runtime_catalog_budget_expired() else "OpenCode runtime unavailable",
             "effort_source": "none",
             "default_model": "",
             "default_effort": None,

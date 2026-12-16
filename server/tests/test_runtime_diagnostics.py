@@ -39,6 +39,14 @@ class RuntimeDiagnosticTests(unittest.TestCase):
         # discover_cursor_catalog records what the list said; later tests in this process must not inherit it.
         self.enterContext(patch.object(agent_server, "CURSOR_DEFAULT_MODEL_OFFERED", agent_server.CURSOR_DEFAULT_MODEL_OFFERED))
 
+    def test_expired_opencode_probe_cannot_cache_an_empty_catalog(self):
+        with patch.object(agent_server, "VALID_BACKENDS", {"opencode"}), patch.object(
+            agent_server, "RUNTIME_CATALOG_BUDGET_SECONDS", 0,
+        ):
+            payload = agent_server.discover_runtime_catalog(force_runtime_probe=True)
+        self.assertEqual(payload["backends"]["opencode"]["diagnostic"]["status"], "unknown")
+        self.assertFalse(agent_server._runtime_catalog_is_cacheable(payload))
+
     def test_slow_opencode_probes_share_the_catalog_deadline(self):
         def run(cmd, **kwargs):
             if cmd[1:] in (["run", "--help"], ["models"]) and kwargs["timeout"] < 10:
