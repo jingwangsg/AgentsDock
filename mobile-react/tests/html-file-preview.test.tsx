@@ -30,6 +30,69 @@ const byTestID = (id: string): ReactTestInstance | undefined => tree!.root.findA
 const press = (id: string) => act(async () => { byTestID(id)!.props.onPress() })
 const shownText = () => JSON.stringify(tree!.toJSON())
 
+test('CSV preview keeps quoted fields, newlines, leading zeros and empty cells aligned', async () => {
+  const content = '\uFEFFcase,goal,note\r\n000027,"Say ""yes"", please",\r\n02,"two\nlines",ok\r\n'
+  await open('Results.CSV', { content })
+  const table = byTestID('file-viewer-csv')!
+  assert.ok(table)
+  assert.deepEqual(table.findAll(node => node.type === 'Text').map(node => node.props.children),
+    ['case', 'goal', 'note', '000027', 'Say "yes", please', '', '02', 'two\nlines', 'ok'])
+  await press('file-viewer-data-toggle')
+  assert.ok(byTestID('file-viewer-text'))
+  assert.ok(shownText().includes(JSON.stringify(content).slice(1, -1)))
+  await press('file-viewer-data-toggle')
+  assert.ok(byTestID('file-viewer-csv'))
+})
+
+test('CSV picked from MIME preserves duplicate headers and ragged rows', async () => {
+  await open('report', { content: 'id,id\n01\n02,03,04' }, { contentType: 'text/csv; charset=utf-8' })
+  const table = byTestID('file-viewer-csv')!
+  assert.deepEqual(table.findAll(node => node.type === 'Text').map(node => node.props.children),
+    ['id', 'id', '', '01', '', '', '02', '03', '04'])
+})
+
+test('JSON opens highlighted, toggles indentation without reserializing values and returns to the original', async () => {
+  const raw = '{"id":90071992547409931,"id":1.2300e+05,"name":"a, b: { }","ok":[true,null,{}]}'
+  await open('data', { content: raw }, { contentType: 'application/ld+json; charset=UTF-8' })
+  const editor = () => tree!.root.find(node => node.type === 'MobileCodeEditor')
+  assert.equal(editor().props.value, raw)
+  assert.equal(editor().props.readOnly, true)
+  assert.equal(editor().props.showToolbar, false)
+  assert.match(editor().props.path, /\.json$/)
+  await press('file-viewer-data-toggle')
+  assert.equal(editor().props.value, '{\n  "id": 90071992547409931,\n  "id": 1.2300e+05,\n  "name": "a, b: { }",\n  "ok": [\n    true,\n    null,\n    {}\n  ]\n}')
+  await press('file-viewer-data-toggle')
+  assert.equal(editor().props.value, raw)
+})
+
+test('invalid and incomplete JSON still opens in source view', async () => {
+  await open('invalid.JSON', { content: '{"x":}' })
+  await press('file-viewer-data-toggle')
+  assert.match(shownText(), /Invalid JSON/)
+  assert.equal(tree!.root.find(node => node.type === 'MobileCodeEditor').props.value, '{"x":}')
+  await act(async () => { tree!.unmount() })
+  await open('partial.json', { content: '{"x":', truncated: true })
+  assert.equal(byTestID('file-viewer-data-toggle'), undefined)
+  assert.ok(shownText().includes('Showing a memory-bounded preview'))
+})
+
+test('workspace CSV table previews the latest unsaved draft without replacing its editor', async () => {
+  resetComponentStore()
+  const saved = { content: 'key,value\na,1', writable: true, revision: 'b'.repeat(64) }
+  await act(async () => {
+    tree = create(<FilePreview name="table.csv" layout="phone" loadText={async () => saved}
+      saveText={async () => assert.fail('preview must not save')} onDownload={() => {}} />)
+  })
+  const editor = tree!.root.find(node => node.type === 'MobileCodeEditor')
+  assert.ok(byTestID('file-viewer-csv'))
+  await press('file-viewer-data-toggle')
+  await act(async () => { editor.props.onChange('key,value\na,unsaved') })
+  await press('file-viewer-data-toggle')
+  assert.ok(byTestID('file-viewer-csv')!.find(node => node.type === 'Text' && node.props.children === 'unsaved'))
+  assert.equal(tree!.root.find(node => node.type === 'MobileCodeEditor'), editor)
+  assert.equal(byTestID('workspace-file-edit-save')!.props.disabled, false)
+})
+
 test('an HTML file opens as its page and one control switches to the source and back', async () => {
   await open('tutorial.html', { content: PAGE })
   const page = byTestID('file-viewer-html')
@@ -164,6 +227,8 @@ test('large Android text keeps the whole preview selectable without laying it ou
 
   await act(async () => { tree!.unmount() })
   await open('small.csv', { content: 'apple,24' })
+  assert.ok(byTestID('file-viewer-csv'))
+  await press('file-viewer-data-toggle')
   assert.ok(tree!.root.find(node => node.type === 'Text' && node.props.children === 'apple,24').props.selectable)
 })
 

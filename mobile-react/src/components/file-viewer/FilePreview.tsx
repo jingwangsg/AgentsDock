@@ -16,6 +16,7 @@ import {
 } from '../../editor/workspaceEditorLayout'
 import { createDownloadSpeedTracker, type DownloadProgress } from '../../lib/download-progress'
 import { mobileFileViewerKind, mobilePreviewByteLimit, mobileTextPreviewLimit, PDF_PREVIEW_MAX_BYTES, type MobileFileViewerLayout } from '../../lib/file-viewer'
+import { formatJsonPreview } from '../../lib/json-preview'
 import { HTML_PAGE_BASE_URL, buildHtmlPage, htmlPageNamesExternalResources } from '../../lib/html-page'
 import { pendingImageThumbnails } from '../../lib/media-viewer-state'
 import { dismissAppKeyboard } from '../../lib/app-keyboard'
@@ -25,6 +26,7 @@ import { fonts } from '../../lib/typography'
 import { Text, TextInput } from '../AppText'
 import { SwipeDismissImage } from '../FullscreenImageViewer'
 import { MarkdownContent } from '../MarkdownContent'
+import { CsvTable } from './CsvTable'
 import { DownloadProgressView } from './DownloadProgressView'
 import { PdfDocumentView } from './PdfDocumentView'
 
@@ -84,7 +86,11 @@ export interface FilePreviewProps {
 export function FilePreview({ name, path, contentType, size, layout, previewURL, fallbackPreviewURL, imageCacheKeys, headers, loadText, saveText, maxEditableBytes, maxPreviewBytes, loadLocalPreview, onDirtyChange, onEditControllerChange, onTextSaved, imageViewer, onDownload }: FilePreviewProps) {
   const colors = usePalette()
   const kind = mobileFileViewerKind(name, contentType)
-  // An HTML file is loaded, bounded and edited as text; only the view it opens in differs.
+  const filename = name.split(/[?#]/, 1)[0]
+  const mime = contentType?.split(';', 1)[0].trim().toLowerCase()
+  const csv = kind === 'text' && (/\.csv$/i.test(filename) || mime === 'text/csv')
+  const json = kind === 'text' && !csv && (/\.json$/i.test(filename) || /(?:\/|\+)json$/.test(mime ?? ''))
+  const editorPath = json && !/\.json$/i.test(path ?? name) ? 'preview.json' : path ?? name
   const textual = kind === 'text' || kind === 'markdown' || kind === 'html'
   const textLimit = mobileTextPreviewLimit(layout)
   const serverTextLimit = typeof maxEditableBytes === 'number' && Number.isFinite(maxEditableBytes) && maxEditableBytes > 0 ? maxEditableBytes : textLimit
@@ -245,7 +251,7 @@ export function FilePreview({ name, path, contentType, size, layout, previewURL,
           }
           // An HTML file opens as its page, through the Markdown source/preview switch. A cut-off file would
           // be a broken page, so it stays in the source view.
-          if (kind === 'html' && !value.truncated) {
+          if ((kind === 'html' || csv) && !value.truncated) {
             setMarkdownPreview(value.content)
             setMarkdownMode('preview')
           }
@@ -278,7 +284,7 @@ export function FilePreview({ name, path, contentType, size, layout, previewURL,
       current = false
       controller.abort()
     }
-  }, [effectivePreviewLimit, effectiveTextLimit, kind, loadLocalPreview, loadText, previewURL, revision, thumbnailRead, tooLargeForPdf, tooLargeForText])
+  }, [csv, effectivePreviewLimit, effectiveTextLimit, kind, loadLocalPreview, loadText, previewURL, revision, thumbnailRead, tooLargeForPdf, tooLargeForText])
 
   useEffect(() => {
     setMarkdownMode(current => workspaceMarkdownModeForLayout(current, layout))
@@ -482,6 +488,9 @@ export function FilePreview({ name, path, contentType, size, layout, previewURL,
   }, [])
   const effectiveMarkdownMode = workspaceMarkdownModeForLayout(markdownMode, layout)
   const markdownPanes = workspaceMarkdownPaneVisibility(effectiveMarkdownMode)
+  const formatted = useMemo(() => json && markdownPanes.preview
+    ? formatJsonPreview(markdownPreview, effectivePreviewLimit)
+    : null, [json, markdownPanes.preview, markdownPreview, effectivePreviewLimit])
   // One object per text: a fresh `source` identity makes the WebView reload the page.
   const htmlSource = useMemo(() => kind === 'html' ? { html: buildHtmlPage(markdownPreview), baseUrl: HTML_PAGE_BASE_URL } : null, [kind, markdownPreview])
   // Per text as well: the scan reads the whole file, up to megabytes, and this component renders again whenever its editing state changes.
@@ -551,6 +560,13 @@ export function FilePreview({ name, path, contentType, size, layout, previewURL,
     </View>
   }
   if (textual && text) {
+    const dataToggle = (csv || json) && !text.truncated ? <EditorAction
+      icon={markdownPanes.preview ? Code2 : csv ? Columns2 : Eye}
+      label={csv ? (markdownPanes.preview ? 'Source' : 'Table') : (markdownPanes.preview ? 'Original' : 'Format')}
+      accessibilityLabel={csv ? (markdownPanes.preview ? 'Show CSV source' : 'Show CSV table') : (markdownPanes.preview ? 'Show original JSON' : 'Format JSON')}
+      testID="file-viewer-data-toggle"
+      onPress={() => selectMarkdownMode(markdownPanes.preview ? 'source' : 'preview')}
+    /> : null
     const htmlToggle = kind === 'html' && !text.truncated ? <EditorAction
       icon={markdownPanes.preview ? Code2 : Eye}
       label={markdownPanes.preview ? 'Source' : 'Preview'}
@@ -603,13 +619,22 @@ export function FilePreview({ name, path, contentType, size, layout, previewURL,
     />
     // Android's selectable Text can block first paint for seconds on a cached file.
     // CodeMirror draws only the visible lines and keeps the full preview selectable.
-    const virtualizeText = Platform.OS === 'android' && text.content.length > 64 * 1024
+    const virtualizeText = json || (Platform.OS === 'android' && text.content.length > 64 * 1024)
+    const displayedText = formatted?.value ?? text.content
     const nativeText = <ScrollView testID="file-viewer-text" style={styles.scroll} contentContainerStyle={[styles.document, layout === 'pad' && styles.documentPad]}>
       {!virtualizeText && text.truncated ? <TruncationNotice /> : null}
-      <SelectableText selectable uiTextView style={[styles.code, { color: colors.text, backgroundColor: colors.surface }]}>{text.content}</SelectableText>
+      <SelectableText selectable uiTextView style={[styles.code, { color: colors.text, backgroundColor: colors.surface }]}>{displayedText}</SelectableText>
     </ScrollView>
+    const readOnlyText = virtualizeText ? <>
+      {text.truncated ? <TruncationNotice /> : null}
+      {formatted?.error ? <Text accessibilityRole="alert" style={[styles.htmlNotice, { color: colors.orange }]}>{formatted.error}</Text> : null}
+      <MobileCodeEditor testID="file-viewer-text" path={editorPath} value={displayedText}
+        readOnly showToolbar={false} renderFallback={() => nativeText} />
+    </> : nativeText
+    const previewPane = csv && markdownPanes.preview ? <CsvTable source={markdownPreview} />
+      : formatted ? readOnlyText : htmlPage
     return <View style={styles.documentViewer}>
-      {workspaceDocument || htmlToggle ? <View collapsable={false} pointerEvents="auto" style={[styles.editorToolbar, { borderColor: colors.border, backgroundColor: colors.surface }]}>
+      {workspaceDocument || htmlToggle || dataToggle ? <View collapsable={false} pointerEvents="auto" style={[styles.editorToolbar, { borderColor: colors.border, backgroundColor: colors.surface }]}>
         <View style={styles.editorStatus}>
           {workspaceDocument ? <Text style={[styles.editorStatusText, { color: saveError || draftValidationError ? colors.red : dirty ? colors.orange : colors.muted }]} numberOfLines={1}>
             {saving ? 'Saving…' : saveError || draftValidationError || (exceedsTextLimit ? 'File on disk exceeds the preview limit. Local edits kept.' : dirty ? 'Unsaved changes' : editing ? 'Editing' : 'Read only')}
@@ -617,6 +642,7 @@ export function FilePreview({ name, path, contentType, size, layout, previewURL,
         </View>
         {saveError ? <EditorAction icon={RefreshCw} label="Reload" accessibilityLabel="Reload file from disk" testID="workspace-file-edit-reload" onPress={reloadText} /> : null}
         {htmlToggle}
+        {dataToggle}
         {editing
           ? <>
               {kind === 'markdown' ? <EditorAction icon={Code2} label="Source" accessibilityLabel="Show Markdown source" testID="workspace-markdown-source" selected={effectiveMarkdownMode === 'source'} onPress={() => selectMarkdownMode('source')} /> : null}
@@ -637,7 +663,7 @@ export function FilePreview({ name, path, contentType, size, layout, previewURL,
           <MobileCodeEditor
             ref={editorRef}
             testID="workspace-file-editor"
-            path={path ?? name}
+            path={editorPath}
             value={editorDocumentValueRef.current}
             readOnly={false}
             maxBytes={effectiveTextLimit}
@@ -657,21 +683,11 @@ export function FilePreview({ name, path, contentType, size, layout, previewURL,
           style={[styles.markdownPreviewPane, !markdownPanes.preview && styles.hiddenEditorPane, layout === 'pad' && effectiveMarkdownMode === 'split' && [styles.markdownPreviewSplit, { borderColor: colors.border }]]}
           contentContainerStyle={[styles.document, layout === 'pad' && styles.documentPad]}
         ><MarkdownContent value={markdownPreview} /></ScrollView> : null}
-        {htmlPage}
+        {previewPane}
       </View> : kind === 'markdown' ? <ScrollView testID="file-viewer-markdown" style={styles.scroll} contentContainerStyle={[styles.document, layout === 'pad' && styles.documentPad]}>
         {text.truncated ? <TruncationNotice /> : null}
         <MarkdownContent value={text.content} />
-      </ScrollView> : htmlPage ?? (virtualizeText ? <>
-        {text.truncated ? <TruncationNotice /> : null}
-        <MobileCodeEditor
-          testID="file-viewer-text"
-          path={path ?? name}
-          value={text.content}
-          readOnly
-          showToolbar={false}
-          renderFallback={() => nativeText}
-        />
-      </> : nativeText)}
+      </ScrollView> : previewPane ?? readOnlyText}
     </View>
   }
   return <PreviewProblem

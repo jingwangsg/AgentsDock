@@ -405,7 +405,12 @@ function newestAvailableSession(sessions: Session[]): Session | null {
   }, null)
 }
 
-function sessionNewChatDefaults(session: Session, defaultCwd: string): NewChatDefaults {
+export function resolveNewChatDefaults(value: unknown, state: Pick<AppState, 'sessions' | 'health'>, selectedId: string | null): NewChatDefaults | null {
+  const saved = parseNewChatDefaults(value)
+  if (saved) return saved
+  const session = state.sessions.find(item => item.id === selectedId && !item.archived) ?? newestAvailableSession(state.sessions)
+  if (!session) return null
+  const defaultCwd = state.health?.default_cwd?.trim() || ''
   return normalizedNewChatDefaults({
     folder: session.folder || 'General',
     cwd: session.cwd || defaultCwd,
@@ -2400,9 +2405,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       if (!workspaceScopeMatches(preferenceScope, get()) || !profileScopeMatches(profileScope, get())) return
       const current = get()
       const lastOpened = current.sessions.find(session => session.id === lastOpenedSessionId && !session.archived) ?? null
-      const seed = lastOpened ?? newestAvailableSession(current.sessions)
-      let defaults = parseNewChatDefaults(stored)
-        ?? (seed ? sessionNewChatDefaults(seed, current.health?.default_cwd?.trim() || '') : null)
+      let defaults = resolveNewChatDefaults(stored, current, lastOpenedSessionId)
         ?? (preset ? { version: 1 as const, folder: preset.folder, cwd: current.health?.default_cwd?.trim() || '', backend: preset.backend, model: null, effort: null } : null)
       if (!defaults) {
         set({ creatingChat: false })

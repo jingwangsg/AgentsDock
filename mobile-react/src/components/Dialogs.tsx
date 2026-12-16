@@ -17,7 +17,7 @@ import { APP_FONT_SCALE_MAX, APP_FONT_SCALE_MIN, APP_FONT_SCALE_STEP, fonts } fr
 import { TERMINAL_SCROLLBACK_OPTIONS, updateTerminalSettings, useTerminalSettings } from '../lib/terminalSettings'
 import { TERMINAL_FONT_SIZE_MAX, TERMINAL_FONT_SIZE_MIN } from '../terminal/terminalPage'
 import { orderedSessionSections, providerSessionId } from '../lib/session-order'
-import { cursorBackendAvailable, cursorBackendUnavailableReason, runtimeCatalogOptions, runtimeEffortAfterModelChange, runtimeSelectionError, selectableChatBackends } from '../lib/runtime-catalog'
+import { cursorBackendAvailable, cursorBackendUnavailableReason, runtimeCatalogOptions, runtimeEffortAfterModelChange, runtimeEffortOptions, runtimeSelectionError, selectableChatBackends } from '../lib/runtime-catalog'
 import { chatMentionTrigger, insertChatReference, parseStoredChatReferences, reconcileChatReferences, supportedCrossChatTargetBackends, type ChatMentionTrigger } from '../lib/chat-references'
 import { MAX_SCHEDULED_CHAT_REFERENCES, normalizeScheduledJobChatReferences, scheduledJobChatReferencesForWrite, scheduledJobRouteHintsAvailable } from '../lib/scheduled-job-chat-references'
 import { liveChatReferenceTitle } from '../lib/timeline-inline-references'
@@ -112,6 +112,7 @@ export function SettingsDialog({ visible, onClose }: { visible: boolean; onClose
   const defaultServerCwd = health?.default_cwd?.trim() ?? ''
   const chatDefaultBackendOptions = selectableChatBackends(health)
   const chatDefaultModelOptions = runtimeCatalogOptions(runtime, chatDefaults.backend, 'models', chatDefaults.model)
+  const effortOptions = chatDefaults.backend === 'cursor' ? [] : runtimeEffortOptions(runtime, chatDefaults.backend, chatDefaults.model)
   return <Sheet visible={visible} title="Settings" onClose={onClose}>
     <AndroidUpdateSettings />
     <RuntimeHealthPanel />
@@ -136,6 +137,11 @@ export function SettingsDialog({ visible, onClose }: { visible: boolean; onClose
     <Label text="New chat defaults" />
     <View style={styles.segment}>{chatDefaultBackendOptions.map(value => { const unavailable = (value === 'gemini' || value === 'cursor') && Boolean(runtimeSelectionError(health, runtime, value)); return <Pressable key={value} accessibilityRole="button" accessibilityLabel={`${backendLabel(value)}${unavailable ? ', unavailable' : ''}`} accessibilityState={{ selected: chatDefaults.backend === value, disabled: unavailable }} disabled={unavailable} onPress={() => setChatDefaults({ backend: value, model: '', effort: '' })} style={[styles.segmentButton, { backgroundColor: chatDefaults.backend === value ? colors.blue : colors.raised, opacity: unavailable ? 0.4 : 1 }]}><BackendMark backend={value} size={20} /><Text style={{ color: chatDefaults.backend === value ? colors.textOnAccent : colors.text, fontWeight: '700' }}>{backendLabel(value)}</Text></Pressable> })}</View>
     <Label text="Model" /><Select testID="settings-default-model" title="Choose model" value={chatDefaults.model} options={chatDefaultModelOptions} onChange={next => setChatDefaults({ model: next, effort: runtimeEffortAfterModelChange(runtime, chatDefaults.backend, next, chatDefaults.effort) ?? '' })} />
+    {effortOptions.some(option => option.value) && <>
+      <Label text="Effort" />
+      <Select testID="settings-default-effort" title="Choose effort" value={chatDefaults.effort} options={effortOptions}
+        onChange={effort => setChatDefaults({ effort })} />
+    </>}
     <Label text="Folder" /><TextInput testID="settings-default-folder" accessibilityLabel="Default folder" value={defaultFolder} onChangeText={setDefaultFolder} onBlur={() => setChatDefaults({ folder: defaultFolder.trim() || 'General' })} style={[styles.input, { color: colors.text, borderColor: colors.border, backgroundColor: colors.raised }]} />
     <Label text="Working directory" /><TextInput
       testID="settings-default-cwd"
@@ -149,7 +155,7 @@ export function SettingsDialog({ visible, onClose }: { visible: boolean; onClose
       placeholderTextColor={colors.muted}
       style={[styles.input, { color: colors.text, borderColor: colors.border, backgroundColor: colors.raised }]}
     />
-    <Text style={[styles.help, { color: colors.muted }]}>The + button uses this backend and model with the last-opened chat’s folder and working directory. These location defaults apply when no chat is open.</Text>
+    <Text style={[styles.help, { color: colors.muted }]}>The + button uses these model and reasoning settings with the last-opened chat’s folder and working directory. These location defaults apply when no chat is open.</Text>
     <Label text="Privacy" />
     <AnalyticsSettings visible={visible} />
     <View style={styles.privacySettingsLinks}>

@@ -242,6 +242,42 @@ describe('AppSettingsDialog', () => {
   afterEach(cleanup)
   beforeEach(() => useAppStore.setState({ connected: false, health: null, profiles: [], activeProfileId: null }))
 
+  it('saves new chat effort for the workspace and reconciles it with the chosen model', async () => {
+    const profile = { id: 'default-test', name: 'QA', serverIdentity: 'isolated' } as PublicServerProfile
+    const saved = { version: 1, backend: 'codex', model: 'large', effort: 'low', folder: 'Saved', cwd: '/work' }
+    const getScoped = vi.fn().mockResolvedValue(saved)
+    const setScoped = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(window, 'agentsDock', { configurable: true, value: {
+      preferences: { getScoped, setScoped },
+      updates: { status: vi.fn().mockResolvedValue(null) },
+      events: { on: vi.fn().mockReturnValue(() => undefined) }
+    } as unknown as AgentsDockAPI })
+    const low = { value: 'low', label: 'Low' }
+    const high = { value: 'xhigh', label: 'Extra High' }
+    useAppStore.setState({
+      connected: true, activeProfileId: profile.id, profiles: [profile], switchingProfileId: null, profileGeneration: 8,
+      health: { ok: true }, runtimeCatalog: { backends: {
+        codex: { models: [{ value: 'large', label: 'Large' }, { value: 'small', label: 'Small' }], efforts: [], model_efforts: { large: [low, high], small: [low] } },
+        claude: { models: [], efforts: [] }
+      } },
+      modals: { ...useAppStore.getState().modals, settings: false, appSettings: true }
+    })
+    render(<AppSettingsDialog />)
+    const effort = await screen.findByRole('combobox', { name: 'Default effort' })
+    expect(effort).toHaveValue('low')
+    fireEvent.change(effort, { target: { value: 'xhigh' } })
+    const scope = { profileId: profile.id, profileGeneration: 8, serverIdentity: profile.serverIdentity }
+    await waitFor(() => expect(setScoped).toHaveBeenCalledWith(scope, 'newChatDefaults:v1', { ...saved, effort: 'xhigh' }))
+    await waitFor(() => expect(effort).toBeEnabled())
+    fireEvent.change(screen.getByRole('combobox', { name: 'Default model' }), { target: { value: 'small' } })
+    await waitFor(() => expect(setScoped).toHaveBeenLastCalledWith(scope, 'newChatDefaults:v1', { ...saved, model: 'small', effort: 'low' }))
+    expect(within(effort).queryByText('Extra High')).toBeNull()
+    await waitFor(() => expect(effort).toBeEnabled())
+    fireEvent.change(screen.getByRole('combobox', { name: 'Default agent' }), { target: { value: 'claude' } })
+    await waitFor(() => expect(screen.queryByRole('combobox', { name: 'Default effort' })).toBeNull())
+    expect(setScoped).toHaveBeenLastCalledWith(scope, 'newChatDefaults:v1', { ...saved, backend: 'claude', model: null, effort: null })
+  })
+
   async function renderAppUpdate(status: AppUpdateStatus, overrides: Partial<AgentsDockAPI['updates']> = {}) {
     const updates = {
       status: vi.fn().mockResolvedValue(status),

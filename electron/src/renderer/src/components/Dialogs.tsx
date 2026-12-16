@@ -14,7 +14,7 @@ import { fuzzyScore } from '@shared/fuzzy'
 import { isImeComposingKeyEvent } from '../lib/ime'
 import { LOCAL_SESSION_IMPORT_HARD_LIST_LIMIT, snapshotImportSupported, localSessionImportBackendFilterSupported, localSessionImportCapability, localSessionImportKey, localSessionImportListLimit, localSessionImportSupported } from '@shared/local-session-import'
 import { DEFAULT_SERVER_URL } from '@shared/server-url'
-import { opencodeBackendAvailable, opencodeBackendUnavailableReason, chatBackendSelection, codexCustomProviderAvailable, cursorBackendAvailable, cursorBackendUnavailableReason, runtimeCatalogOptions, runtimeEffortAfterModelChange, runtimeEffortOptions, runtimeSelectionError, selectableChatBackendChoices, selectableChatBackends, type ChatBackendChoice } from '@shared/runtime-catalog'
+import { opencodeBackendAvailable, opencodeBackendUnavailableReason, chatBackendChoice, chatBackendSelection, codexCustomProviderAvailable, cursorBackendAvailable, cursorBackendUnavailableReason, runtimeCatalogOptions, runtimeEffortAfterModelChange, runtimeEffortOptions, runtimeSelectionError, selectableChatBackendChoices, selectableChatBackends, type ChatBackendChoice } from '@shared/runtime-catalog'
 import { trackEvent } from '../lib/analytics'
 import { colorThemeOptions, readAppearance, readColorThemes, setAppearanceMode, setColorTheme, type AppearanceMode, type ColorThemeChoice, type ResolvedAppearance } from '../lib/appearance'
 import { t, useLanguagePreference, type LanguagePreference } from '../lib/i18n'
@@ -29,8 +29,8 @@ import { effectiveScheduleKind, formatScheduleWallTime, jobLoopsForever, parseSc
 import { digestTargetSections, orderedActiveSessions, rankSessionsForSearch, sessionNameMatchRank, sidebarFolders } from '../lib/sessions'
 import { useTransientClose } from '../lib/transient-close'
 import { useDocumentVisible } from '../lib/use-document-visible'
-import { captureWorkspaceScope } from '../lib/workspace-preferences'
-import { saveNewChatDefaults, useAppStore, waitForWorkspaceReady } from '../store/app-store'
+import { captureWorkspaceScope, getWorkspacePreference } from '../lib/workspace-preferences'
+import { NEW_CHAT_DEFAULTS_PREFERENCE_KEY, resolveNewChatDefaults, saveNewChatDefaults, useAppStore, waitForWorkspaceReady, type NewChatDefaults } from '../store/app-store'
 import { BackendMark } from './BackendMark'
 import { ChatShareDialog } from './ChatShareDialog'
 import { CodexAuthSettings } from './CodexAuthSettings'
@@ -481,12 +481,91 @@ export function Dialogs() {
 
 type AppSettingsSection = 'general' | 'terminal' | 'shortcuts' | 'server' | 'updates'
 
+function NewChatDefaultSettings() {
+  const catalog = useAppStore(state => state.runtimeCatalog)
+  const health = useAppStore(state => state.health)
+  const [scope] = useState(() => captureWorkspaceScope(useAppStore.getState()))
+  const [defaults, setDefaults] = useState<NewChatDefaults | null>(null)
+  const [saving, setSaving] = useState(false)
+  const [failed, setFailed] = useState(false)
+
+  useEffect(() => {
+    if (!scope || !window.agentsDock.preferences?.getScoped) return
+    let current = true
+    void getWorkspacePreference<unknown>(scope, NEW_CHAT_DEFAULTS_PREFERENCE_KEY, null).then(value => {
+      if (!current) return
+      const state = useAppStore.getState()
+      setDefaults(resolveNewChatDefaults(value, state, state.selectedSessionId) ?? {
+        version: 1, backend: 'codex', model: null, effort: null, folder: 'General', cwd: ''
+      })
+    }).catch(() => { if (current) setFailed(true) })
+    return () => { current = false }
+  }, [scope])
+
+  if (!defaults) return failed ? <p role="alert">{t('settings.defaultsError')}</p> : null
+  const { backend, model, effort, codex_provider } = defaults
+  const choice = chatBackendChoice(defaults)
+  const agents = selectableChatBackendChoices(health, catalog)
+  if (!agents.includes(choice)) agents.push(choice)
+  const models = runtimeCatalogOptions(catalog, backend, 'models', model, codex_provider)
+  const levels = runtimeEffortOptions(catalog, backend, model, null, codex_provider)
+  const save = async (patch: Partial<NewChatDefaults>) => {
+    const next = { ...defaults, ...patch }
+    setSaving(true)
+    setFailed(false)
+    try {
+      await saveNewChatDefaults(scope, next)
+      setDefaults(next)
+    } catch {
+      setFailed(true)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return <section className="new-chat-defaults" aria-labelledby="settings-defaults-title">
+    <h3 id="settings-defaults-title">{t('settings.chatDefaults')}</h3>
+    <div className="app-settings-list">
+      <label className="app-settings-row">
+        <strong className="app-settings-row-title">{t('settings.defaultAgent')}</strong>
+        <select className="app-settings-select" disabled={saving} value={choice}
+          onChange={event => void save({ ...chatBackendSelection(event.target.value as ChatBackendChoice), model: null, effort: null })}>
+          {agents.map(agent => {
+            const selected = chatBackendSelection(agent)
+            return <option key={agent} value={agent} disabled={Boolean(runtimeSelectionError(health, catalog, selected.backend, null, selected.codex_provider))}>
+              {backendLabel(selected.backend, selected.codex_provider)}
+            </option>
+          })}
+        </select>
+      </label>
+      <label className="app-settings-row">
+        <strong className="app-settings-row-title">{t('settings.defaultModel')}</strong>
+        <select className="app-settings-select" disabled={saving} value={model ?? ''} onChange={event => {
+          const next = event.target.value || null
+          void save({ model: next, effort: runtimeEffortAfterModelChange(catalog, backend, next, effort, codex_provider) })
+        }}>
+          {models.map(option => <option key={option.value} value={option.value} disabled={option.locked}>{option.label}</option>)}
+        </select>
+      </label>
+      {backend !== 'cursor' && backend !== 'opencode' && levels.some(option => option.value) && <label className="app-settings-row">
+        <strong className="app-settings-row-title">{t('settings.defaultEffort')}</strong>
+        <select className="app-settings-select" disabled={saving} value={effort ?? ''}
+          onChange={event => void save({ effort: event.target.value || null })}>
+          {levels.map(option => <option key={option.value} value={option.value} disabled={option.locked}>{option.label}</option>)}
+        </select>
+      </label>}
+    </div>
+    {failed && <p role="alert">{t('settings.defaultsError')}</p>}
+  </section>
+}
+
 export function AppSettingsDialog({ serverSettings, serverUpdates, onServerUpdatesVisible, onServerReleaseChecksVisible, onCoordinatedServerUpdate }: {
   serverSettings?: ReactNode; serverUpdates?: ReactNode; onServerUpdatesVisible?: (visible: boolean) => void
   onServerReleaseChecksVisible?: (visible: boolean) => void
   onCoordinatedServerUpdate?: (status: CoordinatedServerUpdate | null) => void
 } = {}) {
   useLocale()
+  const generation = useAppStore(state => state.profileGeneration)
   const language = useLanguagePreference()
   const appSettingsOpen = Boolean(useAppStore(state => state.modals.appSettings))
   const legacyServerSettingsOpen = Boolean(useAppStore(state => state.modals.settings))
@@ -654,6 +733,7 @@ export function AppSettingsDialog({ serverSettings, serverUpdates, onServerUpdat
                 <span className="app-settings-value">{serverVersion ? t('settings.version', { version: serverVersion }) : t('settings.versionUnavailable')}</span>
               </div>
             </div>
+            {connected && activeProfileId && <NewChatDefaultSettings key={`${activeProfileId}:${generation}:${health?.server_identity ?? ''}`} />}
           </section>}
           {section === 'terminal' && <TerminalSettings />}
           {section === 'shortcuts' && <KeyboardShortcutsSettings />}

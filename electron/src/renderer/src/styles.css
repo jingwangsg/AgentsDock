@@ -1819,6 +1819,8 @@ button.tool-event-toggle:hover { background: #242424; }
 .app-settings-section { width: 100%; max-width: 650px; margin: 0 auto; }
 .app-settings-section > header { margin-bottom: 18px; }
 .app-settings-section h2 { margin: 0; color: var(--text); font-size: var(--font-size-display); font-weight: var(--font-weight-strong); letter-spacing: -.018em; }
+.new-chat-defaults h3 { margin: 22px 0 10px; font-size: var(--text-size-label); }
+.new-chat-defaults select { max-width: 60%; }
 .app-settings-list { width: 100%; border-top: 1px solid var(--border-soft); }
 .app-settings-row { min-height: 50px; display: flex; align-items: center; justify-content: space-between; gap: 18px; padding: 9px 2px; background: transparent; border-bottom: 1px solid var(--border-soft); }
 .app-settings-row-title { color: var(--text); font-size: var(--text-size-ui); font-weight: var(--text-weight-body); }
