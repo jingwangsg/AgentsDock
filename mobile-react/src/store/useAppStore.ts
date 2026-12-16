@@ -900,7 +900,7 @@ async function fetchTimelineTail(
   scope: ConnectionScope,
   sessionId: string,
   semantic: boolean,
-  { prefetch = false, limit = LEGACY_COLD_TAIL_LIMIT }: { prefetch?: boolean; limit?: number } = {},
+  { prefetch = false, catchUp }: { prefetch?: boolean; catchUp?: { after: number; limit: number } } = {},
 ): Promise<{ page: TimelinePage; semanticPaging: boolean }> {
   if (semantic) {
     const page = await scope.client.sessionPage(sessionId, { limit: SEMANTIC_TAIL_LIMIT, tail: true, visible: true, pageMode: 'semantic', prefetch })
@@ -910,7 +910,23 @@ async function fetchTimelineTail(
       return { page, semanticPaging: page.semantic_paging === true }
     }
   }
-  return { page: await scope.client.sessionPage(sessionId, { limit, tail: true, visible: true, prefetch }), semanticPaging: false }
+  // On a large jump the newest message may be thousands of tools behind
+  // the live edge. Read both windows in one round trip. Only the activity
+  // page owns the cursor, queue and session, even if the other read is newer.
+  const [page, context] = await Promise.all([
+    scope.client.sessionPage(sessionId, { limit: catchUp?.limit ?? LEGACY_COLD_TAIL_LIMIT, tail: true, visible: true, prefetch }),
+    catchUp ? scope.client.sessionPage(sessionId, { limit: SEMANTIC_TAIL_LIMIT, tail: true, visible: true, compact: true }) : null,
+  ])
+  const before = page.events[0]?.seq
+  if (catchUp && context && page.has_more && before != null && before > catchUp.after + 1
+    && context.session.history_revision === page.session.history_revision) {
+    const earlier = context.events.filter(event => eventEndSeq(event) < before)
+    if (earlier.length) return {
+      page: { ...page, events: [...earlier, ...page.events], next_before: earlier[0]!.seq },
+      semanticPaging: false,
+    }
+  }
+  return { page, semanticPaging: false }
 }
 
 /**
@@ -3005,32 +3021,18 @@ export const useAppStore = create<AppState>((set, get) => ({
         // A replay of unknown length can still fit in one skeleton page. Once
         // we know it won't, keep only the recent activity and its conversation.
         const replayFits = replaying && Math.max(knownLag, replaying.latestSeq - after) <= deltaLimit
-        const tailLimit = after > 0 && deltaLimit > TAIL_LIMIT && reason !== 'manual'
-          ? (replayFits ? deltaLimit : TAIL_LIMIT)
-          : LEGACY_COLD_TAIL_LIMIT
+        const catchUp = after > 0 && deltaLimit > TAIL_LIMIT && reason !== 'manual'
+          ? { after, limit: replayFits ? deltaLimit : TAIL_LIMIT }
+          : undefined
         let page: TimelinePage
-        if (fullTail) ({ page, semanticPaging: fullTailSemanticPaging } = await fetchTimelineTail(scope, sessionId, supportsSemanticPaging, { limit: tailLimit }))
+        if (fullTail) ({ page, semanticPaging: fullTailSemanticPaging } = await fetchTimelineTail(scope, sessionId, supportsSemanticPaging, { catchUp }))
         else page = await scope.client.sessionPage(sessionId, { after, limit: deltaLimit, tail: false, visible: true })
         if (NativeAppState.currentState !== 'active') return
         let fetchedFullTail = fullTail
         const historyDiverged = timelineHistoryDiverged(get().snapshots[sessionId], page)
         if (!fullTail && (historyDiverged || (page.events_omitted_after ?? 0) > 0 || (page.latest_seq ?? after) < after)) {
-          ({ page, semanticPaging: fullTailSemanticPaging } = await fetchTimelineTail(scope, sessionId, supportsSemanticPaging, { limit: tailLimit }))
+          ({ page, semanticPaging: fullTailSemanticPaging } = await fetchTimelineTail(scope, sessionId, supportsSemanticPaging, { catchUp }))
           fetchedFullTail = true
-        }
-        // After a jump the attached history ends at the old cursor. A new
-        // message followed by thousands of tools isn't in either window.
-        const before = page.events[0]?.seq
-        if (fetchedFullTail && !fullTailSemanticPaging && page.has_more && after > 0 && before != null && before > after + 1
-          && page.events.every(event => BATCHABLE_TRACE_TYPES.has(event.type))
-          && connectionIsCurrent(scope) && epoch === selectionEpoch && NativeAppState.currentState === 'active') {
-          const context = await scope.client.sessionPage(sessionId, {
-            before, limit: SEMANTIC_TAIL_LIMIT, tail: true, visible: true, compact: true,
-          })
-          if (context.session.history_revision === page.session.history_revision) {
-            const earlier = context.events.filter(event => eventEndSeq(event) < before)
-            page = { ...page, events: [...earlier, ...page.events], next_before: earlier[0]?.seq ?? page.next_before }
-          }
         }
         let prefetchedSubagents: Awaited<ReturnType<AgentServerClient['subagents']>> | null = null
         let subagentsSettled = !subagentsPromise

@@ -121,7 +121,7 @@ let pageDelayMs = 0
 let advertiseRustNative = false
 let advertiseSummaryEvents = false
 let toolRunAfter: number | null = null
-let holdSessionPage: { sessionId: string; release: () => void; promise: Promise<void> } | null = null
+let holdSessionPage: { sessionId: string; tailOnly?: boolean; release: () => void; promise: Promise<void> } | null = null
 let holdSessionsList: { release: () => void; promise: Promise<void> } | null = null
 let pageQueuedTurnsOverride: Record<string, Array<{ queued_id: string; prompt: string; file_ids: string[]; created_at: string; position: number }>> = {}
 
@@ -214,7 +214,7 @@ const server = createServer((req: IncomingMessage, res: ServerResponse) => {
       latest_seq: latest,
       event_count: latest,
     })
-    if (holdSessionPage && holdSessionPage.sessionId === id) {
+    if (holdSessionPage && holdSessionPage.sessionId === id && (!holdSessionPage.tailOnly || isTail)) {
       void holdSessionPage.promise.then(answer)
       return
     }
@@ -744,7 +744,20 @@ try {
   toolRunAfter = 3000
   sessionsById.set('chat-rust-cold', sessionOf('chat-rust-cold', 6600))
   const beforeJump = requests.length
-  appState.__emitAppState('active')
+  let releaseTail!: () => void
+  holdSessionPage = {
+    sessionId: 'chat-rust-cold', tailOnly: true,
+    promise: new Promise(resolve => { releaseTail = resolve }), release: () => releaseTail(),
+  }
+  try {
+    appState.__emitAppState('active')
+    await waitFor(() => requests.slice(beforeJump).filter(r =>
+      r.pathname === '/api/sessions/chat-rust-cold' && r.query.get('tail') === 'true',
+    ).length === 2, 'recent activity and conversation must start in parallel even on a slow link')
+  } finally {
+    holdSessionPage.release()
+    holdSessionPage = null
+  }
   await waitFor(() => useAppStore.getState().snapshots['chat-rust-cold']?.latestSeq === 6600 && useAppStore.getState().syncStatus === 'live', 'tool-only wake did not reach latest')
   const caughtUp = useAppStore.getState().snapshots['chat-rust-cold']!
   assert.ok(caughtUp.events.some(event => event.type === 'assistant_text' && event.text === 'msg 3000'), 'latest assistant progress lost behind 1,800 tool pairs')

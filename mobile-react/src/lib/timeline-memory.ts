@@ -173,8 +173,39 @@ export function dropRewoundEvents(events: Event[]): Event[] {
   return kept.length === events.length ? events : kept
 }
 
+// Prefer the turn's messages and thinking summaries over old tool detail.
+// Each stretch keeps its own count carrier: rolling across a reply would
+// misattribute activity to the next message. Details still load on demand.
+function compactToolReplay(events: Event[], limit: number): Event[] {
+  const cutoff = events.length - limit
+  if (cutoff <= 0) return events
+  const run = events[cutoff]?.run_id
+  if (!run) return events
+  let start = cutoff
+  while (start > 0 && events[start]!.type !== 'turn_started' && events[start - 1]!.run_id === run) start--
+  if (!events.slice(start, cutoff + 1).some(event => event.type === 'assistant_text' && !event.delta && event.text?.trim())) return events
+
+  const isTool = (event?: Event) => event?.run_id === run && (event.type === 'tool_started' || event.type === 'tool_finished')
+  const compacted = events.slice(0, start)
+  let remaining = cutoff - start
+  let i = start
+  while (remaining > 0 && events[i]?.run_id === run) {
+    const first = i
+    // Keep gaps outside count intervals so expanding a trace can fill them.
+    while (remaining > 0 && isTool(events[i]) && isTool(events[i + 1])
+      && events[i + 1]!.seq === eventEndSeq(events[i]!) + 1) {
+      remaining--
+      i++
+    }
+    if (first === i) compacted.push(events[i]!)
+    else compacted.push(...rollupDroppedTraceCounts(events.slice(first, i), [events[i]!]))
+    i++
+  }
+  return compacted.concat(events.slice(i))
+}
+
 export function boundLiveTimelineEvents(events: Event[], limit = LIVE_TIMELINE_EVENT_LIMIT): Event[] {
-  const source = retainLatestThreadStatus(dropRewoundEvents(events))
+  const source = compactToolReplay(retainLatestThreadStatus(dropRewoundEvents(events)), limit)
   const selected = takeWithinBudget(
     source,
     'newest',
@@ -182,17 +213,8 @@ export function boundLiveTimelineEvents(events: Event[], limit = LIVE_TIMELINE_E
     TIMELINE_CHARACTER_BUDGET,
   )
   if (selected.length >= source.length) return selected
-  // A tool-only tail can otherwise roll the last visible update out of both
-  // memory and the disk cache. Never pin an isolated streaming fragment.
-  const dropped = source.length - selected.length
-  let i = source.length - 1
-  while (i >= 0 && historicalTraceTypes.has(source[i]!.type)) i--
-  const progress = source[i]
-  if (limit > 1 && i < dropped && progress?.type === 'assistant_text' && !progress.delta && progress.text?.trim()) {
-    const tail = takeWithinBudget(selected, 'newest', limit - 1, TIMELINE_CHARACTER_BUDGET - eventCharacterCost(progress))
-    return [progress, ...rollupDroppedTraceCounts(source.slice(0, source.length - tail.length), tail)]
-  }
-  return rollupDroppedTraceCounts(source.slice(0, dropped), selected)
+  const dropped = source.slice(0, source.length - selected.length)
+  return rollupDroppedTraceCounts(dropped, selected)
 }
 
 /** Distinguish real tail eviction from intentional transient-status coalescing. */

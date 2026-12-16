@@ -596,6 +596,24 @@ console.log('rewound row dropping passed')
   assert.equal(withProgress.length, LIVE_TIMELINE_EVENT_LIMIT)
   assert.equal(cached.length, 60)
 
+  const update = { ...event(802, 'assistant_text', 'First batch complete'), run_id: 'long-run' }
+  const secondBatch = longRun.slice(1).map(item => ({
+    ...item, id: `next-${item.id}`, seq: item.seq + 801, tool_id: `next-${item.tool_id}`,
+  }))
+  const later = { ...event(1603, 'assistant_text', 'Second batch complete'), run_id: 'long-run' }
+  const caughtUp = boundLiveTimelineEvents([...withProgress, update, ...secondBatch, later])
+  assert.deepEqual(caughtUp.filter(item => item.type === 'assistant_text').map(item => item.text),
+    [checkpoint.text, update.text, later.text], 'the next replay must not erase earlier progress in the same turn')
+  assert.equal(caughtUp.length, LIVE_TIMELINE_EVENT_LIMIT)
+  assert.equal(summarizeTraceCounts(caughtUp, caughtUp).toolCount, 800, 'preserve both counted tool segments')
+  const saved = boundLiveTimelineEvents(caughtUp, 60)
+  assert.equal(summarizeTraceCounts(saved, saved).toolCount, 800)
+  assert.equal(saved.at(-1)?.seq, later.seq)
+
+  const jumped = boundLiveTimelineEvents([checkpoint, ...longRun.slice(1, 5), ...longRun.slice(9, 13), update], 4)
+  const expanded = mergeEvents(jumped, longRun.slice(5, 9))
+  assert.equal(summarizeTraceCounts(expanded, expanded).toolCount, 6, 'a count interval must not hide tools loaded later inside a gap')
+
   // historicalTimelineEvents keeps trace_counts carriers even when a later reasoning_summary exists.
   const carrier: Event = {
     id: 'hist-carrier', session_id: 'chat', run_id: 'hist-run', seq: 10, type: 'tool_finished', ts: '2026-07-08T00:00:05Z',
