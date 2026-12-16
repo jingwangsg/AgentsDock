@@ -335,7 +335,9 @@ describe('CanvasPane comments and source editing', () => {
           { value: 'plain', label: 'Plain' }, { value: 'fast', label: 'Fast' },
           { value: 'locked', label: 'Locked', locked: true, locked_reason: 'Upgrade to use this model' }
         ], model_efforts: { plain: [], fast: [{ value: 'low', label: 'Low' }] }, efforts: [] },
-        cursor: { available: true, models: [{ value: 'gpt-6.3-astra-max', label: 'Astra' }], efforts: [] }
+        cursor: { available: true, models: [
+          { value: '', label: 'Default (Astra)' }, { value: 'gpt-6.3-astra-max', label: 'Astra' }
+        ], efforts: [] }
       } }
     })
 
