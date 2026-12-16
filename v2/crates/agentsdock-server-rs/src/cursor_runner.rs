@@ -367,22 +367,16 @@ impl CursorStreamNormalizer {
                 _ => return Err(CursorParseError("unrecognized system subtype".into())),
             },
             "user" => {}
+            // Valid transport packets count as activity for the watchdog, not as chat messages.
             "retry" => {
-                let sub = obj.get("subtype").and_then(|x| x.as_str()).filter(|s| matches!(*s, "starting" | "resuming"))
+                obj.get("subtype").and_then(|x| x.as_str()).filter(|s| matches!(*s, "starting" | "resuming"))
                     .ok_or_else(|| CursorParseError("unrecognized retry subtype".into()))?;
-                let _ = psid.ok_or_else(|| CursorParseError("retry missing session_id".into()))?;
-                let mut ev = base("retry");
-                ev.extra.insert("status".into(), json!(format!("retry_{sub}")));
-                if let Some(a) = obj.get("attempt") { ev.extra.insert("attempt".into(), a.clone()); }
-                out.push(ev);
+                psid.ok_or_else(|| CursorParseError("retry missing session_id".into()))?;
             }
             "connection" => {
-                let sub = obj.get("subtype").and_then(|x| x.as_str()).filter(|s| matches!(*s, "reconnecting" | "reconnected"))
+                obj.get("subtype").and_then(|x| x.as_str()).filter(|s| matches!(*s, "reconnecting" | "reconnected"))
                     .ok_or_else(|| CursorParseError("unrecognized connection subtype".into()))?;
-                let _ = psid.ok_or_else(|| CursorParseError("connection missing session_id".into()))?;
-                let mut ev = base("connection");
-                ev.extra.insert("status".into(), json!(sub));
-                out.push(ev);
+                psid.ok_or_else(|| CursorParseError("connection missing session_id".into()))?;
             }
             "interaction_query" => {
                 // Cursor handles these exchanges internally. Only cursor_interaction_requested
@@ -1186,6 +1180,26 @@ mod tests {
         }
         let reply = r#"{"type":"assistant","session_id":"s","message":{"content":[{"type":"text","text":"Interaction Query"}]}}"#;
         assert_eq!(stream.normalize_line("s", "r", reply).unwrap()[0].text.as_deref(), Some("Interaction Query"));
+    }
+
+    #[test]
+    fn cursor_transport_markers_do_not_create_chat_events() {
+        let mut stream = CursorStreamNormalizer::default();
+        for (kind, phase) in [
+            ("connection", "reconnecting"), ("retry", "starting"),
+            ("retry", "resuming"), ("connection", "reconnected"),
+        ] {
+            let mut packet = json!({"type": kind, "subtype": phase, "attempt": 1});
+            assert!(stream.normalize_line("s", "r", &packet.to_string()).is_err());
+            packet["session_id"] = json!("s");
+            assert!(stream.normalize_line("s", "r", &packet.to_string()).unwrap().is_empty());
+            packet["subtype"] = json!("unknown");
+            assert!(stream.normalize_line("s", "r", &packet.to_string()).is_err());
+        }
+        let failure = r#"{"type":"error","message":"Connection failed","session_id":"s"}"#;
+        let events = stream.normalize_line("s", "r", failure).unwrap();
+        assert_eq!(events[0].event_type, "error");
+        assert_eq!(events[0].message.as_deref(), Some("Connection failed"));
     }
 
     #[test]

@@ -42,6 +42,27 @@ it('omits Cursor task receipts from a clipped history page and from a live turn,
   expect(projectTimeline([start, ...receipts], [])).toEqual(projectTimeline([start], []))
 })
 
+it('omits Cursor transport markers from clipped history and live traces without hiding messages or failures', () => {
+  const run = { backend: 'cursor' as const, run_id: 'cursor-run' }
+  const markers = [
+    event(2, 'connection', { ...run, status: 'reconnecting' }),
+    event(3, 'retry', { ...run, status: 'retry_starting' }),
+    event(4, 'retry', { ...run, status: 'retry_resuming' }),
+    event(5, 'connection', { ...run, status: 'reconnected' })
+  ]
+  const answer = event(6, 'assistant_text', { ...run, text: 'Connection' })
+  const failure = event(7, 'error', { ...run, message: 'Retry failed' })
+  const clipped = renderTimelineItems(projectTimeline([...markers, answer, failure], []))
+  expect(clipped.filter(row => row.kind === 'system').map(row => row.event)).toEqual([failure])
+  expect(clipped.filter(row => row.kind === 'message').map(messageItemText)).toEqual(['Connection'])
+
+  const start = event(1, 'turn_started', { ...run, prompt: 'Retry' })
+  const live = cachedTimelineProjection('cursor-transport', [start], [])
+  const updated = cachedTimelineProjection('cursor-transport', [start, ...markers], [])
+  expect(updated.semantic).toEqual(live.semantic)
+  expect(updated.rendered.map(row => row.kind === 'message' ? messageItemText(row) : row.kind)).toEqual(['Retry'])
+})
+
 describe('goal-runtime timeline projection', () => {
   it('keeps Claude and Cursor goal refresh events out of the visible conversation', () => {
     const rows = renderTimelineItems(projectTimeline([

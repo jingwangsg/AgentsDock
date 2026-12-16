@@ -1,5 +1,20 @@
 # Public development log
 
+## 2026-12-16 — Cursor reconnect notices in Mac chat (source only)
+
+- Mac hides empty `Connection` and `Retry` events from history and live activity, even on older servers. Existing history stays intact. The Rust server still counts reconnects as activity but no longer saves these notices as messages.
+- Based on `9c3f91f0`, tested the rebuilt renderer in the offscreen macOS 2.0.0 (208) host through an isolated Rust 2.0.0-beta.1 Hub and Server. With the same profile and old server, eight cards became zero after the client update. Switching chats and reopening preserved normal text and errors in both themes.
+- Two scripted reconnects produced eight stored notices on the old server and none on the rebuilt server. A real Cursor file read and reply completed and reopened correctly. No live network outage was induced.
+- Desktop type checks, production build, 1,158 desktop tests (one clipboard fixture rerun under `umask 022`), Rust checks, server build and 30 Rust tests passed. No package, installation or deployment.
+
+## 2026-12-16 — Mac Canvas comment headings and live Agent activity (source only)
+
+- Heading comments show a level badge and title instead of literal HTML. Ask and Edit show elapsed time until the first action, then the current action and a collapsed list of public steps. Tool output expands separately. A new follow-up scrolls into view once; subsequent updates preserve the reading position and draft.
+- Rust now starts the native side chat for a stored comment. Edits to one Canvas run in sequence. Abandoned edits show as stopped and are not replayed. Both servers retain activity with the reply; older step lists can expire to preserve answers.
+- Based on `9c3f91f0`, tested the rebuilt renderer in the offscreen macOS 2.0.0 (208) host against isolated Rust 2.0.0-beta.1 services, directly with Cursor and through the Hub with Claude. Both read prior tool results, answered a follow-up, edited a disposable Canvas and refreshed it once. Deleting a pending thread left the others and the main chat intact. The edits recorded nine and six steps respectively.
+- Verified narrow layouts, English dark and Chinese light themes, reopening, expandable output, typing focus and a failed request with a usable input. The Python 1.0.7-beta.11 server path used a scripted provider. The Codex parent turn failed before the comment test; Antigravity was not exercised.
+- Desktop type checks, production compilation, 574 focused desktop tests, Rust checks, server build and 12 Rust tests passed. All 24 Python comment tests passed; a separate pre-existing shutdown phase count assertion still fails. Requires updated Mac and comment-serving Hub or Server code. No package, installation or deployment.
+
 ## 2026-12-16 — Android chat catch-up (214) and Cursor task receipts on Android and Mac (208)
 
 - Android groups replayed activity and progress paragraphs. Large gaps fetch the latest conversation and activity together and resume live updates from the new cursor. Long multi-part replies show the latest paragraphs first. Older tool details load on demand; on older servers the count after a large jump reflects the loaded activity, not necessarily the entire run.

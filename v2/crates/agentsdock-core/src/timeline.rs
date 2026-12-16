@@ -109,6 +109,17 @@ pub fn is_internal_hidden_event(ev: &Event) -> bool {
     {
         return true;
     }
+    // A clipped history page can start with an old Cursor reconnect sequence, not a new run.
+    if ev.backend == Some(Backend::Cursor)
+        && matches!(ev.event_type.as_str(), "connection" | "retry")
+        && ev.is_error != Some(true)
+        && !ev.extra.contains_key("error")
+        && [&ev.message, &ev.text, &ev.prompt, &ev.result_text, &ev.output]
+            .into_iter()
+            .all(|field| field.as_ref().is_none_or(String::is_empty))
+    {
+        return true;
+    }
     let purpose = ev
         .purpose
         .as_deref()
@@ -2385,6 +2396,23 @@ mod tests {
         let mut dedup = NotificationDedupLedger::default();
         assert!(dedup.should_notify("p1", "s1", 7));
         assert!(!dedup.should_notify("p1", "s1", 7));
+    }
+
+    #[test]
+    fn cursor_transport_markers_advance_the_cursor_without_creating_a_run() {
+        let markers = [(17, "connection"), (18, "retry")].map(|(seq, kind)| Event {
+            seq,
+            event_type: kind.into(),
+            backend: Some(Backend::Cursor),
+            run_id: Some("clipped".into()),
+            ..Default::default()
+        });
+        let timeline = project_semantic_timeline(&markers, Backend::Cursor);
+        assert_eq!(timeline.latest_seq, 18);
+        assert!(timeline.runs.is_empty());
+        assert!(timeline.rows.is_empty());
+        let diagnostic = Event { message: Some("Connection failed".into()), ..markers[0].clone() };
+        assert!(!is_internal_hidden_event(&diagnostic));
     }
 
     #[test]

@@ -35,6 +35,20 @@ describe('timeline semantic units', () => {
     expect(units.map(unit => unit.events)).toEqual([[reply]])
   })
 
+  it('skips Cursor transport markers when counting history and identifying the first partial run', () => {
+    const start = event(3, 'turn_started', { backend: 'cursor', run_id: 'next', prompt: 'Retry' })
+    const page = [
+      event(1, 'connection', { backend: 'cursor', run_id: 'previous', status: 'reconnecting' }),
+      event(2, 'retry', { backend: 'cursor', run_id: 'previous', status: 'retry_starting' }),
+      start
+    ]
+    expect(timelineSemanticUnits(page).map(unit => unit.events)).toEqual([[start]])
+    expect(incompleteLeadingRunId(page)).toBeNull()
+    const diagnostic = event(4, 'connection', { backend: 'cursor', message: 'Connection failed' })
+    const error = event(5, 'retry', { backend: 'cursor', error: 'Retry budget exceeded' })
+    expect(timelineSemanticUnits([diagnostic, error]).map(unit => unit.events)).toEqual([[diagnostic], [error]])
+  })
+
   it('counts provider interaction lifecycle history as one latest-anchored audit unit', () => {
     const units = timelineSemanticUnits([
       event(1, 'claude_interaction_requested', {

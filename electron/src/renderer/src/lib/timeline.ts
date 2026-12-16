@@ -4,7 +4,7 @@ import { bytesToHex, utf8ToBytes } from '@noble/hashes/utils.js'
 import { hasTimelineChangeSignal } from '@shared/timeline-change-signal'
 import { agentFileBelongsToSession, eventFileForSession } from '@shared/session-files'
 import { hasProviderUserProvenance, isImportedClaudeControlCompanion, isImportedCodexRuntimeContext, isImportedProviderControlMetadata, isImportedProviderInterruption, isImportedSourceProvenRepair, isImportedSourceProvenAssistantReplay, isImportedSourceProvenNativeReplay } from '@shared/provider-origin'
-import { codexLifecycleSemanticKey, crossChatSemanticKey, isAsyncCrossChatMessage, isCompactionCompletedEvent, isCompactionLifecycleKey, isCompactionStartedEvent, isNativeSteerEvent, isNativeSteerTransitionStop, providerInteractionAuditKey, semanticEventJobRunIds, semanticJobOccurrenceIdentity } from '@shared/semantic-timeline'
+import { codexLifecycleSemanticKey, crossChatSemanticKey, isAsyncCrossChatMessage, isCompactionCompletedEvent, isCompactionLifecycleKey, isCompactionStartedEvent, isCursorTransportMarker, isNativeSteerEvent, isNativeSteerTransitionStop, providerInteractionAuditKey, semanticEventJobRunIds, semanticJobOccurrenceIdentity } from '@shared/semantic-timeline'
 import { isChatMailboxEvent } from '@shared/chat-inbox'
 import { eventEndSeq } from '@shared/history'
 
@@ -670,7 +670,7 @@ export class TimelineProjector {
       }
       return
     }
-    if (hiddenTypes.has(event.type)) return
+    if (hiddenTypes.has(event.type) || isCursorTransportMarker(event)) return
 
     const interactionAuditKey = providerInteractionAuditKey(event)
     if (interactionAuditKey) {

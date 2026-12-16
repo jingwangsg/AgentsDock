@@ -61,8 +61,19 @@ export function isNativeSteerEvent(event: Event): boolean {
     && Boolean(event.run_id?.trim())
 }
 
+// Older Rust servers stored Cursor's automatic reconnect phases as empty events.
+export function isCursorTransportMarker(event: Event): boolean {
+  return event.backend === 'cursor' && (event.type === 'connection' || event.type === 'retry')
+    && !isSemanticTimelineError(event) && !event.message && !event.text && !event.prompt && !event.result_text && !event.output
+}
+
+function orderedRunEvents(events: Event[]): Event[] {
+  return events.filter(event => !isImportedCodexRuntimeContext(event) && !isCursorTransportMarker(event))
+    .sort((left, right) => left.seq - right.seq)
+}
+
 export function timelineSemanticUnits(events: Event[]): TimelineSemanticUnit[] {
-  const ordered = events.filter(event => !isImportedCodexRuntimeContext(event)).sort((left, right) => left.seq - right.seq)
+  const ordered = orderedRunEvents(events)
   const occurrenceByEvent = new Map<Event, Map<string, string>>()
   const currentOccurrenceByRun = new Map<string, { key: string; started: boolean }>()
   for (const event of ordered) {
@@ -198,7 +209,7 @@ export function timelineSemanticItemCount(events: Event[]): number {
 }
 
 export function incompleteLeadingRunId(events: Event[]): string | null {
-  const ordered = events.filter(event => !isImportedCodexRuntimeContext(event)).sort((left, right) => left.seq - right.seq)
+  const ordered = orderedRunEvents(events)
   const runId = ordered
     .map(event => event.run_id?.trim() || '')
     .find(Boolean)
