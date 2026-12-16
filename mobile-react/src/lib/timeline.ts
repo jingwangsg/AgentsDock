@@ -112,6 +112,7 @@ const hidden = new Set([
   'turn_queue_paused',
   'turn_queue_delivery_fenced',
   'interaction_query',
+  'task_notification',
   'subagent_state',
   'job_updated',
   'job_deleted',

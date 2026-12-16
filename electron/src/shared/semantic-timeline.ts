@@ -13,8 +13,9 @@ export const SEMANTIC_HIDDEN_EVENT_TYPES = [
   'job_deleted',
   'file_uploaded',
   'raw_event',
-  // Older servers recorded Cursor's automatic exchanges separately from real interaction requests.
+  // Older servers recorded Cursor's internal queries and task receipts as separate events.
   'interaction_query',
+  'task_notification',
   // Native thread status is durable runtime/header state. It is deliberately
   // not transcript content and must not consume history page slots.
   'codex_thread_status',

@@ -29,6 +29,19 @@ it('omits Cursor headless query pairs from partial history and live traces but p
   expect(projectTimeline([start, ...markers], [])).toEqual(projectTimeline([start], []))
 })
 
+it('omits Cursor task receipts from a clipped history page and from a live turn, not authored text', () => {
+  const run = { backend: 'cursor' as const, run_id: 'previous' }
+  const receipts = [event(2, 'task_notification', run), event(3, 'task_notification', run)]
+  const followUp = [
+    event(4, 'turn_started', { backend: 'cursor', run_id: 'next', prompt: 'Task Notification' }),
+    event(5, 'assistant_text', { backend: 'cursor', run_id: 'next', text: 'Task complete.' })
+  ]
+  const rows = renderTimelineItems(projectTimeline([...receipts, ...followUp], []))
+  expect(rows.map(row => row.kind === 'message' ? messageItemText(row) : row.kind)).toEqual(['Task Notification', 'Task complete.'])
+  const start = event(1, 'turn_started', { ...run, prompt: 'Run checks' })
+  expect(projectTimeline([start, ...receipts], [])).toEqual(projectTimeline([start], []))
+})
+
 describe('goal-runtime timeline projection', () => {
   it('keeps Claude and Cursor goal refresh events out of the visible conversation', () => {
     const rows = renderTimelineItems(projectTimeline([

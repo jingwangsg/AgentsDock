@@ -586,6 +586,9 @@ try {
     })
     for (let i = 0; i < 425; i++) {
       if (i % 95 === 0) socket.emitMessage({ ...eventOf('chat-3', ++cursor), type: 'reasoning_summary', run_id })
+      if (run_id === 'stalled' && i % 50 === 0) {
+        socket.emitMessage({ ...eventOf('chat-3', ++cursor), type: 'task_notification', backend: 'cursor', run_id, text: undefined })
+      }
       for (const type of ['tool_started', 'tool_finished']) {
         socket.emitMessage({ ...eventOf('chat-3', ++cursor), type, tool_id: `call-${i}`, run_id })
       }
@@ -595,6 +598,7 @@ try {
     unwatch()
     assert.equal(published.length, 1, `${run_id}: one burst must not render ${published.length} intermediate timelines`)
     const trace = currentChat().events.filter(event => event.run_id === run_id)
+    assert.ok(!trace.some(event => event.type === 'task_notification'), 'background receipts must not evict conversation history')
     const counts = summarizeTraceCounts(trace, trace)
     assert.equal(counts.toolCount, 425, 'the bounded window must account for earlier tool pairs')
     assert.equal(counts.summaryCount, 5)

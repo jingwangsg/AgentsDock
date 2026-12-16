@@ -250,6 +250,7 @@ assert(
 {
   const run = { run_id: 'cursor-run', backend: 'cursor' as const }
   const markers = [
+    event(1, 'task_notification', run),
     event(2, 'interaction_query', { ...run, phase: 'request' }),
     event(3, 'interaction_query', { ...run, phase: 'response' }),
   ]
@@ -257,11 +258,13 @@ assert(
   const clipped = projectTimeline([...markers, question], [], 'cursor')
   assert(clipped.length === 1 && clipped[0].kind === 'system' && clipped[0].event === question,
     'only a real Cursor interaction is a system row in partial history')
-  const start = event(1, 'turn_started', { ...run, prompt: 'Start' })
+  const start = event(0, 'turn_started', { ...run, prompt: 'Task Notification' })
   const work = event(5, 'reasoning_summary', { ...run, text: 'Interaction Query' })
   const live = projectTimeline([start, ...markers, work], [], 'cursor')
+  assert(live.some(row => row.kind === 'message' && rowText(row) === 'Task Notification'),
+    'the same words typed by a user must survive')
   assert(live.some(row => row.kind === 'trace' && row.events.length === 1 && row.events[0] === work),
-    'Cursor headless query markers are not work, even when the live trace is open')
+    'Cursor headless queries and task receipts are not work, even when the live trace is open')
 }
 
 const providerInteractionAudit = projectTimeline([

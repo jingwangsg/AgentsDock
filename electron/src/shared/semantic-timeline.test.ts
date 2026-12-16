@@ -29,6 +29,12 @@ describe('timeline semantic units', () => {
     expect(timelineSemanticUnits([event(1, 'assistant_text', { text: 'Claude Background Task Reconciliation Consumed' })])).toHaveLength(1)
   })
 
+  it('keeps Cursor background task receipts out of the history page budget', () => {
+    const reply = event(3, 'assistant_text', { backend: 'cursor', run_id: 'next', text: 'Task Notification' })
+    const units = timelineSemanticUnits([event(2, 'task_notification', { backend: 'cursor', run_id: 'old' }), reply])
+    expect(units.map(unit => unit.events)).toEqual([[reply]])
+  })
+
   it('counts provider interaction lifecycle history as one latest-anchored audit unit', () => {
     const units = timelineSemanticUnits([
       event(1, 'claude_interaction_requested', {

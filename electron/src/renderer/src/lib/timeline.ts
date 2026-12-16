@@ -197,6 +197,7 @@ const hiddenTypes = new Set([
   'emergency_alert_acknowledged',
   'claude_background_task_reconciliation_consumed',
   'interaction_query',
+  'task_notification',
   'turn_checkpoint',
   'reasoning_done',
 ])

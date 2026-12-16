@@ -105,6 +105,7 @@ pub fn is_internal_hidden_event(ev: &Event) -> bool {
             .unwrap_or(false)
         || ev.event_type == "_event_sequence_checkpoint"
         || ev.event_type == "interaction_query"
+        || ev.event_type == "task_notification"
     {
         return true;
     }
@@ -2391,6 +2392,11 @@ mod tests {
         let cases = vec![
             Event {
                 event_type: "interaction_query".into(),
+                ..Default::default()
+            },
+            Event {
+                event_type: "task_notification".into(),
+                backend: Some(Backend::Cursor),
                 ..Default::default()
             },
             Event {

@@ -342,17 +342,15 @@ impl CursorStreamNormalizer {
                     out.push(ev);
                 }
                 "task_notification" => {
-                    let _ = psid.ok_or_else(|| CursorParseError("task_notification missing session_id".into()))?;
-                    let mut ev = base("task_notification");
+                    // Cursor wakes the runner with a task ID, not a transcript message.
+                    psid.ok_or_else(|| CursorParseError("task_notification missing session_id".into()))?;
                     if let Some(tid) = obj.get("task_id") {
                         if let Some(s) = tid.as_str() {
                             self.background_tasks.remove(s);
                         } else if let Some(n) = tid.as_i64() {
                             self.background_tasks.remove(&n.to_string());
                         }
-                        ev.extra.insert("task_id".into(), tid.clone());
                     }
-                    out.push(ev);
                 }
                 "background_shell_timeout" => {
                     let _ = psid.ok_or_else(|| CursorParseError("background_shell_timeout missing session_id".into()))?;
@@ -1188,6 +1186,26 @@ mod tests {
         }
         let reply = r#"{"type":"assistant","session_id":"s","message":{"content":[{"type":"text","text":"Interaction Query"}]}}"#;
         assert_eq!(stream.normalize_line("s", "r", reply).unwrap()[0].text.as_deref(), Some("Interaction Query"));
+    }
+
+    #[test]
+    fn cursor_task_notifications_close_only_the_matching_work_without_chat_rows() {
+        let mut stream = CursorStreamNormalizer::default();
+        for id in [json!(7), json!("agent-2")] {
+            let call = json!({
+                "type":"tool_call", "subtype":"completed", "session_id":"s", "call_id":format!("call-{id}"),
+                "tool_call":{"shellToolCall":{"result":{"success":{"backgroundReason":"USER_REQUESTED","shellId":id}}}}
+            });
+            let events = stream.normalize_line("s", "r", &call.to_string()).unwrap();
+            assert_eq!(events[0].event_type, "tool_finished");
+        }
+        assert!(stream.normalize_line("s", "r", r#"{"type":"system","subtype":"task_notification","task_id":7}"#).is_err());
+        assert_eq!(stream.background_tasks.len(), 2);
+        for (id, still_open) in [(json!(7), true), (json!(7), true), (json!("agent-2"), false)] {
+            let notice = json!({"type":"system","subtype":"task_notification","session_id":"s","task_id":id});
+            assert!(stream.normalize_line("s", "r", &notice.to_string()).unwrap().is_empty());
+            assert_eq!(stream.has_open_work(), still_open);
+        }
     }
 
     #[test]

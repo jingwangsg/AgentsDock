@@ -7941,7 +7941,8 @@ function startSelectedStream(
     onEvent: event => {
       if (!isLiveEntry() || event.session_id !== sessionId) return
       entry.latestSeq = Math.max(entry.latestSeq, eventEndSeq(event))
-      if (event.type === 'raw_event') return
+      // A legacy Cursor task receipt advances the wire cursor but must not split a pending tool batch.
+      if (event.type === 'raw_event' || event.type === 'task_notification') return
       if (entry.reconciledThrough !== null && eventEndSeq(event) <= entry.reconciledThrough) return
       event = sanitizeTimelineEvent(event)
       if (entry.reconciling && entry.reconcileAppliedCount >= PARALLEL_STREAM_MAX_KNOWN_LAG) {
