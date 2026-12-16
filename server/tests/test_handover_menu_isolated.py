@@ -188,7 +188,11 @@ class HandoverMenuIsolatedTests(unittest.IsolatedAsyncioTestCase):
         # HTTP 401 auth enforcement when AGENT_TOKEN is set
         from fastapi.testclient import TestClient
 
-        with patch.object(agent_server, "AGENT_TOKEN", "secret-handover-token"):
+        # TestClient exits the real lifespan, which sets the process-wide shutdown flag.
+        with (
+            patch.object(agent_server, "AGENT_TOKEN", "secret-handover-token"),
+            patch.object(agent_server, "SERVER_SHUTTING_DOWN", False),
+        ):
             with TestClient(agent_server.app) as http_client:
                 self.assertEqual(http_client.get("/api/preferences/handover-template").status_code, 401)
                 self.assertEqual(

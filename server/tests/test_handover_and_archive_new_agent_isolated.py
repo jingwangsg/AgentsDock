@@ -25,6 +25,7 @@ def _provider_request(token: str, path: str = "/api/agent/cross-chat/inbox/read"
 
 class NewAgentHandoverAndArchiveTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
+        self.enterContext(patch.object(agent_server, "SERVER_SHUTTING_DOWN", False))
         self.enterContext(patch.dict(agent_server.PENDING_HANDOVER_ARCHIVES, clear=True))
         self.temporary = tempfile.TemporaryDirectory()
         self.root = Path(self.temporary.name)
@@ -186,6 +187,14 @@ class NewAgentHandoverAndArchiveTests(unittest.IsolatedAsyncioTestCase):
                 await self._finish_worker(target, **fields)
                 self.assertFalse(agent_server.STORE.sessions[target]["archived"])
                 self.assertNotIn(target, agent_server.PENDING_HANDOVER_ARCHIVES)
+
+    async def test_server_shutdown_does_not_apply_a_deferred_archive(self):
+        _, target, _, request, action = await self._running_handover()
+        await agent_server.apply_provider_chat_action(action, request)
+        with patch.object(agent_server, "SERVER_SHUTTING_DOWN", True):
+            await self._finish_worker(target)
+        self.assertFalse(agent_server.STORE.sessions[target]["archived"])
+        self.assertNotIn(target, agent_server.PENDING_HANDOVER_ARCHIVES)
 
     async def test_deferred_archive_does_not_follow_a_replacement_turn(self):
         _, target, _, request, action = await self._running_handover()
