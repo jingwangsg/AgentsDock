@@ -179,7 +179,9 @@ const PARALLEL_STREAM_MAX_KNOWN_LAG = 8
 // A socket can replay hundreds of trace packets without a replay-end marker.
 // A quiet interval ends the batch; continuous output must still make progress.
 const TRACE_QUIET_MS = 100
+const TRACE_BURST_QUIET_MS = 400
 const TRACE_MAX_WAIT_MS = 1_000
+const TRACE_CATCHUP_MAX_WAIT_MS = 3_000
 const SEMANTIC_OLDER_LIMIT = 96
 const LEGACY_OLDER_LIMIT = 240
 const OLDER_TARGET_EVENTS = 96
@@ -898,7 +900,7 @@ async function fetchTimelineTail(
   scope: ConnectionScope,
   sessionId: string,
   semantic: boolean,
-  prefetch = false,
+  { prefetch = false, limit = LEGACY_COLD_TAIL_LIMIT }: { prefetch?: boolean; limit?: number } = {},
 ): Promise<{ page: TimelinePage; semanticPaging: boolean }> {
   if (semantic) {
     const page = await scope.client.sessionPage(sessionId, { limit: SEMANTIC_TAIL_LIMIT, tail: true, visible: true, pageMode: 'semantic', prefetch })
@@ -908,7 +910,7 @@ async function fetchTimelineTail(
       return { page, semanticPaging: page.semantic_paging === true }
     }
   }
-  return { page: await scope.client.sessionPage(sessionId, { limit: LEGACY_COLD_TAIL_LIMIT, tail: true, visible: true, prefetch }), semanticPaging: false }
+  return { page: await scope.client.sessionPage(sessionId, { limit, tail: true, visible: true, prefetch }), semanticPaging: false }
 }
 
 /**
@@ -2999,15 +3001,36 @@ export const useAppStore = create<AppState>((set, get) => ({
         const subagentsPromise = subagentsFetchToken != null
           ? scope.client.subagents(sessionId).catch(() => null)
           : null
+        const deltaLimit = timelineDeltaLimit(get().health)
+        // A replay of unknown length can still fit in one skeleton page. Once
+        // we know it won't, keep only the recent activity and its conversation.
+        const replayFits = replaying && Math.max(knownLag, replaying.latestSeq - after) <= deltaLimit
+        const tailLimit = after > 0 && deltaLimit > TAIL_LIMIT && reason !== 'manual'
+          ? (replayFits ? deltaLimit : TAIL_LIMIT)
+          : LEGACY_COLD_TAIL_LIMIT
         let page: TimelinePage
-        if (fullTail) ({ page, semanticPaging: fullTailSemanticPaging } = await fetchTimelineTail(scope, sessionId, supportsSemanticPaging))
-        else page = await scope.client.sessionPage(sessionId, { after, limit: timelineDeltaLimit(get().health), tail: false, visible: true })
+        if (fullTail) ({ page, semanticPaging: fullTailSemanticPaging } = await fetchTimelineTail(scope, sessionId, supportsSemanticPaging, { limit: tailLimit }))
+        else page = await scope.client.sessionPage(sessionId, { after, limit: deltaLimit, tail: false, visible: true })
         if (NativeAppState.currentState !== 'active') return
         let fetchedFullTail = fullTail
         const historyDiverged = timelineHistoryDiverged(get().snapshots[sessionId], page)
         if (!fullTail && (historyDiverged || (page.events_omitted_after ?? 0) > 0 || (page.latest_seq ?? after) < after)) {
-          ({ page, semanticPaging: fullTailSemanticPaging } = await fetchTimelineTail(scope, sessionId, supportsSemanticPaging))
+          ({ page, semanticPaging: fullTailSemanticPaging } = await fetchTimelineTail(scope, sessionId, supportsSemanticPaging, { limit: tailLimit }))
           fetchedFullTail = true
+        }
+        // After a jump the attached history ends at the old cursor. A new
+        // message followed by thousands of tools isn't in either window.
+        const before = page.events[0]?.seq
+        if (fetchedFullTail && !fullTailSemanticPaging && page.has_more && after > 0 && before != null && before > after + 1
+          && page.events.every(event => BATCHABLE_TRACE_TYPES.has(event.type))
+          && connectionIsCurrent(scope) && epoch === selectionEpoch && NativeAppState.currentState === 'active') {
+          const context = await scope.client.sessionPage(sessionId, {
+            before, limit: SEMANTIC_TAIL_LIMIT, tail: true, visible: true, compact: true,
+          })
+          if (context.session.history_revision === page.session.history_revision) {
+            const earlier = context.events.filter(event => eventEndSeq(event) < before)
+            page = { ...page, events: [...earlier, ...page.events], next_before: earlier[0]?.seq ?? page.next_before }
+          }
         }
         let prefetchedSubagents: Awaited<ReturnType<AgentServerClient['subagents']>> | null = null
         let subagentsSettled = !subagentsPromise
@@ -6775,7 +6798,7 @@ async function warmChat(scope: ConnectionScope, sessionId: string, pace: Warming
   if (historyDiverged || (page.latest_seq ?? after) < after || rawEventSpan(page.events) + (page.events_omitted_after ?? 0) > TAIL_LIMIT) {
     if (NativeAppState.currentState !== 'active') return { bytes, latestSeq: after }
     const semantic = supportsSemanticTimelinePaging(get().health, scope.client)
-    ;({ page, semanticPaging: fullTailSemanticPaging } = await fetchTimelineTail(scope, sessionId, semantic, true))
+    ;({ page, semanticPaging: fullTailSemanticPaging } = await fetchTimelineTail(scope, sessionId, semantic, { prefetch: true }))
     bytes += JSON.stringify(page).length
     fetchedFullTail = true
   }
@@ -7893,7 +7916,12 @@ function startSelectedStream(
   const settleTrace = () => {
     traceTimer = null
     const now = Date.now()
-    const remaining = Math.min(lastTraceAt + TRACE_QUIET_MS, traceStartedAt + TRACE_MAX_WAIT_MS) - now
+    // A dense network packet can take longer than a normal live update to
+    // arrive. Don't mistake the gap between two packets for an idle stream.
+    const quiet = pendingTrace.length > PARALLEL_STREAM_MAX_KNOWN_LAG ? TRACE_BURST_QUIET_MS : TRACE_QUIET_MS
+    const catchingUp = entry.reconciling || syncInFlight?.replaying === entry
+    const deadline = traceStartedAt + (catchingUp ? TRACE_CATCHUP_MAX_WAIT_MS : TRACE_MAX_WAIT_MS)
+    const remaining = Math.min(lastTraceAt + quiet, deadline) - now
     if (remaining <= 0) flushTrace()
     else traceTimer = setTimeout(settleTrace, remaining)
   }
@@ -7922,7 +7950,7 @@ function startSelectedStream(
       }
       const overflow = pendingTrace.length >= LIVE_TIMELINE_EVENT_LIMIT * 2
       if (overflow) pendingTrace = boundLiveTimelineEvents(pendingTrace)
-      const sustained = pendingTrace.length > PARALLEL_STREAM_MAX_KNOWN_LAG && lastTraceAt - traceStartedAt >= TRACE_MAX_WAIT_MS / 2
+      const sustained = pendingTrace.length > PARALLEL_STREAM_MAX_KNOWN_LAG && lastTraceAt - traceStartedAt >= TRACE_BURST_QUIET_MS / 2
       if ((overflow || sustained) && !requestedTail && isSelectedEntry()) {
         requestedTail = true
         void get().syncSelectedSession('backlog')

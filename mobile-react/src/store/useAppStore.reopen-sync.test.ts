@@ -120,6 +120,7 @@ const sessionsById = new Map<string, Session>([
 let pageDelayMs = 0
 let advertiseRustNative = false
 let advertiseSummaryEvents = false
+let toolRunAfter: number | null = null
 let holdSessionPage: { sessionId: string; release: () => void; promise: Promise<void> } | null = null
 let holdSessionsList: { release: () => void; promise: Promise<void> } | null = null
 let pageQueuedTurnsOverride: Record<string, Array<{ queued_id: string; prompt: string; file_ids: string[]; created_at: string; position: number }>> = {}
@@ -195,15 +196,20 @@ const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     const limit = Number(url.searchParams.get('limit') ?? 240)
     const isTail = url.searchParams.get('tail') !== 'false' && after <= 0
     // Emulate Rust server: ignores page_mode=semantic and omits semantic_item_count.
-    const allSeqs = Array.from({ length: latest }, (_, idx) => idx + 1)
+    const progress = id === 'chat-rust-cold' ? toolRunAfter : null
+    const until = Math.min(latest, Number(url.searchParams.get('before') ?? Infinity) - 1,
+      url.searchParams.get('compact') === 'true' && progress != null ? progress : latest)
+    const allSeqs = Array.from({ length: until }, (_, idx) => idx + 1)
     const selected = isTail
       ? allSeqs.slice(-limit)
       : allSeqs.filter(seq => seq > after).slice(0, limit)
     const answer = () => send(200, {
       session: sess,
-      events: selected.map(seq => eventOf(id, seq)),
+      events: selected.map(seq => progress != null && seq > progress
+        ? { ...eventOf(id, seq), type: 'tool_finished', run_id: 'busy', tool_id: `t${seq}` }
+        : eventOf(id, seq)),
       queued_turns: pageQueuedTurnsOverride[id] ?? [],
-      events_omitted_before: isTail ? Math.max(0, latest - selected.length) : 0,
+      events_omitted_before: isTail ? Math.max(0, until - selected.length) : 0,
       events_omitted_after: isTail ? 0 : Math.max(0, allSeqs.filter(seq => seq > after).length - selected.length),
       latest_seq: latest,
       event_count: latest,
@@ -626,6 +632,29 @@ try {
   assert.equal(currentChat().events.find(event => event.seq === target + 2)?.text, `msg ${target + 2}`)
   assert.equal(currentChat().latestSeq, target + 4)
 
+  // At 0.2 MiB/s the socket delivered ~48 events every 157 ms. The silence
+  // between packets isn't the end of the replay.
+  const chunkedSocket = currentSocket()
+  const chunkedTarget = target + 2400
+  sessionsById.set('chat-3', sessionOf('chat-3', chunkedTarget))
+  const paints: number[] = []
+  let releaseLatest!: () => void
+  holdSessionPage = { sessionId: 'chat-3', promise: new Promise(resolve => { releaseLatest = resolve }), release: () => releaseLatest() }
+  const stopWatching = useAppStore.subscribe((state, previous) => {
+    if (state.snapshots['chat-3']?.events !== previous.snapshots['chat-3']?.events) paints.push(currentChat().latestSeq!)
+  })
+  for (let chunk = 0; chunk < 8; chunk++) {
+    for (let i = 0; i < 48; i++) {
+      chunkedSocket.emitMessage({ ...eventOf('chat-3', target + 5 + chunk * 48 + i), type: 'tool_finished', run_id: 'chunked' })
+    }
+    await new Promise(resolve => setTimeout(resolve, 157))
+  }
+  holdSessionPage.release()
+  holdSessionPage = null
+  await waitFor(() => currentChat().latestSeq === chunkedTarget, 'chunked replay never reached the latest page')
+  stopWatching()
+  assert.deepEqual(paints, [chunkedTarget], 'packet gaps must not expose intermediate tool counts')
+
   // ── Scenario 8: Fresh Rust server (`rust_native_v2`) skips wasted semantic probe on first cold open ──
   advertiseRustNative = true
   sessionsById.set('chat-rust-cold', sessionOf('chat-rust-cold', 120))
@@ -707,6 +736,23 @@ try {
   assert.equal(wakeReads.length, 1, 'foreground recovery must not fetch a partial page then discard it')
   assert.equal(wakeReads[0]?.query.get('after'), '120')
   assert.equal(wakeReads[0]?.query.get('skeleton'), 'true')
+
+  // A conversation window is already attached. Its old messages must not mask
+  // the new progress between the first delta and a very long tool-only tail.
+  assert.ok(useAppStore.getState().historyWindow)
+  appState.__emitAppState('background')
+  toolRunAfter = 3000
+  sessionsById.set('chat-rust-cold', sessionOf('chat-rust-cold', 6600))
+  const beforeJump = requests.length
+  appState.__emitAppState('active')
+  await waitFor(() => useAppStore.getState().snapshots['chat-rust-cold']?.latestSeq === 6600 && useAppStore.getState().syncStatus === 'live', 'tool-only wake did not reach latest')
+  const caughtUp = useAppStore.getState().snapshots['chat-rust-cold']!
+  assert.ok(caughtUp.events.some(event => event.type === 'assistant_text' && event.text === 'msg 3000'), 'latest assistant progress lost behind 1,800 tool pairs')
+  assert.equal(caughtUp.events.at(-1)?.seq, 6600)
+  const jumpReads = requests.slice(beforeJump).filter(r => r.pathname === '/api/sessions/chat-rust-cold')
+  assert.ok(jumpReads.length <= 3, 'jump directly to the tail and one compact page, never walk the gap')
+  assert.equal(jumpReads.filter(r => r.query.get('compact') === 'true').length, 1)
+  toolRunAfter = null
 
   // A fork may be admitted before a push or an earlier full list reaches the phone.
   let releaseLists!: () => void

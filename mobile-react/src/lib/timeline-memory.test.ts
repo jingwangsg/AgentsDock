@@ -583,6 +583,19 @@ console.log('rewound row dropping passed')
   const totals = summarizeTraceCounts(nextBounded, nextBounded, { includeCommentary: false })
   assert.equal(totals.toolCount, 401, `expected exact 401 tools across repeated live evictions, got ${totals.toolCount}`)
 
+  // A long interval of tool activity can fill both the live and the disk
+  // window without a new message. Keep the last public update with the tail.
+  const checkpoint = { ...event(1, 'assistant_text', 'Tests are running'), run_id: 'long-run' }
+  const withProgress = boundLiveTimelineEvents([checkpoint, ...longRun.slice(1)])
+  const cached = boundLiveTimelineEvents(withProgress, 60)
+  for (const window of [withProgress, cached]) {
+    assert.equal(window[0]?.text, checkpoint.text)
+    assert.equal(window.at(-1)?.seq, longRun.at(-1)?.seq)
+    assert.equal(summarizeTraceCounts(window, window).toolCount, 400)
+  }
+  assert.equal(withProgress.length, LIVE_TIMELINE_EVENT_LIMIT)
+  assert.equal(cached.length, 60)
+
   // historicalTimelineEvents keeps trace_counts carriers even when a later reasoning_summary exists.
   const carrier: Event = {
     id: 'hist-carrier', session_id: 'chat', run_id: 'hist-run', seq: 10, type: 'tool_finished', ts: '2026-07-08T00:00:05Z',

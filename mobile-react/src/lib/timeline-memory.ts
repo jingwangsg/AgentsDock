@@ -182,8 +182,17 @@ export function boundLiveTimelineEvents(events: Event[], limit = LIVE_TIMELINE_E
     TIMELINE_CHARACTER_BUDGET,
   )
   if (selected.length >= source.length) return selected
-  const dropped = source.slice(0, source.length - selected.length)
-  return rollupDroppedTraceCounts(dropped, selected)
+  // A tool-only tail can otherwise roll the last visible update out of both
+  // memory and the disk cache. Never pin an isolated streaming fragment.
+  const dropped = source.length - selected.length
+  let i = source.length - 1
+  while (i >= 0 && historicalTraceTypes.has(source[i]!.type)) i--
+  const progress = source[i]
+  if (limit > 1 && i < dropped && progress?.type === 'assistant_text' && !progress.delta && progress.text?.trim()) {
+    const tail = takeWithinBudget(selected, 'newest', limit - 1, TIMELINE_CHARACTER_BUDGET - eventCharacterCost(progress))
+    return [progress, ...rollupDroppedTraceCounts(source.slice(0, source.length - tail.length), tail)]
+  }
+  return rollupDroppedTraceCounts(source.slice(0, dropped), selected)
 }
 
 /** Distinguish real tail eviction from intentional transient-status coalescing. */
