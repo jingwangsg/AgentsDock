@@ -6,9 +6,8 @@ export interface TimelineNavigationTarget {
 }
 
 /**
- * Live chats keep their bottom edge stable while new rows arrive. A detached
- * search window has the opposite invariant: its selected result must stay put
- * while Markdown and native selectable-text rows finish measuring.
+ * Chronological lists start at the end. Inverted Android lists already have
+ * their newest row at index zero, and detached search positions its own target.
  */
 export const LIVE_TIMELINE_MAINTAIN_VISIBLE_POSITION = {
   startRenderingFromBottom: true,
@@ -24,8 +23,8 @@ export const SEARCH_TIMELINE_MAINTAIN_VISIBLE_POSITION = {
   startRenderingFromBottom: false,
 } as const
 
-export function timelineMaintainVisiblePosition(searchTargetAlignmentLocked: boolean) {
-  return searchTargetAlignmentLocked
+export function timelineMaintainVisiblePosition(startAtFirstRow: boolean) {
+  return startAtFirstRow
     ? SEARCH_TIMELINE_MAINTAIN_VISIBLE_POSITION
     : LIVE_TIMELINE_MAINTAIN_VISIBLE_POSITION
 }

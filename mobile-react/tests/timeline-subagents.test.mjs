@@ -43,6 +43,7 @@ globalThis.__timelineSubagentsFixture = fixture
 globalThis.__timelineSubagentsListeners = listeners
 const mocks = {
   'react-native': `import { createElement } from 'react';
+    export const Platform = { OS: 'ios' };
     export const View = 'View', ActivityIndicator = 'ActivityIndicator';
     export const Pressable = props => createElement('Pressable', props, typeof props.children === 'function' ? props.children({ pressed: false }) : props.children);
     export const StyleSheet = { create: value => value, absoluteFill: {}, hairlineWidth: 0.5, flatten: value => Array.isArray(value) ? Object.assign({}, ...value.flat(Infinity)) : value };

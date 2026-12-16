@@ -42,9 +42,12 @@ const fixture = {
     for (const listener of listeners) listener()
   },
   flashListProps: null,
+  platform: 'ios',
+  scrollToTopCalls: [],
   scrollToEndCalls: [],
   scrollToIndexCalls: [],
   resetScrollTracking() {
+    fixture.scrollToTopCalls = []
     fixture.scrollToEndCalls = []
     fixture.scrollToIndexCalls = []
   },
@@ -54,6 +57,7 @@ globalThis.__traceExpandListeners = listeners
 
 const mocks = {
   'react-native': `import { createElement } from 'react';
+    export const Platform = { get OS() { return globalThis.__traceExpandFixture.platform; } };
     export const View = 'View', ActivityIndicator = 'ActivityIndicator';
     export const Pressable = props => createElement('Pressable', props, typeof props.children === 'function' ? props.children({ pressed: false }) : props.children);
     export const StyleSheet = { create: value => value, absoluteFill: {}, hairlineWidth: 0.5, flatten: value => Array.isArray(value) ? Object.assign({}, ...value.flat(Infinity)) : value };
@@ -66,6 +70,7 @@ const mocks = {
       const fixture = globalThis.__traceExpandFixture;
       fixture.flashListProps = props;
       useImperativeHandle(ref, () => ({
+        scrollToTop(opts) { fixture.scrollToTopCalls.push(opts); },
         scrollToEnd(opts) { fixture.scrollToEndCalls.push(opts); },
         scrollToIndex(opts) { fixture.scrollToIndexCalls.push(opts); return Promise.resolve(); },
         recomputeViewableItems() {},
@@ -236,6 +241,68 @@ test('a first conversation page lays out the rows above a cached trace even when
   }
 })
 
+test('Android attaches older rows beyond the live edge without replacing the native viewport', async () => {
+  const tail = {
+    session: fixture.state.sessions[0], files: [], hasMore: true, latestSeq: 101,
+    events: [ev(101, 'run-1', 'tool_finished', { tool_id: '1', tool: { name: 'glob' } })],
+  }
+  const page = {
+    sessionId: 'chat', profileGeneration: 1,
+    snapshot: { ...tail, events: [ev(1, 'run-1', 'turn_started', { prompt: 'Question' }), ...tail.events] },
+  }
+  const scroll = y => ({ nativeEvent: {
+    contentSize: { height: 2000 }, contentOffset: { y }, layoutMeasurement: { height: 700 },
+  } })
+  const loadOlder = fixture.state.loadOlder
+  let reads = 0
+  let complete
+  fixture.platform = 'android'
+  fixture.resetScrollTracking()
+  fixture.setState({ snapshots: { chat: tail }, historyWindow: null, loadOlder: () => ++reads === 1
+    ? new Promise(resolve => { complete = resolve }) : Promise.resolve(0) })
+  let renderer
+  try {
+    await act(async () => { renderer = TestRenderer.create(React.createElement(Timeline, {
+      sessionId: 'chat', scrollRequest: 0, keyboardVisible: false, keyboardSettleRequest: 0, bottomInset: 0, onReview() {},
+    })) })
+    const first = renderer.root.findByType('FlashList')
+    assert.equal(first.props.inverted, true)
+    assert.equal(first.props.maintainVisibleContentPosition.startRenderingFromBottom, false)
+    await act(async () => fixture.setState({ historyWindow: page }))
+    assert.deepEqual(fixture.flashListProps.data.map(row => row.kind), ['trace', 'message'])
+    assert.equal(fixture.flashListProps.ListFooterComponent.props.accessibilityLabel, 'Load older messages')
+    await act(async () => complete(1))
+    assert.ok(first === renderer.root.findByType('FlashList'))
+    await act(async () => fixture.flashListProps.onContentSizeChange(360, 2000))
+    await flush()
+    assert.deepEqual(fixture.scrollToTopCalls, [{ animated: false }])
+    assert.deepEqual(fixture.scrollToEndCalls, [])
+    await act(async () => {
+      fixture.flashListProps.onScrollBeginDrag(scroll(0))
+      fixture.flashListProps.onScroll(scroll(500))
+      fixture.flashListProps.onScrollEndDrag()
+    })
+    await flush()
+    assert.equal(reads, 1, 'leaving the live edge must not trigger paging')
+    await act(async () => {
+      fixture.flashListProps.onScrollBeginDrag(scroll(500))
+      fixture.flashListProps.onScroll(scroll(1300))
+      fixture.flashListProps.onScrollEndDrag()
+    })
+    await flush()
+    assert.equal(reads, 2)
+    assert.equal(fixture.scrollToTopCalls.length, 1, 'manual reading keeps its anchor')
+    await act(async () => fixture.setState({ historyWindow: { ...page, detached: true, anchorSeq: 1, anchorEventId: 'ev-1' } }))
+    assert.equal(fixture.flashListProps.inverted, false)
+    assert.equal(fixture.flashListProps.data[0].role, 'user')
+    assert.equal(fixture.flashListProps.initialScrollIndex, 0)
+  } finally {
+    await act(async () => renderer.unmount())
+    fixture.platform = 'ios'
+    fixture.setState({ historyWindow: null, loadOlder })
+  }
+})
+
 test('measured rows and viewport follow once per frame, only while reading the live edge', async () => {
   const events = [ev(1, 'run-1', 'turn_started', { prompt: 'Question' })]
   const snapshot = { session: fixture.state.sessions[0], events, files: [], hasMore: false, latestSeq: 1 }
@@ -297,14 +364,17 @@ test('measured rows and viewport follow once per frame, only while reading the l
   }
 })
 
-test('expanding a mid-timeline trace aligns its bottom (last item) via scrollToIndex viewPosition 1', async () => {
+for (const platform of ['ios', 'android']) test(`${platform}: expanding a mid-timeline trace aligns its visual bottom`, async () => {
   const events = [
     ev(1, 'run-1', 'turn_started', { prompt: 'First task' }),
     ev(2, 'run-1', 'reasoning_summary', { text: 'Step 1' }),
     ev(3, 'run-1', 'tool_started', { tool: { id: 't1', name: 'read_file', input: { path: 'a.ts' } } }),
     ev(4, 'run-1', 'tool_finished', { tool_id: 't1', tool: { id: 't1', name: 'read_file' }, output: 'contents', exit_code: 0 }),
     ev(5, 'run-1', 'turn_finished', { result_text: 'Done 1' }),
+    ev(6, 'run-2', 'turn_started', { prompt: 'Second task' }),
+    ev(7, 'run-2', 'turn_finished', { result_text: 'Done 2' }),
   ]
+  fixture.platform = platform
   fixture.resetScrollTracking()
   fixture.setState({
     snapshots: {
@@ -313,7 +383,7 @@ test('expanding a mid-timeline trace aligns its bottom (last item) via scrollToI
         events,
         files: [],
         hasMore: false,
-        latestSeq: 5,
+        latestSeq: 7,
       },
     },
   })
@@ -333,7 +403,9 @@ test('expanding a mid-timeline trace aligns its bottom (last item) via scrollToI
     const [traceHeader] = hosts(renderer, node => node.type === 'Pressable' && String(node.props.accessibilityLabel).startsWith('Reasoning trace.'))
     await act(async () => traceHeader.props.onPress())
     await flush(50)
-    assert.deepEqual(fixture.scrollToIndexCalls, [{ index: 1, viewPosition: 1, viewOffset: 20, animated: false }])
+    assert.deepEqual(fixture.scrollToIndexCalls, [platform === 'android'
+      ? { index: 3, viewPosition: 0, viewOffset: -20, animated: false }
+      : { index: 1, viewPosition: 1, viewOffset: 20, animated: false }])
     assert.equal(fixture.scrollToEndCalls.length, 0)
 
     // Collapsing the trace must not trigger auto-scroll.
@@ -343,6 +415,7 @@ test('expanding a mid-timeline trace aligns its bottom (last item) via scrollToI
     assert.equal(fixture.scrollToIndexCalls.length, 0)
   } finally {
     await act(async () => renderer.unmount())
+    fixture.platform = 'ios'
   }
 })
 

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { NativeScrollEvent, NativeSyntheticEvent, Pressable, StyleSheet, View, type LayoutChangeEvent } from 'react-native'
+import { NativeScrollEvent, NativeSyntheticEvent, Platform, Pressable, StyleSheet, View, type LayoutChangeEvent } from 'react-native'
 import { FlashList, type FlashListRef } from '@shopify/flash-list'
 import { ArrowDown, ArrowUp, RefreshCw } from 'lucide-react-native'
 import { codexLifecycleSemanticKey, isHandoffDigestEvent, isTimelineError, projectPresentableHistory, projectTimeline, type TimelineRow } from '../lib/timeline'
@@ -64,7 +64,7 @@ export function Timeline({ sessionId, scrollRequest, keyboardVisible, keyboardSe
   const retryConnection = useAppStore(state => state.retryConnection)
   const fontScale = useAppStore(state => state.fontScale)
   const canLoadOlder = Boolean(snapshot?.hasMore)
-  const list = useRef<FlashListRef<TimelineRow>>(null)
+  const list = useRef<Pick<FlashListRef<TimelineRow>, 'scrollToEnd' | 'scrollToIndex' | 'recomputeViewableItems'>>(null)
   const [nearBottom, setNearBottom] = useState(true)
   const [searchTargetAlignmentLocked, setSearchTargetAlignmentLocked] = useState(false)
   const nearBottomRef = useRef(true)
@@ -168,6 +168,23 @@ export function Timeline({ sessionId, scrollRequest, keyboardVisible, keyboardSe
   }, [hasSubagentSnapshot, latestLiveSeq, scrollRequest, visitKey])
   const hasRows = rows.length > 0
   const detached = Boolean(activeHistoryWindow?.detached)
+  // Android can paint a prepend before even a layout-effect scroll. Keep the
+  // live edge at native offset zero; projection and search stay chronological.
+  const inverted = Platform.OS === 'android' && !detached
+  const listRows = useMemo(() => inverted ? [...rows].reverse() : rows, [inverted, rows])
+  const attachList = useCallback((ref: FlashListRef<TimelineRow> | null) => {
+    list.current = !ref || !inverted ? ref : {
+      scrollToEnd: ref.scrollToTop,
+      recomputeViewableItems: ref.recomputeViewableItems,
+      scrollToIndex: ({ index, viewPosition = 0, viewOffset = 0, animated }) => ref.scrollToIndex({
+        index: stableRows.current.length - 1 - index,
+        viewPosition: 1 - viewPosition,
+        viewOffset: -viewOffset,
+        animated,
+      }),
+    }
+  }, [inverted])
+
   // Native row measurement, streaming and composer resize can all report the
   // same growth. Follow once per frame, unless a gesture or seek took over.
   const followLatest = useCallback(() => {
@@ -282,10 +299,9 @@ export function Timeline({ sessionId, scrollRequest, keyboardVisible, keyboardSe
     const interaction = scrollInteractionToken.current
     try {
       const added = await loadOlder(sessionId)
-      // FlashList can retain the cached trace's one-row layout after a
-      // prepend, even at the correct offset. Start with the full page once;
-      // manual paging and a drag during this read must keep their anchor.
-      if (source === 'bootstrap' && added > 0 && requestToken === olderRequestToken.current
+      // A non-inverted list can retain the cached trace's one-row layout
+      // after a prepend. A drag during that read must keep its anchor.
+      if (!inverted && source === 'bootstrap' && added > 0 && requestToken === olderRequestToken.current
         && interaction === scrollInteractionToken.current && nearBottomRef.current && !userScrolling.current) {
         setConversationRevision(requestToken)
       }
@@ -295,7 +311,7 @@ export function Timeline({ sessionId, scrollRequest, keyboardVisible, keyboardSe
     } finally {
       if (requestToken === olderRequestToken.current) olderRequestInFlight.current = false
     }
-  }, [canLoadOlder, loadOlder, loadingOlder, sessionId])
+  }, [canLoadOlder, inverted, loadOlder, loadingOlder, sessionId])
 
   useEffect(() => {
     // A short raw tail can be entirely occupied by one collapsed tool trace.
@@ -398,7 +414,7 @@ export function Timeline({ sessionId, scrollRequest, keyboardVisible, keyboardSe
     noteUserScroll()
     // Timeline movement must not blur the composer. It also cancels a
     // pending post-keyboard anchor so the user's chosen position wins.
-    const offset = Math.max(0, event.nativeEvent.contentOffset.y)
+    const offset = inverted ? distanceFromListEnd(event) : Math.max(0, event.nativeEvent.contentOffset.y)
     keyboardAnchorToken.current += 1
     keyboardBottomAnchor.current = false
     cancelSeekAlignment()
@@ -418,7 +434,7 @@ export function Timeline({ sessionId, scrollRequest, keyboardVisible, keyboardSe
     if (offset <= TOP_LOAD_TRIGGER && topLoadArmed.current && canLoadOlder && !loadingOlder) {
       pendingAutomaticOlder.current = true
     }
-  }, [canLoadOlder, cancelSeekAlignment, cancelTraceExpandScroll, loadingOlder])
+  }, [canLoadOlder, cancelSeekAlignment, cancelTraceExpandScroll, inverted, loadingOlder])
   const handleScrollEndDrag = useCallback(() => {
     noteUserScroll()
     const interactionToken = scrollInteractionToken.current
@@ -449,17 +465,18 @@ export function Timeline({ sessionId, scrollRequest, keyboardVisible, keyboardSe
     if (!userScrolling.current) return
     noteUserScroll()
     const offset = Math.max(0, event.nativeEvent.contentOffset.y)
-    if (offset <= TOP_LOAD_TRIGGER && topLoadArmed.current && canLoadOlder && !loadingOlder) {
+    const end = distanceFromListEnd(event)
+    if ((inverted ? end : offset) <= TOP_LOAD_TRIGGER && topLoadArmed.current && canLoadOlder && !loadingOlder) {
       pendingAutomaticOlder.current = true
     }
-    const next = distanceFromBottom(event) < 24
+    const next = (inverted ? offset : end) < 24
     // At a 32 ms throttle a five-second fling can deliver roughly 156 events.
     // Schedule React work only when this boolean boundary actually changes.
     if (nearBottomRef.current !== next) {
       nearBottomRef.current = next
       setNearBottom(next)
     }
-  }, [canLoadOlder, loadingOlder])
+  }, [canLoadOlder, inverted, loadingOlder])
   const handleLayout = useCallback((event: LayoutChangeEvent) => {
     followLatest()
     const width = Math.round(event.nativeEvent.layout.width)
@@ -474,18 +491,28 @@ export function Timeline({ sessionId, scrollRequest, keyboardVisible, keyboardSe
     [fontScale, handleTraceExpanded, onReview, sessionId, viewportWidth],
   )
   const contentContainerStyle = useMemo(
-    () => ({ paddingTop: 12, paddingBottom: bottomInset + 68 }),
-    [bottomInset],
+    () => inverted ? { paddingTop: bottomInset + 68, paddingBottom: 12 } : { paddingTop: 12, paddingBottom: bottomInset + 68 },
+    [bottomInset, inverted],
   )
 
   const selectedSyncStatus = syncSessionId === sessionId ? syncStatus : 'cached'
   if (!snapshot && (loading || selectedSyncStatus === 'syncing' || selectedSyncStatus === 'reconnecting')) return <Loading label={selectedSyncStatus === 'reconnecting' ? 'Reconnecting to this chat' : 'Loading latest messages'} />
+  const older = activeHistoryWindow || canLoadOlder
+    ? <Pressable accessibilityRole={canLoadOlder ? 'button' : undefined} accessibilityLabel={canLoadOlder ? 'Load older messages' : 'Beginning of chat'} disabled={!canLoadOlder || loadingOlder} onPress={() => void requestOlder('header')} style={[styles.older, { borderColor: colors.border, backgroundColor: colors.surface }]}>
+      {canLoadOlder
+        ? loadingOlder
+          ? <Text style={{ color: colors.muted }}>Loading…</Text>
+          : <><ArrowUp size={14} color={colors.muted} /><Text style={{ color: colors.muted, fontSize: 12 }}>{activeHistoryWindow?.detached ? 'Viewing search result · Load earlier messages' : 'Load older messages'}</Text></>
+        : <Text style={{ color: colors.muted, fontSize: 12 }}>{activeHistoryWindow?.detached ? 'Viewing search result · Beginning of chat' : 'Beginning of chat'}</Text>}
+    </Pressable>
+    : null
   return (
     <View style={styles.root} onLayout={handleLayout}>
       <FlashList
         key={activeHistoryWindow?.detached ? `${visitKey}:seek:${activeHistoryWindow.anchorRevision ?? 0}` : `${visitKey}:live:${conversationRevision}`}
-        ref={list}
-        data={rows}
+        ref={attachList}
+        inverted={inverted}
+        data={listRows}
         keyExtractor={timelineRowKey}
         getItemType={timelineRowType}
         renderItem={renderRow}
@@ -498,7 +525,7 @@ export function Timeline({ sessionId, scrollRequest, keyboardVisible, keyboardSe
         onMomentumScrollBegin={handleMomentumScrollBegin}
         onMomentumScrollEnd={handleMomentumScrollEnd}
         initialScrollIndex={activeHistoryWindow?.detached && seekTargetIndex >= 0 ? seekTargetIndex : undefined}
-        maintainVisibleContentPosition={timelineMaintainVisiblePosition(Boolean(activeHistoryWindow?.detached && searchTargetAlignmentLocked))}
+        maintainVisibleContentPosition={timelineMaintainVisiblePosition(inverted || (detached && searchTargetAlignmentLocked))}
         onLoad={() => {
           const revision = activeHistoryWindow?.detached ? activeHistoryWindow.anchorRevision : null
           if (revision != null && seekTargetIndex >= 0 && !userScrolling.current) {
@@ -510,15 +537,8 @@ export function Timeline({ sessionId, scrollRequest, keyboardVisible, keyboardSe
         onContentSizeChange={followLatest}
         onScroll={handleScroll}
         scrollEventThrottle={32}
-        ListHeaderComponent={activeHistoryWindow || canLoadOlder
-          ? <Pressable accessibilityRole={canLoadOlder ? 'button' : undefined} accessibilityLabel={canLoadOlder ? 'Load older messages' : 'Beginning of chat'} disabled={!canLoadOlder || loadingOlder} onPress={() => void requestOlder('header')} style={[styles.older, { borderColor: colors.border, backgroundColor: colors.surface }]}>
-            {canLoadOlder
-              ? loadingOlder
-                ? <Text style={{ color: colors.muted }}>Loading…</Text>
-                : <><ArrowUp size={14} color={colors.muted} /><Text style={{ color: colors.muted, fontSize: 12 }}>{activeHistoryWindow?.detached ? 'Viewing search result · Load earlier messages' : 'Load older messages'}</Text></>
-              : <Text style={{ color: colors.muted, fontSize: 12 }}>{activeHistoryWindow?.detached ? 'Viewing search result · Beginning of chat' : 'Beginning of chat'}</Text>}
-          </Pressable>
-          : null}
+        ListHeaderComponent={inverted ? null : older}
+        ListFooterComponent={inverted ? older : null}
         ListEmptyComponent={selectedSyncStatus === 'error' || selectedSyncStatus === 'offline'
           ? <View style={styles.empty}>
             <Text style={[styles.emptyTitle, { color: colors.text }]}>Messages unavailable</Text>
@@ -535,7 +555,7 @@ export function Timeline({ sessionId, scrollRequest, keyboardVisible, keyboardSe
   )
 }
 
-function distanceFromBottom(event: NativeSyntheticEvent<NativeScrollEvent>): number {
+function distanceFromListEnd(event: NativeSyntheticEvent<NativeScrollEvent>): number {
   const { contentOffset, contentSize, layoutMeasurement } = event.nativeEvent
   return Math.max(0, contentSize.height - layoutMeasurement.height - contentOffset.y)
 }
