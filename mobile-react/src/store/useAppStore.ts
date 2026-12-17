@@ -6910,7 +6910,7 @@ function scheduleHealthRetry(scope: ConnectionScope, error: unknown): void {
     if (state.connected) void state.refreshSessions(scope.generation)
     else void state.reconnect()
   }
-  const delay = Math.min(8_000, 1_000 * 2 ** (scope.healthFailures - 1))
+  const delay = Math.min(2_000, 500 * 2 ** (scope.healthFailures - 1))
   const timer = setTimeout(retry, delay)
   scope.healthRetry = { timer, retry }
 }

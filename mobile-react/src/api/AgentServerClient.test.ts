@@ -1495,6 +1495,11 @@ try {
   assert(FakeWebSocket.instances.length === 2, 'An immediately dropped handshake must not reset timeline retry backoff')
   await delay(500)
   assert(Number(FakeWebSocket.instances.length) === 3, 'Timeline retry should continue after its increased backoff delay')
+  for (const next of [4, 5]) {
+    FakeWebSocket.instances.at(-1)!.emitClose(1006)
+    await delay(2200)
+    assert(Number(FakeWebSocket.instances.length) === next, 'A dropped timeline should retry at least every two seconds')
+  }
   captured.dispose()
 
   FakeWebSocket.instances = []
@@ -1986,7 +1991,7 @@ try {
     const nudged = new AgentServerClient('https://nudge.example', 'nudge-token', { requireValidation: false })
     nudged.stream('session-nudge', 12, { onEvent: () => undefined, onState: () => undefined })
     assert(FakeWebSocket.instances.length === 1, 'initial timeline socket should open immediately')
-    // Close repeatedly to climb exponential backoff past 2s (500ms -> 1s -> 2s -> 4s).
+    // Repeated nudges reset the delay without leaving a second scheduled reconnect.
     for (let attempt = 0; attempt < 3; attempt += 1) {
       FakeWebSocket.instances.at(-1)!.emitClose(1006)
       nudged.nudgeStreams()

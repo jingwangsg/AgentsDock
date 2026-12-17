@@ -28,6 +28,7 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 pub(crate) type SessionWsStream =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
+const WS_RETRY_MAX_MS: u64 = 2_000;
 pub(crate) const WS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const PRECONNECT_WS_GRACE: Duration = Duration::from_millis(250);
 
@@ -3529,7 +3530,7 @@ impl DesktopHostState {
         const STABLE_CONN_SECS: u64 = 10;
         const WS_RETRY_INITIAL_MS: u64 = 500;
         const QUIC_RETRY_INITIAL_MS: u64 = 1_000;
-        const RETRY_MAX_MS: u64 = 30_000;
+        const QUIC_RETRY_MAX_MS: u64 = 30_000;
 
         let state = Arc::clone(self);
         let handle = tokio::spawn(async move {
@@ -3562,7 +3563,7 @@ impl DesktopHostState {
                     let Ok(profile) = state_quic.active_profile() else {
                         tokio::select! {
                             _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {
-                                backoff_ms = (backoff_ms * 2).min(RETRY_MAX_MS);
+                                backoff_ms = (backoff_ms * 2).min(QUIC_RETRY_MAX_MS);
                             }
                             res = quic_ws_rx.changed() => {
                                 if res.is_err() { break; }
@@ -3642,7 +3643,7 @@ impl DesktopHostState {
                     }
                     tokio::select! {
                         _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {
-                            backoff_ms = (backoff_ms * 2).min(RETRY_MAX_MS);
+                            backoff_ms = (backoff_ms * 2).min(QUIC_RETRY_MAX_MS);
                         }
                         res = quic_ws_rx.changed() => {
                             if res.is_err() { break; }
@@ -3675,7 +3676,7 @@ impl DesktopHostState {
                         let _ = ws_state_tx.send_replace(WsLinkState::Failed);
                         tokio::select! {
                             _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {
-                                backoff_ms = (backoff_ms * 2).min(RETRY_MAX_MS);
+                                backoff_ms = (backoff_ms * 2).min(WS_RETRY_MAX_MS);
                             }
                             res = ws_power_rx.changed() => {
                                 if res.is_err() { break; }
@@ -3940,7 +3941,7 @@ impl DesktopHostState {
                     let _ = ws_state_tx.send_replace(WsLinkState::Failed);
                     tokio::select! {
                         _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {
-                            backoff_ms = (backoff_ms * 2).min(RETRY_MAX_MS);
+                            backoff_ms = (backoff_ms * 2).min(WS_RETRY_MAX_MS);
                         }
                         res = ws_power_rx.changed() => {
                             if res.is_err() { break; }
@@ -4891,7 +4892,7 @@ impl DesktopHostState {
                 }
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {
-                        backoff_ms = (backoff_ms * 2).min(30_000);
+                        backoff_ms = (backoff_ms * 2).min(WS_RETRY_MAX_MS);
                     }
                     res = power_rx.changed() => {
                         if res.is_err() { break; }
@@ -5346,7 +5347,7 @@ impl DesktopHostState {
                 }
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {
-                        backoff_ms = (backoff_ms * 2).min(30_000);
+                        backoff_ms = (backoff_ms * 2).min(WS_RETRY_MAX_MS);
                     }
                     res = power_rx.changed() => {
                         if res.is_err() { break; }

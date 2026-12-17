@@ -158,7 +158,7 @@ const LOCAL_SESSION_IMPORT_REQUEST_TIMEOUT_MS = 10 * 60_000
 const MAX_REVALIDATED_COPIES = 6
 const STREAM_CONNECT_TIMEOUT_MS = 10_000
 const STREAM_RETRY_INITIAL_MS = 500
-const STREAM_RETRY_MAX_MS = 30_000
+const STREAM_RETRY_MAX_MS = 2_000
 const STREAM_STABLE_CONNECTION_MS = 10_000
 // Cap how long low-priority background reads yield while the active chat's
 // timeline page is in flight so a stalled sync can never starve them.
