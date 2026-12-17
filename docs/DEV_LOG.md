@@ -1,5 +1,11 @@
 # Public development log
 
+## 2026-12-17 — Goal beside Side Chat on Mac 212
+
+- In supported chats, Goal now sits immediately to the left of Side Chat above the message box. The Add menu and `/goal` still open the same controls.
+- Verified the arm64 Mac 2.0.0 (212) package from `ec827370` in an offscreen native client connected to an isolated Rust 2.0.0-beta.1 Hub. Codex, Claude, Cursor and Antigravity opened their own Goal dialogs. The English dark and Chinese light layouts kept the buttons aligned, including a 360-pixel composer with a long folder name. Split panes opened the correct dialogs. Opening Side Chat and reopening Goal preserved the draft. These checks did not submit a goal or run inference.
+- Type checking, 341 focused tests, the production build and all four package smoke checks passed. The private download matched the original byte for byte. The app is ad hoc signed and the installer is unsigned and unnotarized. No server update is required.
+
 ## 2026-12-17 — New chat defaults on Mac 211 and Android 218, CSV and JSON previews on Android
 
 - Both clients now offer an Effort setting in New chat defaults for models that support it. Each client saves its own choice per workspace. Changing the model updates the available choices. Existing chats keep their settings.
