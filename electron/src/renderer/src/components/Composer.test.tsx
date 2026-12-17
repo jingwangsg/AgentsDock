@@ -4926,7 +4926,7 @@ describe('Composer', () => {
     const shortcut = await screen.findByRole('button', { name: 'Codex goal' })
     const editor = screen.getByPlaceholderText('Message')
     await user.type(editor, 'Keep this unsent Codex draft')
-    expect(shortcut).toHaveClass('composer-icon')
+    expect(shortcut.closest('.composer-context-row')).not.toBeNull()
     if (path === 'shortcut') await user.click(shortcut)
     else {
       await user.click(screen.getByTitle('Add'))
@@ -4963,7 +4963,7 @@ describe('Composer', () => {
     const shortcut = await screen.findByRole('button', { name: 'Claude goal' })
     const editor = screen.getByPlaceholderText('Message')
     await user.type(editor, 'Keep this unsent Claude draft')
-    expect(shortcut).toHaveClass('composer-icon')
+    expect(shortcut.closest('.composer-context-row')).not.toBeNull()
     if (path === 'shortcut') await user.click(shortcut)
     else {
       await user.click(screen.getByTitle('Add'))

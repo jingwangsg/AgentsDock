@@ -2170,6 +2170,8 @@ export const Composer = memo(function Composer({ dropActive = false, sessionId, 
     <div className="composer-dock">
       {!window.agentsDock.sharedChat && <div className="composer-context-row">
         <WorkingDirectoryPopover session={session} />
+        {goalControlsAvailable && <button type="button" className="composer-icon composer-goal-trigger"
+          aria-label={goalTitle} title={goalTitle} disabled={writeDisabled} onClick={openGoalControls}><Goal size={18} /></button>}
       </div>}
       <fieldset className="composer-goal-controls" disabled={writeDisabled}><CodexGoalBar /></fieldset>
       <ClaudeGoalControls open={goalDialogOpen} onOpenChange={setGoalDialogOpen} disabled={writeDisabled} />
@@ -2578,7 +2580,6 @@ export const Composer = memo(function Composer({ dropActive = false, sessionId, 
           />
           {session.backend === 'codex' && <CodexContextIndicator />}
           {session.backend === 'claude' && <ClaudeContextIndicator />}
-          {goalControlsAvailable && <button type="button" className="composer-icon" aria-label={goalTitle} title={goalTitle} onClick={openGoalControls}><Goal size={15} /></button>}
         </div>
         <div className="composer-actions">
           {(steeringPending || admitting || rewinding) && <span className="steering-pending" role="status"><span className="activity-ring" /><span className="steering-pending-label">{
