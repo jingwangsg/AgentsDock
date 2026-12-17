@@ -1,5 +1,13 @@
 # Public development log
 
+## 2026-12-17 — Recover remote chat connections and keep tools available on long runs
+
+- Managed SSH tunnels retry after 0.25, 0.5, 1 and then 2 seconds. Standalone forwards retain their previous schedule. While a local SSH listener is restarting, the Hub can wait up to 15 seconds for a chat submission to connect. It stops on a timeout, an HTTP response or a connection failure after dispatch to avoid duplicating a turn.
+- The server refreshes helper credentials halfway through their six-hour lifetime while the same run is active. Old tokens expire on schedule. Replacement tokens share the same scopes, per-run limits and revocation. Updating the Hub and SSH worker enables the forwarding changes. Each server running agents needs the credential update.
+- Mac 2.0.0 (213) and Android 0.1.1 (219) cap chat stream retry delays at two seconds. Built both arm64 clients from `574cb287`. Checked the packaged Mac app offscreen and upgraded Android 218 on an Android 35 emulator. Both received messages created during a simulated outage against an isolated Rust Hub. The Mac draft survived. No physical Android device was tested.
+- A separate test connection started a replacement SSH process after 0.32 seconds and passed its authenticated health check. Two isolated Rust services accepted exactly one turn after a 10.1-second listener outage. A shortened credential lifetime reproduced the original 403 and verified a successful handoff after rotation. A separate native Codex chat listed its routes and released the credential at completion.
+- Client type checks, targeted server and client tests, production builds and the four Mac installer smoke checks passed. Both private downloads matched the local packages byte for byte. The Mac app is ad hoc signed and the installer is unsigned and unnotarized. No running service was replaced.
+
 ## 2026-12-17 — Goal beside Side Chat on Mac 212
 
 - In supported chats, Goal now sits immediately to the left of Side Chat above the message box. The Add menu and `/goal` still open the same controls.
