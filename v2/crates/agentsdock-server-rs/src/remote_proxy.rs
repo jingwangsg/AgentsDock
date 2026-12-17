@@ -37,8 +37,8 @@ pub const REMOTE_AUTH_MISMATCH_MESSAGE: &str =
 pub const REMOTE_AUTH_MISMATCH_WS_REASON: &str = "remote rejected hub credentials";
 pub const TOKEN_SUBPROTOCOL_PREFIX: &str = "agentsdock-token.";
 pub const MAX_PROXY_BODY_BYTES: usize = 64 * 1024 * 1024;
-pub const MIN_TUNNEL_BACKOFF_SECS: f64 = 2.0;
-pub const MAX_TUNNEL_BACKOFF_SECS: f64 = 10.0;
+pub const MIN_TUNNEL_BACKOFF_SECS: f64 = 0.25;
+pub const MAX_TUNNEL_BACKOFF_SECS: f64 = 2.0;
 pub const PROXY_TRANSPORT_HEADER: &str = "x-agentsdock-proxy-transport";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -72,8 +72,10 @@ impl SshTunnelPool {
         let e = map.entry((remote_id.to_string(), lane)).or_insert_with(|| TunnelLaneStatus {
             lane, local_port: 0, state: "down".into(), backoff_seconds: MIN_TUNNEL_BACKOFF_SECS, last_error: None,
         });
+        if e.last_error.is_some() {
+            e.backoff_seconds = (e.backoff_seconds * 2.0).min(MAX_TUNNEL_BACKOFF_SECS);
+        }
         e.state = "down".into();
-        e.backoff_seconds = (e.backoff_seconds * 2.0).clamp(MIN_TUNNEL_BACKOFF_SECS, MAX_TUNNEL_BACKOFF_SECS);
         e.last_error = Some(err.into());
     }
     pub fn mark_connected(&self, remote_id: &str, lane: TunnelLane, local_port: u16) {
@@ -408,7 +410,13 @@ async fn handle_http_proxy(state: Arc<RemoteProxyState>, remote_id: String, path
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.trim() != "0" && !v.trim().is_empty())
             || parts.headers.contains_key(header::TRANSFER_ENCODING));
-    let can_stream_req_body = quic_target.is_none() && lane != TunnelLane::Bulk && has_req_body;
+    // A restarting SSH forward can have no listener for several seconds. Keep just the
+    // chat submission available until connect succeeds. Attachments still stream separately.
+    let ssh_turn = quic_target.is_none() && server.transport == "ssh" && !server.ssh_host.contains("://")
+        && parts.method == Method::POST
+        && clean_path.strip_prefix("api/sessions/").and_then(|s| s.strip_suffix("/turns"))
+            .is_some_and(|id| !id.is_empty() && !id.contains('/'));
+    let can_stream_req_body = quic_target.is_none() && lane != TunnelLane::Bulk && has_req_body && !ssh_turn;
     let (mut streamed_body, body_bytes) = if can_stream_req_body {
         (Some(body), bytes::Bytes::new())
     } else {
@@ -541,7 +549,29 @@ async fn handle_http_proxy(state: Arc<RemoteProxyState>, remote_id: String, path
             if !body_bytes.is_empty() && !is_read { rb = rb.body(body_bytes.clone()); }
             rb.send()
         };
-        match send_once(lane).await {
+        let mut result = send_once(lane).await;
+        if ssh_turn && result.is_err() {
+            let budget = Duration::from_secs(15);
+            let deadline = tokio::time::Instant::now() + state.request_timeout.unwrap_or(budget).min(budget);
+            let mut delay = Duration::from_millis(100);
+            // Only a failed TCP connect proves the POST was never delivered. A dropped
+            // response, timeout or HTTP status must never cause a second submission.
+            while result.as_ref().is_err_and(|e| e.is_connect() && !e.is_timeout())
+                && tokio::time::Instant::now() + delay < deadline
+            {
+                tokio::time::sleep(delay).await;
+                let Some(current) = state.manager.get(&remote_id) else { break };
+                if current.local_port != server.local_port || current.ssh_host != server.ssh_host
+                    || current.remote_port != server.remote_port || current.token != server.token
+                    || current.transport != server.transport || state.tunnels.lane_down_error(&remote_id, lane).is_some()
+                {
+                    break;
+                }
+                result = send_once(lane).await;
+                delay = (delay * 2).min(Duration::from_millis(500));
+            }
+        }
+        match result {
             Ok(r) => Ok(r),
             Err(e) if !e.is_timeout() && lane == TunnelLane::Bulk && (e.is_connect() || is_read)
                 && state.tunnels.lane_down_error(&server.id, TunnelLane::Main).is_none() =>
@@ -1553,6 +1583,44 @@ mod tests {
 
         srv.abort();
         up_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn turn_waits_for_ssh_listener_without_replaying_the_post() {
+        let dir = tempfile::tempdir().unwrap();
+        let token = "hub-secret-token-0123456789abcdef0123";
+        let store = Arc::new(ServerStore::open_isolated(dir.path().join("hub.sqlite3").to_str().unwrap(), "hub".into(), token.into()).unwrap());
+        let mgr = RemoteServerManager::new(store, dir.path().to_owned());
+        let server = mgr.add_server(serde_json::from_value(json!({
+            "ssh_host":"worker", "install_dir":"~/.agentsdock-server", "remote_port":7850,
+            "token":"remote-secret-token-0123456789abcdef"
+        })).unwrap()).unwrap();
+        let state = RemoteProxyState::new(mgr);
+        let hub = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+        state.tunnels.register_lane(&server.id, TunnelLane::Main, addr.port());
+        assert_eq!(TcpStream::connect(addr).await.unwrap_err().kind(), std::io::ErrorKind::ConnectionRefused);
+        let url = format!("http://{}{PROXY_PREFIX}/{}/api/sessions/s1/turns", hub.local_addr().unwrap(), server.id);
+        let proxy = tokio::spawn(async move { axum::serve(hub, router_with_state(state)).await.unwrap() });
+        let body = json!({"prompt":"queued while reconnecting", "client_request_id":"turn-1"});
+        let send = reqwest::Client::new().post(url).header("X-AgentsDock-Token", token).json(&body).send();
+        tokio::pin!(send);
+        tokio::select! {
+            result = &mut send => panic!("turn failed before SSH could reconnect: {:?}", result.unwrap().status()),
+            _ = tokio::time::sleep(Duration::from_millis(350)) => {}
+        }
+        let seen = Arc::new(AtomicUsize::new(0));
+        let count = seen.clone();
+        let upstream = Router::new().route("/api/sessions/s1/turns", post(move |Json(v): Json<Value>| async move {
+            count.fetch_add(1, Ordering::SeqCst);
+            Json(v)
+        }));
+        let remote = tokio::spawn(async move { axum::serve(TcpListener::bind(addr).await.unwrap(), upstream).await.unwrap() });
+        let response = tokio::time::timeout(Duration::from_secs(3), send).await.unwrap().unwrap();
+        assert_eq!(response.json::<Value>().await.unwrap(), body);
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
+        proxy.abort();
+        remote.abort();
     }
 
     #[tokio::test]

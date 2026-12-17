@@ -1606,7 +1606,9 @@ class Tunnel:
         self._master_proc: asyncio.subprocess.Process | None = None
         self._proc: asyncio.subprocess.Process | None = None
         self._stopped = False
-        self._backoff = MIN_BACKOFF
+        # Chat sends wait for a managed listener. Standalone forwards keep their existing schedule.
+        self._initial_backoff, self._max_backoff = (0.25, 2.0) if isinstance(server, RemoteServer) else (MIN_BACKOFF, MAX_BACKOFF)
+        self._backoff = self._initial_backoff
         self._last_revive = 0.0
 
     def start(self) -> None:
@@ -1673,7 +1675,7 @@ class Tunnel:
                     logger.warning("ssh tunnel %s %s", self.label, reason)
                 self._mark_reconnecting(reason)
                 await asyncio.sleep(max(0, retry_at - time.monotonic()))
-                self._backoff = next_backoff(self._backoff)
+                self._backoff = min(self._max_backoff, self._backoff * 2)
                 continue
             self._proc = proc
             tell_group_killer(f"+{proc.pid}")
@@ -1716,7 +1718,11 @@ class Tunnel:
                     if self.status["state"] != "connected" and time.monotonic() >= deadline:
                         tail = f"ssh did not open local port {self.server.local_port} within {TUNNEL_START_TIMEOUT:g}s"
                         kill_process_group(proc)
-                    await asyncio.sleep(1)
+                    # EOF normally wakes us immediately. A ProxyCommand may keep the pipe open after ssh exits.
+                    if reader.done():
+                        await asyncio.sleep(0.05)
+                    else:
+                        await asyncio.wait({reader}, timeout=1)
                 if self.server.ssh_host.startswith("oci@"):
                     # Sky's websocket proxy holds no remote SSM session and may never exit on its own;
                     # kill the process group right away so stderr reaches EOF and the tunnel restarts quickly.
@@ -1756,9 +1762,9 @@ class Tunnel:
                     else:
                         await asyncio.wait_for(refresh_sky_ssh_entry(self.server.ssh_host), max(0, retry_at - time.monotonic()))
             delay = max(0, retry_at - time.monotonic())
-            logger.warning("ssh tunnel %s exited; restarting in %.0fs: %s", self.label, delay, self.status["last_error"])
+            logger.warning("ssh tunnel %s exited; restarting in %.2fs: %s", self.label, delay, self.status["last_error"])
             await asyncio.sleep(delay)
-            self._backoff = next_backoff(self._backoff)
+            self._backoff = min(self._max_backoff, self._backoff * 2)
 
     async def _serve_provider_auth(self, route: SSHRoute) -> None:
         directory = validate_remote_dir(self.server.install_dir)
@@ -1849,7 +1855,7 @@ class Tunnel:
     def _mark_connected(self, proc: asyncio.subprocess.Process) -> None:
         if self._proc is proc and proc.returncode is None:
             self.status = {**self.status, "state": "connected", "last_error": None}
-            self._backoff = MIN_BACKOFF
+            self._backoff = self._initial_backoff
             if self._issue_provider_grant and isinstance(self.server, RemoteServer) and self.role == "main" and self.server.provider_auth_key:
                 assert self._route is not None
                 self._auth_channel = asyncio.create_task(self._serve_provider_auth(self._route))

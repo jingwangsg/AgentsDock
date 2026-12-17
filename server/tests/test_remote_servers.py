@@ -838,17 +838,19 @@ time.sleep(30)
 """)
         script.chmod(0o700)
         self.enterContext(mock.patch.object(rs, "ssh_binary", return_value=str(script)))
-        self.enterContext(mock.patch.object(rs, "MIN_BACKOFF", 0.05))
         self.enterContext(mock.patch.object(rs, "ssh_route", mock.AsyncMock(return_value=rs.SSHRoute([], "cluster", {}))))
         login = self.enterContext(mock.patch.object(rs, "sky_login_reason", mock.AsyncMock(return_value=None)))
         server = make_server(ssh_host="oci@cluster", local_port=free_port())
         tunnel = rs.Tunnel(server, None)
 
         async def main() -> None:
+            started = time.monotonic()
             tunnel.start()
             try:
                 await asyncio.wait_for(until(lambda: tunnel.status["state"] == "connected"
                                             and tunnel.status["restarts"] == 1, "reconnected"), 6)
+                elapsed = time.monotonic() - started
+                assert elapsed < 1.8, f"first reconnect took {elapsed:.2f}s"
                 login.assert_not_awaited()
                 self.refresh_sky_ssh_entry.assert_not_awaited()
             finally:
