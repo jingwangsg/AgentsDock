@@ -20,11 +20,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
+use std::time::Duration;
 use uuid::Uuid;
 
 pub const PROVIDER_CAPABILITY_HEADER: &str = "x-agentsdock-provider-capability";
@@ -142,7 +143,7 @@ pub struct CapabilityRecord {
     pub issued_at: i64,
     pub expires_at: i64,
     #[serde(skip)]
-    raw_token: String,
+    owner: Option<Weak<ServerStore>>,
     #[serde(default)]
     pub emergency_requests: HashMap<String, String>,
     #[serde(default)]
@@ -156,6 +157,11 @@ pub struct CapabilityRecord {
 }
 
 impl CapabilityRecord {
+    fn run_is_live(&self) -> bool {
+        self.owner.as_ref().is_none_or(|owner| owner.upgrade()
+            .is_some_and(|store| store.run_accepts_provider_actions(&self.session_id, &self.run_id)))
+    }
+
     pub fn allows(&self, scope: AgentScope) -> bool {
         if self.scopes.contains(&scope) {
             return true;
@@ -179,11 +185,42 @@ pub struct MintedCapability {
 pub struct AuthorityLease {
     registry: Arc<AgentAuthorityRegistry>,
     token_hash: String,
+    renewal: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Drop for AuthorityLease {
     fn drop(&mut self) {
+        if let Some(task) = self.renewal.take() { task.abort(); }
         self.registry.revoke_token(&self.token_hash);
+    }
+}
+
+// A helper can read the file just before rotation. Both credentials share the same
+// grant and per-run limits, but each credential retains its original deadline.
+struct Credential {
+    grant: String,
+    token: String,
+    expires_at: i64,
+}
+
+#[derive(Default)]
+struct Capabilities {
+    grants: HashMap<String, CapabilityRecord>,
+    credentials: HashMap<String, Credential>,
+}
+
+impl Capabilities {
+    fn remove(&mut self, key: &str) {
+        if let Some(grant) = self.grants.remove(key) {
+            self.credentials.retain(|_, c| c.grant != key);
+            let _ = fs::remove_file(grant.authority_path);
+        }
+    }
+
+    fn grant_mut(&mut self, hash: &str) -> Option<&mut CapabilityRecord> {
+        let credential = self.credentials.get(hash)?;
+        if Utc::now().timestamp() >= credential.expires_at { return None; }
+        self.grants.get_mut(&credential.grant).filter(|grant| grant.run_is_live())
     }
 }
 
@@ -191,7 +228,7 @@ pub struct AgentAuthorityRegistry {
     server_identity: String,
     state_dir: PathBuf,
     authority_dir: PathBuf,
-    tokens: RwLock<HashMap<String, CapabilityRecord>>,
+    tokens: RwLock<Capabilities>,
     publications: Mutex<HashMap<(String, String), PublishedReceipt>>,
 }
 
@@ -208,7 +245,7 @@ impl AgentAuthorityRegistry {
             server_identity: server_identity.into(),
             state_dir: state_dir.to_path_buf(),
             authority_dir: state_dir.join("provider_authority"),
-            tokens: RwLock::new(HashMap::new()),
+            tokens: RwLock::new(Capabilities::default()),
             publications: Mutex::new(HashMap::new()),
         }
     }
@@ -218,6 +255,10 @@ impl AgentAuthorityRegistry {
     }
 
     pub fn mint(&self, req: MintCapabilityRequest) -> Result<MintedCapability> {
+        self.issue(req, None).map(|(minted, _)| minted)
+    }
+
+    fn issue(&self, req: MintCapabilityRequest, owner: Option<Weak<ServerStore>>) -> Result<(MintedCapability, Value)> {
         if req.session_id.trim().is_empty() || req.run_id.trim().is_empty() {
             return Err(anyhow!("session_id and run_id must be non-empty"));
         }
@@ -254,7 +295,7 @@ impl AgentAuthorityRegistry {
             "response_route_id": req.response_route_id,
             "expires_at": expires_at,
         });
-        write_private_json_atomic(&self.authority_dir, &authority_file, &file_payload)?;
+        prepare_authority_file(&self.authority_dir, &file_payload)?.persist(&authority_file)?;
         let record = CapabilityRecord {
             server_identity: self.server_identity.clone(),
             session_id: req.session_id,
@@ -265,41 +306,88 @@ impl AgentAuthorityRegistry {
             authority_path: authority_file.clone(),
             issued_at: now,
             expires_at,
-            raw_token: token.clone(),
+            owner,
             emergency_requests: HashMap::new(),
             new_chats_created: 0,
             mentioned_targets: req.mentioned_targets,
             exchange_id: req.exchange_id,
             response_route_id: req.response_route_id,
         };
-        self.tokens.write().insert(token_hash.clone(), record.clone());
-        Ok(MintedCapability { token, token_hash, authority_file, helper_socket, record })
+        let mut caps = self.tokens.write();
+        caps.credentials.insert(token_hash.clone(), Credential { grant: token_hash.clone(), token: token.clone(), expires_at });
+        caps.grants.insert(token_hash.clone(), record.clone());
+        Ok((MintedCapability { token, token_hash, authority_file, helper_socket, record }, file_payload))
     }
 
     pub fn mint_leased(self: &Arc<Self>, req: MintCapabilityRequest) -> Result<(MintedCapability, AuthorityLease)> {
         let minted = self.mint(req)?;
-        let lease = AuthorityLease { registry: Arc::clone(self), token_hash: minted.token_hash.clone() };
+        let lease = AuthorityLease { registry: Arc::clone(self), token_hash: minted.token_hash.clone(), renewal: None };
+        Ok((minted, lease))
+    }
+
+    pub(crate) fn mint_for_run(self: &Arc<Self>, store: &Arc<ServerStore>, req: MintCapabilityRequest) -> Result<(MintedCapability, AuthorityLease)> {
+        let (minted, payload) = self.issue(req, Some(Arc::downgrade(store)))?;
+        let ttl = minted.record.expires_at - minted.record.issued_at;
+        let registry = self.clone();
+        let key = minted.token_hash.clone();
+        let renewal = tokio::spawn(async move {
+            let interval = Duration::from_secs_f64(ttl as f64 / 2.0);
+            let mut delay = interval;
+            loop {
+                tokio::time::sleep(delay).await;
+                let registry = registry.clone();
+                let key = key.clone();
+                let mut next = payload.clone();
+                // Never trust edits to a provider-writable file when choosing the origin or scopes.
+                let result = tokio::task::spawn_blocking(move || -> Result<bool> {
+                    let token = generate_capability_token();
+                    let now = Utc::now().timestamp();
+                    let expires_at = now + ttl;
+                    next["provider_capability"] = json!(token);
+                    next["capability"] = json!(token);
+                    next["expires_at"] = json!(expires_at);
+                    let file = prepare_authority_file(&registry.authority_dir, &next)?;
+                    // Commit under the same lock as revocation. An aborted task may already
+                    // be writing the temporary file, but must never recreate a dropped lease.
+                    let mut caps = registry.tokens.write();
+                    let Some(grant) = caps.grants.get_mut(&key) else { return Ok(false) };
+                    if !grant.run_is_live() { return Ok(false) }
+                    file.persist(&grant.authority_path)?;
+                    grant.expires_at = expires_at;
+                    caps.credentials.retain(|_, c| c.grant != key || c.expires_at > now);
+                    caps.credentials.insert(sha256_hex(token.as_bytes()), Credential { grant: key, token, expires_at });
+                    Ok(true)
+                }).await;
+                match result {
+                    Ok(Ok(false)) => break,
+                    Ok(Ok(true)) => delay = interval,
+                    _ => {
+                        tracing::warn!("Could not rotate the live provider credential");
+                        delay = interval.min(Duration::from_secs(60));
+                    }
+                }
+            }
+        });
+        let lease = AuthorityLease { registry: self.clone(), token_hash: minted.token_hash.clone(), renewal: Some(renewal) };
         Ok((minted, lease))
     }
 
     pub fn revoke_token(&self, token_hash: &str) {
-        if let Some(rec) = self.tokens.write().remove(token_hash) {
-            let _ = fs::remove_file(&rec.authority_path);
-        }
+        let mut caps = self.tokens.write();
+        let grant = caps.credentials.get(token_hash).map(|c| c.grant.clone());
+        caps.remove(grant.as_deref().unwrap_or(token_hash));
     }
 
     pub fn revoke_run(&self, session_id: &str, run_id: &str) -> usize {
         let mut guard = self.tokens.write();
-        let victims: Vec<String> = guard
+        let victims: Vec<String> = guard.grants
             .iter()
             .filter(|(_, r)| r.session_id == session_id && r.run_id == run_id)
             .map(|(k, _)| k.clone())
             .collect();
         let count = victims.len();
         for key in victims {
-            if let Some(rec) = guard.remove(&key) {
-                let _ = fs::remove_file(&rec.authority_path);
-            }
+            guard.remove(&key);
         }
         count
     }
@@ -310,10 +398,13 @@ impl AgentAuthorityRegistry {
         let token_hash = sha256_hex(token.as_bytes());
         let now = Utc::now().timestamp();
         let guard = self.tokens.read();
-        let rec = guard.get(&token_hash).ok_or_else(|| ApiError::detail(StatusCode::FORBIDDEN, "provider capability is invalid"))?;
-        if !constant_time_eq_str(&rec.raw_token, token) { return Err(ApiError::detail(StatusCode::FORBIDDEN, "provider capability is invalid")); }
+        let invalid = || ApiError::detail(StatusCode::FORBIDDEN, "provider capability is invalid");
+        let credential = guard.credentials.get(&token_hash).ok_or_else(invalid)?;
+        if !constant_time_eq_str(&credential.token, token) { return Err(invalid()); }
+        let rec = guard.grants.get(&credential.grant).ok_or_else(invalid)?;
+        if !rec.run_is_live() { return Err(invalid()); }
         if rec.server_identity != self.server_identity { return Err(ApiError::detail(StatusCode::FORBIDDEN, "provider capability belongs to another server")); }
-        if now >= rec.expires_at { return Err(ApiError::detail(StatusCode::FORBIDDEN, "provider capability has expired")); }
+        if now >= credential.expires_at { return Err(ApiError::detail(StatusCode::FORBIDDEN, "provider capability has expired")); }
         if let Some(expected_sid) = session_id {
             if rec.session_id != expected_sid { return Err(ApiError::detail(StatusCode::FORBIDDEN, "provider capability is bound to another chat")); }
         }
@@ -330,7 +421,7 @@ impl AgentAuthorityRegistry {
         let _ = self.authorize(peer, headers, AgentScope::Emergency, Some(session_id))?;
         let token_hash = sha256_hex(extract_capability_header(headers)?.as_bytes());
         let mut guard = self.tokens.write();
-        let rec = guard.get_mut(&token_hash).ok_or_else(|| ApiError::detail(StatusCode::FORBIDDEN, "provider capability is no longer attached to this turn"))?;
+        let rec = guard.grant_mut(&token_hash).ok_or_else(|| ApiError::detail(StatusCode::FORBIDDEN, "provider capability is no longer attached to this turn"))?;
         if let Some(prev) = rec.emergency_requests.get(request_id) {
             if prev != request_digest { return Err(ApiError::detail(StatusCode::CONFLICT, "emergency request ID was already used with different content")); }
         } else {
@@ -343,13 +434,13 @@ impl AgentAuthorityRegistry {
     pub fn increment_new_chats(&self, headers: &HeaderMap, limit: usize) -> Result<usize, ApiError> {
         let token_hash = sha256_hex(extract_capability_header(headers)?.as_bytes());
         let mut guard = self.tokens.write();
-        let rec = guard.get_mut(&token_hash).ok_or_else(|| ApiError::detail(StatusCode::FORBIDDEN, "provider capability is invalid"))?;
+        let rec = guard.grant_mut(&token_hash).ok_or_else(|| ApiError::detail(StatusCode::FORBIDDEN, "provider capability is invalid"))?;
         if rec.new_chats_created >= limit { return Err(ApiError::detail(StatusCode::TOO_MANY_REQUESTS, "this turn already reached its new chat creation limit")); }
         rec.new_chats_created += 1;
         Ok(rec.new_chats_created)
     }
 
-    pub fn active_count(&self) -> usize { self.tokens.read().len() }
+    pub fn active_count(&self) -> usize { self.tokens.read().grants.len() }
 }
 
 pub fn registry_for_store(store: &ServerStore) -> Arc<AgentAuthorityRegistry> {
@@ -478,28 +569,17 @@ fn generate_capability_token() -> String {
     format!("cap_{}", sha256_hex(seed.as_bytes()))
 }
 
-fn write_private_json_atomic(dir: &Path, target: &Path, value: &Value) -> Result<()> {
+fn prepare_authority_file(dir: &Path, value: &Value) -> Result<tempfile::NamedTempFile> {
     fs::create_dir_all(dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     }
-    let tmp = dir.join(format!(".tmp-{}.json", Uuid::new_v4().simple()));
-    let bytes = serde_json::to_vec(value)?;
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(&tmp)?;
-    file.write_all(&bytes)?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(&tmp, target)?;
-    Ok(())
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    file.write_all(&serde_json::to_vec(value)?)?;
+    file.as_file().sync_all()?;
+    Ok(file)
 }
 
 #[derive(Clone)]

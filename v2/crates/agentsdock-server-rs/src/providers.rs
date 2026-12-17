@@ -2057,7 +2057,7 @@ fn spawn_provider_turn_inner(
                 .map(PathBuf::from)
                 .filter(|p| p.is_dir())
                 .unwrap_or_else(|| store.state_dir().to_path_buf());
-            match crate::agent_authority::registry_for_store(&store).mint_leased(mint_req) {
+            match crate::agent_authority::registry_for_store(&store).mint_for_run(&store, mint_req) {
                 Ok((minted, lease)) => {
                     let mut env_map = crate::agent_authority::build_agent_cli_env(
                         &session_id,

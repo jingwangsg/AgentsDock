@@ -2111,6 +2111,54 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn long_running_goal_can_send_after_the_original_helper_token_expires() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(ServerStore::open_isolated(tmp.path().join("db").to_str().unwrap(), "goal".into(), "".into()).unwrap());
+        let source = store.create_session(None, "Main".into(), Backend::Codex, None, None, None, None).unwrap();
+        let peer = store.create_session(None, "Peer".into(), Backend::Codex, None, None, None, None).unwrap();
+        let registry = Arc::new(AgentAuthorityRegistry::new(store.server_identity(), tmp.path()));
+        let mailbox = CrossChatMailbox::open(store.clone(), registry.clone(), tmp.path().to_owned()).unwrap();
+        let (shutdown, rx) = watch::channel(false);
+        let handle = start_helper_uds_server(tmp.path().to_owned(), router_with_mailbox(mailbox.clone()), rx).await.unwrap();
+        let (cancel, _rx) = tokio::sync::oneshot::channel();
+        let run = "codexgoal_long";
+        let _running = store.register_active_run_with_completion(&source.id, run, cancel);
+        let mut req = MintCapabilityRequest::new(&source.id, run, [AgentScope::Chats]);
+        req.ttl_secs = Some(2);
+        let (minted, lease) = registry.mint_for_run(&store, req).unwrap();
+        let env = HashMap::from([("AGENTSDOCK_PROVIDER_AUTHORITY_FILE".to_owned(), minted.authority_file.to_string_lossy().into_owned())]);
+        let headers = |token: &str| {
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(crate::agent_authority::PROVIDER_CAPABILITY_HEADER, token.parse().unwrap());
+            headers
+        };
+        let old = headers(&minted.token);
+        registry.increment_new_chats(&old, 1).unwrap();
+        tokio::time::sleep(Duration::from_millis(2300)).await;
+
+        let route = mailbox.create_route(&source.id, &peer.id, "helper", vec!["instruction".into()], false).unwrap();
+        let args = ["chats", "send", "--route", route["route_id"].as_str().unwrap()].map(str::to_string);
+        let out = execute_helper_cli_with_io(&args, &env, Some(b"check work"));
+        assert_eq!(out.exit_code, 0, "{}", out.stderr);
+        assert_eq!(serde_json::from_str::<Value>(&out.stdout).unwrap()["accepted"], true);
+        let current: Value = serde_json::from_slice(&fs::read(&minted.authority_file).unwrap()).unwrap();
+        let fresh = headers(current["provider_capability"].as_str().unwrap());
+        let peer_addr = Some("127.0.0.1:40000".parse().unwrap());
+        let allowed = |h, scope| registry.authorize(peer_addr, h, scope, Some(&source.id)).is_ok();
+        assert!(!allowed(&old, AgentScope::Chats));
+        assert!(allowed(&fresh, AgentScope::Chats));
+        assert!(!allowed(&fresh, AgentScope::Jobs));
+        assert!(registry.increment_new_chats(&fresh, 1).is_err());
+        store.stop_active_run(&source.id);
+        assert!(!allowed(&fresh, AgentScope::Chats));
+        drop(lease);
+        assert!(!minted.authority_file.exists());
+        let _ = shutdown.send(true);
+        let _ = handle.await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn uds_server_mode_0600_end_to_end_cli_latency_and_auth_rejection() {
         use std::os::unix::fs::PermissionsExt;
 

@@ -2928,6 +2928,10 @@ impl ServerStore {
             .is_some_and(|e| e.run_id == run_id)
     }
 
+    pub(crate) fn run_accepts_provider_actions(&self, session_id: &str, run_id: &str) -> bool {
+        self.active_runs.lock().get(session_id).is_some_and(|e| e.run_id == run_id && !e.stopping)
+    }
+
     pub(crate) fn note_subagent_work(&self, session_id: &str, run_id: &str) {
         if let Some(entry) = self.active_runs.lock().get_mut(session_id).filter(|e| e.run_id == run_id) {
             entry.has_subagent_work = true;
