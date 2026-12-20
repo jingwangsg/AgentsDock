@@ -1,5 +1,10 @@
 # Public development log
 
+## 2026-12-21 — Redeploy skill for the macOS Hub
+
+- `/redeploy` runs Server Config’s **Update & redeploy all** and sends one `Continue` to each eligible chat interrupted by that restart. A separate launchd task tracks the job across Hub restarts. The skill checks for manual stops, newer turns, pending input and native session changes before continuing.
+- Verified skill discovery, preview, the deployment job and recovery with isolated Rust 2.0.0-beta.1 services and real Codex turns. The initiating chat and a chat on a hidden test server retained their native threads. SSH installation and CLI updates used test substitutes. All 39 focused tests passed. No client or server release.
+
 ## 2026-12-17 — Recover remote chat connections and keep tools available on long runs
 
 - Managed SSH tunnels retry after 0.25, 0.5, 1 and then 2 seconds. Standalone forwards retain their previous schedule. While a local SSH listener is restarting, the Hub can wait up to 15 seconds for a chat submission to connect. It stops on a timeout, an HTTP response or a connection failure after dispatch to avoid duplicating a turn.

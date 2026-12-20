@@ -1,0 +1,4 @@
+interface:
+  display_name: "Redeploy"
+  short_description: "Redeploy the local Hub and servers and resume interrupted chats"
+  default_prompt: "Use $redeploy to update and redeploy the local Hub and all registered servers now, then send Continue to each chat interrupted by this restart."
