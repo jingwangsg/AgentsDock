@@ -1,5 +1,9 @@
 # Public development log
 
+## 2026-12-23 — Benchmark Maintainer guidance
+
+- For each bug, the Benchmark Maintainer checks whether it reveals a system constraint that has yet to be formalized. If so, the maintainer specifies the invariant, identifies the code that must enforce it and adds a replayable counterexample to CI.
+
 ## 2026-12-21 — Redeploy skill for the macOS Hub
 
 - `/redeploy` runs Server Config’s **Update & redeploy all** and sends one `Continue` to each eligible chat interrupted by that restart. A separate launchd task tracks the job across Hub restarts. The skill checks for manual stops, newer turns, pending input and native session changes before continuing.

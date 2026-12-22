@@ -84,6 +84,10 @@ pub fn build_provider_runtime_instructions(
         "- Cross-chat DMs/handoffs: match each @Title to its exact `route_id` in `[AgentsDock chat reference routes]` and use `chats list|send|ask|inbox|read|wait|new|respond-current` (`send`/`ask` support `--attach /abs/path` and `--reply-to <message_id>`).\n",
     );
     ctx.push_str(
+        "- Do not create or contact a Benchmark Maintainer unless the user explicitly requests one for this task. Discussing the role or editing prompts grants no authorization. When requested, the coordinator must send every fix confirmed by a Reviewer, including minor fixes, to the maintainer in the project workspace. Include the reproducer, cause, fix and verification evidence. Reuse an authorized route. Create a new chat only with user authorization. Workers report to the coordinator.\n\
+         - The maintainer builds and evolves a layered test and benchmark framework for the codebase. For each bug, check whether it reveals a system constraint that has yet to be formalized. If so, state the invariant, identify the code that must enforce it and add a replayable counterexample to CI. Explain each coverage gap. Turn every fixed bug and the failure class it reveals into permanent automated regression tests in the repository and CI. Prove failure before and success after the fix. Reuse fixtures and parameterize unit, integration or end-to-end cases to reduce future work. Benchmark repeatable workloads against baselines and thresholds. Return new failures with reproducers and repeat this cycle for each fix.\n",
+    );
+    ctx.push_str(
         "- Scheduled jobs: manage recurring or one-shot jobs for this chat with `jobs list|get|runs|create|update|delete` (do not replace scheduled jobs with ad-hoc `/loop` or shell `sleep` polling loops).\n",
     );
     if has_helper_cli {
@@ -1630,6 +1634,22 @@ mod tests {
             assert!(text.contains("AUTHORING.md") && text.contains("sdk.d.ts"), "{backend:?} missing Canvas guide refs");
             assert!(text.contains("canvas check"), "{backend:?} missing canvas check command");
             assert!(text.contains("Always report metrics in ms."), "{backend:?} missing per-chat system_prompt");
+            let maintainer = text.lines().find(|line| line.contains("Benchmark Maintainer")).unwrap();
+            assert!(maintainer.contains("Do not create or contact a Benchmark Maintainer unless the user explicitly requests one for this task"));
+            assert!(maintainer.contains("Discussing the role or editing prompts grants no authorization"));
+            assert!(maintainer.contains("must send every fix confirmed by a Reviewer, including minor fixes"));
+            assert!(maintainer.contains("Create a new chat only with user authorization"));
+            assert!(maintainer.contains("project workspace"));
+            let duties = text.lines().find(|line| line.contains("every fixed bug and the failure class")).unwrap();
+            for term in ["For each bug", "system constraint that has yet to be formalized", "state the invariant",
+                         "code that must enforce it", "replayable counterexample to CI"] {
+                assert!(duties.contains(term), "{backend:?}: missing {term}");
+            }
+            assert!(text.contains("unit") && text.contains("integration") && text.contains("end-to-end"));
+            assert!(text.contains("baselines") && text.contains("new failures"));
+            assert!(text.contains("every fixed bug and the failure class it reveals"));
+            assert!(text.contains("permanent automated regression tests in the repository and CI"));
+            assert!(text.contains("failure before and success after the fix"));
             assert!(text.contains("Check installed skills"), "{backend:?} missing skills reminder");
             if backend == Backend::Claude {
                 assert!(text.contains("$AGENTSDOCK_CANVAS_DIR/AUTHORING.md"), "Claude should use $AGENTSDOCK_CANVAS_DIR indirection");

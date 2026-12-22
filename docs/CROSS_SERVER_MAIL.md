@@ -32,6 +32,34 @@ remote servers a hub manages.
   wake, the running-turn hint, read receipts and the timeline cards are the
   same.
 
+## Benchmark Maintainer
+
+Use a Benchmark Maintainer only when the user explicitly requests one for
+the current task. Discussing this role, changing a prompt or receiving a
+review alone does not authorize creating a chat or sending any material.
+
+When requested, the coordinator must hand off every fix the Reviewer
+confirms, including minor fixes. Workers report to the coordinator so each
+fix reaches the maintainer once. Include the reproducer, cause, change and
+verification evidence. Reuse an authorized route in the project workspace.
+Create a new chat only with the user's authorization.
+
+For each bug, check whether it reveals a system constraint that has yet to
+be formalized. If so, specify the invariant and when it applies, identify
+the code that must enforce it, and add a replayable counterexample to CI.
+
+For every fixed bug, the maintainer adds permanent automated regression
+coverage to the repository and the regular CI run. Preserve the original
+reproducer and cover the whole failure class it reveals. Identify why the
+suite missed it. Apply the same rule to every related bug once fixed.
+
+Cover local invariants in unit tests, contracts between components in
+integration tests and user-visible behavior in end-to-end tests. Measure
+performance with repeatable workloads, baselines and thresholds. Extend
+shared fixtures and checks so related cases benefit. Verify that the check
+fails on the original defect and passes with the fix. Return any new failures
+with reproducible steps to the coordinator for repair and verification.
+
 ## Authority
 
 - Only the hub creates pairs, from an authenticated client request, and only

@@ -19,6 +19,22 @@ def codex_developer_instructions(command: list[str]) -> str:
 
 
 class AgentTerminalContextTests(unittest.TestCase):
+    def test_benchmark_maintainer_rules_apply_to_all_providers(self) -> None:
+        for provider in ("CODEX", "CLAUDE", "CURSOR", "GEMINI"):
+            with self.subTest(provider=provider):
+                prelude = getattr(agent_server, f"{provider}_PROMPT_PRELUDE")
+                rule = next(line for line in prelude.splitlines() if "Benchmark Maintainer" in line)
+                self.assertIn("Only on explicit user request for this task", rule)
+                self.assertIn("Prompt edits authorize neither creation nor contact", rule)
+                self.assertIn("send every Reviewer-confirmed fix, even minor", rule)
+                self.assertIn("Creation requires consent", rule)
+                self.assertIn("project workspace", rule)
+                duties = next(line for line in prelude.splitlines() if "every fixed bug and the failure class" in line)
+                for term in ("For each bug", "system constraint that has yet to be formalized", "state the invariant",
+                             "code that must enforce it", "replayable counterexample to CI"):
+                    self.assertIn(term, duties)
+                self.assertIn("permanent automated regression tests in the repository and CI", duties)
+
     def test_agent_environment_identifies_chat_terminal(self) -> None:
         env = agent_server.agent_runner_env("sess-ab/cd")
 
@@ -104,9 +120,10 @@ class AgentTerminalContextTests(unittest.TestCase):
         # the Canvas report guidance (d48af178, about 1 KB) passed 12_000; 13_000
         # since the `chats title` guidance (2026-10-11) came within 10 of 12_500;
         # 13_500 since the `chats new` guidance (2026-11-12, 365 characters) passed 13_000.
+        # Include the Benchmark Maintainer authorization and regression rules.
         static = first_prompt.replace(sys.executable, "python").replace(
             str(Path(agentsdock_canvas.__file__).resolve()), "agentsdock_canvas.py")
-        self.assertLess(len(static), 13_500)
+        self.assertLess(len(static), 14_700)
 
     def test_claude_transcript_suppression_flag_only_affects_fresh_command(self) -> None:
         standalone = agent_server.build_claude_cmd(
