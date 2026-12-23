@@ -531,14 +531,21 @@ export function ServerManagement({ addRequest = 0, manageRequest = 0 }: { addReq
     return () => { active = false }
   }, [hub?.id, profiles.length])
 
+  const refreshAfterDelegationChange = async () => {
+    // Both hubs can report the same revision for completely different groups.
+    const app = useAppStore.getState()
+    await app.selectGroupChat(null)
+    useAppStore.setState({ groupChats: [], groupChatEvents: {}, groupChatHasMore: {}, groupChatsRevision: undefined })
+    await Promise.all([refreshProfiles(), refreshDelegatedHub(), app.refreshGroupChats()])
+  }
+
   const setAsDelegatedHub = async (profile: PublicServerProfile, syncAuth: boolean) => {
     setDelegatedHubNote(null)
     noteRow(profile.id, { kind: 'delegated-hub', working: true, text: t('delegatedHub.setting') })
     setBusy(`delegate:${profile.id}`)
     try {
       const result = await window.agentsDock.remoteServers.setDelegatedHub(profile.id, { syncAuth })
-      await refreshProfiles()
-      await refreshDelegatedHub()
+      await refreshAfterDelegationChange()
       noteRow(profile.id, null)
       if (result.auth_sync) {
         setDelegatedHubNote({
@@ -577,8 +584,7 @@ export function ServerManagement({ addRequest = 0, manageRequest = 0 }: { addReq
     setBusy('delegate-clear')
     try {
       await window.agentsDock.remoteServers.clearDelegatedHub()
-      await refreshProfiles()
-      await refreshDelegatedHub()
+      await refreshAfterDelegationChange()
     } catch (error) {
       setDelegatedHubNote({ failed: true, text: cleanIPCError(errorMessage(error)) })
     } finally {

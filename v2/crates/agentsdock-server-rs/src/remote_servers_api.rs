@@ -358,6 +358,10 @@ impl SshWorker {
         Some(Self { client, registry: dir.join("remote-servers.json"), cached: Mutex::new((None, Arc::default())) })
     }
 
+    pub(crate) fn state_dir(&self) -> &std::path::Path {
+        self.registry.parent().unwrap()
+    }
+
     pub(crate) fn records(&self) -> Arc<Vec<RemoteServerRecord>> {
         // The SSH worker atomically replaces its registry. Health and the data proxy must see the same snapshot.
         let mut cache = self.cached.lock();
@@ -497,16 +501,16 @@ impl RemoteServerManager {
             None => false,
         }
     }
-    /// Resolves the currently active delegated-hub remote record, checking both in-memory state
-    /// and any runtime `delegated-hub.json` update written by the SSH worker sidecar.
+    pub(crate) fn delegation(&self) -> Option<DelegatedHubConfig> {
+        // The worker owns both registries when attached. A removed file means Disable.
+        #[cfg(unix)]
+        if let Some(worker) = &self.store.ssh_worker {
+            return load_delegated_hub(&worker.state_dir().join("delegated-hub.json"));
+        }
+        self.delegated_hub.read().clone()
+    }
     pub fn delegated_hub_record(&self) -> Option<RemoteServerRecord> {
-        let cfg = self.delegated_hub.read().clone().or_else(|| {
-            std::env::var_os("AGENTSDOCK_SSH_WORKER_DIR")
-                .map(PathBuf::from)
-                .and_then(|d| load_delegated_hub(&d.join("delegated-hub.json")))
-                .or_else(|| load_delegated_hub(&self.state_dir.join("delegated-hub.json")))
-        })?;
-        self.get(&cfg.remote_id)
+        self.get(&self.delegation()?.remote_id)
     }
     pub fn delegated_hub_status(&self) -> Value {
         let cfg = self.delegated_hub.read().clone();

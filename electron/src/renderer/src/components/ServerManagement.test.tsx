@@ -1082,6 +1082,10 @@ describe('ServerManagement', () => {
       provider_auth_mode: 'standalone'
     })
     remoteClearDelegatedHub.mockResolvedValueOnce(inactiveInfo.status)
+    const listGroups = vi.fn().mockResolvedValueOnce({ groups: [{ id: 'on-vm' }], revision: 1 })
+      .mockResolvedValueOnce({ groups: [], revision: 1 })
+    const unsubscribe = vi.fn().mockResolvedValue(undefined)
+    Object.assign(window.agentsDock, { groupChats: { list: listGroups, unsubscribe } })
     list.mockResolvedValue([hub, osmo, gb300])
     useAppStore.setState({ profiles: [hub, osmo, gb300], activeProfileId: hub.id })
 
@@ -1102,6 +1106,8 @@ describe('ServerManagement', () => {
     expect(screen.queryByRole('button', { name: 'Set GB300 as Always-On Hub' })).not.toBeInTheDocument()
     expect(screen.getByText(/Always-On Hub: OSMO · Online \(reverse :17850\)/)).toBeInTheDocument()
     expect(screen.getByText(/Copied auth to OSMO: claude, gemini, cursor, codex/)).toBeInTheDocument()
+    await waitFor(() => expect(useAppStore.getState().groupChats.map(g => g.id)).toEqual(['on-vm']))
+    act(() => useAppStore.setState({ selectedGroupChatId: 'on-vm' }))
 
     // One-click "Copy all auth to hub" on the active status bar.
     await user.click(screen.getByRole('button', { name: 'Copy all auth to hub' }))
@@ -1111,6 +1117,9 @@ describe('ServerManagement', () => {
     // Disabling clears the Always-On Hub bar.
     await user.click(screen.getByRole('button', { name: 'Disable' }))
     await waitFor(() => expect(remoteClearDelegatedHub).toHaveBeenCalledOnce())
+    await waitFor(() => expect(useAppStore.getState().groupChats).toEqual([]))
+    expect(unsubscribe).toHaveBeenCalledWith('on-vm')
+    expect(listGroups).toHaveBeenCalledTimes(2)
     await waitFor(() => expect(screen.queryByText(/Always-On Hub: OSMO/)).not.toBeInTheDocument())
   })
 

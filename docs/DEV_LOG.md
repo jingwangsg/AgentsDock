@@ -1,5 +1,13 @@
 # Public development log
 
+## 2026-12-24 — Always-On Hub routing and group chats
+
+- The Rust gateway forwards downstream HTTP and WebSocket requests through the selected Hub while keeping direct routes first. Electron opens HTTP targets through the gateway without treating their URLs as SSH aliases.
+- The selected Hub owns new group chats. Switching delegation refreshes the group list and closes the previous subscription. Disabling delegation restores local groups. Existing groups remain on their original host.
+- On the working tree based on `a318653a`, 33 Rust tests and 862 Electron tests passed, along with Rust and TypeScript checks, debug and optimized server builds, and the Electron build.
+- An isolated offscreen Electron client used the production transport on a separate test port with a test keychain. Against Rust 2.0.0-beta.1 over SSH, we enabled delegation without copying credentials, opened a downstream chat, created and renamed a group, saw live messages, reopened the group and disabled delegation. The optimized gateway also passed message deduplication and disconnect/reconnect checks with a second server process on the remote host.
+- Source and local test builds only. No production installation or deployment. Phone access and live model calls were outside this check.
+
 ## 2026-12-23 — Benchmark Maintainer guidance
 
 - For each bug, the Benchmark Maintainer checks whether it reveals a system constraint that has yet to be formalized. If so, the maintainer specifies the invariant, identifies the code that must enforce it and adds a replayable counterexample to CI.

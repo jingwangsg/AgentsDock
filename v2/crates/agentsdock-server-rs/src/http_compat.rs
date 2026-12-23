@@ -135,6 +135,7 @@ pub fn build_router_with_services(
     let state_dir = store.state_dir().to_path_buf();
     let cors = Arc::new(AgentsServerCors::from_env(store.has_auth_token()));
     let mutation_gate = services.lifecycle_mgr.mutation_gate.clone();
+    let proxy = crate::remote_proxy::RemoteProxyState::new(services.remote_mgr.clone());
 
     store.set_surfaces_revision(services.surfaces_store.surfaces_revision());
     store.set_folder_order_revision(services.surfaces_store.folder_order_revision());
@@ -231,7 +232,8 @@ pub fn build_router_with_services(
         // Wave 2 — Domain F: Emergency Alerts, Agent Authority, Group Chats, Cross-Chat & Team Mail
         .merge(crate::emergency_api::router_with_hub(services.emergency_hub.clone()))
         .merge(crate::agent_authority::router(store.clone()))
-        .merge(crate::group_chats_api::router_with_manager(services.group_mgr.clone()))
+        .merge(crate::group_chats_api::router_with_manager(services.group_mgr.clone())
+            .route_layer(middleware::from_fn_with_state(proxy.clone(), crate::remote_proxy::delegate_groups)))
         .merge(crate::mailbox_cross_chat::router_with_mailbox(services.mailbox.clone()))
         .merge(
             crate::cross_server_mail::router_with_service(services.cross_server_mail.clone())
@@ -260,7 +262,7 @@ pub fn build_router_with_services(
         // Reverse proxy stays outside CompressionLayer so client Accept-Encoding reaches the remote
         // intact and already-compressed or streaming remote responses pass straight through.
         .merge(
-            crate::remote_proxy::router_with_manager(services.remote_mgr.clone())
+            crate::remote_proxy::router_with_state(proxy)
                 .layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
         )
         .layer(middleware::from_fn_with_state(

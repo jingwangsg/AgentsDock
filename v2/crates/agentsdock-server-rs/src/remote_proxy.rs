@@ -16,6 +16,7 @@ use axum::extract::ws::{Message as AxumWsMsg, WebSocket, WebSocketUpgrade};
 use axum::extract::{FromRequestParts, Path, Request, State};
 use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use axum::{Json, Router};
@@ -40,6 +41,13 @@ pub const MAX_PROXY_BODY_BYTES: usize = 64 * 1024 * 1024;
 pub const MIN_TUNNEL_BACKOFF_SECS: f64 = 0.25;
 pub const MAX_TUNNEL_BACKOFF_SECS: f64 = 2.0;
 pub const PROXY_TRANSPORT_HEADER: &str = "x-agentsdock-proxy-transport";
+const DELEGATED_VIA: &str = "1.1 agentsdock-delegated";
+
+struct ProxyHop<'a> {
+    server: RemoteServerRecord,
+    path: &'a str,
+    headers: Vec<(String, String)>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -303,6 +311,26 @@ impl RemoteProxyState {
             request_timeout: (!request_timeout.is_zero()).then_some(request_timeout),
         })
     }
+    fn resolve<'a>(&self, id: &str, path: &'a str, parts: &'a Parts, ws: bool) -> Option<ProxyHop<'a>> {
+        let groups = is_group_path(parts.uri.path());
+        let server = if let Some(direct) = self.manager.get(id) {
+            direct
+        } else {
+            // Only the delegated hub knows its children's credentials. Give it the
+            // original ID for one lookup, never bounce an unknown ID between hubs.
+            if groups || parts.headers.get(header::VIA).is_some_and(|v| v == DELEGATED_VIA) { return None; }
+            crate::remote_servers_api::validate_remote_id(id).ok()?;
+            let cfg = self.manager.delegation().filter(|c| c.proxy_remotes)?;
+            self.manager.get(&cfg.remote_id)?
+        };
+        let mut headers = build_upstream_headers(&parts.headers, &server.token, ws);
+        // Preserve the encoded /api/remote/<child>/ prefix until the authoritative hop.
+        let upstream = if server.id != id || groups {
+            headers.push(("via".into(), DELEGATED_VIA.into()));
+            parts.uri.path()
+        } else { path };
+        Some(ProxyHop { server, path: upstream.trim_start_matches('/'), headers })
+    }
     fn target_base_http(&self, s: &RemoteServerRecord, lane: TunnelLane) -> String {
         if s.ssh_host.starts_with("http://") || s.ssh_host.starts_with("https://") { s.ssh_host.trim_end_matches('/').to_string() }
         else { format!("http://127.0.0.1:{}", self.tunnels.resolve_port(s, lane)) }
@@ -348,9 +376,64 @@ fn proxy_err(status: StatusCode, code: &str, remote_id: &str, msg: impl Into<Str
     (status, Json(json!({ "detail": detail }))).into_response()
 }
 
+fn is_group_path(path: &str) -> bool {
+    path == "/api/group-chats" || path.starts_with("/api/group-chats/")
+}
+
 async fn proxy_dispatch(State(state): State<Arc<RemoteProxyState>>, Path((remote_id, path)): Path<(String, String)>, req: Request) -> Response {
-    let is_ws = *req.method() == Method::GET
-        && req.headers().get(header::UPGRADE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+    proxy_request(state, remote_id, path, req).await
+}
+
+pub(crate) async fn delegate_groups(State(state): State<Arc<RemoteProxyState>>, mut req: Request, next: Next) -> Response {
+    let path = req.uri().path();
+    if !is_group_path(path) {
+        // Member dispatches under /api/admin/group-chats must run on this machine.
+        return next.run(req).await;
+    }
+    let Some(cfg) = state.manager.delegation() else { return next.run(req).await };
+    if req.headers().get(header::VIA).is_some_and(|v| v == DELEGATED_VIA) {
+        return StatusCode::LOOP_DETECTED.into_response();
+    }
+    if !is_ws_upgrade(&req) {
+        if let Err(resp) = crate::surfaces_folders::check_auth(&state.manager.store, req.headers()) {
+            return resp;
+        }
+    }
+    let listing = req.method() == Method::GET && path == "/api/group-chats";
+    let path = path.to_owned();
+    if listing {
+        req.headers_mut().remove(header::ACCEPT_ENCODING);
+    }
+    let response = proxy_request(state.clone(), cfg.remote_id, path, req).await;
+    if !listing { return response; }
+    let store = &state.manager.store;
+    match response.status() {
+        StatusCode::OK => {
+            let Ok(bytes) = to_bytes(response.into_body(), MAX_PROXY_BODY_BYTES).await else {
+                return StatusCode::BAD_GATEWAY.into_response();
+            };
+            let Ok(Value::Object(mut list)) = serde_json::from_slice(&bytes) else {
+                return StatusCode::BAD_GATEWAY.into_response();
+            };
+            // The list belongs to the client connection. Each group's home stays on the VM.
+            list.insert("server_identity".into(), json!(store.server_identity()));
+            Json(list).into_response()
+        }
+        StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT => Json(json!({
+            "groups": [], "server_identity": store.server_identity(),
+            "revision": store.group_chats_revision(), "delegated_hub_offline": true,
+        })).into_response(),
+        _ => response,
+    }
+}
+
+fn is_ws_upgrade(req: &Request) -> bool {
+    req.method() == Method::GET
+        && req.headers().get(header::UPGRADE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
+}
+
+async fn proxy_request(state: Arc<RemoteProxyState>, remote_id: String, path: String, req: Request) -> Response {
+    let is_ws = is_ws_upgrade(&req);
     let (mut parts, body) = req.into_parts();
     if is_ws {
         return match WebSocketUpgrade::from_request_parts(&mut parts, &state).await {
@@ -381,16 +464,14 @@ async fn handle_http_proxy(state: Arc<RemoteProxyState>, remote_id: String, path
     if let Err(err) = check_hub_http_auth(&state.manager.store, &parts.headers, (!raw_query.is_empty()).then_some(raw_query)) {
         return err.into_response();
     }
-    let Some(server) = state.manager.get(&remote_id) else {
+    let Some(ProxyHop { server, path: clean_path, headers: up_headers }) = state.resolve(&remote_id, &path, &parts, false) else {
         return (StatusCode::NOT_FOUND, Json(json!({ "detail": { "code": "remote_not_found", "remote_id": remote_id } }))).into_response();
     };
-    let clean_path = path.trim_start_matches('/');
-    if should_sync_skills_pre_turn(&parts.method, clean_path) {
+    if should_sync_skills_pre_turn(&parts.method, &path) {
         if let Some(ref hook) = state.skills_sync_hook { hook(&server); }
     }
-    let up_headers = build_upstream_headers(&parts.headers, &server.token, false);
     let up_query = swap_token_query(raw_query, &server.token);
-    let lane = classify_http_lane(&parts.method, clean_path);
+    let lane = classify_http_lane(&parts.method, &path);
     let quic_target = server.quic_federation_target();
     if quic_target.is_none() {
         if let Some(down_err) = state.tunnels.lane_down_error(&server.id, lane) {
@@ -682,12 +763,11 @@ async fn handle_ws_proxy(state: Arc<RemoteProxyState>, remote_id: String, path: 
         let code = if is_port_tunnel { WS_CLOSE_UNAUTHORIZED } else { WS_CLOSE_POLICY_VIOLATION };
         return reject_ws_after_upgrade_owned(ws, code, "unauthorized".into(), reject_proto);
     }
-    let Some(server) = state.manager.get(&remote_id) else {
+    let Some(ProxyHop { server, path: clean_path, headers: up_headers }) = state.resolve(&remote_id, &path, &parts, true) else {
         return reject_ws_after_upgrade_owned(ws, WS_CLOSE_POLICY_VIOLATION, "unknown remote server".into(), reject_proto);
     };
     let (up_protos, echo_proto) = rewrite_ws_protocols(&offered, &server.token);
     let reject_proto = reject_proto.or_else(|| (!is_port_tunnel).then(|| echo_proto.clone()).flatten());
-    let up_headers = build_upstream_headers(&parts.headers, &server.token, true);
     let mut up_query = swap_token_query(raw_query, &server.token);
     if is_port_tunnel {
         // Use `flow_control=true` (not `1`) so both Python FastAPI remotes and already-deployed Rust remotes

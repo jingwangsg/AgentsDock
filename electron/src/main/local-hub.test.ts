@@ -77,6 +77,15 @@ describe('localHubConfigDirs', () => {
 })
 
 describe('planHubRemoteProfiles', () => {
+  it('keeps a delegated HTTP endpoint behind the hub without configuring it as an SSH host', () => {
+    const target = remote('peer', { ssh_host: 'http://127.0.0.1:8030', delegated_via: 'vm' })
+    const serverUrl = `${HUB}/api/remote/peer`
+    expect(planHubRemoteProfiles(HUB, [target], []).add).toEqual([{ name: 'peer', serverUrl, sshHost: '' }])
+    expect(planHubRemoteProfiles(HUB, [target], [profile('p', serverUrl, 'old', 'peer')]).update)
+      .toEqual([{ id: 'p', name: 'peer', sshHost: '', hidden: false }])
+    expect(planHubRemoteProfiles(HUB, [target], [profile('p', serverUrl, null, 'peer')]).update).toEqual([])
+  })
+
   it('adds registry entries that have no profile yet', () => {
     expect(planHubRemoteProfiles(HUB, [remote('abc123def456')], [profile('hub', HUB)])).toEqual({
       add: [{ name: 'abc123def456', serverUrl: `${HUB}/api/remote/abc123def456`, sshHost: 'abc123def456_host' }],

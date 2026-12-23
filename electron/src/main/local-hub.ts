@@ -105,7 +105,11 @@ export function planHubRemoteProfiles(
   profiles: readonly PublicServerProfile[]
 ): HubRemotePlan {
   const hub = normalizeServerURL(hubUrl)
-  const wanted = new Map(remotes.map(remote => [normalizeServerURL(`${hub}${remote.proxy_path}`), remote]))
+  const wanted = new Map(remotes.map(remote => {
+    // Direct HTTP targets stay behind the Hub proxy and have no SSH alias.
+    const sshHost = /^https?:\/\//i.test(remote.ssh_host) ? '' : remote.ssh_host
+    return [normalizeServerURL(hub + remote.proxy_path), { name: remote.name, sshHost, hidden: remote.hidden }]
+  }))
   const plan: HubRemotePlan = { add: [], update: [], remove: [] }
   for (const profile of profiles) {
     const serverUrl = normalizeServerURL(profile.serverUrl)
@@ -113,11 +117,11 @@ export function planHubRemoteProfiles(
     const remote = wanted.get(serverUrl)
     if (!remote) { plan.remove.push(profile.id); continue }
     wanted.delete(serverUrl)
-    if (profile.name !== remote.name || (profile.sshHost ?? '') !== remote.ssh_host || Boolean(profile.hidden) !== Boolean(remote.hidden)) {
-      plan.update.push({ id: profile.id, name: remote.name, sshHost: remote.ssh_host, hidden: remote.hidden === true })
+    if (profile.name !== remote.name || (profile.sshHost ?? '') !== remote.sshHost || Boolean(profile.hidden) !== Boolean(remote.hidden)) {
+      plan.update.push({ id: profile.id, name: remote.name, sshHost: remote.sshHost, hidden: remote.hidden === true })
     }
   }
-  for (const [serverUrl, remote] of wanted) plan.add.push({ name: remote.name, serverUrl, sshHost: remote.ssh_host, ...(remote.hidden ? { hidden: true } : {}) })
+  for (const [serverUrl, remote] of wanted) plan.add.push({ name: remote.name, serverUrl, sshHost: remote.sshHost, ...(remote.hidden ? { hidden: true } : {}) })
   return plan
 }
 

@@ -982,6 +982,128 @@ async fn p0_4_group_chats_wire_contract() {
     assert!(removed["event"].is_object());
 }
 
+async fn delegation_server(dir: &std::path::Path, name: &str, token: &str) -> (SocketAddr, String, Arc<ServerStore>) {
+    let store = Arc::new(ServerStore::open_isolated(
+        dir.join(name).join("state.sqlite3").to_str().unwrap(), name.into(), token.into(),
+    ).unwrap());
+    let (addr, url) = spawn_router(http_compat::build_router(store.clone())).await;
+    (addr, url, store)
+}
+
+async fn register_hop(client: &reqwest::Client, base: &str, token: &str, peer: &str, peer_token: &str) -> String {
+    let remote: Value = client.post(format!("{base}/api/admin/remote-servers"))
+        .header("X-AgentsDock-Token", token)
+        .json(&json!({"ssh_host":peer,"remote_port":7850,"install_dir":"~/.agentsdock","token":peer_token}))
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    remote["id"].as_str().unwrap().to_owned()
+}
+
+const MAC_TOKEN: &str = "mac-client-0123456789abcdef0123456789";
+const VM_TOKEN: &str = "vm-server-0123456789abcdef0123456789";
+
+#[tokio::test]
+async fn delegated_hub_resolves_flat_remote_http_and_ws_only_while_enabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let (addr, mac, _) = delegation_server(dir.path(), "mac", MAC_TOKEN).await;
+    let (_, vm, vm_store) = delegation_server(dir.path(), "vm", VM_TOKEN).await;
+    let peer_token = "peer-server-0123456789abcdef0123456789";
+    let (_, peer, peer_store) = delegation_server(dir.path(), "peer", peer_token).await;
+    let c = reqwest::Client::new();
+    let vm_id = register_hop(&c, &mac, MAC_TOKEN, &vm, VM_TOKEN).await;
+    let peer_id = register_hop(&c, &vm, VM_TOKEN, &peer, peer_token).await;
+    let setting = format!("{mac}/api/admin/remote-servers/delegated-hub");
+    let base = format!("{mac}/api/remote/{peer_id}");
+    for proxy in [false, true] {
+        c.put(&setting).header("X-AgentsDock-Token", MAC_TOKEN)
+            .json(&json!({"remote_id":vm_id,"proxy_remotes":proxy})).send().await.unwrap().error_for_status().unwrap();
+        let h = c.get(format!("{base}/api/health")).header("X-AgentsDock-Token", MAC_TOKEN).send().await.unwrap();
+        if !proxy {
+            assert_eq!(h.status(), 404);
+            continue;
+        }
+        assert_eq!(h.status(), 200);
+        assert_eq!(h.json::<Value>().await.unwrap()["server_identity"], peer_store.server_identity());
+    }
+    let direct: Value = c.get(format!("{mac}/api/remote/{vm_id}/api/health")).header("X-AgentsDock-Token", MAC_TOKEN)
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!(direct["server_identity"], vm_store.server_identity());
+    assert_eq!(c.get(format!("{base}/api/health")).send().await.unwrap().status(), 401);
+    let created: Value = c.post(format!("{base}/api/group-chats")).header("X-AgentsDock-Token", MAC_TOKEN)
+        .json(&json!({"title":"Downstream"})).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    let gid = created["group"]["id"].as_str().unwrap();
+    let (mut stream, _) = ws_connect(addr, &format!("/api/remote/{peer_id}/api/group-chats/{gid}/events"),
+        &format!("X-AgentsDock-Token: {MAC_TOKEN}\r\n")).await;
+    let (op, msg) = tokio::time::timeout(std::time::Duration::from_secs(5), ws_read(&mut stream)).await.unwrap();
+    assert_eq!(op, 1);
+    assert_eq!(serde_json::from_slice::<Value>(&msg).unwrap()["server_identity"],peer_store.server_identity());
+    c.delete(&setting).header("X-AgentsDock-Token", MAC_TOKEN).send().await.unwrap().error_for_status().unwrap();
+    assert_eq!(c.get(format!("{base}/api/health")).header("X-AgentsDock-Token", MAC_TOKEN).send().await.unwrap().status(),404);
+}
+
+#[tokio::test]
+async fn delegated_hub_groups_share_writes_replay_and_restore_local_groups() {
+    let dir = tempfile::tempdir().unwrap();
+    let (addr, mac, mac_store) = delegation_server(dir.path(), "mac", MAC_TOKEN).await;
+    let (_, vm, vm_store) = delegation_server(dir.path(), "vm", VM_TOKEN).await;
+    let c = reqwest::Client::new();
+    let vm_id = register_hop(&c, &mac, MAC_TOKEN, &vm, VM_TOKEN).await;
+    let setting = format!("{mac}/api/admin/remote-servers/delegated-hub");
+    let groups = format!("{mac}/api/group-chats");
+    c.post(&groups).header("X-AgentsDock-Token", MAC_TOKEN).json(&json!({"title":"Local"}))
+        .send().await.unwrap().error_for_status().unwrap();
+    c.put(&setting).header("X-AgentsDock-Token", MAC_TOKEN).json(&json!({"remote_id":vm_id}))
+        .send().await.unwrap().error_for_status().unwrap();
+    assert_eq!(c.get(&groups).send().await.unwrap().status(), 401);
+    let created: Value = c.post(&groups).header("X-AgentsDock-Token", MAC_TOKEN).json(&json!({"title":"Shared"}))
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(created["group"]["home_server_identity"], vm_store.server_identity());
+    let gid = created["group"]["id"].as_str().unwrap();
+    let remote = format!("{vm}/api/group-chats/{gid}");
+    c.post(format!("{remote}/messages")).header("X-AgentsDock-Token", VM_TOKEN).json(&json!({"text":"From VM"}))
+        .send().await.unwrap().error_for_status().unwrap();
+    let listing: Value = c.get(&groups).header("X-AgentsDock-Token", MAC_TOKEN).send().await.unwrap().json().await.unwrap();
+    assert_eq!(listing["server_identity"],mac_store.server_identity());
+    assert_eq!(listing["groups"].as_array().unwrap().len(),1);
+    assert_eq!(listing["groups"][0]["id"],gid);
+    let (mut stream, _) = ws_connect(addr, &format!("/api/group-chats/{gid}/events?after=0"),
+        &format!("X-AgentsDock-Token: {MAC_TOKEN}\r\n")).await;
+    let (op, msg) = tokio::time::timeout(std::time::Duration::from_secs(5), ws_read(&mut stream)).await.unwrap();
+    assert_eq!(op, 1);
+    assert_eq!(serde_json::from_slice::<Value>(&msg).unwrap()["event"]["text"],"From VM");
+    c.patch(format!("{groups}/{gid}")).header("X-AgentsDock-Token",MAC_TOKEN)
+        .json(&json!({"title":"Updated"})).send().await.unwrap().error_for_status().unwrap();
+    let after: Value = c.get(remote).header("X-AgentsDock-Token", VM_TOKEN).send().await.unwrap().json().await.unwrap();
+    assert_eq!(after["group"]["title"],"Updated");
+    c.delete(&setting).header("X-AgentsDock-Token",MAC_TOKEN).send().await.unwrap().error_for_status().unwrap();
+    let local: Value = c.get(groups).header("X-AgentsDock-Token",MAC_TOKEN).send().await.unwrap().json().await.unwrap();
+    assert_eq!(local["groups"].as_array().unwrap().len(),1);
+    assert_eq!(local["groups"][0]["title"],"Local");
+}
+
+#[tokio::test]
+async fn delegated_hub_offline_never_creates_local_groups() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, mac, _) = delegation_server(dir.path(), "mac", MAC_TOKEN).await;
+    let c = reqwest::Client::new();
+    let offline = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let vm = format!("http://{}", offline.local_addr().unwrap());
+    let vm_id = register_hop(&c, &mac, MAC_TOKEN, &vm, VM_TOKEN).await;
+    let setting = format!("{mac}/api/admin/remote-servers/delegated-hub");
+    c.put(&setting).header("X-AgentsDock-Token", MAC_TOKEN).json(&json!({"remote_id":vm_id}))
+        .send().await.unwrap().error_for_status().unwrap();
+    drop(offline);
+    let groups = format!("{mac}/api/group-chats");
+    let list: Value = c.get(&groups).header("X-AgentsDock-Token", MAC_TOKEN).send().await.unwrap().json().await.unwrap();
+    assert_eq!(list["delegated_hub_offline"], true);
+    assert_eq!(list["groups"], json!([]));
+    let write = c.post(&groups).header("X-AgentsDock-Token", MAC_TOKEN)
+        .json(&json!({"title":"Must not fork"})).send().await.unwrap();
+    assert_eq!(write.status(), 502);
+    c.delete(setting).header("X-AgentsDock-Token", MAC_TOKEN).send().await.unwrap().error_for_status().unwrap();
+    let local: Value = c.get(groups).header("X-AgentsDock-Token", MAC_TOKEN).send().await.unwrap().json().await.unwrap();
+    assert_eq!(local["groups"], json!([]));
+}
+
 #[tokio::test]
 async fn p0_5_remote_servers_delegated_hub_and_update_all_contract() {
     let dir = tempfile::tempdir().unwrap();
